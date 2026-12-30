@@ -502,9 +502,16 @@ impl Linux {
         Ok(0)
     }
 
-    /// `readlink`: the only link is to the program itself.
+    /// `readlink`: the only links are to the program itself and to what is open.
     fn link(&mut self, folder: u64, at: u64, to: u64, room: u64) -> Answer {
         let full = self.path(folder, at)?;
+        if let Some(number) = full.strip_prefix("/proc/self/fd/").and_then(|n| n.parse::<u32>().ok()) {
+            let open = self.table.get(number.into()).map_err(|_| ENOENT)?;
+            // A pipe has no name.
+            let name = open.full.as_bytes().get(..open.full.len().min(room as usize)).filter(|name| !name.is_empty()).ok_or(ENOENT)?;
+            self.give(to, name)?;
+            return Ok(name.len() as u64);
+        }
         if path::place(&full) != Some(path::Place::Program) {
             files::about(&full)?;
             return Err(EINVAL.into());

@@ -100,6 +100,69 @@ fn windows_app(path: &std::path::Path) {
     println!("cargo:rerun-if-changed=model/src/font.rs");
     println!("cargo:rerun-if-changed=model/src/fit.rs");
     link_library(path, "win", &cargo_app("win"), &[]);
+    short_windows_app(path);
+}
+
+/// `win32`, which runs programs of 32-bit Windows (ADR-0545): a program like
+/// the others that has another one in it, `win` built for the processors'
+/// 32-bit mode, and puts it into the low window.
+fn short_windows_app(path: &std::path::Path) {
+    println!("cargo:rerun-if-changed=user/win/src");
+    let library = cargo_app_for("win32", "i686-wolfos");
+    let inner = path.join("win32.image");
+    fs::write(&inner, short_image(path, &library)).expect("write the program in win32");
+    link_rust(path, "win32", &[("WOLFOS_WIN32", inner.to_str().unwrap())]);
+}
+
+/// A 32-bit program as `user/apps/win32.rs` reads it: six words (where it
+/// begins, how far it may run, how far it is only read, how long it is in the
+/// file and in memory, how many words are to be put right), where those are, and
+/// its bytes from address 0 on.
+fn short_image(path: &std::path::Path, library: &std::path::Path) -> Vec<u8> {
+    let script = std::path::Path::new("user/win32/win32.ld");
+    let link = |script: &std::path::Path, name: &str| {
+        let elf = path.join(name);
+        // Its one segment is only how it is told apart from the linker's own
+        // tables: no page of it is ever writable and executable at once.
+        checked("ld", &["-m", "elf_i386", "-pie", "--no-dynamic-linker", "-z", "notext", "-z", "noexecstack", "--no-warn-rwx-segments", "-Bsymbolic",
+            "--gc-sections", "-T", script.to_str().unwrap(), "-o", elf.to_str().unwrap(), "--start-group", library.to_str().unwrap(), "--end-group"]);
+        elf
+    };
+    let elf = link(script, "wolfos-win32-inner.elf");
+    let read = |args: &[&str]| {
+        let out = Command::new("readelf").args(args).arg(&elf).output().expect("run readelf");
+        assert!(out.status.success(), "readelf {}", elf.display());
+        String::from_utf8(out.stdout).expect("readelf output")
+    };
+    let hex = |word: &str| u32::from_str_radix(word.trim_start_matches("0x"), 16).expect("a number of readelf's");
+    let relocations: Vec<u32> = read(&["-rW"]).lines().map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .filter(|words| words.get(2).is_some_and(|kind| kind.starts_with("R_386_"))).map(|words| {
+            assert_eq!(words[2], "R_386_RELATIVE", "a word of win32 that only a linker could put right");
+            hex(words[0])
+        }).collect();
+    let symbols = read(&["-sW"]);
+    let symbol = |name: &str| {
+        let line = symbols.lines().map(|line| line.split_whitespace().collect::<Vec<_>>()).find(|words| words.last() == Some(&name));
+        hex(line.unwrap_or_else(|| panic!("win32 has no {name}"))[1])
+    };
+    let (base, bytes) = load_segments(&elf).swap_remove(0);
+    assert_eq!(base, 0, "win32 begins at 0");
+    // Every address is in the list: elsewhere it is linked as the list makes it.
+    let moved_script = path.join("wolfos-win32-moved.ld");
+    let text = fs::read_to_string(script).expect("read linker script");
+    fs::write(&moved_script, text.replacen("    . = 0;", &format!("    . = {SHIFT:#x};"), 1)).expect("write moved script");
+    let (moved_base, there) = load_segments(&link(&moved_script, "wolfos-win32-moved.elf")).swap_remove(0);
+    let mut here = bytes.clone();
+    for &at in &relocations {
+        let word = &mut here[at as usize..at as usize + 4];
+        let value = u32::from_le_bytes(word.try_into().unwrap()) + SHIFT as u32;
+        word.copy_from_slice(&value.to_le_bytes());
+    }
+    assert!(moved_base == SHIFT && here == there, "win32 moved by {SHIFT:#x} is not what its list makes it");
+    let words = [symbol("wolfos_short_start"), symbol("win32_run_end"), symbol("win32_read_end"), bytes.len() as u32, symbol("win32_end"), relocations.len() as u32];
+    let mut image: Vec<u8> = words.iter().chain(&relocations).flat_map(|word| word.to_le_bytes()).collect();
+    image.extend(bytes);
+    image
 }
 
 /// `linux`, the desktop's program that runs Linux programs (ADR-0541), and `mac`.
@@ -132,14 +195,18 @@ fn within(path: &std::path::Path, name: &str, file: &std::path::Path) -> PathBuf
 
 /// Build the crate in `user/NAME` as a static library for our own target.
 fn cargo_app(name: &str) -> PathBuf {
-    for file in ["Cargo.lock", "user/x86_64-wolfos.json", "user/sdk/rust", &format!("user/{name}")] {
+    cargo_app_for(name, "x86_64-wolfos")
+}
+fn cargo_app_for(name: &str, machine: &str) -> PathBuf {
+    let machine_file = format!("user/{machine}.json");
+    for file in ["Cargo.lock", &machine_file, "user/sdk/rust", &format!("user/{name}")] {
         println!("cargo:rerun-if-changed={file}");
     }
     let cargo = env::var("CARGO").expect("Cargo names itself");
     let target = env::current_dir().unwrap().join("target/programs");
     let package = format!("wolfos-{name}");
     let mut build = Command::new(&cargo);
-    build.args(["build", "--locked", "--release", "-p", &package, "--target", "user/x86_64-wolfos.json",
+    build.args(["build", "--locked", "--release", "-p", &package, "--target", &machine_file,
         "-Z", "json-target-spec", "-Z", "build-std=core,alloc,compiler_builtins", "-Z", "build-std-features=compiler-builtins-mem"])
         .arg("--target-dir").arg(&target)
         // The kernel's own flags and wrappers are not for a program.
@@ -149,7 +216,7 @@ fn cargo_app(name: &str) -> PathBuf {
 -ffunction-sections -fdata-sections");
     let status = build.status().unwrap_or_else(|e| panic!("run cargo for {package}: {e}"));
     assert!(status.success(), "cargo build {package} returned {status}");
-    target.join(format!("x86_64-wolfos/release/libwolfos_{name}.a"))
+    target.join(format!("{machine}/release/libwolfos_{name}.a"))
 }
 
 /// Link such a library, and what it needs besides, like every program.
@@ -206,40 +273,48 @@ fn rust_apps(path: &std::path::Path) {
     println!("cargo:rerun-if-changed=user/sdk/rust/wolfshader.rs");
     println!("cargo:rerun-if-changed=user/sdk/rust/heap.rs");
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
-    // Position independent (ADR-0358): the target's prebuilt core is, and
-    // the program and the SDK are compiled the same way.
-    let flags = ["--edition=2024", "--target", "x86_64-unknown-none", "-D", "warnings",
-        "-C", "opt-level=s", "-C", "panic=abort", "-C", "code-model=small",
-        "-C", "relocation-model=pie", "-C", "debuginfo=0"];
     let sdk = path.join("libwolfos.rlib");
-    let mut args = flags.to_vec();
+    let mut args = RUST_FLAGS.to_vec();
     args.extend(["--crate-type", "rlib", "--crate-name", "wolfos", "-o", sdk.to_str().unwrap(),
         "user/sdk/rust/wolfos.rs"]);
     checked(&rustc, &args);
-    let extern_sdk = format!("wolfos={}", sdk.display());
     for shared in ["bmp", "calculator", "deflate", "flac", "formula", "integers", "jpeg", "jpeg_writer", "mp3", "picture_edit", "picture_view", "png", "png_writer", "real", "sound_file", "units", "yuv"].map(|name| format!("model/src/{name}.rs")) {
         println!("cargo:rerun-if-changed={shared}");
     }
     println!("cargo:rerun-if-changed=user/apps/picture.rs");
     for name in ["rinfo", "peek", "cube", "gallery", "ask", "serve", "family", "calc", "view", "camera", "media"] {
-        let source = format!("user/apps/{name}.rs");
-        println!("cargo:rerun-if-changed={source}");
-        let elf = path.join(format!("wolfos-app-{name}.elf"));
-        link_movable(path, name, &elf, &|script, table, out, emit| {
-            let table = format!("link-arg={}", table.display());
-            let script = format!("link-arg=-T{}", script.display());
-            let mut args = flags.to_vec();
-            // A plain executable, not a static PIE: the kernel takes ET_EXEC.
-            args.extend(["-C", &script, "-C", "link-arg=--no-pie", "-C", &table,
-                "--extern", &extern_sdk, "-o", out.to_str().unwrap(), &source]);
-            if emit {
-                args.extend(["-C", "link-arg=--emit-relocs"]);
-            } else {
-                args.extend(["-C", "strip=symbols"]);
-            }
-            checked(&rustc, &args);
-        });
+        link_rust(path, name, &[]);
     }
+}
+
+/// How `user/apps`' Rust programs and their SDK are built: position independent
+/// (ADR-0358), as the target's prebuilt core is.
+const RUST_FLAGS: [&str; 15] = ["--edition=2024", "--target", "x86_64-unknown-none", "-D", "warnings",
+    "-C", "opt-level=s", "-C", "panic=abort", "-C", "code-model=small", "-C", "relocation-model=pie",
+    "-C", "debuginfo=0"];
+
+/// One of them, with what `variables` tell its source.
+fn link_rust(path: &std::path::Path, name: &str, variables: &[(&str, &str)]) {
+    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let extern_sdk = format!("wolfos={}", path.join("libwolfos.rlib").display());
+    let source = format!("user/apps/{name}.rs");
+    println!("cargo:rerun-if-changed={source}");
+    let elf = path.join(format!("wolfos-app-{name}.elf"));
+    link_movable(path, name, &elf, &|script, table, out, emit| {
+        let table = format!("link-arg={}", table.display());
+        let script = format!("link-arg=-T{}", script.display());
+        let mut args = RUST_FLAGS.to_vec();
+        // A plain executable, not a static PIE: the kernel takes ET_EXEC.
+        args.extend(["-C", &script, "-C", "link-arg=--no-pie", "-C", &table,
+            "--extern", &extern_sdk, "-o", out.to_str().unwrap(), &source]);
+        if emit {
+            args.extend(["-C", "link-arg=--emit-relocs"]);
+        } else {
+            args.extend(["-C", "strip=symbols"]);
+        }
+        let status = Command::new(&rustc).args(&args).envs(variables.iter().copied()).status().expect("run rustc");
+        assert!(status.success(), "{name}: rustc returned {status}");
+    });
 }
 
 /// Words a program's start-up code must add its load offset to (ADR-0358):

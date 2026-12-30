@@ -104,6 +104,8 @@ pub enum Row {
     App(usize),
     /// How many firewall rules there are; they are made in WolfTerminal.
     Rules,
+    /// Bluetooth's devices; WolfMonitor has the page about them (ADR-0554).
+    Radio,
     /// What kind of machine it is, or that the firmware says (ADR-0469).
     Device,
     /// How bright its own screen is (ADR-0510).
@@ -148,12 +150,12 @@ pub enum NetNow {
     Connected,
 }
 
-const ROWS: [Row; 52] = [
+const ROWS: [Row; 53] = [
     Row::Layout, Row::Speed, Row::Volume, Row::Mute, Row::Scale, Row::Screen, Row::Second, Row::Other,
     Row::SecondScale, Row::Turn(0), Row::Turn(1), Row::Place, Row::Primary, Row::Apart, Row::Keep, Row::Quiet, Row::Words, Row::Letters, Row::Edges,
     Row::Colours, Row::Contrast, Row::Filter, Row::Sticky, Row::Slow, Row::Bounce, Row::Pointer, Row::Ink, Row::Motion, Row::Alert, Row::Magnifier, Row::Look,
     Row::Reader, Row::Voice, Row::Rate, Row::Loud, Row::Keys, Row::Board,
-    Row::Network, Row::App(0), Row::App(1), Row::App(2), Row::App(3), Row::Rules,
+    Row::Network, Row::App(0), Row::App(1), Row::App(2), Row::App(3), Row::Rules, Row::Radio,
     Row::Device, Row::Bright, Row::Power, Row::Lid,
     Row::Vault(Guard::Passphrase), Row::Vault(Guard::Recovery), Row::Vault(Guard::Chip), Row::Vault(Guard::Files), Row::Vault(Guard::Locks),
 ];
@@ -212,6 +214,8 @@ pub enum Change {
     /// Brighter (+1) or darker (-1).
     Bright(i8),
     Ease(Ease),
+    /// Go to the page of Bluetooth's devices.
+    Radio,
     /// The next size this screen offers (+1) or the one before (-1).
     Screen(usize, i8),
     /// Something about the passphrase; most of it asks for that.
@@ -363,6 +367,9 @@ pub struct Settings {
     pub sound: bool,
     /// The network when the window was drawn.
     pub net: Net,
+    /// Bluetooth's devices: how many are in use, of how many that are paired.
+    /// None without an adapter.
+    pub radio: Option<(u8, u8)>,
     /// The kind of machine the firmware describes.
     pub device: Decision,
     /// How bright the machine's own screen is, where that can be set.
@@ -374,7 +381,7 @@ pub struct Settings {
 
 impl Settings {
     pub const fn new() -> Self {
-        Self { row: 0, first: 0, sound: false, net: Net { off: false, state: NetNow::NoDevice, apps: [Access::Ask; NET_APPS.len()], rules: 0 }, device: Decision { profile: Profile::Unknown, source: wolfos_model::device_profile::Source::Fallback }, panel: None, files: Kind::Open, tpm: false }
+        Self { row: 0, first: 0, sound: false, net: Net { off: false, state: NetNow::NoDevice, apps: [Access::Ask; NET_APPS.len()], rules: 0 }, radio: None, device: Decision { profile: Profile::Unknown, source: wolfos_model::device_profile::Source::Fallback }, panel: None, files: Kind::Open, tpm: false }
     }
 
     pub const fn selected(&self) -> Row {
@@ -427,6 +434,7 @@ impl Settings {
             Row::Network => Change::Network,
             Row::App(app) => Change::App(app, step as i8),
             Row::Rules => Change::None,
+            Row::Radio => Change::Radio,
             Row::Letters => Change::Letters(step as i8),
             Row::Device => Change::Device(step as i8),
             Row::Colours => Change::Ease(Ease { light: !ease.light, ..ease }),
@@ -727,6 +735,19 @@ impl Settings {
                 out(b"Firewall rules   ");
                 let rules = self.net.rules as u16;
                 out(&digits(rules)[usize::from(rules < 10) + 1..]);
+            }
+            Row::Radio => {
+                out(b"Bluetooth        ");
+                match self.radio {
+                    None => out(b"No adapter"),
+                    Some((_, 0)) => out(b"None paired"),
+                    Some((used, known)) => {
+                        out(&[b'0' + used.min(9)]);
+                        out(b" of ");
+                        out(&[b'0' + known.min(9)]);
+                        out(b" in use");
+                    }
+                }
             }
             Row::Device => {
                 out(b"Device           ");
@@ -1109,12 +1130,16 @@ mod audio_tests {
         }
         s.net.off = true;
         assert!(shown(&s).contains("Network          Off\r\n"));
+        for (radio, said) in [(None, "No adapter"), (Some((0, 0)), "None paired"), (Some((1, 3)), "1 of 3 in use")] {
+            s.radio = radio;
+            assert!(shown(&s).contains(&format!("Bluetooth        {said}\r\n")));
+        }
         s.key(END, true, 1, Controls::new(), Ease::PLAIN);
         for guard in [Guard::Locks, Guard::Files, Guard::Chip, Guard::Recovery, Guard::Passphrase] {
             assert_eq!(s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN), Change::Vault(guard));
             s.key(UP, true, 1, Controls::new(), Ease::PLAIN);
         }
-        for want in [Change::Lid(-1), Change::Power(-1), Change::Bright(-1), Change::Device(-1), Change::None, Change::App(3, -1), Change::App(2, -1), Change::App(1, -1), Change::App(0, -1), Change::Network] {
+        for want in [Change::Lid(-1), Change::Power(-1), Change::Bright(-1), Change::Device(-1), Change::Radio, Change::None, Change::App(3, -1), Change::App(2, -1), Change::App(1, -1), Change::App(0, -1), Change::Network] {
             assert_eq!(s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN), want);
             s.key(UP, true, 1, Controls::new(), Ease::PLAIN);
         }

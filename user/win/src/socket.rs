@@ -7,6 +7,7 @@ use core::cell::{Cell, RefCell};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::ptr::null_mut;
 
+use crate::{Word, either};
 use crate::global::Global;
 use crate::object::{self, Kind, Object, Overlapped, PENDING};
 use crate::raw::{bytes, get, give, maybe, put, room};
@@ -48,7 +49,7 @@ pub mod error {
 use error::*;
 
 const FAILED: i32 = -1;
-const NONE: u64 = u64::MAX;
+const NONE: Word = Word::MAX;
 const EAGAIN: u64 = 11;
 const V4: i32 = 2;
 const V6: i32 = 23;
@@ -163,7 +164,7 @@ struct Told {
 /// An operation with an OVERLAPPED that is under way.
 struct Later {
     overlapped: *mut Overlapped,
-    pieces: Vec<(u64, u32)>,
+    pieces: Vec<(Word, u32)>,
     sends: bool,
     /// How much of it has gone.
     gone: usize,
@@ -541,11 +542,11 @@ fn step(socket: &Socket, later: &mut Later) -> Option<Result<usize, u32>> {
     }
     Some(Ok(all.len()))
 }
-fn gathered(pieces: &[(u64, u32)]) -> Vec<u8> {
+fn gathered(pieces: &[(Word, u32)]) -> Vec<u8> {
     pieces.iter().flat_map(|&(at, count)| bytes(at as *const u8, count as usize)).copied().collect()
 }
 /// Fill the pieces one after the other, as far as there is something.
-fn receive_pieces(socket: &Socket, pieces: &[(u64, u32)], peek: bool) -> Option<Result<usize, u32>> {
+fn receive_pieces(socket: &Socket, pieces: &[(Word, u32)], peek: bool) -> Option<Result<usize, u32>> {
     let mut sum = 0;
     for (n, &(at, count)) in pieces.iter().enumerate() {
         match socket.take(room(at as *mut u8, count as usize), peek) {
@@ -562,7 +563,7 @@ fn receive_pieces(socket: &Socket, pieces: &[(u64, u32)], peek: bool) -> Option<
     Some(Ok(sum))
 }
 
-fn with<R>(handle: u64, use_: impl FnOnce(&Rc<Object>, &Socket) -> Result<R, u32>) -> Result<R, u32> {
+fn with<R>(handle: Word, use_: impl FnOnce(&Rc<Object>, &Socket) -> Result<R, u32>) -> Result<R, u32> {
     if STARTED.get().users == 0 {
         return Err(NOT_STARTED);
     }
@@ -618,11 +619,11 @@ pub extern "win64" fn startup(version: u32, to: *mut u8) -> i32 {
         return 10092;
     }
     let ours = if version as u8 > 2 || version == 0x0002 { 0x0202 } else { version };
-    room(to, 408).fill(0);
+    room(to, either(408, 400)).fill(0);
     put(to.cast(), ours);
     put(to.wrapping_add(2).cast(), 0x0202u16);
-    give(to.wrapping_add(16), b"WolfBridge");
-    give(to.wrapping_add(16 + 257), b"Running");
+    give(to.wrapping_add(either(16, 4)), b"WolfBridge");
+    give(to.wrapping_add(either(16, 4) + 257), b"Running");
     STARTED.get().users += 1;
     0
 }
@@ -690,7 +691,7 @@ fn nowhere(six: bool, port: u16) -> SocketAddr {
 
 // Sockets.
 
-pub extern "win64" fn socket(family: i32, kind: i32, protocol: i32) -> u64 {
+pub extern "win64" fn socket(family: i32, kind: i32, protocol: i32) -> Word {
     let why = match (family, kind, protocol) {
         _ if STARTED.get().users == 0 => NOT_STARTED,
         (V4 | V6, 1, 0 | 6) | (V4 | V6, 2, 0 | 17) => {
@@ -704,15 +705,15 @@ pub extern "win64" fn socket(family: i32, kind: i32, protocol: i32) -> u64 {
     set_error(why);
     NONE
 }
-pub extern "win64" fn socket_ex(family: i32, kind: i32, protocol: i32, _info: u64, _group: u32, _flags: u32) -> u64 {
+pub extern "win64" fn socket_ex(family: i32, kind: i32, protocol: i32, _info: Word, _group: u32, _flags: u32) -> Word {
     socket(family, kind, protocol)
 }
-pub extern "win64" fn close(handle: u64) -> i32 {
+pub extern "win64" fn close(handle: Word) -> i32 {
     done(with(handle, |_, _| Ok(0)).inspect(|_| {
         object::close(handle);
     }))
 }
-pub extern "win64" fn bind(handle: u64, address: *const u8, length: i32) -> i32 {
+pub extern "win64" fn bind(handle: Word, address: *const u8, length: i32) -> i32 {
     done(with(handle, |_, s| {
         let at = read_address(address, length)?;
         if s.bound.get() || !matches!(*s.state.borrow(), State::New) {
@@ -731,7 +732,7 @@ pub extern "win64" fn bind(handle: u64, address: *const u8, length: i32) -> i32 
         Ok(0)
     }))
 }
-pub extern "win64" fn listen(handle: u64, _most: i32) -> i32 {
+pub extern "win64" fn listen(handle: Word, _most: i32) -> i32 {
     done(with(handle, |_, s| {
         if s.letters {
             return Err(NOT_DONE);
@@ -768,7 +769,7 @@ pub extern "win64" fn listen(handle: u64, _most: i32) -> i32 {
         Ok(0)
     }))
 }
-pub extern "win64" fn accept(handle: u64, address: *mut u8, length: *mut i32) -> u64 {
+pub extern "win64" fn accept(handle: Word, address: *mut u8, length: *mut i32) -> Word {
     let taken = with(handle, |_, s| {
         if !matches!(*s.state.borrow(), State::Listening(_)) {
             return Err(INVALID);
@@ -790,14 +791,14 @@ pub extern "win64" fn accept(handle: u64, address: *mut u8, length: *mut i32) ->
         NONE
     })
 }
-pub extern "win64" fn accept_ex(handle: u64, address: *mut u8, length: *mut i32, call: u64, _with: u64) -> u64 {
+pub extern "win64" fn accept_ex(handle: Word, address: *mut u8, length: *mut i32, call: Word, _with: Word) -> Word {
     if call != 0 {
         set_error(NOT_DONE);
         return NONE;
     }
     accept(handle, address, length)
 }
-pub extern "win64" fn connect(handle: u64, address: *const u8, length: i32) -> i32 {
+pub extern "win64" fn connect(handle: Word, address: *const u8, length: i32) -> i32 {
     done(with(handle, |_, s| {
         let to = read_address(address, length)?;
         if s.letters {
@@ -840,11 +841,11 @@ fn connect_error(s: &Socket) -> u32 {
         why => why,
     }
 }
-pub extern "win64" fn connect_ex(handle: u64, address: *const u8, length: i32, _data: u64, _answer: u64, _want: u64, _group: u64) -> i32 {
+pub extern "win64" fn connect_ex(handle: Word, address: *const u8, length: i32, _data: Word, _answer: Word, _want: Word, _group: Word) -> i32 {
     connect(handle, address, length)
 }
 /// SD_RECEIVE 0, SD_SEND 1, SD_BOTH 2
-pub extern "win64" fn shutdown(handle: u64, how: i32) -> i32 {
+pub extern "win64" fn shutdown(handle: Word, how: i32) -> i32 {
     done(with(handle, |_, s| {
         if !(0..=2).contains(&how) {
             return Err(INVALID);
@@ -896,10 +897,10 @@ fn send_all(s: &Socket, from: &[u8], flags: u32) -> Result<i32, u32> {
     }
     Ok(count as i32)
 }
-pub extern "win64" fn send(handle: u64, from: *const u8, count: i32, flags: u32) -> i32 {
+pub extern "win64" fn send(handle: Word, from: *const u8, count: i32, flags: u32) -> i32 {
     done(with(handle, |_, s| send_all(s, bytes(from, count.max(0) as usize), flags)))
 }
-pub extern "win64" fn send_to(handle: u64, from: *const u8, count: i32, flags: u32, address: *const u8, length: i32) -> i32 {
+pub extern "win64" fn send_to(handle: Word, from: *const u8, count: i32, flags: u32, address: *const u8, length: i32) -> i32 {
     done(with(handle, |_, s| {
         let from = bytes(from, count.max(0) as usize);
         if !s.letters || address.is_null() {
@@ -963,10 +964,10 @@ fn receive_all(s: &Socket, to: &mut [u8], flags: u32) -> Result<(i32, Option<Soc
     }
     Ok((count as i32, None))
 }
-pub extern "win64" fn receive(handle: u64, to: *mut u8, count: i32, flags: u32) -> i32 {
+pub extern "win64" fn receive(handle: Word, to: *mut u8, count: i32, flags: u32) -> i32 {
     done(with(handle, |_, s| receive_all(s, room(to, count.max(0) as usize), flags).map(|r| r.0)))
 }
-pub extern "win64" fn receive_from(handle: u64, to: *mut u8, count: i32, flags: u32, address: *mut u8, length: *mut i32) -> i32 {
+pub extern "win64" fn receive_from(handle: Word, to: *mut u8, count: i32, flags: u32, address: *mut u8, length: *mut i32) -> i32 {
     done(with(handle, |_, s| {
         let (count, who) = receive_all(s, room(to, count.max(0) as usize), flags)?;
         if let Some(who) = who {
@@ -977,11 +978,11 @@ pub extern "win64" fn receive_from(handle: u64, to: *mut u8, count: i32, flags: 
 }
 
 /// WSABUF: a length and where.
-fn pieces(at: *const [u64; 2], count: u32) -> Vec<(u64, u32)> {
+fn pieces(at: *const [Word; 2], count: u32) -> Vec<(Word, u32)> {
     (0..count as usize).map(|n| get(at.wrapping_add(n))).map(|[length, at]| (at, length as u32)).collect()
 }
 #[allow(clippy::too_many_arguments)]
-fn under_way(handle: u64, buffers: *const [u64; 2], count: u32, sent: *mut u32, overlapped: *mut Overlapped, call: u64, sends: bool) -> i32 {
+fn under_way(handle: Word, buffers: *const [Word; 2], count: u32, sent: *mut u32, overlapped: *mut Overlapped, call: Word, sends: bool) -> i32 {
     done(with(handle, |object, s| {
         if call != 0 || s.letters {
             return Err(NOT_DONE);
@@ -1007,7 +1008,7 @@ fn under_way(handle: u64, buffers: *const [u64; 2], count: u32, sent: *mut u32, 
         }
     }))
 }
-pub extern "win64" fn send_pieces(handle: u64, buffers: *const [u64; 2], count: u32, sent: *mut u32, flags: u32, overlapped: *mut Overlapped, call: u64) -> i32 {
+pub extern "win64" fn send_pieces(handle: Word, buffers: *const [Word; 2], count: u32, sent: *mut u32, flags: u32, overlapped: *mut Overlapped, call: Word) -> i32 {
     if !overlapped.is_null() {
         return under_way(handle, buffers, count, sent, overlapped, call, true);
     }
@@ -1019,7 +1020,7 @@ pub extern "win64" fn send_pieces(handle: u64, buffers: *const [u64; 2], count: 
     }
     FAILED
 }
-pub extern "win64" fn receive_pieces_ex(handle: u64, buffers: *const [u64; 2], count: u32, came: *mut u32, flags: *mut u32, overlapped: *mut Overlapped, call: u64) -> i32 {
+pub extern "win64" fn receive_pieces_ex(handle: Word, buffers: *const [Word; 2], count: u32, came: *mut u32, flags: *mut u32, overlapped: *mut Overlapped, call: Word) -> i32 {
     if !overlapped.is_null() {
         return under_way(handle, buffers, count, came, overlapped, call, false);
     }
@@ -1047,7 +1048,7 @@ pub extern "win64" fn receive_pieces_ex(handle: u64, buffers: *const [u64; 2], c
         Ok(0)
     }))
 }
-pub extern "win64" fn overlapped_result(handle: u64, overlapped: *const Overlapped, count: *mut u32, waits: u32, flags: *mut u32) -> u32 {
+pub extern "win64" fn overlapped_result(handle: Word, overlapped: *const Overlapped, count: *mut u32, waits: u32, flags: *mut u32) -> u32 {
     let answer = with(handle, |_, _| {
         // SAFETY: the program's, as it was when the operation began.
         let look = || unsafe { ((&raw const (*overlapped).status).read_volatile(), (&raw const (*overlapped).bytes).read_volatile()) };
@@ -1071,17 +1072,17 @@ pub extern "win64" fn overlapped_result(handle: u64, overlapped: *const Overlapp
 /// fd_set: how many, and which.
 struct Set(*mut u32);
 impl Set {
-    fn read(&self) -> Vec<u64> {
+    fn read(&self) -> Vec<Word> {
         if self.0.is_null() {
             return Vec::new();
         }
-        let first = self.0.wrapping_add(2).cast::<u64>();
+        let first = self.0.wrapping_add(either(2, 1)).cast::<Word>();
         (0..get(self.0).min(4096) as usize).map(|n| get(first.wrapping_add(n))).collect()
     }
-    fn write(&self, those: &[u64]) {
+    fn write(&self, those: &[Word]) {
         if !self.0.is_null() {
             put(self.0, those.len() as u32);
-            let first = self.0.wrapping_add(2).cast::<u64>();
+            let first = self.0.wrapping_add(either(2, 1)).cast::<Word>();
             those.iter().enumerate().for_each(|(n, &s)| put(first.wrapping_add(n), s));
         }
     }
@@ -1105,20 +1106,20 @@ pub extern "win64" fn select(_most: i32, read: *mut u32, write: *mut u32, except
     };
     let tests: [fn(&Socket) -> bool; 3] = [Socket::readable, Socket::writable, Socket::failed_to_connect];
     let look = || {
-        let ready: [Vec<u64>; 3] = core::array::from_fn(|n| asked[n].iter().copied().filter(|&h| with(h, |_, s| Ok(tests[n](s))).unwrap_or(false)).collect());
+        let ready: [Vec<Word>; 3] = core::array::from_fn(|n| asked[n].iter().copied().filter(|&h| with(h, |_, s| Ok(tests[n](s))).unwrap_or(false)).collect());
         ready.iter().any(|r| !r.is_empty()).then_some(ready)
     };
     let ready = thread::wait(until, look).unwrap_or_default();
     sets.iter().zip(&ready).for_each(|(set, ready)| set.write(ready));
     ready.iter().map(Vec::len).sum::<usize>() as i32
 }
-pub extern "win64" fn is_in_set(handle: u64, set: *mut u32) -> i32 {
+pub extern "win64" fn is_in_set(handle: Word, set: *mut u32) -> i32 {
     Set(set).read().contains(&handle).into()
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Asked {
-    handle: u64,
+    handle: Word,
     wants: u16,
     is: u16,
 }
@@ -1151,13 +1152,13 @@ pub extern "win64" fn poll(all: *mut Asked, count: u32, milliseconds: i32) -> i3
     };
     thread::wait(thread::after(milliseconds as u32), look).unwrap_or(0)
 }
-pub extern "win64" fn new_event() -> u64 {
+pub extern "win64" fn new_event() -> Word {
     object::add(Object::new(Kind::Event { manual: true, set: false.into() }), false)
 }
-pub extern "win64" fn close_event(event: u64) -> u32 {
+pub extern "win64" fn close_event(event: Word) -> u32 {
     object::close(event).into()
 }
-pub extern "win64" fn select_event(handle: u64, event: u64, wants: u32) -> i32 {
+pub extern "win64" fn select_event(handle: Word, event: Word, wants: u32) -> i32 {
     done(with(handle, |object, s| {
         if wants == 0 {
             *s.told.borrow_mut() = None;
@@ -1173,7 +1174,7 @@ pub extern "win64" fn select_event(handle: u64, event: u64, wants: u32) -> i32 {
     }))
 }
 /// WSANETWORKEVENTS: what, and an error for each of ten kinds.
-pub extern "win64" fn what_happened(handle: u64, event: u64, to: *mut [i32; 11]) -> i32 {
+pub extern "win64" fn what_happened(handle: Word, event: Word, to: *mut [i32; 11]) -> i32 {
     look();
     done(with(handle, |_, s| {
         if let Some(Kind::Event { set, .. }) = object::get(event).as_deref().map(|o| &o.kind) {
@@ -1196,7 +1197,7 @@ pub extern "win64" fn what_happened(handle: u64, event: u64, to: *mut [i32; 11])
 
 const FIONBIO: u32 = 0x8004_667e;
 const FIONREAD: u32 = 0x4004_667f;
-pub extern "win64" fn control(handle: u64, what: u32, value: *mut u32) -> i32 {
+pub extern "win64" fn control(handle: Word, what: u32, value: *mut u32) -> i32 {
     done(with(handle, |_, s| match what {
         FIONBIO => {
             if get(value) == 0 && s.told.borrow().is_some() {
@@ -1215,7 +1216,7 @@ pub extern "win64" fn control(handle: u64, what: u32, value: *mut u32) -> i32 {
     }))
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn control_ex(handle: u64, what: u32, value: *mut u32, _size: u32, to: *mut u32, _room: u32, count: *mut u32, _overlapped: u64, _call: u64) -> i32 {
+pub extern "win64" fn control_ex(handle: Word, what: u32, value: *mut u32, _size: u32, to: *mut u32, _room: u32, count: *mut u32, _overlapped: Word, _call: Word) -> i32 {
     match what {
         FIONBIO => control(handle, what, value),
         FIONREAD => {
@@ -1232,7 +1233,7 @@ const SOCKET_LEVEL: i32 = 0xffff;
 /// SO_DONTLINGER, SO_SNDBUF, SO_RCVBUF, SO_EXCLUSIVEADDRUSE; TCP_NODELAY;
 /// IPV6_V6ONLY.
 const KEPT: [(i32, i32); 9] = [(0xffff, 4), (0xffff, 8), (0xffff, 0x80), (0xffff, !0x80), (0xffff, 0x1001), (0xffff, 0x1002), (0xffff, !4), (6, 1), (41, 27)];
-pub extern "win64" fn set_option(handle: u64, level: i32, what: i32, value: *const u8, size: i32) -> i32 {
+pub extern "win64" fn set_option(handle: Word, level: i32, what: i32, value: *const u8, size: i32) -> i32 {
     done(with(handle, |_, s| {
         let mut word = [0; 8];
         let count = (size.max(0) as usize).min(8);
@@ -1252,25 +1253,25 @@ pub extern "win64" fn set_option(handle: u64, level: i32, what: i32, value: *con
         Ok(0)
     }))
 }
-pub extern "win64" fn option(handle: u64, level: i32, what: i32, to: *mut u8, size: *mut i32) -> i32 {
+pub extern "win64" fn option(handle: Word, level: i32, what: i32, to: *mut u8, size: *mut i32) -> i32 {
     done(with(handle, |_, s| {
-        let value: u64 = match (level, what) {
+        let value: Word = match (level, what) {
             // SO_ERROR: once.
             (SOCKET_LEVEL, 0x1007) => {
                 let failed = s.failed_to_connect();
-                u64::from(if failed { connect_error(s) } else { s.broken.get() })
+                Word::from(if failed { connect_error(s) } else { s.broken.get() })
             }
             // SO_TYPE, SO_ACCEPTCONN, SO_BROADCAST
-            (SOCKET_LEVEL, 0x1008) => 1 + u64::from(s.letters),
+            (SOCKET_LEVEL, 0x1008) => 1 + Word::from(s.letters),
             (SOCKET_LEVEL, 2) => matches!(*s.state.borrow(), State::Listening(_)).into(),
             (SOCKET_LEVEL, 0x20) => 0,
             (SOCKET_LEVEL, 0x1005) => s.patience[1].get().into(),
             (SOCKET_LEVEL, 0x1006) => s.patience[0].get().into(),
             // SO_MAX_MSG_SIZE
-            (SOCKET_LEVEL, 0x2003) if s.letters => wolfos::net::DATAGRAM as u64,
+            (SOCKET_LEVEL, 0x2003) if s.letters => wolfos::net::DATAGRAM as Word,
             option if KEPT.contains(&option) => {
                 let usual = if matches!(option, (0xffff, 0x1001 | 0x1002)) { 32 << 10 } else { 0 };
-                s.options.borrow().iter().find(|o| o.0 == option).map_or(usual, |o| o.1)
+                s.options.borrow().iter().find(|o| o.0 == option).map_or(usual, |o| o.1 as Word)
             }
             _ => return Err(NO_OPTION),
         };
@@ -1283,7 +1284,7 @@ pub extern "win64" fn option(handle: u64, level: i32, what: i32, to: *mut u8, si
         Ok(0)
     }))
 }
-pub extern "win64" fn own_address(handle: u64, to: *mut u8, length: *mut i32) -> i32 {
+pub extern "win64" fn own_address(handle: Word, to: *mut u8, length: *mut i32) -> i32 {
     done(with(handle, |_, s| {
         let at = match &*s.state.borrow() {
             State::New if !s.bound.get() => return Err(INVALID),
@@ -1293,7 +1294,7 @@ pub extern "win64" fn own_address(handle: u64, to: *mut u8, length: *mut i32) ->
         give_address(at, s.six, to, length).map(|()| 0)
     }))
 }
-pub extern "win64" fn other_address(handle: u64, to: *mut u8, length: *mut i32) -> i32 {
+pub extern "win64" fn other_address(handle: Word, to: *mut u8, length: *mut i32) -> i32 {
     done(with(handle, |_, s| {
         let who = match &*s.state.borrow() {
             State::Stream(line) => line.end(3).map_err(|_| NOT_CONNECTED)?,
@@ -1336,11 +1337,12 @@ struct Info {
     family: i32,
     kind: i32,
     protocol: i32,
-    length: u64,
-    name: u64,
-    address: u64,
-    next: u64,
+    length: Word,
+    name: Word,
+    address: Word,
+    next: Word,
 }
+as_large!(Info: 32, 48);
 /// An answer with what it points to, in one piece.
 #[repr(C)]
 struct Whole {
@@ -1356,7 +1358,7 @@ const SERVICES: [(&str, u16); 14] = [
 fn service(name: &str) -> Option<u16> {
     name.parse().ok().or_else(|| SERVICES.iter().find(|s| s.0.eq_ignore_ascii_case(name)).map(|s| s.1))
 }
-fn look_up(node: Option<String>, wanted: Option<String>, hints: *const Info, to: *mut u64, is_wide: bool) -> i32 {
+fn look_up(node: Option<String>, wanted: Option<String>, hints: *const Info, to: *mut Word, is_wide: bool) -> i32 {
     put(to, 0);
     let hint = |n: usize| if hints.is_null() { 0 } else { get(hints.cast::<i32>().wrapping_add(n)) };
     let (flags, family, kind, protocol) = (hint(0), hint(1), hint(2), hint(3));
@@ -1396,7 +1398,7 @@ fn look_up(node: Option<String>, wanted: Option<String>, hints: *const Info, to:
         }
         for &(kind, protocol) in kinds {
             let (address, length) = address_bytes(SocketAddr::new(ip, port), false);
-            all.push(Box::new(Whole { info: Info { flags, family: own, kind, protocol, length: length as u64, name: 0, address: 0, next: 0 }, address, name: Vec::new() }));
+            all.push(Box::new(Whole { info: Info { flags, family: own, kind, protocol, length: length as Word, name: 0, address: 0, next: 0 }, address, name: Vec::new() }));
         }
     }
     let Some(first) = all.first_mut() else { return fail_with(NO_HOST) };
@@ -1410,12 +1412,12 @@ fn look_up(node: Option<String>, wanted: Option<String>, hints: *const Info, to:
         } else {
             name.bytes().chain([0, 0]).collect::<Vec<u8>>().chunks_exact(2).map(|two| u16::from_le_bytes([two[0], two[1]])).collect()
         };
-        first.info.name = first.name.as_ptr() as u64;
+        first.info.name = first.name.as_ptr() as Word;
     }
     let mut next = 0;
     for mut one in all.into_iter().rev() {
-        (one.info.address, one.info.next) = (one.address.as_ptr() as u64, next);
-        next = Box::into_raw(one) as u64;
+        (one.info.address, one.info.next) = (one.address.as_ptr() as Word, next);
+        next = Box::into_raw(one) as Word;
     }
     put(to, next);
     0
@@ -1425,13 +1427,13 @@ fn fail_with(why: u32) -> i32 {
     set_error(why);
     why as i32
 }
-pub extern "win64" fn look_up_a(node: *const u8, service: *const u8, hints: *const u8, to: *mut u64) -> i32 {
+pub extern "win64" fn look_up_a(node: *const u8, service: *const u8, hints: *const u8, to: *mut Word) -> i32 {
     look_up(maybe_narrow(node), maybe_narrow(service), hints.cast(), to, false)
 }
-pub extern "win64" fn look_up_w(node: *const u16, service: *const u16, hints: *const u8, to: *mut u64) -> i32 {
+pub extern "win64" fn look_up_w(node: *const u16, service: *const u16, hints: *const u8, to: *mut Word) -> i32 {
     look_up(maybe_wide(node), maybe_wide(service), hints.cast(), to, true)
 }
-pub extern "win64" fn forget(first: u64) {
+pub extern "win64" fn forget(first: Word) {
     let mut next = first as *mut Whole;
     while !next.is_null() {
         // SAFETY: made by `look_up`, which gave the program the first.
@@ -1485,18 +1487,18 @@ pub extern "win64" fn name_w(address: *const u8, length: i32, host: *mut u16, ho
 /// HOSTENT and what it points to.
 #[repr(C)]
 struct Host {
-    name: u64,
-    aliases: u64,
+    name: Word,
+    aliases: Word,
     family: i16,
     length: i16,
-    list: u64,
+    list: Word,
     // Behind it:
     text: CString,
-    none: u64,
-    list_of: Vec<u64>,
+    none: Word,
+    list_of: Vec<Word>,
     addresses: Vec<[u8; 4]>,
 }
-pub extern "win64" fn host_by_name(name: *const u8) -> u64 {
+pub extern "win64" fn host_by_name(name: *const u8) -> Word {
     let name = maybe_narrow(name).filter(|n| !n.is_empty()).unwrap_or_else(|| String::from(HOST));
     let found = addresses(&name).and_then(|all| {
         let four: Vec<[u8; 4]> = all.iter().filter_map(|ip| if let IpAddr::V4(ip) = ip { Some(ip.octets()) } else { None }).collect();
@@ -1508,9 +1510,9 @@ pub extern "win64" fn host_by_name(name: *const u8) -> u64 {
             let mut host = Box::new(Host {
                 name: 0, aliases: 0, family: V4 as i16, length: 4, list: 0, text: CString::new(name).unwrap_or_default(), none: 0, list_of: Vec::new(), addresses: four,
             });
-            host.list_of = host.addresses.iter().map(|a| a.as_ptr() as u64).chain([0]).collect();
-            (host.name, host.aliases, host.list) = (host.text.as_ptr() as u64, &raw const host.none as u64, host.list_of.as_ptr() as u64);
-            let at = &raw const *host as u64;
+            host.list_of = host.addresses.iter().map(|a| a.as_ptr() as Word).chain([0]).collect();
+            (host.name, host.aliases, host.list) = (host.text.as_ptr() as Word, &raw const host.none as Word, host.list_of.as_ptr() as Word);
+            let at = &raw const *host as Word;
             STARTED.get().host = Some(host);
             at
         }
@@ -1548,12 +1550,12 @@ pub extern "win64" fn number(text: *const u8) -> u32 {
     let text = narrow(text);
     old_number(text.split(' ').next().unwrap_or("")).map_or(u32::MAX, u32::from_ne_bytes)
 }
-pub extern "win64" fn number_text(address: u32) -> u64 {
+pub extern "win64" fn number_text(address: u32) -> Word {
     let text = Ipv4Addr::from(address.to_ne_bytes()).to_string();
     let mut started = STARTED.get();
     started.text = [0; 64];
     started.text[..text.len()].copy_from_slice(text.as_bytes());
-    started.text.as_ptr() as u64
+    started.text.as_ptr() as Word
 }
 fn parsed(family: i32, text: &str, to: *mut u8) -> i32 {
     let octets: Vec<u8> = match family {
@@ -1583,9 +1585,9 @@ fn shown(family: i32, from: *const u8) -> Result<String, u32> {
         _ => Err(NO_FAMILY),
     }
 }
-pub extern "win64" fn to_text_a(family: i32, from: *const u8, to: *mut u8, room: u64) -> *mut u8 {
+pub extern "win64" fn to_text_a(family: i32, from: *const u8, to: *mut u8, room: Word) -> *mut u8 {
     match shown(family, from) {
-        Ok(text) if (text.len() as u64) < room => {
+        Ok(text) if (text.len() as Word) < room => {
             give(to, text.as_bytes());
             to
         }
@@ -1595,9 +1597,9 @@ pub extern "win64" fn to_text_a(family: i32, from: *const u8, to: *mut u8, room:
         }
     }
 }
-pub extern "win64" fn to_text_w(family: i32, from: *const u8, to: *mut u16, room: u64) -> *mut u16 {
+pub extern "win64" fn to_text_w(family: i32, from: *const u8, to: *mut u16, room: Word) -> *mut u16 {
     match shown(family, from) {
-        Ok(text) if (text.len() as u64) < room => {
+        Ok(text) if (text.len() as Word) < room => {
             give(to, &text.encode_utf16().collect::<Vec<u16>>());
             to
         }

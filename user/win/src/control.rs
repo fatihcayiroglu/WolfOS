@@ -3,6 +3,7 @@
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 
+use crate::{Long, WORD, Word, either};
 use crate::gdi;
 use crate::message::{self, focused, send, vk};
 use crate::raw::{get, put};
@@ -14,7 +15,7 @@ use wolfos_winpe::draw::{Place, Point};
 /// Register them, before any of the program's.
 pub fn classes(windows: &mut Windows) {
     let arrow = user::ARROW;
-    let mut add = |name: &str, call: window::Call, style: u32, extra: usize, cursor: u64, brush: u64| {
+    let mut add = |name: &str, call: window::Call, style: u32, extra: usize, cursor: Word, brush: Word| {
         windows.add_class(name, style, Proc::own(call), extra, cursor, brush);
     };
     // CS_DBLCLKS 8, HREDRAW and VREDRAW 3
@@ -30,28 +31,28 @@ pub fn classes(windows: &mut Windows) {
     add("#32770", dialog::proc, 8, 30, arrow, gdi::system_brush(15));
 }
 
-pub fn id(window: u64) -> u64 {
+pub fn id(window: Word) -> Word {
     window::with(window, |w| w.menu & 0xffff).unwrap_or(0)
 }
 /// WM_COMMAND to the parent.
-fn told(window: u64, code: u32) {
-    send(window::get_ancestor(window, 1), wm::COMMAND, id(window) | u64::from(code) << 16, window as i64);
+fn told(window: Word, code: u32) {
+    send(window::get_ancestor(window, 1), wm::COMMAND, id(window) | Word::from(code) << 16, window as Long);
 }
-fn text_of(window: u64) -> Vec<u16> {
+fn text_of(window: Word) -> Vec<u16> {
     window::with(window, |w| w.text.clone()).unwrap_or_default()
 }
-fn whole(window: u64) -> Place {
+fn whole(window: Word) -> Place {
     let (width, height) = window::client_size(window);
     Place::new(0, 0, width, height)
 }
 /// What a parent paints a control with, and its colours for the text.
-fn brush(window: u64, dc: u64, what: u32, or: usize) -> u64 {
-    match send(window::get_ancestor(window, 1), what, dc, window as i64) as u64 {
+fn brush(window: Word, dc: Word, what: u32, or: usize) -> Word {
+    match send(window::get_ancestor(window, 1), what, dc, window as Long) as Word {
         0 => gdi::system_brush(or),
         brush => brush,
     }
 }
-fn painted(window: u64, given: u64, f: impl FnOnce(u64)) -> i64 {
+fn painted(window: Word, given: Word, f: impl FnOnce(Word)) -> Long {
     if given != 0 {
         f(given);
         return 0;
@@ -69,18 +70,18 @@ fn painted(window: u64, given: u64, f: impl FnOnce(u64)) -> i64 {
 struct Button {
     /// BST_*: checked 1, not known 2, pressed 4, has the keys 8.
     state: u32,
-    font: u64,
-    picture: u64,
+    font: Word,
+    picture: Word,
     /// BUTTON_IMAGELIST: a picture for each state or one, its edges, where.
-    images: Option<(u64, Place, u32)>,
+    images: Option<(Word, Place, u32)>,
 }
-fn kind(window: u64) -> u32 {
+fn kind(window: Word) -> u32 {
     window::style(window) & 0xf
 }
 fn is_check(kind: u32) -> bool {
     matches!(kind, 2..=6 | 9)
 }
-fn set_check(window: u64, to: u32) {
+fn set_check(window: Word, to: u32) {
     let kind = kind(window);
     if !is_check(kind) {
         return;
@@ -98,7 +99,7 @@ fn set_check(window: u64, to: u32) {
         window::with(window, |w| w.style = if to != 0 { w.style | ws::TABSTOP } else { w.style & !ws::TABSTOP });
     }
 }
-fn press(window: u64, on: bool) {
+fn press(window: Word, on: bool) {
     let changed = state::<Button, _>(window, |b| {
         let old = b.state;
         b.state = b.state & !4 | if on { 4 } else { 0 };
@@ -108,7 +109,7 @@ fn press(window: u64, on: bool) {
         window::invalidate(window, None, false);
     }
 }
-fn clicked(window: u64) {
+fn clicked(window: Word) {
     let now = state::<Button, _>(window, |b| b.state & 3).unwrap_or(0);
     match kind(window) {
         3 => set_check(window, u32::from(now == 0)),
@@ -132,7 +133,7 @@ fn clicked(window: u64) {
     }
     told(window, 0);
 }
-fn draw_button(window: u64, dc: u64) {
+fn draw_button(window: Word, dc: Word) {
     let all = whole(window);
     let Some((now, font, picture)) = state::<Button, _>(window, |b| (b.state, b.font, b.picture)) else { return };
     let style = window::style(window);
@@ -145,7 +146,7 @@ fn draw_button(window: u64, dc: u64) {
     if kind == 0xb {
         // DRAWITEMSTRUCT
         let item = DrawItem { kind: 4, id: id(window) as u32, item: 0, action: 1, state: item_state(now & 4 != 0, gray, focus), window, dc, place: all, data: 0 };
-        send(window::get_ancestor(window, 1), wm::DRAWITEM, id(window), &raw const item as i64);
+        send(window::get_ancestor(window, 1), wm::DRAWITEM, id(window), &raw const item as Long);
         return;
     }
     let text = text_of(window);
@@ -172,7 +173,7 @@ fn draw_button(window: u64, dc: u64) {
         }
         return;
     }
-    let ink = |dc: u64| {
+    let ink = |dc: Word| {
         if gray {
             gdi::set_text_colour(dc, gdi::SYSTEM[17]);
         }
@@ -255,7 +256,7 @@ fn draw_button(window: u64, dc: u64) {
     }
 }
 /// The box, or the circle, and what is in it.
-pub fn draw_check(dc: u64, at: Place, round: bool, now: u32, gray: bool) {
+pub fn draw_check(dc: Word, at: Place, round: bool, now: u32, gray: bool) {
     let ink = if gray { 0xa0a0a0 } else { 0x333333 };
     let field = if now & 4 != 0 { 0xcce4f7 } else if gray { 0xf0f0f0 } else { 0xff_ffff };
     if round {
@@ -287,7 +288,7 @@ pub fn draw_check(dc: u64, at: Place, round: bool, now: u32, gray: bool) {
         }
     }
 }
-fn draw_picture(dc: u64, place: Place, picture: u64, icon: bool) {
+fn draw_picture(dc: Word, place: Place, picture: Word, icon: bool) {
     if icon {
         let (width, height) = user::sign_size(picture);
         user::draw_icon_ex(dc, place.left + (place.width() - width) / 2, place.top + (place.height() - height) / 2, picture, width, height, 0, 0, 3);
@@ -299,7 +300,7 @@ fn draw_picture(dc: u64, place: Place, picture: u64, icon: bool) {
         gdi::delete_dc(memory);
     }
 }
-pub extern "win64" fn button(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn button(window: Word, what: u32, w: Word, l: Long) -> Long {
     let style = window::style(window);
     let kind = style & 0xf;
     match what {
@@ -338,7 +339,7 @@ pub extern "win64" fn button(window: u64, what: u32, w: u64, l: i64) -> i64 {
             }
             return 0;
         }
-        wm::GETFONT => return state::<Button, _>(window, |b| b.font).unwrap_or(0) as i64,
+        wm::GETFONT => return state::<Button, _>(window, |b| b.font).unwrap_or(0) as Long,
         wm::ENABLE => window::invalidate(window, None, true),
         wm::SETFOCUS | wm::KILLFOCUS => {
             if what == wm::KILLFOCUS && message::captured() == window {
@@ -394,12 +395,12 @@ pub extern "win64" fn button(window: u64, what: u32, w: u64, l: i64) -> i64 {
             return 0;
         }
         // BM_*
-        0xf0 => return i64::from(state::<Button, _>(window, |b| b.state & 3).unwrap_or(0)),
+        0xf0 => return state::<Button, _>(window, |b| b.state & 3).unwrap_or(0) as Long,
         0xf1 => {
             set_check(window, w as u32 & 3);
             return 0;
         }
-        0xf2 => return i64::from(state::<Button, _>(window, |b| b.state).unwrap_or(0) | if focused() == window { 8 } else { 0 }),
+        0xf2 => return (state::<Button, _>(window, |b| b.state).unwrap_or(0) | if focused() == window { 8 } else { 0 }) as Long,
         0xf3 => {
             press(window, w != 0);
             return 0;
@@ -419,24 +420,24 @@ pub extern "win64" fn button(window: u64, what: u32, w: u64, l: i64) -> i64 {
         }
         // BCM_SETIMAGELIST, BCM_GETIMAGELIST
         0x1602 => {
-            let list = crate::raw::get(l as *const u64);
-            let (edges, align) = (crate::raw::get((l as *const Place).wrapping_byte_add(8)), crate::raw::get((l as *const u32).wrapping_add(6)));
-            state::<Button, _>(window, |b| b.images = (list != 0 && list != u64::MAX).then_some((list, edges, align)));
+            let list = crate::raw::get(l as *const Word);
+            let (edges, align) = (crate::raw::get((l as *const Place).wrapping_byte_add(WORD)), crate::raw::get((l as *const u32).wrapping_add(either(6, 5))));
+            state::<Button, _>(window, |b| b.images = (list != 0 && list != Word::MAX).then_some((list, edges, align)));
             window::invalidate(window, None, true);
             return 1;
         }
         0x1603 => {
             let Some((list, edges, align)) = state::<Button, _>(window, |b| b.images).flatten() else { return 0 };
-            crate::raw::put(l as *mut u64, list);
-            crate::raw::put((l as *mut Place).wrapping_byte_add(8), edges);
-            crate::raw::put((l as *mut u32).wrapping_add(6), align);
+            crate::raw::put(l as *mut Word, list);
+            crate::raw::put((l as *mut Place).wrapping_byte_add(WORD), edges);
+            crate::raw::put((l as *mut u32).wrapping_add(either(6, 5)), align);
             return 1;
         }
-        0xf6 => return state::<Button, _>(window, |b| b.picture).unwrap_or(0) as i64,
+        0xf6 => return state::<Button, _>(window, |b| b.picture).unwrap_or(0) as Long,
         0xf7 => {
-            let old = state::<Button, _>(window, |b| core::mem::replace(&mut b.picture, l as u64)).unwrap_or(0);
+            let old = state::<Button, _>(window, |b| core::mem::replace(&mut b.picture, l as Word)).unwrap_or(0);
             window::invalidate(window, None, true);
-            return old as i64;
+            return old as Long;
         }
         _ => {}
     }
@@ -447,10 +448,10 @@ pub extern "win64" fn button(window: u64, what: u32, w: u64, l: i64) -> i64 {
 
 #[derive(Default)]
 struct Label {
-    font: u64,
-    picture: u64,
+    font: Word,
+    picture: Word,
 }
-fn set_picture(window: u64, picture: u64, fit: bool) -> u64 {
+fn set_picture(window: Word, picture: Word, fit: bool) -> Word {
     let old = state::<Label, _>(window, |v| core::mem::replace(&mut v.picture, picture)).unwrap_or(0);
     let style = window::style(window);
     let size = match style & 0x1f {
@@ -465,7 +466,7 @@ fn set_picture(window: u64, picture: u64, fit: bool) -> u64 {
     window::invalidate(window, None, true);
     old
 }
-pub extern "win64" fn label(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn label(window: Word, what: u32, w: Word, l: Long) -> Long {
     let style = window::style(window);
     let kind = style & 0x1f;
     match what {
@@ -478,7 +479,7 @@ pub extern "win64" fn label(window: u64, what: u32, w: u64, l: i64) -> i64 {
                 let picture = if kind == 3 { user::load_icon(create.instance, &name) } else { user::load_bitmap(create.instance, &name) };
                 state::<Label, _>(window, |v| v.picture = picture);
                 let plain = window::Create { name: 0, ..create };
-                window::default_w(window, what, w, &raw const plain as i64);
+                window::default_w(window, what, w, &raw const plain as Long);
                 return 1;
             }
         }
@@ -517,7 +518,7 @@ pub extern "win64" fn label(window: u64, what: u32, w: u64, l: i64) -> i64 {
                 0xd => {
                     let item = DrawItem { kind: 5, id: id(window) as u32, item: 0, action: 1, state: item_state(false, style & ws::DISABLED != 0, false), window, dc, place: all, data: 0 };
                     let _ = brush(window, dc, wm::CTLCOLORSTATIC, 15);
-                    send(window::get_ancestor(window, 1), wm::DRAWITEM, id(window), &raw const item as i64);
+                    send(window::get_ancestor(window, 1), wm::DRAWITEM, id(window), &raw const item as Long);
                     return;
                 }
                 _ => {}
@@ -572,7 +573,7 @@ pub extern "win64" fn label(window: u64, what: u32, w: u64, l: i64) -> i64 {
             }
             return 0;
         }
-        wm::GETFONT => return state::<Label, _>(window, |v| v.font).unwrap_or(0) as i64,
+        wm::GETFONT => return state::<Label, _>(window, |v| v.font).unwrap_or(0) as Long,
         wm::ENABLE => window::invalidate(window, None, true),
         wm::LBUTTONDOWN if style & 0x100 != 0 => {
             told(window, 0);
@@ -583,9 +584,9 @@ pub extern "win64" fn label(window: u64, what: u32, w: u64, l: i64) -> i64 {
             return 0;
         }
         // STM_*
-        0x170 => return set_picture(window, w, true) as i64,
-        0x171 | 0x173 => return state::<Label, _>(window, |v| v.picture).unwrap_or(0) as i64,
-        0x172 => return set_picture(window, l as u64, true) as i64,
+        0x170 => return set_picture(window, w, true) as Long,
+        0x171 | 0x173 => return state::<Label, _>(window, |v| v.picture).unwrap_or(0) as Long,
+        0x172 => return set_picture(window, l as Word, true) as Long,
         _ => {}
     }
     window::default_w(window, what, w, l)
@@ -600,11 +601,12 @@ pub struct DrawItem {
     pub item: u32,
     pub action: u32,
     pub state: u32,
-    pub window: u64,
-    pub dc: u64,
+    pub window: Word,
+    pub dc: Word,
     pub place: Place,
-    pub data: u64,
+    pub data: Word,
 }
+as_large!(DrawItem: 48, 64);
 fn item_state(selected: bool, gray: bool, focus: bool) -> u32 {
     u32::from(selected) | u32::from(gray) << 2 | u32::from(focus) << 4
 }
@@ -617,27 +619,29 @@ struct Measure {
     item: u32,
     width: u32,
     height: u32,
-    data: u64,
+    data: Word,
 }
+as_large!(Measure: 24, 32);
 /// COMPAREITEMSTRUCT
 #[repr(C)]
 struct Compare {
     kind: u32,
     id: u32,
-    window: u64,
+    window: Word,
     first: u32,
-    first_data: u64,
+    first_data: Word,
     second: u32,
-    second_data: u64,
+    second_data: Word,
     language: u32,
 }
+as_large!(Compare: 32, 56);
 
 // Lists.
 
 #[derive(Clone, Default)]
 struct Entry {
     text: Vec<u16>,
-    data: u64,
+    data: Word,
     selected: bool,
     height: i32,
 }
@@ -647,14 +651,14 @@ struct List {
     caret: i32,
     anchor: i32,
     top: i32,
-    font: u64,
+    font: Word,
     height: i32,
     column: i32,
     tabs: Vec<i32>,
     wide: i32,
     typed: (String, u64),
 }
-const NONE: i64 = -1;
+const NONE: Long = -1;
 const LB_SORT: u32 = 2;
 const LB_NOREDRAW: u32 = 4;
 const LB_MULTIPLE: u32 = 8;
@@ -668,26 +672,26 @@ const LB_KEYS: u32 = 0x400;
 const LB_EXTENDED: u32 = 0x800;
 const LB_NOSELECT: u32 = 0x4000;
 
-fn on_list<R>(window: u64, f: impl FnOnce(&mut List) -> R) -> Option<R> {
+fn on_list<R>(window: Word, f: impl FnOnce(&mut List) -> R) -> Option<R> {
     state::<List, R>(window, f)
 }
 fn has_strings(style: u32) -> bool {
     style & (LB_FIXED | LB_VARIABLE) == 0 || style & LB_STRINGS != 0
 }
 /// What it tells goes to its owner: the combo box for the list of one.
-fn owner(window: u64) -> u64 {
-    let of_combo = window::with(window, |w| w.data as u64).unwrap_or(0);
+fn owner(window: Word) -> Word {
+    let of_combo = window::with(window, |w| w.data as Word).unwrap_or(0);
     if of_combo != 0 && window::is_window(of_combo) != 0 { of_combo } else { window::get_ancestor(window, 1) }
 }
-fn list_told(window: u64, code: u32) {
+fn list_told(window: Word, code: u32) {
     // LBS_NOTIFY
     if window::style(window) & 1 != 0 || window::with(window, |w| w.data).unwrap_or(0) != 0 {
-        send(owner(window), wm::COMMAND, id(window) | u64::from(code) << 16, window as i64);
+        send(owner(window), wm::COMMAND, id(window) | Word::from(code) << 16, window as Long);
     }
 }
 /// Its style and size, which are the window's: not to be asked for while its
 /// own state is in use.
-fn shape(window: u64) -> (u32, Point) {
+fn shape(window: Word) -> (u32, Point) {
     (window::style(window), window::client_size(window))
 }
 /// Items beside each other, and under each other.
@@ -695,7 +699,7 @@ fn grid((style, (width, height)): (u32, Point), list: &List) -> (i32, i32) {
     let under = (height / list.height.max(1)).max(1);
     if style & LB_COLUMNS != 0 { ((width / list.column.max(1)).max(1), under) } else { (1, under) }
 }
-fn item_place(window: u64, n: i32) -> Place {
+fn item_place(window: Word, n: i32) -> Place {
     let style = window::style(window);
     let (width, _) = window::client_size(window);
     let Some((height, column, top, heights)) = on_list(window, |list| {
@@ -714,7 +718,7 @@ fn item_place(window: u64, n: i32) -> Place {
     }
     Place::sized(0, (n - top) * height, width, height)
 }
-fn item_at(window: u64, at: Point) -> (i32, bool) {
+fn item_at(window: Word, at: Point) -> (i32, bool) {
     let count = on_list(window, |l| l.items.len() as i32).unwrap_or(0);
     let (width, height) = window::client_size(window);
     let inside = Place::new(0, 0, width, height).holds(at.0, at.1);
@@ -729,7 +733,7 @@ fn item_at(window: u64, at: Point) -> (i32, bool) {
         None => (if at.1 < 0 { (top - 1).max(0) } else { last_seen(window).min(count - 1) }, false),
     }
 }
-fn last_seen(window: u64) -> i32 {
+fn last_seen(window: Word) -> i32 {
     let (width, height) = window::client_size(window);
     let (top, count) = on_list(window, |l| (l.top, l.items.len() as i32)).unwrap_or((0, 0));
     (top..count).take_while(|&n| {
@@ -737,7 +741,7 @@ fn last_seen(window: u64) -> i32 {
         p.bottom <= height && p.left < width
     }).last().unwrap_or(top)
 }
-fn list_bars(window: u64) {
+fn list_bars(window: Word) {
     let style = window::style(window);
     let shape = shape(window);
     let Some((count, top, wide, (across, under))) = on_list(window, |l| (l.items.len() as i32, l.top, l.wide, grid(shape, l))) else { return };
@@ -757,13 +761,13 @@ fn list_bars(window: u64) {
         scroll::info(window, 0, [28, 3, 0, wide, window::client_size(window).0, 0, 0].as_ptr(), true);
     }
 }
-fn list_changed(window: u64) {
+fn list_changed(window: Word) {
     if window::style(window) & LB_NOREDRAW == 0 {
         list_bars(window);
         window::invalidate(window, None, true);
     }
 }
-fn set_top(window: u64, top: i32) {
+fn set_top(window: Word, top: i32) {
     let changed = {
         let (_, height) = window::client_size(window);
         let style = window::style(window);
@@ -792,7 +796,7 @@ fn set_top(window: u64, top: i32) {
         list_changed(window);
     }
 }
-fn bring(window: u64, n: i32) {
+fn bring(window: Word, n: i32) {
     let (top, last) = (on_list(window, |l| l.top).unwrap_or(0), last_seen(window));
     if n < top {
         set_top(window, n.max(0));
@@ -800,7 +804,7 @@ fn bring(window: u64, n: i32) {
         set_top(window, top + n - last);
     }
 }
-fn redraw_item(window: u64, n: i32) {
+fn redraw_item(window: Word, n: i32) {
     if n >= 0 {
         let place = item_place(window, n);
         window::invalidate(window, Some(wolfos_winpe::draw::Region::of(place)), true);
@@ -810,7 +814,7 @@ fn single(style: u32) -> bool {
     style & (LB_MULTIPLE | LB_EXTENDED) == 0
 }
 /// The one item of a list with one selection, or none.
-fn select_one(window: u64, n: i32) {
+fn select_one(window: Word, n: i32) {
     let old = on_list(window, |l| {
         let old = l.items.iter().position(|i| i.selected).map_or(-1, |n| n as i32);
         l.items.iter_mut().for_each(|i| i.selected = false);
@@ -828,10 +832,10 @@ fn select_one(window: u64, n: i32) {
         }
     }
 }
-fn selection(window: u64) -> i32 {
+fn selection(window: Word) -> i32 {
     on_list(window, |l| l.items.iter().position(|i| i.selected).map_or(-1, |n| n as i32)).unwrap_or(-1)
 }
-fn select_range(window: u64, from: i32, to: i32, only: bool) {
+fn select_range(window: Word, from: i32, to: i32, only: bool) {
     on_list(window, |l| {
         for (n, item) in l.items.iter_mut().enumerate() {
             let inside = (from.min(to)..=from.max(to)).contains(&(n as i32));
@@ -842,21 +846,21 @@ fn select_range(window: u64, from: i32, to: i32, only: bool) {
     window::invalidate(window, None, true);
     bring(window, to);
 }
-fn compare(window: u64, a: &Entry, b: &Entry) -> core::cmp::Ordering {
+fn compare(window: Word, a: &Entry, b: &Entry) -> core::cmp::Ordering {
     let style = window::style(window);
     if has_strings(style) {
         return text::compare(1, a.text.as_ptr(), a.text.len() as i32, b.text.as_ptr(), b.text.len() as i32).cmp(&2);
     }
     let ask = Compare { kind: 2, id: id(window) as u32, window, first: 0, first_data: a.data, second: 0, second_data: b.data, language: 0x409 };
-    (send(owner(window), wm::COMPAREITEM, id(window), &raw const ask as i64) as i32).cmp(&0)
+    (send(owner(window), wm::COMPAREITEM, id(window), &raw const ask as Long) as i32).cmp(&0)
 }
-fn insert(window: u64, at: Option<i32>, l: i64) -> i64 {
+fn insert(window: Word, at: Option<i32>, l: Long) -> Long {
     let style = window::style(window);
     let mut entry = Entry::default();
     if has_strings(style) {
         entry.text = text::units(l as *const u16);
     } else {
-        entry.data = l as u64;
+        entry.data = l as Word;
     }
     let count = on_list(window, |l| l.items.len()).unwrap_or(0);
     let at = match at {
@@ -877,7 +881,7 @@ fn insert(window: u64, at: Option<i32>, l: i64) -> i64 {
     entry.height = on_list(window, |l| l.height).unwrap_or(16);
     if style & LB_VARIABLE != 0 {
         let mut ask = Measure { kind: if combo_of(window) != 0 { 3 } else { 2 }, id: measured_id(window) as u32, item: at as u32, width: 0, height: entry.height as u32, data: entry.data };
-        send(owner(window), wm::MEASUREITEM, measured_id(window), &raw mut ask as i64);
+        send(owner(window), wm::MEASUREITEM, measured_id(window), &raw mut ask as Long);
         entry.height = ask.height.clamp(1, 255) as i32;
     }
     on_list(window, |l| {
@@ -887,19 +891,19 @@ fn insert(window: u64, at: Option<i32>, l: i64) -> i64 {
         }
     });
     list_changed(window);
-    at as i64
+    at as Long
 }
-fn combo_of(window: u64) -> u64 {
-    window::with(window, |w| w.data as u64).unwrap_or(0)
+fn combo_of(window: Word) -> Word {
+    window::with(window, |w| w.data as Word).unwrap_or(0)
 }
-fn measured_id(window: u64) -> u64 {
+fn measured_id(window: Word) -> Word {
     match combo_of(window) {
         0 => id(window),
         combo => id(combo),
     }
 }
 /// The next item whose text begins so, or is so, after one and around.
-fn search(window: u64, after: i32, wanted: &[u16], exact: bool) -> i64 {
+fn search(window: Word, after: i32, wanted: &[u16], exact: bool) -> Long {
     let small = |t: &[u16]| String::from_utf16_lossy(t).to_lowercase();
     let wanted = small(wanted);
     on_list(window, |l| {
@@ -908,10 +912,10 @@ fn search(window: u64, after: i32, wanted: &[u16], exact: bool) -> i64 {
         (0..count).map(|n| (first + n) % count).find(|&n| {
             let text = small(&l.items[n].text);
             if exact { text == wanted } else { text.starts_with(&wanted) }
-        }).map_or(NONE, |n| n as i64)
+        }).map_or(NONE, |n| n as Long)
     }).unwrap_or(NONE)
 }
-fn list_font(window: u64, font: u64) {
+fn list_font(window: Word, font: Word) {
     let dc = window::get_dc(window);
     if font != 0 {
         gdi::select_object(dc, font);
@@ -928,7 +932,7 @@ fn list_font(window: u64, font: u64) {
     integral(window);
 }
 /// Only whole items are seen, unless its style says otherwise.
-fn integral(window: u64) {
+fn integral(window: Word) {
     let style = window::style(window);
     if style & (LB_NOINTEGRAL | LB_VARIABLE) != 0 || combo_of(window) != 0 {
         return;
@@ -941,11 +945,11 @@ fn integral(window: u64) {
         window::set_place(window, 0, 0, 0, place.width(), place.height() - over, window::NOMOVE | window::NOZORDER | window::NOACTIVATE);
     }
 }
-fn draw_list(window: u64, dc: u64) {
+fn draw_list(window: Word, dc: Word) {
     let all = whole(window);
     let style = window::style(window);
     let fill = {
-        let brush = send(owner(window), wm::CTLCOLORLISTBOX, dc, window as i64) as u64;
+        let brush = send(owner(window), wm::CTLCOLORLISTBOX, dc, window as Long) as Word;
         if brush == 0 { gdi::system_brush(5) } else { brush }
     };
     gdi::fill(dc, all, fill);
@@ -971,7 +975,7 @@ fn draw_list(window: u64, dc: u64) {
                 gdi::set_text_colour(dc, gdi::SYSTEM[14]);
                 gdi::set_back_colour(dc, gdi::SYSTEM[13]);
             }
-            send(to, wm::DRAWITEM, id(by), &raw const told as i64);
+            send(to, wm::DRAWITEM, id(by), &raw const told as Long);
             gdi::restore_dc(dc, -1);
             continue;
         }
@@ -992,7 +996,7 @@ fn draw_list(window: u64, dc: u64) {
         }
     }
 }
-fn list_key(window: u64, key: u16) -> bool {
+fn list_key(window: Word, key: u16) -> bool {
     let style = window::style(window);
     let shape = shape(window);
     let Some((count, caret, anchor, (_, under))) = on_list(window, |l| (l.items.len() as i32, l.caret, l.anchor, grid(shape, l))) else { return false };
@@ -1044,7 +1048,7 @@ fn list_key(window: u64, key: u16) -> bool {
     }
     true
 }
-fn list_press(window: u64, at: Point, w: u64) {
+fn list_press(window: Word, at: Point, w: Word) {
     let style = window::style(window);
     let (n, inside) = item_at(window, at);
     let count = on_list(window, |l| l.items.len()).unwrap_or(0);
@@ -1109,16 +1113,16 @@ fn list_press(window: u64, at: Point, w: u64) {
         list_told(window, 1);
     }
 }
-pub extern "win64" fn list(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn list(window: Word, what: u32, w: Word, l: Long) -> Long {
     let style = window::style(window);
     let n = w as i32;
-    let item = |f: &mut dyn FnMut(&mut Entry) -> i64| on_list(window, |l| l.items.get_mut(n as usize).filter(|_| n >= 0).map_or(NONE, f)).unwrap_or(NONE);
+    let item = |f: &mut dyn FnMut(&mut Entry) -> Long| on_list(window, |l| l.items.get_mut(n as usize).filter(|_| n >= 0).map_or(NONE, f)).unwrap_or(NONE);
     match what {
         wm::NCCREATE => {
             let new = List { items: Vec::new(), caret: 0, anchor: -1, top: 0, font: 0, height: 16, column: 100, tabs: Vec::new(), wide: 0, typed: (String::new(), 0) };
             window::with(window, |v| {
                 v.state = Some(Box::new(new));
-                v.data = get(l as *const window::Create).with as i64 * i64::from(v.style & ws::POPUP != 0 || v.menu == COMBO_LIST);
+                v.data = get(l as *const window::Create).with as Long * Long::from(v.style & ws::POPUP != 0 || v.menu == COMBO_LIST);
             });
         }
         wm::CREATE => {
@@ -1127,7 +1131,7 @@ pub extern "win64" fn list(window: u64, what: u32, w: u64, l: i64) -> i64 {
                 let height = on_list(window, |l| l.height).unwrap_or(16);
                 let mut ask = Measure { kind: 2, id: measured_id(window) as u32, item: 0, width: 0, height: height as u32, data: 0 };
                 if combo_of(window) == 0 {
-                    send(owner(window), wm::MEASUREITEM, id(window), &raw mut ask as i64);
+                    send(owner(window), wm::MEASUREITEM, id(window), &raw mut ask as Long);
                 }
                 on_list(window, |l| l.height = ask.height.clamp(1, 255) as i32);
             }
@@ -1152,7 +1156,7 @@ pub extern "win64" fn list(window: u64, what: u32, w: u64, l: i64) -> i64 {
             list_changed(window);
             return 0;
         }
-        wm::GETFONT => return on_list(window, |l| l.font).unwrap_or(0) as i64,
+        wm::GETFONT => return on_list(window, |l| l.font).unwrap_or(0) as Long,
         wm::ENABLE => window::invalidate(window, None, true),
         wm::SETFOCUS | wm::KILLFOCUS => {
             let caret = on_list(window, |l| l.caret).unwrap_or(0);
@@ -1213,7 +1217,7 @@ pub extern "win64" fn list(window: u64, what: u32, w: u64, l: i64) -> i64 {
             if style & LB_KEYS != 0 {
                 let caret = on_list(window, |l| l.caret).unwrap_or(0);
                 // WM_VKEYTOITEM
-                match send(owner(window), 0x2e, w & 0xffff | (caret as u64) << 16, window as i64) {
+                match send(owner(window), 0x2e, w & 0xffff | (caret as Word) << 16, window as Long) {
                     -2 => return 0,
                     -1 => {}
                     n => {
@@ -1265,7 +1269,7 @@ pub extern "win64" fn list(window: u64, what: u32, w: u64, l: i64) -> i64 {
             let top = on_list(window, |l| l.top).unwrap_or(0);
             set_top(window, top);
             list_changed(window);
-            return gone.1 as i64;
+            return gone.1 as Long;
         }
         0x183 => {
             let (from, to) = (w as i32, l as i32);
@@ -1309,19 +1313,19 @@ pub extern "win64" fn list(window: u64, what: u32, w: u64, l: i64) -> i64 {
             return if (0..count).contains(&n) { n.into() } else { NONE };
         }
         0x187 => return item(&mut |i| i.selected.into()),
-        0x188 => return if single(style) { selection(window).into() } else { on_list(window, |l| i64::from(l.caret)).unwrap_or(0) },
+        0x188 => return if single(style) { selection(window).into() } else { on_list(window, |l| Long::from(l.caret)).unwrap_or(0) },
         // GETTEXT, GETTEXTLEN, GETCOUNT
         0x189 => {
             if !has_strings(style) {
                 return item(&mut |i| {
-                    put(l as *mut u64, i.data);
+                    put(l as *mut Word, i.data);
                     8
                 });
             }
-            return item(&mut |i| message::give_text(&i.text, l as *mut u16, usize::MAX) as i64);
+            return item(&mut |i| message::give_text(&i.text, l as *mut u16, usize::MAX) as Long);
         }
-        0x18a => return item(&mut |i| i.text.len() as i64),
-        0x18b => return on_list(window, |l| l.items.len() as i64).unwrap_or(0),
+        0x18a => return item(&mut |i| i.text.len() as Long),
+        0x18b => return on_list(window, |l| l.items.len() as Long).unwrap_or(0),
         // SELECTSTRING, GETTOPINDEX, FINDSTRING
         0x18c => {
             let found = search(window, n, &text::units(l as *const u16), false);
@@ -1334,12 +1338,12 @@ pub extern "win64" fn list(window: u64, what: u32, w: u64, l: i64) -> i64 {
         0x18f => return search(window, n, &text::units(l as *const u16), false),
         0x1a2 => return search(window, n, &text::units(l as *const u16), true),
         // GETSELCOUNT, GETSELITEMS
-        0x190 => return if single(style) { NONE } else { on_list(window, |l| l.items.iter().filter(|i| i.selected).count() as i64).unwrap_or(0) },
+        0x190 => return if single(style) { NONE } else { on_list(window, |l| l.items.iter().filter(|i| i.selected).count() as Long).unwrap_or(0) },
         0x191 => {
             if single(style) {
                 return NONE;
             }
-            return on_list(window, |v| v.items.iter().enumerate().filter(|(_, i)| i.selected).take(w as usize).enumerate().map(|(at, (n, _))| put((l as *mut i32).wrapping_add(at), n as i32)).count() as i64).unwrap_or(0);
+            return on_list(window, |v| v.items.iter().enumerate().filter(|(_, i)| i.selected).take(w as usize).enumerate().map(|(at, (n, _))| put((l as *mut i32).wrapping_add(at), n as i32)).count() as Long).unwrap_or(0);
         }
         // SETTABSTOPS, GETHORIZONTALEXTENT, SETHORIZONTALEXTENT, SETCOLUMNWIDTH
         0x192 => {
@@ -1368,9 +1372,9 @@ pub extern "win64" fn list(window: u64, what: u32, w: u64, l: i64) -> i64 {
             put(l as *mut Place, item_place(window, n));
             return if on_list(window, |l| (n as usize) < l.items.len()) == Some(true) { 1 } else { NONE };
         }
-        0x199 => return item(&mut |i| i.data as i64),
+        0x199 => return item(&mut |i| i.data as Long),
         0x19a => return item(&mut |i| {
-            i.data = l as u64;
+            i.data = l as Word;
             0
         }),
         // SELITEMRANGE, SETANCHORINDEX, GETANCHORINDEX, SETCARETINDEX, GETCARETINDEX
@@ -1408,7 +1412,7 @@ pub extern "win64" fn list(window: u64, what: u32, w: u64, l: i64) -> i64 {
         }
         0x1a1 => return if style & LB_VARIABLE != 0 { item(&mut |i| i.height.into()) } else { on_list(window, |l| l.height.into()).unwrap_or(NONE) },
         // INITSTORAGE, ITEMFROMPOINT
-        0x1a8 => return w as i64,
+        0x1a8 => return w as Long,
         0x1a9 => {
             let (n, inside) = item_at(window, unpair(l));
             return pair(n, i32::from(!inside));
@@ -1418,28 +1422,28 @@ pub extern "win64" fn list(window: u64, what: u32, w: u64, l: i64) -> i64 {
     window::default_w(window, what, w, l)
 }
 /// WM_DELETEITEM for those with data of the program's.
-fn deleted(window: u64, n: i32, item: &Entry) {
+fn deleted(window: Word, n: i32, item: &Entry) {
     if item.data != 0 && !(has_strings(window::style(window)) && window::style(window) & (LB_FIXED | LB_VARIABLE) == 0) {
         let told = (if combo_of(window) != 0 { 3u32 } else { 2 }, measured_id(window) as u32, n as u32, window, item.data);
         #[repr(C)]
-        struct Deleted(u32, u32, u32, u64, u64);
+        struct Deleted(u32, u32, u32, Word, Word);
         let told = Deleted(told.0, told.1, told.2, told.3, told.4);
-        send(owner(window), wm::DELETEITEM, measured_id(window), &raw const told as i64);
+        send(owner(window), wm::DELETEITEM, measured_id(window), &raw const told as Long);
     }
 }
 
 // Combo boxes: a field or a label, and a list that opens under it.
 
 /// The number of the list in a combo box, as on Windows.
-const COMBO_LIST: u64 = 1000;
-const COMBO_FIELD: u64 = 1001;
+const COMBO_LIST: Word = 1000;
+const COMBO_FIELD: Word = 1001;
 
 #[derive(Default)]
 struct Combo {
     bars: u32,
-    list: u64,
-    field: u64,
-    font: u64,
+    list: Word,
+    field: Word,
+    font: Word,
     /// Height of the field, and of the list when open.
     height: i32,
     drop: i32,
@@ -1448,11 +1452,11 @@ struct Combo {
     before: i32,
     wide: i32,
 }
-fn on_combo<R>(window: u64, f: impl FnOnce(&mut Combo) -> R) -> Option<R> {
+fn on_combo<R>(window: Word, f: impl FnOnce(&mut Combo) -> R) -> Option<R> {
     state::<Combo, R>(window, f)
 }
 const ARROW: i32 = 17;
-fn combo_lay_out(window: u64) {
+fn combo_lay_out(window: Word) {
     let (width, height) = window::client_size(window);
     let Some((list, field, own, open)) = on_combo(window, |c| (c.list, c.field, c.height, c.open)) else { return };
     let simple = window::style(window) & 3 == 1;
@@ -1466,7 +1470,7 @@ fn combo_lay_out(window: u64) {
         open_list(window, false);
     }
 }
-fn combo_font(window: u64, font: u64) {
+fn combo_font(window: Word, font: Word) {
     let dc = window::get_dc(window);
     if font != 0 {
         gdi::select_object(dc, font);
@@ -1490,7 +1494,7 @@ fn combo_font(window: u64, font: u64) {
     }
     combo_lay_out(window);
 }
-fn open_list(window: u64, first: bool) {
+fn open_list(window: Word, first: bool) {
     let Some((list, drop, wide)) = on_combo(window, |c| (c.list, c.drop, c.wide)) else { return };
     let place = window::place_of(window);
     let count = send(list, 0x18b, 0, 0) as i32;
@@ -1513,7 +1517,7 @@ fn open_list(window: u64, first: bool) {
         bring(list, chosen);
     }
 }
-fn combo_open(window: u64, open: bool) {
+fn combo_open(window: Word, open: bool) {
     if window::style(window) & 3 == 1 || on_combo(window, |c| c.open) == Some(open) {
         return;
     }
@@ -1532,7 +1536,7 @@ fn combo_open(window: u64, open: bool) {
     window::invalidate(window, None, true);
 }
 /// The field shows what is selected in the list.
-fn combo_show(window: u64) {
+fn combo_show(window: Word) {
     let Some((list, field)) = on_combo(window, |c| (c.list, c.field)) else { return };
     let chosen = selection(list);
     if field != 0 {
@@ -1541,7 +1545,7 @@ fn combo_show(window: u64) {
             let text: Vec<u16> = text.into_iter().chain([0]).collect();
             on_combo(window, |c| c.font);
             window::with(window, |w| w.data = 1);
-            send(field, wm::SETTEXT, 0, text.as_ptr() as i64);
+            send(field, wm::SETTEXT, 0, text.as_ptr() as Long);
             send(field, 0xb1, 0, -1);
             window::with(window, |w| w.data = 0);
         }
@@ -1550,7 +1554,7 @@ fn combo_show(window: u64) {
     }
 }
 /// The person took something: close the list and tell.
-fn combo_take(window: u64, ok: bool) {
+fn combo_take(window: Word, ok: bool) {
     let Some((list, before, open)) = on_combo(window, |c| (c.list, c.before, c.open)) else { return };
     if !open {
         return;
@@ -1570,7 +1574,7 @@ fn combo_take(window: u64, ok: bool) {
         combo_open(window, false);
     }
 }
-fn combo_key(window: u64, w: u64) -> bool {
+fn combo_key(window: Word, w: Word) -> bool {
     let Some((list, open)) = on_combo(window, |c| (c.list, c.open)) else { return false };
     let alt = message::key_state(vk::MENU.into()) < 0;
     match w as u16 {
@@ -1598,7 +1602,7 @@ fn combo_key(window: u64, w: u64) -> bool {
     }
     true
 }
-fn draw_combo(window: u64, dc: u64) {
+fn draw_combo(window: Word, dc: Word) {
     let all = whole(window);
     let style = window::style(window);
     let Some((list, field, font, height, open)) = on_combo(window, |c| (c.list, c.field, c.font, c.height, c.open)) else { return };
@@ -1637,7 +1641,7 @@ fn draw_combo(window: u64, dc: u64) {
             gdi::set_text_colour(dc, gdi::SYSTEM[14]);
             gdi::set_back_colour(dc, gdi::SYSTEM[13]);
         }
-        send(window::get_ancestor(window, 1), wm::DRAWITEM, id(window), &raw const told as i64);
+        send(window::get_ancestor(window, 1), wm::DRAWITEM, id(window), &raw const told as Long);
         return;
     }
     gdi::set_back_mode(dc, 1);
@@ -1647,7 +1651,7 @@ fn draw_combo(window: u64, dc: u64) {
         gdi::dotted_frame(dc, place.grown(1, 0));
     }
 }
-pub extern "win64" fn combo(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn combo(window: Word, what: u32, w: Word, l: Long) -> Long {
     let style = window::style(window);
     let kind = style & 3;
     let (list, field) = on_combo(window, |c| (c.list, c.field)).unwrap_or((0, 0));
@@ -1685,7 +1689,7 @@ pub extern "win64" fn combo(window: u64, what: u32, w: u64, l: i64) -> i64 {
             on_combo(window, |c| c.list = list);
             if style & 0x30 != 0 {
                 let mut ask = Measure { kind: 3, id: id(window) as u32, item: u32::MAX, width: 0, height: 16, data: 0 };
-                send(window::get_ancestor(window, 1), wm::MEASUREITEM, id(window), &raw mut ask as i64);
+                send(window::get_ancestor(window, 1), wm::MEASUREITEM, id(window), &raw mut ask as Long);
                 on_combo(window, |c| c.height = ask.height as i32 + 8);
                 if style & 0x10 != 0 {
                     on_list(list, |l| l.height = ask.height.clamp(1, 255) as i32);
@@ -1718,8 +1722,8 @@ pub extern "win64" fn combo(window: u64, what: u32, w: u64, l: i64) -> i64 {
         wm::WINDOWPOSCHANGING if kind != 1 => {
             // Its own height is that of the field; what is asked for is the
             // height with the open list.
-            let at = (l + 28) as *mut i32;
-            let flags = get((l + 32) as *const u32);
+            let at = (l + either(28, 20)) as *mut i32;
+            let flags = get((l + either(32, 24)) as *const u32);
             if flags & window::NOSIZE == 0 {
                 let asked = get(at);
                 let own = on_combo(window, |c| {
@@ -1744,7 +1748,7 @@ pub extern "win64" fn combo(window: u64, what: u32, w: u64, l: i64) -> i64 {
             window::invalidate(window, None, true);
             return 0;
         }
-        wm::GETFONT => return on_combo(window, |c| c.font).unwrap_or(0) as i64,
+        wm::GETFONT => return on_combo(window, |c| c.font).unwrap_or(0) as Long,
         wm::GETDLGCODE => {
             let open = on_combo(window, |c| c.open) == Some(true);
             let takes = l != 0 && open && { let m = get(l as *const message::Message); m.what == wm::KEYDOWN && matches!(m.w, 13 | 27) };
@@ -1811,8 +1815,8 @@ pub extern "win64" fn combo(window: u64, what: u32, w: u64, l: i64) -> i64 {
             let chosen = selection(list);
             let text = on_list(list, |l| l.items.get(chosen as usize).filter(|_| chosen >= 0).map(|i| i.text.clone())).flatten().unwrap_or_default();
             return match what {
-                wm::GETTEXT => message::give_text(&text, l as *mut u16, w as usize) as i64,
-                wm::GETTEXTLENGTH => text.len() as i64,
+                wm::GETTEXT => message::give_text(&text, l as *mut u16, w as usize) as Long,
+                wm::GETTEXTLENGTH => text.len() as Long,
                 _ => 0,
             };
         }
@@ -1820,7 +1824,7 @@ pub extern "win64" fn combo(window: u64, what: u32, w: u64, l: i64) -> i64 {
         wm::COMMAND => {
             let code = (w >> 16) as u32;
             let quiet = window::with(window, |w| w.data != 0) == Some(true);
-            if l as u64 == list && list != 0 {
+            if l as Word == list && list != 0 {
                 match code {
                     1 if kind == 1 => {
                         combo_show(window);
@@ -1831,7 +1835,7 @@ pub extern "win64" fn combo(window: u64, what: u32, w: u64, l: i64) -> i64 {
                     2 => told(window, 2),
                     _ => {}
                 }
-            } else if l as u64 == field && field != 0 && !quiet {
+            } else if l as Word == field && field != 0 && !quiet {
                 match code {
                     0x100 => {
                         told(window, 3);
@@ -1885,7 +1889,7 @@ pub extern "win64" fn combo(window: u64, what: u32, w: u64, l: i64) -> i64 {
         let answer = send(list, same, w, l);
         if what == 0x14b {
             if field != 0 {
-                send(field, wm::SETTEXT, 0, [0u16].as_ptr() as i64);
+                send(field, wm::SETTEXT, 0, [0u16].as_ptr() as Long);
             }
             window::invalidate(window, None, true);
         }
@@ -1897,7 +1901,7 @@ pub extern "win64" fn combo(window: u64, what: u32, w: u64, l: i64) -> i64 {
         0x141 => if field != 0 { send(field, 0xc5, w, 0) + 1 } else { 1 },
         0x142 if field != 0 => {
             let (from, to) = unpair(l);
-            send(field, 0xb1, from as i64 as u64, to.into()) + 1
+            send(field, 0xb1, from as Long as Word, to.into()) + 1
         }
         // SELECTSTRING, SETCURSEL
         0x14d => {
@@ -1908,7 +1912,7 @@ pub extern "win64" fn combo(window: u64, what: u32, w: u64, l: i64) -> i64 {
         0x14e => {
             let answer = send(list, 0x186, w, 0);
             if answer < 0 && field != 0 {
-                send(field, wm::SETTEXT, 0, [0u16].as_ptr() as i64);
+                send(field, wm::SETTEXT, 0, [0u16].as_ptr() as Long);
             }
             combo_show(window);
             answer
@@ -1937,13 +1941,13 @@ pub extern "win64" fn combo(window: u64, what: u32, w: u64, l: i64) -> i64 {
                 send(list, 0x1a0, w, l)
             }
         }
-        0x154 => if w as i32 == -1 { on_combo(window, |c| i64::from(c.height) - 8).unwrap_or(0) } else { send(list, 0x1a1, w, 0) },
+        0x154 => if w as i32 == -1 { on_combo(window, |c| Long::from(c.height) - 8).unwrap_or(0) } else { send(list, 0x1a1, w, 0) },
         // SETEXTENDEDUI, GETEXTENDEDUI
         0x155 | 0x156 => 0,
         0x15f => on_combo(window, |c| c.wide.into()).unwrap_or(0),
         0x160 => {
             on_combo(window, |c| c.wide = w as i32);
-            w as i64
+            w as Long
         }
         // GETCOMBOBOXINFO: its size, places, state and three windows.
         0x164 => {
@@ -1960,8 +1964,8 @@ pub extern "win64" fn combo(window: u64, what: u32, w: u64, l: i64) -> i64 {
     }
 }
 /// GetComboBoxInfo
-pub extern "win64" fn combo_info(window: u64, to: *mut u8) -> u32 {
-    send(window, 0x164, 0, to as i64) as u32
+pub extern "win64" fn combo_info(window: Word, to: *mut u8) -> u32 {
+    send(window, 0x164, 0, to as Long) as u32
 }
 
 /// What a window is to someone who hears about it: its part, whether it is

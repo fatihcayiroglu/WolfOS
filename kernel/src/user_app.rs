@@ -34,7 +34,7 @@ use core::arch::global_asm;
 use core::cell::{Cell, UnsafeCell};
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
 use x86_64::{
-    instructions::segmentation::{Segment, DS, ES, SS},
+    instructions::segmentation::{Segment, DS, ES, FS, SS},
     registers::control::Cr3,
     structures::gdt::SegmentSelector,
 };
@@ -61,7 +61,7 @@ use crate::{
 /// The programs that may have pages of their heap executable, never writable
 /// at the same time, and say where they are to be: they load Windows' and
 /// Linux' programs (ADR-0515, ADR-0541).
-const LOADERS: [&str; 3] = ["win", "linux", "mac"];
+const LOADERS: [&str; 4] = ["win", "win32", "linux", "mac"];
 
 /// Whether this is such a program as it came with the kernel; a file is not
 /// for being called the same.
@@ -69,8 +69,14 @@ fn is_loader(name: &str, file: &[u8]) -> bool {
     LOADERS.contains(&name) && image(name) == Some(file)
 }
 
+/// Whose folder in `data` a program has as its own: its own name's, only that
+/// the kernel's `win32` has the drive of `win`, whose programs start each other.
+fn folder_of(name: ProcName, loader: bool) -> ProcName {
+    if loader && name.as_str() == "win32" { ProcName::new("win") } else { name }
+}
+
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 38] = [
+pub static PROGRAMS: [(&str, &str); 39] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -102,11 +108,12 @@ pub static PROGRAMS: [(&str, &str); 38] = [
     ("today", "says the day and the time here: today [FILE to save it in] (C)"),
     ("family", "starts other programs, waits for them and ends one (Rust)"),
     ("disktest", "writes files, reads them back and checks them (C)"),
-    ("calc", "a calculator: calc, calc SUM, calc 5 km in mi, calc graph sin x (Rust)"),
+    ("calc", "a calculator: calc, calc SUM, calc 5 km in mi, calc -, calc graph sin x (Rust)"),
     ("view", "shows and changes pictures: view FILE|FOLDER (Rust)"),
     ("camera", "shows what a USB camera sees: camera [WxH] (Rust)"),
     ("media", "plays sounds: media FILE|FOLDER, with WAV, FLAC or MP3 (Rust)"),
     ("win", "runs a Windows program: win PROGRAM.exe [WORDS] (Rust)"),
+    ("win32", "runs a program of 32-bit Windows, as win does: win32 PROGRAM.exe [WORDS] (Rust)"),
     ("linux", "runs a Linux program: linux PROGRAM [WORDS] (Rust)"),
     ("mac", "runs a program for macOS: mac PROGRAM [WORDS] (Rust)"),
 ];
@@ -149,6 +156,7 @@ static PACKED: [&[u8]; PROGRAMS.len()] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-camera.packed")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-media.packed")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-win.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-win32.packed")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-linux.packed")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-mac.packed")),
 ];
@@ -232,8 +240,10 @@ const MAX_SLEEP: u64 = 1000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     pub pid: u64,
-    /// The program, whose own folder it may write in (ADR-0345).
+    /// The program.
     pub name: ProcName,
+    /// Whose folder is its own, in which it may write (ADR-0345): `folder_of`.
+    pub folder: ProcName,
     pub number: u64,
     /// RDI, RSI, RDX.
     pub args: [u64; 3],
@@ -1255,6 +1265,9 @@ pub fn step() -> bool {
     if let Some(proc) = t.slots[index].as_ref() {
         fpu_state::restore(&proc.fpu);
         set_bases(Bases::NONE, proc.bases);
+        if proc.loader {
+            user_segments(proc.frame.hardware.ss, proc.bases);
+        }
     }
     RUNNING.store(true, Ordering::Release);
     // SAFETY: the frame passed the Ring 3 entry contract at launch or was
@@ -1285,7 +1298,7 @@ pub fn step() -> bool {
     if current != boot || owner.acknowledge_quiescent(ticket, current).is_err() {
         return end(index, Exit::BadFrame);
     }
-    leave = handed(proc, hhdm, leave);
+    leave = handed(proc, hhdm, t.user_cs, leave);
     let owner = proc.owner.as_mut().expect("running process has an owner");
     match leave {
         Leave::Exit(exit) => return end(index, exit),
@@ -1783,7 +1796,7 @@ fn order_slot(cpu: usize, index: usize) -> bool {
     proc.info.slices += 1;
     let (cr3, warm) = proc.tlb.enter(proc.root, cpu, pcid::enabled(), paging::live_maps());
     let tagged = cr3 != proc.root;
-    if ap_desktop::order(cpu, cr3, &proc.frame, &proc.fpu, proc.bases) {
+    if ap_desktop::order(cpu, cr3, &proc.frame, &proc.fpu, proc.bases, proc.loader) {
         count_entry(t, tagged, warm);
         t.ap_current[slot] = Some((index, ticket, ap_desktop::busy_ticks(cpu)));
         t.ap_recalled[slot] = false;
@@ -1808,13 +1821,23 @@ fn count_entry(t: &mut Table, tagged: bool, warm: bool) {
     }
 }
 
+/// The descriptor of 32-bit code is the one after that of 64-bit code.
+pub const SHORT_CODE: u64 = 8;
+
+/// Whether a program was in a kind of code it may have: 32-bit code only those
+/// that load other systems' programs (ADR-0545).
+fn code_fits(user_cs: u64, cs: u64, loader: bool) -> bool {
+    cs == user_cs || loader && cs == user_cs + SHORT_CODE
+}
+
 /// Whether `frame`, brought back from CPL3, is one the program may resume.
-fn user_frame(t: &Table, frame: &UserSyscallFrame) -> bool {
+fn user_frame(t: &Table, index: usize, frame: &UserSyscallFrame) -> bool {
     let hardware = frame.hardware;
-    let valid = hardware.cs == t.user_cs
+    let loader = t.slots[index].as_ref().is_some_and(|proc| proc.loader);
+    let valid = code_fits(t.user_cs, hardware.cs, loader)
         && hardware.ss == t.user_ss
         && (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&hardware.rip)
-        && user_syscall_abi::desktop_rflags(hardware.rflags)
+        && user_syscall_abi::program_rflags(hardware.rflags, loader)
         && hardware.rflags & 0x200 != 0;
     if !valid { log_bad_frame("ap-trap", frame); }
     valid
@@ -1836,7 +1859,7 @@ fn done_on_ap(cpu: usize) -> Option<usize> {
     let (index, ticket, since) = t.ap_current[slot].take()?;
     let boot = t.boot_cr3;
     let back = ap_desktop::reported_cr3(cpu);
-    let user_ok = matches!(trap, ap_desktop::Trap::Fault(_)) || user_frame(t, &frame);
+    let user_ok = matches!(trap, ap_desktop::Trap::Fault(_)) || user_frame(t, index, &frame);
     let hhdm = t.hhdm;
     let proc = t.slots[index].as_mut()?;
     proc.fpu = fpu;
@@ -1897,7 +1920,7 @@ fn done_on_ap(cpu: usize) -> Option<usize> {
         end(index, Exit::Killed);
         return None;
     }
-    let why = handed(proc, hhdm, why);
+    let why = handed(proc, hhdm, t.user_cs, why);
     let owner = proc.owner.as_mut()?;
     match why {
         Leave::Exit(exit) => {
@@ -2311,12 +2334,12 @@ impl user_heap::Frames for HeapFrames {
 struct Spaces<'a>(&'a mut [Option<Proc>; MAX]);
 
 impl shared_memory::Spaces for Spaces<'_> {
-    fn heap(&mut self, pid: u64) -> Option<&mut user_heap::Heap> {
+    fn heap(&mut self, pid: u64, address: u64) -> Option<&mut user_heap::Heap> {
         self.0
             .iter_mut()
             .flatten()
             .find(|p| p.info.pid == pid && p.owner.is_some() && !matches!(p.info.state, State::Ended(_)))
-            .map(|p| &mut p.heap)
+            .map(|p| if p.loader && user_heap::Low::holds(address) { p.low.heap() } else { &mut p.heap })
     }
 }
 
@@ -2328,7 +2351,8 @@ fn recount(slots: &mut [Option<Proc>; MAX]) {
 }
 
 /// Serve `pid`'s waiting shared-memory call (ADR-0357): SHM_CREATE(count),
-/// SHM_GRANT(region, pid, prot), SHM_ATTACH(region, prot) or
+/// SHM_GRANT(region, pid, prot), SHM_ATTACH(region, prot[, address in the low
+/// window of a program that loads others]) or
 /// SHM_DETACH(address). No process is running while the desktop serves
 /// calls, so a changed window is seen from its process's next slice on:
 /// that CR3 load drops its translations (with PCID, `memory_call` marks
@@ -2373,6 +2397,13 @@ fn shared_call(pid: u64, number: u64, args: [u64; 3]) -> Option<u64> {
         shared_memory::SYS_SHM_ATTACH | shared_memory::SYS_SHM_DETACH => match t.slots[index].as_mut() {
             Some(proc) if number == shared_memory::SYS_SHM_ATTACH && c == 0 => {
                 t.regions.attach(frames, &mut proc.heap, pid, a, b)
+            }
+            Some(proc) if number == shared_memory::SYS_SHM_ATTACH && proc.loader => {
+                proc.low.heap().count_beside(proc.heap.mapped());
+                t.regions.attach_by(frames, pid, a, b, |frames, shared| proc.low.attach_at(frames, c, shared, b))
+            }
+            Some(proc) if b == 0 && c == 0 && proc.loader && user_heap::Low::holds(a) => {
+                t.regions.detach(frames, proc.low.heap(), pid, a).map(|_| 0)
             }
             Some(proc) if b == 0 && c == 0 => t.regions.detach(frames, &mut proc.heap, pid, a).map(|_| 0),
             _ => Err(shared_memory::Fail::Invalid),
@@ -2533,10 +2564,20 @@ pub fn each(mut f: impl FnMut(&Info)) {
 
 /// What `drain` hands the desktop.
 pub enum Drained<'a> {
-    /// Output a process wrote, and whether bytes were dropped.
-    Output(&'a [u8], bool),
+    /// Output process `.0` wrote, and whether bytes were dropped.
+    Output(u64, &'a [u8], bool),
     /// A process ended; its slot is free afterwards.
     Ended(&'a Info),
+}
+
+/// Hand what `pid` wrote byte by byte to `f`, before something it writes at once.
+pub fn drain_output(pid: u64, f: impl FnOnce(&[u8], bool)) {
+    without_interrupts(|| {
+        if let Some(proc) = live(pid).filter(|proc| proc.len > 0 || proc.dropped) {
+            f(&proc.output[..proc.len], proc.dropped);
+            (proc.len, proc.dropped) = (0, false);
+        }
+    })
 }
 
 /// Hand each process's waiting output, then each ended process (once),
@@ -2547,7 +2588,7 @@ pub fn drain(mut f: impl FnMut(Drained<'_>)) {
         for slot in t.slots.iter_mut() {
             if let Some(proc) = slot {
                 if proc.len > 0 || proc.dropped {
-                    f(Drained::Output(&proc.output[..proc.len], proc.dropped));
+                    f(Drained::Output(proc.info.pid, &proc.output[..proc.len], proc.dropped));
                     proc.len = 0;
                     proc.dropped = false;
                 }
@@ -2574,7 +2615,7 @@ pub fn drain(mut f: impl FnMut(Drained<'_>)) {
 
 /// A slice ended: hand the program its fault, or its lost turn, if it asked for
 /// that (ADR-0514). Why it ended then: a fault nobody handles ends it.
-fn handed(proc: &mut Proc, hhdm: u64, why: Leave) -> Leave {
+fn handed(proc: &mut Proc, hhdm: u64, cs: u64, why: Leave) -> Leave {
     let fault = match why {
         Leave::Fault(fault) => fault,
         Leave::Preempted => Fault::default(),
@@ -2588,13 +2629,14 @@ fn handed(proc: &mut Proc, hhdm: u64, why: Leave) -> Leave {
             rip,
             rflags: proc.frame.hardware.rflags,
             rsp: proc.frame.hardware.rsp,
+            short: proc.frame.hardware.cs == cs + SHORT_CODE,
         };
         let record = program_trap::record(&state, vector, fault.error, fault.address);
         with_memory(proc, hhdm, |memory| memory.write(at, &record)).unwrap_or(false)
     });
     if taken {
         let state = proc.traps.enter();
-        go_on(&mut proc.frame, &state);
+        go_on(&mut proc.frame, cs, &state);
         Leave::Preempted
     } else if why == Leave::Preempted {
         why
@@ -2609,10 +2651,11 @@ fn gprs(r: &SavedGprs) -> [u64; program_trap::REGISTERS] {
 }
 
 /// Have a program go on with `state`; its segments stay the kernel's to say.
-fn go_on(frame: &mut UserSyscallFrame, state: &program_trap::State) {
+fn go_on(frame: &mut UserSyscallFrame, cs: u64, state: &program_trap::State) {
     let [r15, r14, r13, r12, r11, r10, r9, r8, rbp, rdi, rsi, rdx, rcx, rbx, rax] = state.registers;
     frame.registers = SavedGprs { r15, r14, r13, r12, r11, r10, r9, r8, rbp, rdi, rsi, rdx, rcx, rbx, rax };
     (frame.hardware.rip, frame.hardware.rflags, frame.hardware.rsp) = (state.rip, state.rflags, state.rsp);
+    frame.hardware.cs = if state.short { cs + SHORT_CODE } else { cs };
 }
 
 /// Where a program's FS and GS begin, 0 for nowhere: Linux' programs have what
@@ -2641,6 +2684,20 @@ pub fn set_bases(from: Bases, to: Bases) {
     }
 }
 
+/// The segments of a program that may have 32-bit code (ADR-0545), which looks
+/// at them where 64-bit code does not. The kernel does neither; it loads its own
+/// again after the slice. To load FS clears where it begins.
+pub fn user_segments(ss: u64, bases: Bases) {
+    let data = SegmentSelector(ss as u16);
+    // SAFETY: every way here has the data descriptor of Ring 3 in `ss`.
+    unsafe {
+        DS::set_reg(data);
+        ES::set_reg(data);
+        FS::set_reg(data);
+    }
+    set_bases(Bases { fs: !bases.fs, ..bases }, bases);
+}
+
 /// An address a program's FS or GS may begin at.
 fn base_fits(at: u64) -> bool {
     at == 0 || (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&at)
@@ -2666,10 +2723,10 @@ fn running(frame: &UserSyscallFrame) -> Option<&'static mut Proc> {
     let (root, _) = Cr3::read();
     let proc = t.slots[t.current].as_mut()?;
     let valid = root.start_address().as_u64() == proc.root
-        && hardware.cs == t.user_cs
+        && code_fits(t.user_cs, hardware.cs, proc.loader)
         && hardware.ss == t.user_ss
         && (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&hardware.rip)
-        && user_syscall_abi::desktop_rflags(hardware.rflags)
+        && user_syscall_abi::program_rflags(hardware.rflags, proc.loader)
         && hardware.rflags & 0x200 != 0;
     if !valid { log_bad_frame("bsp-trap", frame); }
     valid.then_some(proc)
@@ -2719,6 +2776,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | app_files::SYS_REMOVE..=app_files::SYS_FILE_INFO | app_files::SYS_SYNC
         | win_calls::SYS_WIN_CREATE..=win_calls::SYS_WIN_NOTICE
         | win_calls::SYS_WIN_ACCESS
+        | win_calls::SYS_CLIP_SET..=win_calls::SYS_CLIP_GET
         | user_heap::SYS_MEM_MAP..=user_heap::SYS_MEM_PROTECT
         | shared_memory::SYS_SHM_CREATE..=shared_memory::SYS_SHM_DETACH
         | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE
@@ -2727,6 +2785,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | wolfos_model::random_service::SYS_RANDOM
         | wolfos_model::font_service::SYS_FONTS
         | wolfos_model::questions::SYS_ASK
+        | wolfos_model::console_input::SYS_TERM_READ..=wolfos_model::console_input::SYS_TERM_WRITE
         | wolfos_model::camera_service::SYS_CAMERA_STATUS..=wolfos_model::camera_service::SYS_CAMERA_CLOSE
         | wolfos_model::net_service::SYS_NET_STATUS..=wolfos_model::net_service::SYS_NET_CLOSE
         | wolfos_model::net_service::SYS_NET_DATAGRAM..=wolfos_model::net_service::SYS_NET_RECEIVE_FROM
@@ -2734,6 +2793,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
             let request = Request {
                 pid: proc.info.pid,
                 name: proc.info.name,
+                folder: folder_of(proc.info.name, proc.loader),
                 number,
                 args: [arg0, arg1, registers.rdx],
                 since: ticks(),
@@ -2788,10 +2848,10 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         program_trap::SYS_TRAP_RETURN => {
             let mut bytes = [0; program_trap::STATE * 8];
             let read = with_memory(proc, table().hhdm, |memory| memory.read(arg0, &mut bytes));
-            match program_trap::resumed(&bytes).filter(|_| read == Some(true)) {
+            match program_trap::resumed(&bytes, proc.loader).filter(|_| read == Some(true)) {
                 Some(state) => {
                     proc.traps.done();
-                    go_on(frame, &state);
+                    go_on(frame, table().user_cs, &state);
                 }
                 None => registers.rax = user_syscall_abi::EINVAL,
             }
@@ -2847,7 +2907,9 @@ pub extern "C" fn wolfos_app_irq0_dispatch(raw: *mut UserSyscallFrame) -> *mut U
     if frame.hardware.cs & 3 == 3 && RUNNING.load(Ordering::Acquire) {
         // This is the CPU's real asynchronous interrupt frame, not an
         // INT80 frame. Never return to CPL3 with a transient RF set.
-        let Some(flags) = user_syscall_abi::desktop_irq_rflags(frame.hardware.rflags) else {
+        let t = table();
+        let loader = t.slots[t.current].as_ref().is_some_and(|proc| proc.loader);
+        let Some(flags) = user_syscall_abi::program_irq_rflags(frame.hardware.rflags, loader) else {
             log_bad_frame("bsp-irq-flags", frame);
             leave(Leave::Exit(Exit::BadFrame))
         };

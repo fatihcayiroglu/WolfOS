@@ -570,7 +570,7 @@ desktop-fault-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_fault_smoke.py
 	python3 scripts/qemu_desktop_fault_smoke.py $(OUT)/wolfos-normal.iso
 
-# Windows programs on the desktop: our own, Ninja and YASM (ADR-0515).
+# Windows programs on the desktop: our own, Ninja and YASM, for 64-bit Windows and 32-bit (ADR-0515, ADR-0545).
 .PHONY: desktop-windows-smoke windows-programs
 windows-programs:
 	python3 scripts/windows_programs.py $(OUT)/windows
@@ -597,6 +597,13 @@ mac-programs:
 desktop-mac-smoke: mac-programs
 	$(MAKE) iso FLAVOR=normal
 	python3 scripts/qemu_desktop_mac_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/mac
+
+# An adapter and a telephone on USB bring the network (ADR-0548).
+.PHONY: desktop-usb-network-smoke
+desktop-usb-network-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_usb_network_smoke.py
+	python3 scripts/qemu_desktop_usb_network_smoke.py $(OUT)/wolfos-normal.iso
 
 # A USB camera's pictures and microphone on the desktop (ADR-0486).
 .PHONY: desktop-camera-smoke
@@ -651,6 +658,14 @@ desktop-idle-smoke:
 	$(MAKE) iso FLAVOR=normal
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_idle_smoke.py
 	python3 scripts/qemu_desktop_idle_smoke.py $(OUT)/wolfos-normal.iso
+
+# A person's work again and again gives all memory back (ADR-0547). Longer by
+# hand: scripts/qemu_desktop_soak_smoke.py ISO MINUTES [NUMBER].
+.PHONY: desktop-soak-smoke
+desktop-soak-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_soak_smoke.py
+	python3 scripts/qemu_desktop_soak_smoke.py $(OUT)/wolfos-normal.iso 2
 
 .PHONY: desktop-usb-smoke
 desktop-usb-smoke:
@@ -1673,6 +1688,8 @@ test:
 	$(OUT)/vfs_data_tests
 	rustc --edition=2024 --test user/wolfbrowser/navigation.rs -o $(OUT)/wolfbrowser_navigation_tests
 	$(OUT)/wolfbrowser_navigation_tests
+	rustc --edition=2024 --test user/wolfbrowser/tabs.rs -o $(OUT)/wolfbrowser_tabs_tests
+	$(OUT)/wolfbrowser_tabs_tests
 	rustc --edition=2024 --test kernel/src/virtio_gpu_pci_caps.rs -o $(OUT)/virtio_gpu_pci_caps_tests
 	$(OUT)/virtio_gpu_pci_caps_tests
 	rustc --edition=2024 --test kernel/src/virtio_gpu_pci_bars.rs -o $(OUT)/virtio_gpu_pci_bars_tests

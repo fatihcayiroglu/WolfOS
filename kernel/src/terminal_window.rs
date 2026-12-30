@@ -93,6 +93,15 @@ const fn cell(percent: u16) -> (u32, u32) {
     (CELL_W as u32 * percent as u32 / 100, CELL_H as u32 * percent as u32 / 100)
 }
 
+/// How far a press in a terminal chooses its letters.
+#[cfg(any(test, wolfos_desktop))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choose {
+    At,
+    To,
+    Word,
+}
+
 /// `NAMES`: as for a [`Terminal`].
 pub struct TerminalWindow<const COLS: usize, const ROWS: usize, const NAMES: usize = { terminal::CLUSTERS }> {
     id: u32,
@@ -228,7 +237,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
         self.id
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, wolfos_desktop))]
     pub fn terminal(&self) -> &Terminal<COLS, ROWS, NAMES> {
         &self.term
     }
@@ -246,6 +255,47 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
     ) -> Result<(), Error> {
         self.term.feed(bytes);
         self.redraw(desktop)
+    }
+
+    /// Show older lines, or newer ones for less than none (ADR-0550).
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn look_back<const N: usize>(&mut self, desktop: &mut Compositor<'_, N>, lines: isize) -> Result<(), Error> {
+        if self.term.look_back(lines) { self.redraw(desktop) } else { Ok(()) }
+    }
+
+    /// Choose the letters from a place on, or up to it (ADR-0553).
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn choose<const N: usize>(&mut self, desktop: &mut Compositor<'_, N>, (row, col): (i32, i32), reach: Choose) -> Result<(), Error> {
+        let (cols, rows) = self.term.size();
+        let (row, col) = (row.clamp(0, rows as i32 - 1) as usize, col.clamp(0, cols as i32 - 1) as usize);
+        match reach {
+            Choose::At => self.term.choose(row, col, false),
+            Choose::To => self.term.choose(row, col, true),
+            Choose::Word => self.term.choose_word(row, col),
+        }
+        self.redraw(desktop)
+    }
+
+    /// Choose and show a place where a word is (ADR-0556): which one, of how many.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn find<const N: usize>(&mut self, desktop: &mut Compositor<'_, N>, word: &[char], look: terminal::Seek) -> Result<(usize, usize), Error> {
+        let found = self.term.find(word, look);
+        self.redraw(desktop)?;
+        Ok(found)
+    }
+
+    /// Choose nothing; whether anything was.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn choose_none<const N: usize>(&mut self, desktop: &mut Compositor<'_, N>) -> Result<bool, Error> {
+        let was = self.term.choose_none();
+        self.redraw(desktop)?;
+        Ok(was)
+    }
+
+    /// Keep what leaves the top in `past`.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn keep_in(&mut self, past: &'static mut terminal::Past) {
+        self.term.keep_in(past);
     }
 
     /// Mark the rows that changed for repaint, drawn into the window if it
@@ -765,6 +815,7 @@ pub mod desk {
     use super::wolfgfx;
     use super::{Keymap, encode};
     use wolfos_model::civil_time::{local, Civil};
+    use wolfos_model::console_input::{self, Console};
     use wolfos_model::input_method::{self, InputMethod, Lists, Stroke, Taken};
     use wolfos_model::access_tree::{self, Role, Tree};
     use wolfos_model::words::{Reader, Words};
@@ -780,7 +831,7 @@ pub mod desk {
     use wolfos_model::device_manager::Dma;
     use wolfos_model::device_profile::Profile;
     use wolfos_model::theme::Theme;
-    use wolfos_model::usb_ledger;
+    use wolfos_model::{bluetooth_page, usb_ledger};
     use wolfos_model::comfort::{Edges, Filter, Ink, Patience};
     use wolfos_model::ease::{Ease, Sticky};
     use wolfos_model::icons::Icon;
@@ -970,6 +1021,26 @@ pub mod desk {
     const PLUS: [u16; 2] = [0x2e, 0x57];
     const PAGE_UP: u16 = 0x4b;
     const PAGE_DOWN: u16 = 0x4e;
+    const HOME: u16 = 0x4a;
+    const END: u16 = 0x4d;
+    /// The mark at WolfTerminal's edge, and its least length.
+    use super::terminal::Seek;
+    /// The longest word WolfTerminal looks for, and the columns to show it in.
+    const FINDING: usize = 48;
+    const FINDING_COLS: usize = 96;
+    struct Finding {
+        word: [char; FINDING],
+        len: usize,
+        /// Which place it is, from the newest on, and how many there are.
+        of: (usize, usize),
+    }
+    impl Default for Finding {
+        fn default() -> Self {
+            Self { word: ['\0'; FINDING], len: 0, of: (0, 0) }
+        }
+    }
+    const PLACE_WIDTH: u32 = 3;
+    const PLACE_LEAST: u32 = 12;
     /// The number pad's 0 to 9: 1 first, 0 last.
     const PAD_1: u16 = 0x59;
     const PAD_0: u16 = 0x62;
@@ -1005,8 +1076,9 @@ pub mod desk {
     const LEFT: u16 = 0x50;
     const RIGHT: u16 = 0x4f;
     /// WolfMonitor's pages.
-    const MONITOR_PAGES: u8 = 5;
+    const MONITOR_PAGES: u8 = 6;
     const DEVICE_PAGE: u8 = 3;
+    const RADIO_PAGE: u8 = 5;
     /// Devices shown at once, between a head of two rows and the last row.
     const DEVICE_ROWS: usize = MONITOR_ROWS - 3;
 
@@ -1113,6 +1185,7 @@ pub mod desk {
     /// `TerminalWindow::closed` and opened by the desk.
     pub struct Buffers<'a> {
         pub settings_window: &'a mut SettingsWindow,
+        /// It keeps its older lines (`keep_in`).
         pub terminal_window: &'a mut Term,
         /// WolfFiles' volume and browser, started by the caller.
         pub wolf_files: &'a mut Files<'static>,
@@ -1138,6 +1211,8 @@ pub mod desk {
         /// The screen reader's voice, which whoever has the sound device asks
         /// for its sound.
         pub speaker: &'a RefCell<Speaker>,
+        /// What is typed for the program in WolfTerminal.
+        pub console: &'a mut Console,
         /// The word lists the input methods choose from; may be none.
         pub words: Words<'static>,
     }
@@ -1280,6 +1355,26 @@ pub mod desk {
         since: u64,
         yes: bool,
         from: Option<u32>,
+    }
+
+    /// WolfTerminal, where the keys for a program are shown.
+    struct OnTerminal<'t, 'a> {
+        window: &'t mut Term,
+        desktop: &'t mut Compositor<'a, WINDOWS>,
+    }
+
+    impl console_input::Screen for OnTerminal<'_, '_> {
+        fn put(&mut self, bytes: &[u8]) {
+            // Refused only for a window that is not there; the letters are in
+            // the terminal then, and drawn with the next ones.
+            let _ = self.window.write(self.desktop, bytes);
+        }
+        fn place(&self) -> (usize, bool, usize) {
+            (self.window.term.cursor().1, self.window.term.wraps_next(), self.window.grid().0)
+        }
+        fn rows(&self) -> usize {
+            self.window.grid().1
+        }
     }
 
     impl Helper {
@@ -1565,6 +1660,7 @@ pub mod desk {
         reader: &'a mut Reader,
         helper: &'a mut Helper,
         speaker: &'a RefCell<Speaker>,
+        console: &'a mut Console,
         alt: bool,
         altgr: bool,
         shift: bool,
@@ -1595,6 +1691,9 @@ pub mod desk {
         /// The chosen row of its list, and what came of the last wish.
         device_row: usize,
         device_said: &'static str,
+        radio_page: bluetooth_page::Page,
+        /// What is looked for in WolfTerminal, while that is.
+        finding: Option<Finding>,
         /// The batteries' charge as the status bar shows it.
         charge: Option<(u8, Flow)>,
         /// The program that sees through the camera.
@@ -1867,6 +1966,9 @@ pub mod desk {
             }
             self.0.entry(path).map(|entry| entry.is_dir())
         }
+        fn program_for(&mut self, path: &str) -> Option<&'static str> {
+            if self.system(path) { wolfos_model::file_kinds::shown_by(path) } else { self.0.program_for(path) }
+        }
         fn writable(&mut self, path: &str) -> bool {
             !self.system(path)
         }
@@ -2062,6 +2164,7 @@ pub mod desk {
                 reader,
                 helper,
                 speaker,
+                console,
                 words,
             } = buffers;
             let room = program_depth.len();
@@ -2215,6 +2318,7 @@ pub mod desk {
                 reader,
                 helper,
                 speaker,
+                console,
                 alt: false,
                 altgr: false,
                 caps: false,
@@ -2234,6 +2338,8 @@ pub mod desk {
                 device_view: DeviceView::List,
                 device_row: 0,
                 device_said: "",
+                radio_page: bluetooth_page::Page::new(),
+                finding: None,
                 charge: None,
                 watching: None,
                 cpu: CpuSample::new(),
@@ -2384,6 +2490,55 @@ pub mod desk {
             self.files.on_disk()
         }
 
+        /// The program WolfTerminal waits for, if any.
+        pub fn foreground(&self) -> Option<u64> {
+            self.shell.foreground()
+        }
+
+        /// Serve a call for WolfTerminal's keys of a program that `may` have
+        /// them, made and served at these ticks (ADR-0551).
+        pub fn console_call(
+            &mut self, may: bool, number: u64, args: [u64; 3], ticks: (u64, u64), memory: &mut (impl console_input::UserMemory + ?Sized),
+        ) -> console_input::Answer {
+            self.console.belongs_to(self.shell.foreground());
+            self.console.call(may, number, args, ticks, &OnTerminal { window: &mut self.term, desktop: &mut self.desktop }, memory)
+        }
+
+        /// Keys for the program WolfTerminal waits for. Whether it is to end.
+        fn console_typed(&mut self, bytes: &[u8]) -> bool {
+            self.console.belongs_to(self.shell.foreground());
+            let mut screen = OnTerminal { window: &mut self.term, desktop: &mut self.desktop };
+            self.console.typed(bytes, self.now, &mut screen) == console_input::Typed::Stop
+        }
+
+        /// Output of the program WolfTerminal waits for, or one it started: it
+        /// may move the cursor and choose colours.
+        pub fn console_output(&mut self, bytes: &[u8]) -> Result<(), DeskError> {
+            self.console.belongs_to(self.shell.foreground());
+            let returns = self.console.returns();
+            for part in bytes.split_inclusive(|&b| b == b'\n') {
+                match part.strip_suffix(b"\n") {
+                    Some(line) if returns => {
+                        self.term.write(&mut self.desktop, line)?;
+                        self.term.write(&mut self.desktop, b"\r\n")?;
+                    }
+                    _ => self.term.write(&mut self.desktop, part)?,
+                }
+                if self.term.term.take_asked() {
+                    let (row, column) = self.term.term.cursor();
+                    let mut told = Line::<24>::new();
+                    told.put(b"\x1b[");
+                    told.number(row as u64 + 1);
+                    told.put(b";");
+                    told.number(column as u64 + 1);
+                    told.put(b"R");
+                    self.console.answered(told.as_bytes());
+                }
+            }
+            self.hear(bytes);
+            Ok(())
+        }
+
         /// Output a process wrote, shown in WolfTerminal.
         pub fn process_output(&mut self, bytes: &[u8], dropped: bool) -> Result<(), DeskError> {
             let reply = self.shell.output(bytes, dropped);
@@ -2401,6 +2556,9 @@ pub mod desk {
                 return Ok(());
             }
             let background = self.shell.foreground() != Some(info.pid);
+            if !background {
+                self.term.term.calm();
+            }
             let reply = self.shell.ended(info);
             self.term.write(&mut self.desktop, reply.as_bytes())?;
             self.hear(reply.as_bytes());
@@ -2465,7 +2623,7 @@ pub mod desk {
                 self.watch_windows();
             }
             self.show_monitor()?;
-            if self.network_now() != self.settings.net {
+            if self.network_now() != self.settings.net || self.radio().map(|now| now.counts()) != self.settings.radio {
                 self.show_settings()?;
             }
             self.caption_follows()?;
@@ -2488,6 +2646,10 @@ pub mod desk {
                     return self.show_monitor();
                 }
                 _ if self.monitor_page == DEVICE_PAGE => return self.device_key(code),
+                _ if self.monitor_page == RADIO_PAGE => {
+                    let ask = self.radio().and_then(|now| self.radio_page.key(code, &now));
+                    return self.ask_radio(ask);
+                }
                 _ if self.monitor_page != 0 => return Ok(()),
                 _ => {}
             }
@@ -3055,7 +3217,6 @@ pub mod desk {
             self.desktop.bounds(id).ok()
         }
 
-        #[cfg(test)]
         pub fn terminal(&self) -> &super::terminal::Terminal<MAX_COLS, MAX_ROWS> {
             self.term.terminal()
         }
@@ -3256,12 +3417,139 @@ pub mod desk {
             }
         }
 
+        /// Where in all its lines WolfTerminal is, at its right edge, while
+        /// that is not the end.
+        fn paint_place(&self, width: u32, height: u32, painter: &mut Painter<'_, '_>) {
+            let ((back, all), (_, rows)) = (self.term.term.back(), self.term.grid());
+            if back == 0 {
+                return;
+            }
+            let whole = (all + rows) as u32;
+            let long = (height * rows as u32 / whole).clamp(PLACE_LEAST, height);
+            let top = (height - long) * (all - back) as u32 / all as u32;
+            let colours = super::terminal_render::palette(self.theme());
+            painter.zoom(100);
+            painter.fill((width - PLACE_WIDTH) as i32, 0, PLACE_WIDTH, height, colours[8]);
+            painter.fill((width - PLACE_WIDTH) as i32, top as i32, PLACE_WIDTH, long, colours[15]);
+        }
+
+        /// What is looked for in WolfTerminal, over its last line; over its
+        /// first where the word is in the last.
+        fn paint_finding(&self, width: u32, painter: &mut Painter<'_, '_>) {
+            let Some(finding) = &self.finding else { return };
+            let (term, (_, line)) = (&self.term.term, self.term.cell());
+            let (cols, rows) = term.size();
+            let covered = (0..cols).any(|col| term.is_chosen(rows - 1, col));
+            let mut bar = super::Terminal::<FINDING_COLS, 2, { FINDING / 2 }>::new();
+            let language = self.setup.ease.language;
+            let mut put = |part: &[u8]| bar.feed(part);
+            put(b"\x1b[7m ");
+            words::say(b"Find:", language, &mut put);
+            put(b" ");
+            // A long one from its end, where it is written on.
+            for ch in &finding.word[finding.len.saturating_sub(30)..finding.len] {
+                put(ch.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            put(b"\x1b[4m \x1b[24m  ");
+            let mut said = Line::<40>::new();
+            if finding.of.1 != 0 {
+                let _ = core::fmt::Write::write_fmt(&mut said, format_args!("{} / {}", finding.of.0, finding.of.1));
+            } else if finding.len != 0 {
+                said.say(b"not there", language);
+            }
+            put(said.as_bytes());
+            // To its end, where the last one stays in its place.
+            while !bar.wraps_next() {
+                bar.feed(b" ");
+            }
+            let ground = super::terminal_render::palette(self.theme())[usize::from(super::terminal::DEFAULT_FG)];
+            let top = if covered { 0 } else { ((rows - 1) as u32 * line) as i32 };
+            painter.zoom(100);
+            painter.fill(0, top, width, line, ground);
+            painter.enter_part(0, top, width, line);
+            painter.zoom(self.term.zoom);
+            super::terminal_render::paint(&bar, None, (super::terminal_render::palette(self.theme())[0], self.theme()), painter);
+        }
+
+        /// Look for a word in WolfTerminal from now on, or for the next one.
+        fn find_in_terminal(&mut self, look: Seek) -> Result<(), DeskError> {
+            let finding = self.finding.get_or_insert_default();
+            finding.of = self.term.find(&mut self.desktop, &finding.word[..finding.len], look)?;
+            let (_, _, width, height) = self.desktop.bounds(TERMINAL_ID)?;
+            self.desktop.changed(TERMINAL_ID, Rect { x: 0, y: 0, width, height })?;
+            Ok(())
+        }
+
+        /// What is typed while a word is looked for: letters of it, Enter and
+        /// the arrows for another place, Ctrl+C to copy it and Escape to end.
+        #[inline(never)]
+        fn find_typed(&mut self, typed: &[u8]) -> Result<(), DeskError> {
+            let Some(finding) = &mut self.finding else { return Ok(()) };
+            let look = match typed {
+                b"\r" if self.shift => Seek::Newer,
+                b"\x1b[B" | b"\x1bOB" => Seek::Newer,
+                b"\r" | b"\x1b[A" | b"\x1bOA" | b"\x06" => Seek::Older,
+                b"\x08" | b"\x7f" => {
+                    finding.len = finding.len.saturating_sub(1);
+                    Seek::Here
+                }
+                // The word stays chosen, to be copied.
+                b"\x1b" => {
+                    self.finding = None;
+                    let (_, _, width, height) = self.desktop.bounds(TERMINAL_ID)?;
+                    return Ok(self.desktop.changed(TERMINAL_ID, Rect { x: 0, y: 0, width, height })?);
+                }
+                b"\x03" => return self.copy_chosen(),
+                _ => {
+                    let letters = core::str::from_utf8(typed).unwrap_or("").chars();
+                    let mut new = false;
+                    for (room, ch) in finding.word[finding.len..].iter_mut().zip(letters.take_while(|ch| !ch.is_control())) {
+                        *room = ch;
+                        finding.len += 1;
+                        new = true;
+                    }
+                    if !new {
+                        return Ok(());
+                    }
+                    Seek::Here
+                }
+            };
+            self.find_in_terminal(look)
+        }
+
+        fn copy_chosen(&mut self) -> Result<(), DeskError> {
+            let term = self.term.terminal();
+            if !self.editor.clip().set_from(&|put| { term.chosen_text(put); }) {
+                self.notify(b"Not copied: it is longer than the clipboard.")?;
+            }
+            Ok(())
+        }
+
+        /// Shift with a key that goes through WolfTerminal's older lines, a
+        /// screen less a line at a time or to either end. Whether it was one.
+        fn look_back(&mut self, usage: u16) -> Result<bool, DeskError> {
+            let page = self.term.grid().1 as isize - 1;
+            let lines = match usage {
+                PAGE_UP => page,
+                PAGE_DOWN => -page,
+                HOME => isize::MAX,
+                END => isize::MIN,
+                _ => return Ok(false),
+            };
+            self.term.look_back(&mut self.desktop, lines)?;
+            Ok(true)
+        }
+
         /// Draw what is in an application's window, in the window the painter
         /// is at.
         fn paint_content(&self, app: u32, width: u32, height: u32, painter: &mut Painter<'_, '_>) {
             let theme = self.theme();
             match app {
-                TERMINAL_ID => self.term.paint(theme, painter),
+                TERMINAL_ID => {
+                    self.term.paint(theme, painter);
+                    self.paint_place(width, height, painter);
+                    self.paint_finding(width, painter);
+                }
                 MONITOR_ID => self.monitor.paint(theme, painter),
                 SETTINGS_ID => self.settings_window.paint(theme, painter),
                 FILES_ID => self.files_window.paint(theme, painter),
@@ -4117,8 +4405,17 @@ pub mod desk {
                 Some(Delivery::Key { id, code, down }) if program(id).is_some() => {
                     self.program_key(id, code, down);
                 }
+                Some(Delivery::Key { id: TERMINAL_ID, code, down: true }) if self.shift && !self.ctrl && self.look_back(code as u16)? => {}
                 _ => {
                     if let Some(bytes) = delivery.and_then(|d| self.term.deliver(d)) {
+                        if self.finding.is_none() {
+                            if self.ctrl && self.shift && bytes.as_bytes() == b"\x06" {
+                                self.find_in_terminal(Seek::Here)?;
+                                return Ok(Outcome { repaint: self.compose(screen)?, ran, action });
+                            }
+                            // What is typed is seen.
+                            self.term.look_back(&mut self.desktop, isize::MIN)?;
+                        }
                         (ran, action) = self.terminal_input(Some(bytes.as_bytes()), facts)?;
                     }
                 }
@@ -4233,6 +4530,11 @@ pub mod desk {
                 Change::Power(step) => self.change_setup(Setup { power: self.setup.power.step(step), ..self.setup })?,
                 Change::Bright(step) => self.brighten(step)?,
                 Change::Vault(guard) => self.guard(guard)?,
+                Change::Radio => {
+                    self.monitor_page = RADIO_PAGE;
+                    self.launch(MONITOR_ID)?;
+                    self.show_monitor()?;
+                }
                 Change::Lid(step) => self.change_setup(Setup { lid: self.setup.lid.step(step), ..self.setup })?,
                 Change::Device(step) => self.change_setup(Setup { device: Profile::step(self.setup.device, step), ..self.setup })?,
                 Change::Ease(ease) => self.change_setup(Setup { ease, ..self.setup })?,
@@ -4263,6 +4565,10 @@ pub mod desk {
                 EDITOR_ID if button == 0 && down => {
                     self.editor.point(at, if twice { Reach::Word } else if self.shift { Reach::To } else { Reach::At });
                     self.show_editor()?;
+                }
+                TERMINAL_ID if button == 0 && down => {
+                    let reach = if twice { super::Choose::Word } else if self.shift { super::Choose::To } else { super::Choose::At };
+                    self.term.choose(&mut self.desktop, at, reach)?;
                 }
                 SETTINGS_ID if down => {
                     let change = match self.settings.click(at.0, back) {
@@ -4309,6 +4615,14 @@ pub mod desk {
                     self.editor.point(at, Reach::To);
                     self.show_editor()
                 }
+                TERMINAL_ID => {
+                    // Beyond the first or the last line there may be more.
+                    let rows = self.term.grid().1 as i32;
+                    let more = if at.0 < 0 { 1 } else if at.0 >= rows { -1 } else { 0 };
+                    self.term.look_back(&mut self.desktop, more)?;
+                    self.term.choose(&mut self.desktop, at, super::Choose::To)?;
+                    Ok(())
+                }
                 _ => Ok(()),
             }
         }
@@ -4332,6 +4646,7 @@ pub mod desk {
                 FILES_ID => self.files_window.cell(),
                 EDITOR_ID => self.editor_window.cell(),
                 SETTINGS_ID => self.settings_window.cell(),
+                TERMINAL_ID => self.term.cell(),
                 _ => self.monitor.cell(),
             };
             (y.div_euclid(h.max(1) as i32), x.div_euclid(w.max(1) as i32))
@@ -4343,8 +4658,26 @@ pub mod desk {
             if row == 0 {
                 return self.monitor_key(if back { LEFT } else { RIGHT });
             }
-            if self.monitor_page != 0 || back {
-                return Ok(());
+            match (self.monitor_page, self.device_view) {
+                (RADIO_PAGE, _) if !back => {
+                    let ask = self.radio().and_then(|now| self.radio_page.press(row.max(0) as usize, &now));
+                    return self.ask_radio(ask);
+                }
+                // A press on the one that is chosen opens it; the other
+                // button goes back to the list.
+                (DEVICE_PAGE, DeviceView::List) if !back && (2..2 + DEVICE_ROWS as i32).contains(&row) => {
+                    let pressed = (self.device_row + 1).saturating_sub(DEVICE_ROWS) + row as usize - 2;
+                    if pressed == self.device_row {
+                        return self.device_key(ENTER);
+                    }
+                    if self.device_at(pressed).0.is_some() {
+                        self.device_row = pressed;
+                    }
+                    return self.show_devices();
+                }
+                (DEVICE_PAGE, _) if back => return self.device_key(ESCAPE),
+                (0, _) if !back => {}
+                _ => return Ok(()),
             }
             let (_, rows) = self.monitor.term.size();
             // The one that is chosen tells where they begin.
@@ -4523,6 +4856,30 @@ pub mod desk {
         /// line that waited: the command it ran, and what the kernel must do.
         #[inline(never)]
         fn terminal_input(&mut self, bytes: Option<&[u8]>, facts: impl FnOnce() -> Facts) -> Result<(Option<&'static str>, Action), DeskError> {
+                        if let Some(typed) = bytes && self.finding.is_some() {
+                            self.find_typed(typed)?;
+                            return Ok((None, Action::None));
+                        }
+                        // Ctrl+C is for what is chosen, if anything is, and
+                        // Escape lets go of it; so does all else that is typed.
+                        if let Some(typed) = bytes && self.term.terminal().has_chosen() {
+                            if typed == b"\x03" {
+                                self.copy_chosen()?;
+                            }
+                            self.term.choose_none(&mut self.desktop)?;
+                            if matches!(typed, b"\x03" | b"\x1b") {
+                                return Ok((None, Action::None));
+                            }
+                        }
+                        let mut bytes = bytes;
+                        if let (Some(typed), Some(_)) = (bytes, self.shell.foreground()) {
+                            let mut pasted = [0u8; PASTE_BYTES];
+                            if !self.console_typed(paste(typed, self.editor.clipboard(), &mut pasted)) {
+                                return Ok((None, Action::None));
+                            }
+                            // The shell ends it.
+                            bytes = Some(b"\x03");
+                        }
                         let mut seen = None;
                         let own = self.complete(Facts::default());
                         let (before, on_disk) = (self.files.summary(), self.files.on_disk());
@@ -4831,6 +5188,7 @@ pub mod desk {
         }
 
         /// It could not be tried.
+        #[cfg(wolfos_desktop)]
         pub fn not_tried(&mut self, why: &'static str) -> Result<(), DeskError> {
             if let Some(asking) = &mut self.helper.asking {
                 asking.failed(why);
@@ -7394,6 +7752,7 @@ pub mod desk {
                 if let Some(Delivery::Button { id, x, y, button, down }) = press {
                     match program(id) {
                         Some(slot) => {
+                            self.editor.clip().pressed(slot as u32, false);
                             self.windows.push(slot, app_windows::Event::button(x, y, button, down, buttons));
                         }
                         None => self.own_button(id, (x, y), button, down)?,
@@ -7430,6 +7789,7 @@ pub mod desk {
             let usage = if dy < 0 { UP } else { DOWN };
             let steps = dy.unsigned_abs().min(WHEEL_MOST);
             match id {
+                TERMINAL_ID => self.term.look_back(&mut self.desktop, -((steps * WHEEL_LINES) as isize * dy.signum() as isize))?,
                 FILES_ID => {
                     self.files.scroll((steps * WHEEL_LINES) as i32 * dy.signum());
                     self.show_files()?;
@@ -7610,6 +7970,11 @@ pub mod desk {
                     }
                 }
             }
+            if down {
+                // Ctrl+V, or Shift+Insert.
+                let paste = text[..n] == [CTRL_V] || (usage == INSERT && self.shift && !self.ctrl);
+                self.editor.clip().pressed(slot as u32, paste);
+            }
             self.windows.push(slot, app_windows::Event::key(usage, down, &text[..n]));
         }
 
@@ -7763,6 +8128,13 @@ pub mod desk {
                 self.after().map_err(|_| ProgramError::Desk)?;
             }
             Ok(())
+        }
+
+        /// The clipboard, and which window of programs `pid`'s `handle` is to
+        /// it (ADR-0553).
+        pub fn program_clip(&mut self, pid: u64, handle: u64) -> Result<(&mut wolfos_model::clipboard::Clipboard, u32), ProgramError> {
+            let slot = self.windows.find(pid, handle).map_err(ProgramError::Window)?;
+            Ok((self.editor.clip(), slot as u32))
         }
 
         /// Give `pid`'s window `handle` another size (ADR-0517), as large as
@@ -8135,6 +8507,7 @@ pub mod desk {
                 self.release_surface(slot, owner);
             }
             self.windows.destroy(slot);
+            self.editor.clip().closed(slot as u32);
             self.unsnap(PROGRAM_IDS[slot]);
             if self.drag.is_some_and(|drag| drag.app == app) {
                 self.drag = None;
@@ -8241,6 +8614,7 @@ pub mod desk {
                 2 => return self.show_placement(),
                 DEVICE_PAGE => return self.show_devices(),
                 4 => return self.show_sensors(),
+                RADIO_PAGE => return self.show_radio(),
                 _ => {}
             }
             let facts = self.facts;
@@ -8490,7 +8864,7 @@ pub mod desk {
             Ok(())
         }
 
-        /// WolfMonitor's last page: the machine and its devices, without
+        /// WolfMonitor's page of the machine and its devices, without
         /// what is part of the board (ADR-0470).
         fn show_devices(&mut self) -> Result<(), DeskError> {
             match self.device_view {
@@ -8662,6 +9036,37 @@ pub mod desk {
                 _ => return Ok(()),
             }
             self.show_devices()
+        }
+
+        #[inline(never)]
+        fn radio(&mut self) -> Option<bluetooth_page::Now> {
+            self.procs.as_deref_mut()?.radio()
+        }
+
+        /// WolfMonitor's last page: Bluetooth's keyboards and mice (ADR-0554).
+        #[inline(never)]
+        fn show_radio(&mut self) -> Result<(), DeskError> {
+            let (now, mut text) = (self.radio(), Line::<1536>::new());
+            self.radio_page.text(now.as_ref(), self.setup.words, &mut |part| text.put(part));
+            self.monitor.write(&mut self.desktop, text.as_bytes())?;
+            Ok(())
+        }
+
+        /// Do what the page asked for, and show how it is then.
+        #[inline(never)]
+        fn ask_radio(&mut self, ask: Option<bluetooth_page::Ask>) -> Result<(), DeskError> {
+            use super::desktop_shell::BluetoothAsk;
+            if let (Some(ask), Some(procs)) = (ask, self.procs.as_deref_mut()) {
+                let ask = match ask {
+                    bluetooth_page::Ask::Find => BluetoothAsk::Find,
+                    bluetooth_page::Ask::Pair(number) => BluetoothAsk::Pair(number),
+                    bluetooth_page::Ask::Forget(number) => BluetoothAsk::Forget(number),
+                };
+                if let Err(why) = procs.bluetooth(ask, &mut |_| {}) {
+                    self.radio_page.refused(why);
+                }
+            }
+            self.show_radio()
         }
 
         /// WolfMonitor's sensors: power and temperature (ADR-0478).
@@ -8908,6 +9313,7 @@ pub mod desk {
         fn show_settings(&mut self) -> Result<(), DeskError> {
             let (names, screens) = ((self.layout.name().as_bytes(), self.other.name().as_bytes()), self.infos());
             self.settings.net = self.network_now();
+            self.settings.radio = self.radio().map(|now| now.counts());
             self.settings.device = self.facts.device.decision;
             self.settings.panel = self.facts.panel.map(|now| now.level);
             self.settings.files = super::desktop_shell::Volume::sealing(&mut ShellVolume(&mut *self.files, &mut self.spare));
@@ -9215,13 +9621,19 @@ pub mod desk {
             reader: Box<Reader>,
             helper: Box<Helper>,
             speaker: RefCell<Speaker>,
+            console: Box<Console>,
         }
 
         fn bufs() -> Bufs {
             Bufs {
                 screen: vec![0; SCREEN_PIXELS],
                 settings_window: closed(Layout::Us),
-                terminal_window: closed(Layout::TurkishQ),
+                terminal_window: {
+                    let mut window: Box<Term> = closed(Layout::TurkishQ);
+                    // SAFETY: all of it zero is an empty one.
+                    window.keep_in(Box::leak(unsafe { Box::<super::super::terminal::Past>::new_zeroed().assume_init() }));
+                    window
+                },
                 wolf_files: Box::new(Files::start(Box::leak(vec![0u8; wolf_files::RAM_BYTES].into_boxed_slice()))),
                 files_window: closed(Layout::Us),
                 editor_window: closed(Layout::TurkishQ),
@@ -9236,6 +9648,7 @@ pub mod desk {
                 reader: Box::new(Reader::new()),
                 helper: Box::new(Helper::new()),
                 speaker: RefCell::new(Speaker::new()),
+                console: Box::new(Console::new()),
             }
         }
 
@@ -9263,6 +9676,7 @@ pub mod desk {
                         reader: &mut $b.reader,
                         helper: &mut $b.helper,
                         speaker: &$b.speaker,
+                        console: &mut $b.console,
                         words: Words::NONE,
                     },
                 )
@@ -9669,6 +10083,160 @@ pub mod desk {
         }
 
         #[test]
+        fn letters_of_the_terminal_are_copied_with_the_mouse() {
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            type_line(&mut desk, b"x bar baz\r", &mut b.screen);
+            let rows = desk.term.grid().1;
+            let (row, col) = (0..rows).find_map(|row| latin5(&desk.terminal().row_text(row)).find("bar baz").map(|col| (row as i32, col as i32))).unwrap();
+            let ((x, y, _, _), (w, h)) = (desk.window(TERMINAL_ID).unwrap(), desk.term.cell());
+            let at = |line: i32, n: i32| {
+                let n = if line == row { col + n } else { n };
+                (x + n * w as i32 + 1, y + line * h as i32 + 1)
+            };
+            let drag = |desk: &mut Desk<'_>, from: (i32, i32), to_: (i32, i32), screen: &mut Vec<u32>| {
+                let mut held = 0;
+                to(desk, from.0, from.1, &mut held, screen);
+                desk.pointer(0, 0, 1, &mut held, screen).unwrap();
+                to(desk, to_.0, to_.1, &mut held, screen);
+                desk.pointer(0, 0, 0, &mut held, screen).unwrap();
+            };
+            to(&mut desk, at(row, 5).0, at(row, 5).1, &mut 0, &mut b.screen);
+            let before = b.screen.clone();
+            drag(&mut desk, at(row, 0), at(row, 5), &mut b.screen);
+            assert!(b.screen != before, "it is seen");
+            // The key is for what is chosen, and the line stays.
+            for &b_ in b"ls" {
+                press(&mut desk, usage(b_), &mut b.screen);
+            }
+            assert!(!desk.terminal().has_chosen(), "typing lets go of it");
+            drag(&mut desk, at(row, 0), at(row, 5), &mut b.screen);
+            chord(&mut desk, &[0xe0], usage(b'c'), &mut b.screen);
+            assert_eq!(desk.editor.clipboard(), b"bar ba");
+            assert!(!desk.terminal().has_chosen());
+            let cursor = desk.terminal().cursor();
+            chord(&mut desk, &[0xe0], usage(b'v'), &mut b.screen);
+            assert_eq!(desk.terminal().cursor(), (cursor.0, cursor.1 + 6), "pasted behind ls");
+            // Twice for a word, which Escape lets go of without the line.
+            click(&mut desk, at(row, 5).0, at(row, 5).1, &mut b.screen);
+            click(&mut desk, at(row, 5).0, at(row, 5).1, &mut b.screen);
+            assert!(desk.terminal().has_chosen());
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert_eq!((desk.terminal().has_chosen(), desk.terminal().cursor().1), (false, cursor.1 + 6));
+            // Pulled over the window's top it goes on in the older lines.
+            for _ in 0..4 {
+                chord(&mut desk, &[0xe0], usage(b'c'), &mut b.screen);
+                type_line(&mut desk, b"help\r", &mut b.screen);
+            }
+            drag(&mut desk, at(1, 0), at(-1, 3), &mut b.screen);
+            assert_eq!(desk.terminal().back().0, 1);
+            chord(&mut desk, &[0xe0], usage(b'c'), &mut b.screen);
+            assert_eq!(desk.editor.clipboard().iter().filter(|&&b| b == b'\n').count(), 2);
+        }
+
+        #[test]
+        fn a_word_is_looked_for_in_the_terminals_lines() {
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            for line in [&b"echo wolf one\r"[..], b"help\r", b"help\r", b"echo two\r"] {
+                type_line(&mut desk, line, &mut b.screen);
+            }
+            type_line(&mut desk, b"ec", &mut b.screen);
+            let before = b.screen.clone();
+            let shown = |desk: &Desk<'_>| {
+                let (row, rows) = (desk.terminal().size().1, desk.term.grid().1);
+                (0..row.min(rows)).filter(|&row| (0..80).any(|col| desk.terminal().is_chosen(row, col))).map(|row| latin5(&desk.terminal().row_text(row))).collect::<String>()
+            };
+            // Its letters do not come to the shell's line.
+            chord(&mut desk, &[LEFT_CTRL, LEFT_SHIFT], usage(b'f'), &mut b.screen);
+            assert!(b.screen != before && desk.finding.is_some());
+            type_line(&mut desk, b"wolf ox", &mut b.screen);
+            assert_eq!(desk.finding.as_ref().unwrap().of, (0, 0));
+            press(&mut desk, BACKSPACE, &mut b.screen);
+            // What it said, and before that what was typed.
+            assert_eq!((desk.finding.as_ref().unwrap().of, shown(&desk).trim_end()), ((1, 2), "wolf one"));
+            assert_ne!(desk.terminal().back().0, 0);
+            press(&mut desk, ENTER, &mut b.screen);
+            assert_eq!(desk.finding.as_ref().unwrap().of, (2, 2));
+            assert!(shown(&desk).contains("echo wolf one"));
+            // What is looked for is in the bar: black on grey.
+            let bar = |desk: &Desk<'_>, screen: &[u32]| {
+                let ((x, y, w, h), line) = (desk.window(TERMINAL_ID).unwrap(), desk.term.cell().1);
+                let rows = desk.term.grid().1 as u32;
+                assert!(h >= rows * line);
+                let colours = super::super::terminal_render::palette(desk.theme());
+                let row = |y: i32| &screen[y as usize * 1024 + x as usize..][..w as usize];
+                let place = y + ((rows - 1) * line) as i32;
+                [colours[0], colours[7]].map(|colour| (place..place + line as i32).map(|y| row(y).iter().filter(|&&p| p == colour).count()).sum::<usize>())
+            };
+            let [ink, ground] = bar(&desk, &b.screen);
+            assert!((60..600).contains(&ink) && ground > 4 * ink, "{ink} {ground}");
+            let second = b.screen.clone();
+            chord(&mut desk, &[LEFT_SHIFT], ENTER, &mut b.screen);
+            assert_eq!(desk.finding.as_ref().unwrap().of, (1, 2));
+            press(&mut desk, UP, &mut b.screen);
+            assert!(b.screen == second);
+            // Escape leaves it chosen, to be copied; the shell's line is as it was.
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(desk.finding.is_none() && desk.terminal().has_chosen());
+            chord(&mut desk, &[LEFT_CTRL], usage(b'c'), &mut b.screen);
+            assert_eq!(desk.editor.clipboard(), b"wolf o");
+            type_line(&mut desk, b"h", &mut b.screen);
+            let line = latin5(&desk.terminal().row_text(desk.terminal().cursor().0));
+            assert_eq!((desk.terminal().back().0, line.trim_end()), (0, "wolf:~$ ech"));
+        }
+
+        #[test]
+        fn older_lines_of_the_terminal_are_a_key_or_the_wheel_away() {
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            for _ in 0..4 {
+                type_line(&mut desk, b"help\r", &mut b.screen);
+            }
+            let first = |desk: &Desk<'_>| latin5(&desk.terminal().row_text(0));
+            let (newest, rows) = (first(&desk), desk.term.grid().1);
+            let before = b.screen.clone();
+            let shifted = |desk: &mut Desk<'_>, usage, screen: &mut Vec<u32>| {
+                desk.key(LEFT_SHIFT, true, facts, screen).unwrap();
+                press(desk, usage, screen);
+                desk.key(LEFT_SHIFT, false, facts, screen).unwrap();
+            };
+            shifted(&mut desk, PAGE_UP, &mut b.screen);
+            assert_eq!(desk.terminal().back().0, rows - 1);
+            assert!(b.screen != before);
+            shifted(&mut desk, HOME, &mut b.screen);
+            assert_eq!(desk.terminal().back().0, desk.terminal().back().1);
+            assert!(first(&desk) != newest);
+            shifted(&mut desk, END, &mut b.screen);
+            assert!(first(&desk) == newest && b.screen == before, "as if nothing had been");
+            // The wheel, then a letter, which is seen.
+            let ((x, y, w, h), (px, py)) = (desk.window(TERMINAL_ID).unwrap(), desk.pointer_at());
+            desk.speed = 1;
+            desk.pointer(x + w as i32 / 2 - px, y + h as i32 / 2 - py, 0, &mut 0, &mut b.screen).unwrap();
+            desk.wheel(-2).unwrap();
+            assert_eq!(desk.terminal().back().0, 6);
+            desk.wheel(1).unwrap();
+            assert_eq!(desk.terminal().back().0, 3);
+            press(&mut desk, usage(b'a'), &mut b.screen);
+            assert_eq!((desk.terminal().back().0, first(&desk)), (0, newest));
+            // The mark at the edge is there with larger letters too.
+            let theme = super::super::terminal_render::palette(desk.theme());
+            desk.change_setup(Setup { letters: 200, ..desk.setup }).unwrap();
+            shifted(&mut desk, PAGE_UP, &mut b.screen);
+            let (x, y, w, h) = desk.window(TERMINAL_ID).unwrap();
+            let edge = |x: i32| (y..y + h as i32).filter(|&y| b.screen[y as usize * 1024 + x as usize] == theme[15]).count();
+            assert!(edge(x + w as i32 - 1) >= PLACE_LEAST as usize && edge(x + w as i32 - 8) < edge(x + w as i32 - 1), "{} {}", edge(x + w as i32 - 1), desk.term.zoom);
+            // Whoever signs in next has none of them.
+            desk.sign_out();
+            drop(desk);
+            let desk = open!(1024, 768, b).unwrap();
+            assert_eq!(desk.terminal().back(), (0, 0));
+        }
+
+        #[test]
         fn the_wheel_moves_what_is_under_the_pointer_and_not_the_focus() {
             let mut b = bufs();
             let mut desk = open!(1024, 768, b).unwrap();
@@ -10041,6 +10609,52 @@ pub mod desk {
             assert!(desk.program_restore[0].is_some());
             desk.program_size(6, handle, 200, 120).unwrap();
             assert!(desk.program_restore[0].is_none());
+        }
+
+        #[test]
+        fn programs_share_the_clipboard_as_the_person_copies_and_pastes() {
+            use wolfos_model::clipboard::No;
+            const CTRL: u16 = 0xe0;
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let first = desk.program_create(6, 200, 120, b"First").unwrap();
+            let other = desk.program_create(7, 200, 120, b"Other").unwrap();
+            assert!(matches!(desk.program_clip(6, other), Err(ProgramError::Window(app_windows::Fail::Handle))));
+            let take = |desk: &mut Desk<'_>, pid, handle| {
+                let (clip, window) = desk.program_clip(pid, handle).unwrap();
+                clip.take(window, 0).map(|text| String::from_utf8(text.to_vec()).unwrap())
+            };
+            let give = |desk: &mut Desk<'_>, pid, handle, text: &str| {
+                let (clip, window) = desk.program_clip(pid, handle).unwrap();
+                clip.give(window, 0, text.as_bytes())
+            };
+            // Copied in WolfEditor: neither has it before it is pasted there.
+            desk.editor.set_clipboard("gizli\nsöz");
+            assert_eq!((take(&mut desk, 6, first), take(&mut desk, 7, other)), (Err(No::Denied), Err(No::Denied)));
+            press(&mut desk, usage(b'v'), &mut b.screen);
+            assert_eq!(take(&mut desk, 7, other), Err(No::Denied));
+            chord(&mut desk, &[CTRL], usage(b'v'), &mut b.screen);
+            assert_eq!((take(&mut desk, 6, first), take(&mut desk, 7, other)), (Err(No::Denied), Ok("gizli\nsöz".into())));
+            // The one the person types in may put a text there, once.
+            assert_eq!(give(&mut desk, 6, first, "mine"), Err(No::Denied));
+            chord(&mut desk, &[CTRL], usage(b'c'), &mut b.screen);
+            assert_eq!((give(&mut desk, 7, other, "yeni\r\nmetin"), give(&mut desk, 7, other, "again")), (Ok(11), Err(No::Denied)));
+            assert_eq!(desk.editor.clipboard(), "yeni\nmetin".as_bytes());
+            assert_eq!(take(&mut desk, 7, other), Err(No::Denied));
+            // Shift+Insert asks for it, too; a click lets it copy, no more.
+            chord(&mut desk, &[SHIFT], INSERT, &mut b.screen);
+            assert_eq!(take(&mut desk, 7, other), Ok("yeni\nmetin".into()));
+            desk.show(PROGRAM_IDS[0]).unwrap();
+            let (x, y, _, _) = desk.window(PROGRAM_IDS[0]).unwrap();
+            click(&mut desk, x + 5, y + 7, &mut b.screen);
+            assert_eq!((take(&mut desk, 6, first), give(&mut desk, 6, first, "clicked")), (Err(No::Denied), Ok(7)));
+            // Whoever comes to the place of a window that is gone starts anew.
+            desk.show(PROGRAM_IDS[1]).unwrap();
+            chord(&mut desk, &[CTRL], usage(b'v'), &mut b.screen);
+            desk.program_destroy(7, other).unwrap();
+            let next = desk.program_create(8, 200, 120, b"Next").unwrap();
+            assert_eq!((take(&mut desk, 8, next), give(&mut desk, 8, next, "x")), (Err(No::Denied), Err(No::Denied)));
         }
 
         #[test]
@@ -13564,7 +14178,7 @@ pub mod desk {
                 let mut all = Vec::new();
                 desk.settings.all((b"US", b"US"), 1, desk.audio, Setup { words: Language::English, ..desk.setup }, desk.infos(), &mut |part: &[u8]| all.extend_from_slice(part));
                 let all = String::from_utf8(all).unwrap();
-                all.lines().skip(47).map(|line| line.trim_end().rsplit("  ").next().unwrap().trim().to_string()).collect::<Vec<_>>()
+                all.lines().skip(48).map(|line| line.trim_end().rsplit("  ").next().unwrap().trim().to_string()).collect::<Vec<_>>()
             };
             assert_eq!(shown(&mut desk), ["None", "None", "No TPM", "Not sealed", "Off"]);
             for guard in [Guard::Recovery, Guard::Chip, Guard::Files, Guard::Locks] {
@@ -14855,6 +15469,24 @@ pub mod desk {
                 }
                 16
             }
+            fn radio(&mut self) -> Option<bluetooth_page::Now> {
+                use wolfos_model::bluetooth::{Address, Name};
+                use bluetooth_page::{Row, Use};
+                let row = |number, name: &str, now| Row { number, address: Address { bytes: [now as u8; 6], random: false }, name: Name::new(name.as_bytes()), now };
+                let mut now = bluetooth_page::Now::default();
+                now.ready = true;
+                now.add(row(2, "Wolf Keys", Use::InUse));
+                now.add(row(1, "Wolf Mouse", Use::Found));
+                (self.1 == 4).then_some(now)
+            }
+            fn bluetooth(&mut self, ask: super::super::desktop_shell::BluetoothAsk, _: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> Result<(), &'static str> {
+                use super::super::desktop_shell::BluetoothAsk;
+                match ask {
+                    BluetoothAsk::Pair(1) => Err("another device is being paired"),
+                    BluetoothAsk::Forget(2) | BluetoothAsk::Find => Ok(()),
+                    _ => panic!("{ask:?}"),
+                }
+            }
             fn stop_device(&mut self, at: DevicePlace, reset: bool) -> Result<(), &'static str> {
                 assert_eq!(at, DevicePlace::Pci((0, 14, 0)));
                 if reset { Err("other devices depend on it") } else { Ok(()) }
@@ -14972,11 +15604,59 @@ pub mod desk {
             assert!(status.contains("  battery 4% charging"), "{status}");
             assert!(status.contains("  camera: PID 5 "), "{status}");
             desk.monitor_key(RIGHT).unwrap();
+            assert!(mon_row(&desk, 0).starts_with(" Bluetooth"));
+            desk.monitor_key(RIGHT).unwrap();
             assert!(mon_row(&desk, 0).starts_with(" CPUs"));
-            for _ in 0..3 {
+            for _ in 0..4 {
                 desk.monitor_key(LEFT).unwrap();
             }
             assert_eq!(mon_row(&desk, 0).trim_end(), " Programs on CPUs");
+        }
+
+        #[test]
+        fn devices_are_opened_and_bluetooth_is_paired_with_the_mouse() {
+            let list = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut procs = Reported(Shared(list), 4);
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.set_programs(PROGS, &mut procs);
+            let row = |desk: &Desk<'_>, row: usize| mon_row(desk, row).trim_end().to_string();
+            // WolfSettings tells how it is and leads there.
+            desk.open_app(App::Settings).unwrap();
+            for _ in 0..wolf_settings::above(wolf_settings::Row::Radio) { press(&mut desk, DOWN_KEY, &mut b.screen); }
+            let settings = desk.settings_window.terminal();
+            assert!((0..settings.size().1).any(|n| latin5(&settings.row_text(n)).contains("> Bluetooth        1 of 1 in use")));
+            press(&mut desk, ENTER, &mut b.screen);
+            assert_eq!((desk.focused(), row(&desk, 0)), (Some(MONITOR_ID), " Bluetooth".to_string()));
+            assert_eq!([3, 4, 5].map(|n| row(&desk, n)), [" Look for keyboards and mice", " Wolf Keys            in use", " Wolf Mouse           found"]);
+            let at = |desk: &Desk<'_>, line: i32| {
+                let ((x, y, _, _), (w, h)) = (desk.window(MONITOR_ID).unwrap(), desk.monitor.cell());
+                (x + 3 * w as i32, y + line * h as i32 + 2)
+            };
+            let mut press_row = |desk: &mut Desk<'_>, line: i32, button: u8| {
+                let ((x, y), mut held) = (at(desk, line), 0);
+                to(desk, x, y, &mut held, &mut b.screen);
+                desk.pointer(0, 0, button, &mut held, &mut b.screen).unwrap();
+                desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            };
+            press_row(&mut desk, 5, 1);
+            assert_eq!((chosen_row(&desk.monitor), row(&desk, 15), row(&desk, 16)), (Some(5), "".to_string(), " Enter: pair".to_string()));
+            press_row(&mut desk, 5, 1);
+            assert_eq!(row(&desk, 15), " another device is being paired");
+            press_row(&mut desk, 4, 1);
+            press_row(&mut desk, 4, 1);
+            assert_eq!((row(&desk, 15), row(&desk, 16)), ("".to_string(), " Enter once more forgets it".to_string()));
+            press_row(&mut desk, 4, 1);
+            assert_eq!(row(&desk, 16), " Enter: forget");
+            // The page of devices: one is chosen, opened, and left again.
+            for _ in 0..2 { desk.monitor_key(LEFT).unwrap(); }
+            press_row(&mut desk, 6, 1);
+            assert_eq!((chosen_row(&desk.monitor), desk.device_view), (Some(6), DeviceView::List));
+            press_row(&mut desk, 6, 1);
+            assert!(matches!(desk.device_view, DeviceView::One(_)));
+            press_row(&mut desk, 6, 2);
+            assert_eq!(desk.device_view, DeviceView::List);
         }
 
         #[test]
@@ -15057,6 +15737,81 @@ pub mod desk {
             ticks.set(many(1100, 50));
             desk.after_processes(80, &mut b.screen).unwrap();
             assert_eq!(mon_row(&desk, 0), " CPUs          2  avg 56% max 100%");
+        }
+
+        #[test]
+        fn keys_go_to_the_program_the_terminal_waits_for() {
+            struct Mine(Vec<u8>);
+            impl console_input::UserMemory for Mine {
+                fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
+                    false
+                }
+                fn write(&mut self, _: u64, bytes: &[u8]) -> bool {
+                    self.0 = bytes.to_vec();
+                    true
+                }
+            }
+            fn read(desk: &mut Desk<'_>) -> Vec<u8> {
+                let mut mine = Mine(vec![]);
+                let answer = desk.console_call(true, console_input::SYS_TERM_READ, [1, 99, 0], (0, 0), &mut mine);
+                assert_eq!(answer, console_input::Answer::Now(if mine.0.is_empty() { console_input::EAGAIN } else { mine.0.len() as u64 }));
+                mine.0
+            }
+            fn mode(desk: &mut Desk<'_>, mode: u64) -> u64 {
+                match desk.console_call(true, console_input::SYS_TERM_MODE, [mode, 0, 0], (0, 0), &mut Mine(vec![])) {
+                    console_input::Answer::Now(told) => told,
+                    console_input::Answer::Wait => panic!(),
+                }
+            }
+            let list = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut procs = Shared(list.clone());
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.set_programs(PROGS, &mut procs);
+            type_us(&mut desk, "layout us\r", &mut b.screen);
+            type_us(&mut desk, "run spin\r", &mut b.screen);
+            assert_eq!(desk.foreground(), Some(1));
+            // A line that is changed, seen, and read once it is whole.
+            type_us(&mut desk, "helpp", &mut b.screen);
+            press(&mut desk, 0x2a, &mut b.screen);
+            assert_eq!(read(&mut desk), b"");
+            type_us(&mut desk, "\r", &mut b.screen);
+            assert!(rows(&desk).iter().any(|r| r == "help"));
+            assert_eq!(read(&mut desk), b"help\n");
+            assert!(!rows(&desk).iter().any(|r| r.starts_with("commands:")), "the shell did not hear it");
+            // Each key by itself, unseen; the size is told.
+            let (columns, height) = desk.term.grid();
+            assert_eq!(mode(&mut desk, 0), (columns as u64) << 16 | (height as u64) << 32);
+            type_us(&mut desk, "q", &mut b.screen);
+            press(&mut desk, UP, &mut b.screen);
+            assert_eq!(read(&mut desk), b"q\x1b[A");
+            // It draws, asks where the cursor is, and is told.
+            desk.console_output(b"\x1b[2J\x1b[3;5H\x1b[31mred\nx\x1b[6n").unwrap();
+            assert_eq!((rows(&desk)[2].as_str(), rows(&desk)[3].as_str()), ("    red", "x"));
+            assert_eq!(read(&mut desk), b"\x1b[4;2R");
+            // Ctrl-C ends it all the same, and its colours go with it.
+            let ctrl_c = |desk: &mut Desk<'_>, screen: &mut Vec<u32>| {
+                desk.key(LEFT_CTRL, true, facts, screen).unwrap();
+                press(desk, usage(b'c'), screen);
+                desk.key(LEFT_CTRL, false, facts, screen).unwrap();
+            };
+            mode(&mut desk, console_input::NOTICE);
+            ctrl_c(&mut desk, &mut b.screen);
+            assert_eq!(mode(&mut desk, console_input::KEEP) >> 48, 1);
+            assert!(!matches!(list.borrow()[0].state, ProcState::Ended(_)));
+            mode(&mut desk, 0);
+            type_us(&mut desk, "left", &mut b.screen);
+            ctrl_c(&mut desk, &mut b.screen);
+            let ended = list.borrow()[0];
+            assert!(matches!(ended.state, ProcState::Ended(_)));
+            desk.process_ended(&ended, false).unwrap();
+            let told = rows(&desk).iter().position(|r| r == "[1] spin was killed").unwrap();
+            assert_eq!(desk.terminal().cell(told, 0).fg(), super::super::terminal::DEFAULT_FG);
+            // Nothing that was typed for it is the shell's or the next one's.
+            type_us(&mut desk, "run spin\r", &mut b.screen);
+            assert_eq!((desk.foreground(), read(&mut desk)), (Some(2), vec![]));
+            assert_eq!(mode(&mut desk, console_input::KEEP) & 0xffff, console_input::LINES | console_input::ECHO);
         }
 
         #[test]

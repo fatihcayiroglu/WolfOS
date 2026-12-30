@@ -2,6 +2,7 @@
 
 use alloc::{string::String, vec, vec::Vec};
 
+use crate::{Unread, Word};
 use crate::files::{self, error};
 use crate::raw::{bytes, get, maybe, room};
 use crate::text::wide;
@@ -14,7 +15,7 @@ use wolfos_winpe::version;
 const NONE: u32 = 1813;
 fn record(path: &str) -> Result<Vec<u8>, u32> {
     let file = files::whole(&files::full(path)).ok_or(error::FILE_NOT_FOUND)?;
-    let image = Image::parse(&file).map_err(|_| NONE)?;
+    let image = Image::parse(&file, crate::MACHINE).map_err(|_| NONE)?;
     let mut memory = vec![0; image.size];
     image.place(&file, &mut memory, image.base).map_err(|_| NONE)?;
     let (at, size) = image.directory(pe::RESOURCE).ok_or(NONE)?;
@@ -59,13 +60,13 @@ pub extern "win64" fn read_w(path: *const u16, _handle: u32, count: u32, to: *mu
 pub extern "win64" fn read_ex_w(_flags: u32, path: *const u16, _handle: u32, count: u32, to: *mut u8) -> u32 {
     read(&wide(path), count, to)
 }
-pub extern "win64" fn query_w(from: *const u8, path: *const u16, to: *mut u64, length: *mut u32) -> u32 {
+pub extern "win64" fn query_w(from: *const u8, path: *const u16, to: *mut Word, length: *mut u32) -> u32 {
     let all = bytes(from, get(from.cast::<u16>()).into());
     let path: String = wide(path);
     let found = version::find(all, &path);
     maybe(length, found.map_or(0, |v| v.length as u32));
     match found {
-        Some(value) => maybe(to, from as u64 + value.at as u64),
+        Some(value) => maybe(to, from as Word + value.at as Word),
         None => set_error(NONE),
     }
     found.is_some().into()
@@ -77,20 +78,20 @@ pub extern "win64" fn size_a(_path: *const u8, handle: *mut u32) -> u32 {
     set_error(NONE);
     0
 }
-pub extern "win64" fn none_a() -> u32 {
+pub extern "win64" fn none_a<const N: usize>(_: Unread<N>) -> u32 {
     set_error(NONE);
     0
 }
 
 // UXTHEME: no themes are active, and programs draw as they do without them.
 
-pub extern "win64" fn no_theme(_window: u64, _class: *const u16) -> u64 {
+pub extern "win64" fn no_theme(_window: Word, _class: *const u16) -> Word {
     0
 }
-pub extern "win64" fn not_active() -> u32 {
+pub extern "win64" fn not_active<const N: usize>(_: Unread<N>) -> u32 {
     0
 }
 /// E_HANDLE: there is none to draw with.
-pub extern "win64" fn no_such_theme() -> u32 {
+pub extern "win64" fn no_such_theme<const N: usize>(_: Unread<N>) -> u32 {
     0x8007_0006
 }

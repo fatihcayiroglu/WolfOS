@@ -3,6 +3,7 @@
 
 use alloc::{rc::Rc, string::String, vec::Vec};
 
+use crate::{WORD, Unread, Word, either, joined};
 use crate::files::{self, error::*};
 use crate::global::Global;
 use crate::io::{answer, passed_on};
@@ -11,7 +12,8 @@ use crate::object::{self, Kind, Object};
 use crate::process::{self, Start};
 use crate::text::{self, give_narrow, give_wide, maybe_narrow, maybe_wide, narrow, wide};
 use crate::thread::{self, set_error};
-use crate::{load, sync};
+use crate::machine::cpuid;
+use crate::{console, load, sync};
 use wolfos_winpe::pe::Wanted;
 
 // The last error, and pointers that are only passed through.
@@ -22,14 +24,14 @@ pub extern "win64" fn last_error() -> u32 {
 pub extern "win64" fn set_last_error(code: u32) {
     set_error(code)
 }
-pub extern "win64" fn same(value: u64) -> u64 {
+pub extern "win64" fn same(value: Word) -> Word {
     value
 }
 
 // Threads.
 
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn create_thread(attributes: *const u32, stack: u64, start: u64, parameter: u64, flags: u32, id: *mut u32) -> u64 {
+pub extern "win64" fn create_thread(attributes: *const u32, stack: Word, start: Word, parameter: Word, flags: u32, id: *mut u32) -> Word {
     let bytes = if stack == 0 { load::stack(load::program()).min(256 << 10) } else { stack };
     let Some(new) = thread::create(bytes, start, parameter) else {
         set_error(NOT_ENOUGH_MEMORY);
@@ -48,8 +50,8 @@ pub extern "win64" fn create_thread(attributes: *const u32, stack: u64, start: u
 }
 /// In itself; no program may begin a thread in another.
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn remote_thread(process: u64, attributes: *const u32, stack: u64, start: u64, parameter: u64, flags: u32, id: *mut u32) -> u64 {
-    if process != u64::MAX {
+pub extern "win64" fn remote_thread(process: Word, attributes: *const u32, stack: Word, start: Word, parameter: Word, flags: u32, id: *mut u32) -> Word {
+    if process != Word::MAX {
         set_error(files::error::ACCESS_DENIED);
         return 0;
     }
@@ -59,7 +61,7 @@ pub extern "win64" fn exit_thread(code: u32) {
     fls_over();
     thread::end(code)
 }
-fn thread_of(handle: u64) -> Option<u32> {
+fn thread_of(handle: Word) -> Option<u32> {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::Thread(id)) => Some(*id),
         _ => {
@@ -68,13 +70,13 @@ fn thread_of(handle: u64) -> Option<u32> {
         }
     }
 }
-pub extern "win64" fn thread_exit_code(handle: u64, to: *mut u32) -> u32 {
+pub extern "win64" fn thread_exit_code(handle: Word, to: *mut u32) -> u32 {
     let Some(id) = thread_of(handle) else { return 0 };
     // SAFETY: the program's.
     unsafe { to.write(thread::exit_code(id)) };
     1
 }
-pub extern "win64" fn resume_thread(handle: u64) -> u32 {
+pub extern "win64" fn resume_thread(handle: Word) -> u32 {
     let before = thread_of(handle).and_then(|id| {
         thread::with(id, |t| {
             let before = t.suspended;
@@ -84,7 +86,7 @@ pub extern "win64" fn resume_thread(handle: u64) -> u32 {
     });
     before.unwrap_or(u32::MAX)
 }
-pub extern "win64" fn suspend_thread(handle: u64) -> u32 {
+pub extern "win64" fn suspend_thread(handle: Word) -> u32 {
     let Some(id) = thread_of(handle) else { return u32::MAX };
     let before = thread::with(id, |t| {
         t.suspended += 1;
@@ -95,16 +97,16 @@ pub extern "win64" fn suspend_thread(handle: u64) -> u32 {
     }
     before.unwrap_or(u32::MAX)
 }
-pub extern "win64" fn terminate_thread(handle: u64, code: u32) -> u32 {
+pub extern "win64" fn terminate_thread(handle: Word, code: u32) -> u32 {
     thread_of(handle).is_some_and(|id| thread::terminate(id, code)).into()
 }
 pub extern "win64" fn thread_id() -> u32 {
     thread::id()
 }
-pub extern "win64" fn thread_id_of(handle: u64) -> u32 {
+pub extern "win64" fn thread_id_of(handle: Word) -> u32 {
     thread_of(handle).unwrap_or(0)
 }
-pub extern "win64" fn this_thread() -> u64 {
+pub extern "win64" fn this_thread() -> Word {
     object::THIS_THREAD
 }
 pub extern "win64" fn give_turn() -> u32 {
@@ -112,19 +114,19 @@ pub extern "win64" fn give_turn() -> u32 {
     1
 }
 /// All threads have the same turns here, which a priority only asks to change.
-pub extern "win64" fn thread_priority(handle: u64) -> u32 {
+pub extern "win64" fn thread_priority(handle: Word) -> u32 {
     if thread_of(handle).is_some() { 0 } else { 0x7fff_ffff }
 }
-pub extern "win64" fn set_thread_priority(handle: u64, _to: i32) -> u32 {
+pub extern "win64" fn set_thread_priority(handle: Word, _to: i32) -> u32 {
     thread_of(handle).is_some().into()
 }
-pub extern "win64" fn describe_thread(handle: u64, _text: *const u16) -> u32 {
+pub extern "win64" fn describe_thread(handle: Word, _text: *const u16) -> u32 {
     if thread_of(handle).is_some() { 0 } else { 0x8007_0006 }
 }
 
 // Storage of each thread's own.
 
-static SLOTS: Global<u64> = Global::new(0);
+static SLOTS: Global<Word> = Global::new(0);
 const NO_SLOT: u32 = u32::MAX;
 
 pub extern "win64" fn tls_alloc() -> u32 {
@@ -146,7 +148,7 @@ pub extern "win64" fn tls_free(n: u32) -> u32 {
     }
     answer(there.then_some(()).ok_or(INVALID_PARAMETER))
 }
-pub extern "win64" fn tls_get(n: u32) -> u64 {
+pub extern "win64" fn tls_get(n: u32) -> Word {
     if n >= 64 {
         set_error(INVALID_PARAMETER);
         return 0;
@@ -155,7 +157,7 @@ pub extern "win64" fn tls_get(n: u32) -> u64 {
     // SAFETY: one of the 64 slots of this thread.
     unsafe { thread::slot(n as usize).read() }
 }
-pub extern "win64" fn tls_set(n: u32, value: u64) -> u32 {
+pub extern "win64" fn tls_set(n: u32, value: Word) -> u32 {
     if n >= 64 {
         return answer(Err(INVALID_PARAMETER));
     }
@@ -168,12 +170,12 @@ pub extern "win64" fn tls_set(n: u32, value: u64) -> u32 {
 /// thread has in it.
 struct Fiber {
     used: bool,
-    over: u64,
-    values: Vec<(u32, u64)>,
+    over: Word,
+    values: Vec<(u32, Word)>,
 }
 static FIBERS: Global<Vec<Fiber>> = Global::new(Vec::new());
 
-pub extern "win64" fn fls_alloc(over: u64) -> u32 {
+pub extern "win64" fn fls_alloc(over: Word) -> u32 {
     let mut fibers = FIBERS.get();
     let fresh = Fiber { used: true, over, values: Vec::new() };
     match fibers.iter().position(|f| !f.used) {
@@ -192,10 +194,10 @@ pub extern "win64" fn fls_alloc(over: u64) -> u32 {
     }
 }
 /// Tell the function of a slot about each value that goes.
-fn tell_over(over: u64, values: Vec<(u32, u64)>) {
+fn tell_over(over: Word, values: Vec<(u32, Word)>) {
     if over != 0 {
         // SAFETY: the program said that this is a function of this kind.
-        let over: extern "win64" fn(u64) = unsafe { core::mem::transmute(over) };
+        let over: extern "win64" fn(Word) = unsafe { core::mem::transmute(over) };
         values.into_iter().filter(|&(_, value)| value != 0).for_each(|(_, value)| over(value));
     }
 }
@@ -213,7 +215,7 @@ pub extern "win64" fn fls_free(n: u32) -> u32 {
     }
     answer(there.then_some(()).ok_or(INVALID_PARAMETER))
 }
-pub extern "win64" fn fls_get(n: u32) -> u64 {
+pub extern "win64" fn fls_get(n: u32) -> Word {
     let fibers = FIBERS.get();
     let Some(fiber) = fibers.get(n as usize).filter(|f| f.used) else {
         set_error(INVALID_PARAMETER);
@@ -223,7 +225,7 @@ pub extern "win64" fn fls_get(n: u32) -> u64 {
     let me = thread::id();
     fiber.values.iter().find(|(id, _)| *id == me).map_or(0, |&(_, value)| value)
 }
-pub extern "win64" fn fls_set(n: u32, value: u64) -> u32 {
+pub extern "win64" fn fls_set(n: u32, value: Word) -> u32 {
     let mut fibers = FIBERS.get();
     let Some(fiber) = fibers.get_mut(n as usize).filter(|f| f.used) else {
         return answer(Err(INVALID_PARAMETER));
@@ -252,30 +254,30 @@ pub fn fls_over() {
 
 // Lists that several threads change: only one runs at a time here.
 
-pub extern "win64" fn list_new(head: *mut [u64; 2]) {
+pub extern "win64" fn list_new(head: *mut [Word; 2]) {
     // SAFETY: the program's.
     unsafe { head.write([0, 0]) }
 }
-pub extern "win64" fn list_push(head: *mut [u64; 2], entry: *mut u64) -> u64 {
+pub extern "win64" fn list_push(head: *mut [Word; 2], entry: *mut Word) -> Word {
     // SAFETY: the program's: the head is a count and the first entry.
     unsafe {
         let [count, first] = head.read();
         entry.write(first);
-        head.write([count + 1, entry as u64]);
+        head.write([count + 1, entry as Word]);
         first
     }
 }
-pub extern "win64" fn list_pop(head: *mut [u64; 2]) -> u64 {
+pub extern "win64" fn list_pop(head: *mut [Word; 2]) -> Word {
     // SAFETY: as above.
     unsafe {
         let [count, first] = head.read();
         if first != 0 {
-            head.write([count - 1, (first as *const u64).read()]);
+            head.write([count - 1, (first as *const Word).read()]);
         }
         first
     }
 }
-pub extern "win64" fn list_take(head: *mut [u64; 2]) -> u64 {
+pub extern "win64" fn list_take(head: *mut [Word; 2]) -> Word {
     // SAFETY: as above.
     unsafe {
         let [_, first] = head.read();
@@ -283,7 +285,7 @@ pub extern "win64" fn list_take(head: *mut [u64; 2]) -> u64 {
         first
     }
 }
-pub extern "win64" fn list_count(head: *const [u64; 2]) -> u16 {
+pub extern "win64" fn list_count(head: *const [Word; 2]) -> u16 {
     // SAFETY: as above.
     unsafe { head.read()[0] as u16 }
 }
@@ -293,7 +295,7 @@ pub extern "win64" fn list_count(head: *const [u64; 2]) -> u16 {
 pub extern "win64" fn exit(code: u32) {
     process::exit(code)
 }
-pub extern "win64" fn terminate_process(handle: u64, code: u32) -> u32 {
+pub extern "win64" fn terminate_process(handle: Word, code: u32) -> u32 {
     let object = object::get(handle);
     let Some(Kind::Process(child)) = object.as_deref().map(|o| &o.kind) else { return answer(Err(INVALID_HANDLE)) };
     if child.pid == wolfos::pid() {
@@ -304,7 +306,7 @@ pub extern "win64" fn terminate_process(handle: u64, code: u32) -> u32 {
 pub extern "win64" fn process_id() -> u32 {
     wolfos::pid() as u32
 }
-pub extern "win64" fn process_id_of(handle: u64) -> u32 {
+pub extern "win64" fn process_id_of(handle: Word) -> u32 {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::Process(child)) => child.pid as u32,
         _ => {
@@ -313,10 +315,10 @@ pub extern "win64" fn process_id_of(handle: u64) -> u32 {
         }
     }
 }
-pub extern "win64" fn this_process() -> u64 {
+pub extern "win64" fn this_process() -> Word {
     object::THIS_PROCESS
 }
-pub extern "win64" fn exit_code(handle: u64, to: *mut u32) -> u32 {
+pub extern "win64" fn exit_code(handle: Word, to: *mut u32) -> u32 {
     process::pump();
     let object = object::get(handle);
     let Some(Kind::Process(child)) = object.as_deref().map(|o| &o.kind) else { return answer(Err(INVALID_HANDLE)) };
@@ -325,12 +327,15 @@ pub extern "win64" fn exit_code(handle: u64, to: *mut u32) -> u32 {
     1
 }
 
+/// Where STARTUPINFO has them.
+const FLAGS_AT: usize = either(0x3c, 0x2c);
+const HANDLES_AT: usize = either(0x50, 0x38);
 /// STARTUPINFO: its flags and the three handles.
-fn startup(info: *const u8) -> (u32, [u64; 3]) {
-    // SAFETY: the program's: 104 bytes.
+fn startup(info: *const u8) -> (u32, [Word; 3]) {
+    // SAFETY: the program's: 104 bytes, or 68.
     unsafe {
-        let handle = |at: usize| info.add(at).cast::<u64>().read_unaligned();
-        (info.add(0x3c).cast::<u32>().read_unaligned(), [handle(0x50), handle(0x58), handle(0x60)])
+        let handle = |at: usize| info.add(at).cast::<Word>().read_unaligned();
+        (info.add(FLAGS_AT).cast::<u32>().read_unaligned(), [0, 1, 2].map(|n| handle(HANDLES_AT + n * WORD)))
     }
 }
 
@@ -341,7 +346,16 @@ struct Asked {
     folder: Option<String>,
 }
 
-fn create_process(asked: Asked, attributes: [*const u32; 2], inherit: u32, flags: u32, info: *const u8, to: *mut [u64; 3]) -> u32 {
+/// PROCESS_INFORMATION
+#[repr(C)]
+pub struct Started {
+    process: Word,
+    thread: Word,
+    pid: u32,
+    thread_id: u32,
+}
+as_large!(Started: 16, 24);
+fn create_process(asked: Asked, attributes: [*const u32; 2], inherit: u32, flags: u32, info: *const u8, to: *mut Started) -> u32 {
     // CREATE_SUSPENDED: nobody could let its thread go, or change it before.
     if flags & 4 != 0 {
         return answer(Err(NOT_SUPPORTED));
@@ -358,6 +372,8 @@ fn create_process(asked: Asked, attributes: [*const u32; 2], inherit: u32, flags
         core::array::from_fn(|n| object::get(process::standard(n)))
     };
     let start = Start {
+        // CREATE_NEW_PROCESS_GROUP; else as this one.
+        deaf: flags & 0x200 != 0 || console::is_deaf(),
         program: asked.program.as_deref(),
         command: &command,
         folder: asked.folder.as_deref(),
@@ -368,13 +384,13 @@ fn create_process(asked: Asked, attributes: [*const u32; 2], inherit: u32, flags
         Ok(child) => child,
         Err(code) => return answer(Err(code)),
     };
-    let pid = child.pid;
+    let pid = child.pid as u32;
     let object = Object::new(Kind::Process(child));
     let process = object::add(object.clone(), passed_on(attributes[0]));
     // Its thread is another program's; it ends when the program does.
     let thread = object::add(object, passed_on(attributes[1]));
     // SAFETY: the program's.
-    unsafe { to.write([process, thread, pid | (pid * 0x1000 + 4) << 32]) };
+    unsafe { to.write(Started { process, thread, pid, thread_id: pid * 0x1000 + 4 }) };
     1
 }
 
@@ -408,7 +424,7 @@ fn environment_block(at: *const u8, wide: bool) -> Option<Vec<(String, String)>>
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn create_process_w(
     program: *const u16, command: *const u16, process: *const u32, thread: *const u32, inherit: u32, flags: u32,
-    environment: *const u8, folder: *const u16, info: *const u8, to: *mut [u64; 3],
+    environment: *const u8, folder: *const u16, info: *const u8, to: *mut Started,
 ) -> u32 {
     let environment = environment_block(environment, flags & 0x400 != 0);
     let asked = Asked { program: maybe_wide(program), command: maybe_wide(command), environment, folder: maybe_wide(folder) };
@@ -417,7 +433,7 @@ pub extern "win64" fn create_process_w(
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn create_process_a(
     program: *const u8, command: *const u8, process: *const u32, thread: *const u32, inherit: u32, flags: u32,
-    environment: *const u8, folder: *const u8, info: *const u8, to: *mut [u64; 3],
+    environment: *const u8, folder: *const u8, info: *const u8, to: *mut Started,
 ) -> u32 {
     let environment = environment_block(environment, flags & 0x400 != 0);
     let asked = Asked { program: maybe_narrow(program), command: maybe_narrow(command), environment, folder: maybe_narrow(folder) };
@@ -426,20 +442,20 @@ pub extern "win64" fn create_process_a(
 
 /// STARTUPINFO of this program: no title, no window, its three handles.
 pub extern "win64" fn startup_info(to: *mut u8) {
-    // SAFETY: the program's: 104 bytes.
+    // SAFETY: the program's: 104 bytes, or 68.
     unsafe {
-        to.write_bytes(0, 104);
-        to.cast::<u32>().write_unaligned(104);
-        to.add(0x3c).cast::<u32>().write_unaligned(0x100);
+        to.write_bytes(0, either(104, 68));
+        to.cast::<u32>().write_unaligned(either(104, 68));
+        to.add(FLAGS_AT).cast::<u32>().write_unaligned(0x100);
         for n in 0..3 {
-            to.add(0x50 + n * 8).cast::<u64>().write_unaligned(process::standard(n));
+            to.add(HANDLES_AT + n * WORD).cast::<Word>().write_unaligned(process::standard(n));
         }
     }
 }
 
 /// The command line: made once, as a program may keep the address.
-fn command_line(wide: bool) -> u64 {
-    static MADE: Global<[u64; 2]> = Global::new([0; 2]);
+fn command_line(wide: bool) -> Word {
+    static MADE: Global<[Word; 2]> = Global::new([0; 2]);
     let mut made = MADE.get();
     let at = &mut made[usize::from(wide)];
     if *at == 0 {
@@ -449,7 +465,7 @@ fn command_line(wide: bool) -> u64 {
     *at
 }
 /// A copy the program may give back with `LocalFree`.
-fn block<T: Copy>(from: &[T]) -> u64 {
+fn block<T: Copy>(from: &[T]) -> Word {
     let at = memory::take(core::mem::size_of_val(from), 0);
     if at != 0 {
         // SAFETY: just taken, for so many.
@@ -457,14 +473,14 @@ fn block<T: Copy>(from: &[T]) -> u64 {
     }
     at
 }
-pub extern "win64" fn command_line_a() -> u64 {
+pub extern "win64" fn command_line_a() -> Word {
     command_line(false)
 }
-pub extern "win64" fn command_line_w() -> u64 {
+pub extern "win64" fn command_line_w() -> Word {
     command_line(true)
 }
 
-pub extern "win64" fn standard(which: i32) -> u64 {
+pub extern "win64" fn standard(which: i32) -> Word {
     match which {
         -12..=-10 => process::standard((-10 - which) as usize),
         _ => {
@@ -473,7 +489,7 @@ pub extern "win64" fn standard(which: i32) -> u64 {
         }
     }
 }
-pub extern "win64" fn set_standard(which: i32, handle: u64) -> u32 {
+pub extern "win64" fn set_standard(which: i32, handle: Word) -> u32 {
     if !(-12..=-10).contains(&which) {
         return answer(Err(INVALID_HANDLE));
     }
@@ -482,20 +498,20 @@ pub extern "win64" fn set_standard(which: i32, handle: u64) -> u32 {
 }
 
 /// `GetSystemTimes`: WolfOS tells programs nothing of others' time.
-pub extern "win64" fn system_times(_idle: u64, _kernel: u64, _user: u64) -> u32 {
+pub extern "win64" fn system_times(_idle: Word, _kernel: Word, _user: Word) -> u32 {
     answer(Err(NOT_SUPPORTED))
 }
 pub extern "win64" fn processors(_group: u16) -> u32 {
     process::processors()
 }
 /// There are no jobs around a program here.
-pub extern "win64" fn job_information(_job: u64, _class: u32, _to: u64, _room: u32, _count: u64) -> u32 {
+pub extern "win64" fn job_information(_job: Word, _class: u32, _to: Word, _room: u32, _count: Word) -> u32 {
     answer(Err(ACCESS_DENIED))
 }
-pub extern "win64" fn create_job(_attributes: u64, name: *const u16) -> u64 {
+pub extern "win64" fn create_job(_attributes: Word, name: *const u16) -> Word {
     sync::make(Kind::Job, maybe_wide(name), false)
 }
-pub extern "win64" fn not_supported() -> u32 {
+pub extern "win64" fn not_supported<const N: usize>(_: Unread<N>) -> u32 {
     answer(Err(NOT_SUPPORTED))
 }
 
@@ -503,10 +519,10 @@ pub extern "win64" fn not_supported() -> u32 {
 
 macro_rules! named {
     ($($wide:ident $narrow:ident ($($arg:ident: $kind:ty),*) $make:expr;)*) => {$(
-        pub extern "win64" fn $wide(attributes: *const u32, $($arg: $kind,)* name: *const u16) -> u64 {
+        pub extern "win64" fn $wide(attributes: *const u32, $($arg: $kind,)* name: *const u16) -> Word {
             sync::make($make, maybe_wide(name), passed_on(attributes))
         }
-        pub extern "win64" fn $narrow(attributes: *const u32, $($arg: $kind,)* name: *const u8) -> u64 {
+        pub extern "win64" fn $narrow(attributes: *const u32, $($arg: $kind,)* name: *const u8) -> Word {
             sync::make($make, maybe_narrow(name), passed_on(attributes))
         }
     )*};
@@ -518,37 +534,37 @@ named! {
     timer_w timer_a (manual: u32) Kind::Timer { manual: manual != 0, at: thread::FOREVER.into(), every: 0.into(), set: false.into() };
 }
 /// `Create...Ex`: the flags after the name; bit 0 manual (or mine), 1 set.
-pub extern "win64" fn event_ex_w(attributes: *const u32, name: *const u16, flags: u32, _access: u32) -> u64 {
+pub extern "win64" fn event_ex_w(attributes: *const u32, name: *const u16, flags: u32, _access: u32) -> Word {
     event_w(attributes, flags & 1, flags >> 1 & 1, name)
 }
-pub extern "win64" fn mutex_ex_w(attributes: *const u32, name: *const u16, flags: u32, _access: u32) -> u64 {
+pub extern "win64" fn mutex_ex_w(attributes: *const u32, name: *const u16, flags: u32, _access: u32) -> Word {
     mutex_w(attributes, flags & 1, name)
 }
-pub extern "win64" fn semaphore_ex_w(attributes: *const u32, count: i32, most: i32, name: *const u16, _flags: u32, _access: u32) -> u64 {
+pub extern "win64" fn semaphore_ex_w(attributes: *const u32, count: i32, most: i32, name: *const u16, _flags: u32, _access: u32) -> Word {
     semaphore_w(attributes, count, most, name)
 }
-pub extern "win64" fn timer_ex_w(attributes: *const u32, name: *const u16, flags: u32, _access: u32) -> u64 {
+pub extern "win64" fn timer_ex_w(attributes: *const u32, name: *const u16, flags: u32, _access: u32) -> Word {
     timer_w(attributes, flags & 1, name)
 }
-pub extern "win64" fn open_event_w(_access: u32, inherit: u32, name: *const u16) -> u64 {
+pub extern "win64" fn open_event_w(_access: u32, inherit: u32, name: *const u16) -> Word {
     sync::open(maybe_wide(name), |kind| matches!(kind, Kind::Event { .. }), inherit != 0)
 }
-pub extern "win64" fn open_mutex_w(_access: u32, inherit: u32, name: *const u16) -> u64 {
+pub extern "win64" fn open_mutex_w(_access: u32, inherit: u32, name: *const u16) -> Word {
     sync::open(maybe_wide(name), |kind| matches!(kind, Kind::Mutex { .. }), inherit != 0)
 }
-pub extern "win64" fn open_semaphore_w(_access: u32, inherit: u32, name: *const u16) -> u64 {
+pub extern "win64" fn open_semaphore_w(_access: u32, inherit: u32, name: *const u16) -> Word {
     sync::open(maybe_wide(name), |kind| matches!(kind, Kind::Semaphore { .. }), inherit != 0)
 }
-pub extern "win64" fn mapping_w(file: u64, attributes: *const u32, protect: u32, high: u32, low: u32, name: *const u16) -> u64 {
-    crate::io::mapping(file, protect, u64::from(high) << 32 | u64::from(low), maybe_wide(name), passed_on(attributes))
+pub extern "win64" fn mapping_w(file: Word, attributes: *const u32, protect: u32, high: u32, low: u32, name: *const u16) -> Word {
+    crate::io::mapping(file, protect, joined(low, high), maybe_wide(name), passed_on(attributes))
 }
-pub extern "win64" fn mapping_a(file: u64, attributes: *const u32, protect: u32, high: u32, low: u32, name: *const u8) -> u64 {
-    crate::io::mapping(file, protect, u64::from(high) << 32 | u64::from(low), maybe_narrow(name), passed_on(attributes))
+pub extern "win64" fn mapping_a(file: Word, attributes: *const u32, protect: u32, high: u32, low: u32, name: *const u8) -> Word {
+    crate::io::mapping(file, protect, joined(low, high), maybe_narrow(name), passed_on(attributes))
 }
 
 // Libraries.
 
-fn library(name: Option<String>, flags: u32) -> u64 {
+fn library(name: Option<String>, flags: u32) -> Word {
     let Some(name) = name.filter(|name| !name.is_empty()) else {
         set_error(INVALID_PARAMETER);
         return 0;
@@ -570,22 +586,22 @@ fn library(name: Option<String>, flags: u32) -> u64 {
         }
     }
 }
-pub extern "win64" fn library_w(name: *const u16) -> u64 {
+pub extern "win64" fn library_w(name: *const u16) -> Word {
     library(maybe_wide(name), 0)
 }
-pub extern "win64" fn library_a(name: *const u8) -> u64 {
+pub extern "win64" fn library_a(name: *const u8) -> Word {
     library(maybe_narrow(name), 0)
 }
-pub extern "win64" fn library_ex_w(name: *const u16, _file: u64, flags: u32) -> u64 {
+pub extern "win64" fn library_ex_w(name: *const u16, _file: Word, flags: u32) -> Word {
     library(maybe_wide(name), flags)
 }
-pub extern "win64" fn library_ex_a(name: *const u8, _file: u64, flags: u32) -> u64 {
+pub extern "win64" fn library_ex_a(name: *const u8, _file: Word, flags: u32) -> Word {
     library(maybe_narrow(name), flags)
 }
-pub extern "win64" fn free_library(handle: u64) -> u32 {
+pub extern "win64" fn free_library(handle: Word) -> u32 {
     answer(load::free(handle).then_some(()).ok_or(INVALID_HANDLE))
 }
-fn module(name: Option<String>) -> u64 {
+fn module(name: Option<String>) -> Word {
     let found = match name {
         None => Some(load::program()),
         Some(name) => load::handle(&name),
@@ -595,16 +611,16 @@ fn module(name: Option<String>) -> u64 {
         0
     })
 }
-pub extern "win64" fn module_w(name: *const u16) -> u64 {
+pub extern "win64" fn module_w(name: *const u16) -> Word {
     module(maybe_wide(name))
 }
-pub extern "win64" fn module_a(name: *const u8) -> u64 {
+pub extern "win64" fn module_a(name: *const u8) -> Word {
     module(maybe_narrow(name))
 }
 /// Flags: 4 the name is an address in it, 2 it is not used more by this, 1 it
 /// stays for good.
-pub extern "win64" fn module_ex_w(flags: u32, name: *const u16, to: *mut u64) -> u32 {
-    let handle = if flags & 4 != 0 { load::module_at(name as u64) } else { Some(module(maybe_wide(name))).filter(|&h| h != 0) };
+pub extern "win64" fn module_ex_w(flags: u32, name: *const u16, to: *mut Word) -> u32 {
+    let handle = if flags & 4 != 0 { load::module_at(name as Word) } else { Some(module(maybe_wide(name))).filter(|&h| h != 0) };
     // SAFETY: the program's.
     unsafe { to.write(handle.unwrap_or(0)) };
     if let Some(handle) = handle.filter(|_| flags & 2 == 0) {
@@ -612,9 +628,9 @@ pub extern "win64" fn module_ex_w(flags: u32, name: *const u16, to: *mut u64) ->
     }
     answer(handle.map(drop).ok_or(MOD_NOT_FOUND))
 }
-pub extern "win64" fn function(library: u64, name: *const u8) -> u64 {
+pub extern "win64" fn function(library: Word, name: *const u8) -> Word {
     let library = if library == 0 { load::program() } else { library };
-    let found = if (name as u64) < 0x1_0000 {
+    let found = if (name as Word) < 0x1_0000 {
         load::find(library, Wanted::Number(name as u16))
     } else {
         load::find(library, Wanted::Name(&narrow(name)))
@@ -625,11 +641,11 @@ pub extern "win64" fn function(library: u64, name: *const u8) -> u64 {
     })
 }
 /// `GetModuleFileName`: cut off where there is no room.
-pub extern "win64" fn module_path_w(handle: u64, to: *mut u16, room: u32) -> u32 {
+pub extern "win64" fn module_path_w(handle: Word, to: *mut u16, room: u32) -> u32 {
     let units: Vec<u16> = load::path(handle).unwrap_or_default().encode_utf16().collect();
     cut(&units, 0, to, room)
 }
-pub extern "win64" fn module_path_a(handle: u64, to: *mut u8, room: u32) -> u32 {
+pub extern "win64" fn module_path_a(handle: Word, to: *mut u8, room: u32) -> u32 {
     cut(load::path(handle).unwrap_or_default().as_bytes(), 0, to, room)
 }
 fn cut<T: Copy>(from: &[T], zero: T, to: *mut T, room: u32) -> u32 {
@@ -646,7 +662,7 @@ fn cut<T: Copy>(from: &[T], zero: T, to: *mut T, room: u32) -> u32 {
     set_error(if count < from.len() { INSUFFICIENT_BUFFER } else { 0 });
     if count < from.len() { room } else { count as u32 }
 }
-pub extern "win64" fn image_base(at: u64, to: *mut u64) -> u64 {
+pub extern "win64" fn image_base(at: Word, to: *mut Word) -> Word {
     let base = load::module_at(at).unwrap_or(0);
     // SAFETY: the program's.
     unsafe { to.write(base) };
@@ -686,13 +702,13 @@ pub extern "win64" fn set_variable_a(name: *const u8, value: *const u8) -> u32 {
 fn all_variables() -> String {
     process::environment().iter().map(|(name, value)| alloc::format!("{name}={value}\0")).chain([String::from("\0")]).collect()
 }
-pub extern "win64" fn environment_w() -> u64 {
+pub extern "win64" fn environment_w() -> Word {
     block(&all_variables().encode_utf16().collect::<Vec<u16>>())
 }
-pub extern "win64" fn environment_a() -> u64 {
+pub extern "win64" fn environment_a() -> Word {
     block(all_variables().as_bytes())
 }
-pub extern "win64" fn free_environment(at: u64) -> u32 {
+pub extern "win64" fn free_environment(at: Word) -> u32 {
     memory::give(at);
     1
 }
@@ -777,23 +793,23 @@ pub extern "win64" fn temporary_name_a(folder: *const u8, prefix: *const u8, uni
     }
 }
 
-pub extern "win64" fn full_path_w(path: *const u16, room: u32, to: *mut u16, name: *mut u64) -> u32 {
+pub extern "win64" fn full_path_w(path: *const u16, room: u32, to: *mut u16, name: *mut Word) -> u32 {
     let full = files::full(&wide(path));
     let count = give_wide(&full, to, room as usize);
     if !name.is_null() && count < room {
         let at = full.rfind('\\').map_or(0, |at| at + 1);
         // SAFETY: the program's; inside what was just written.
-        unsafe { name.write(if at == full.len() { 0 } else { to.add(full[..at].encode_utf16().count()) as u64 }) };
+        unsafe { name.write(if at == full.len() { 0 } else { to.add(full[..at].encode_utf16().count()) as Word }) };
     }
     count
 }
-pub extern "win64" fn full_path_a(path: *const u8, room: u32, to: *mut u8, name: *mut u64) -> u32 {
+pub extern "win64" fn full_path_a(path: *const u8, room: u32, to: *mut u8, name: *mut Word) -> u32 {
     let full = files::full(&narrow(path));
     let count = give_narrow(&full, to, room as usize);
     if !name.is_null() && count < room {
         let at = full.rfind('\\').map_or(0, |at| at + 1);
         // SAFETY: as above.
-        unsafe { name.write(if at == full.len() { 0 } else { to.add(at) as u64 }) };
+        unsafe { name.write(if at == full.len() { 0 } else { to.add(at) as Word }) };
     }
     count
 }
@@ -822,34 +838,10 @@ pub extern "win64" fn drives() -> u32 {
 
 // The terminal.
 
-fn terminal(handle: u64) -> Result<(), u32> {
-    match object::get(handle).as_deref().map(|o| &o.kind) {
-        Some(Kind::Console) => Ok(()),
-        _ => Err(INVALID_HANDLE),
-    }
-}
-pub extern "win64" fn terminal_mode(handle: u64, to: *mut u32) -> u32 {
-    // SAFETY: the program's: lines are ended and wrapped.
-    answer(terminal(handle).map(|()| unsafe { to.write(3) }))
-}
-pub extern "win64" fn set_terminal_mode(handle: u64, to: u32) -> u32 {
-    // Colours by ENABLE_VIRTUAL_TERMINAL_PROCESSING are not shown.
-    answer(terminal(handle).and_then(|()| if to & 4 != 0 { Err(INVALID_PARAMETER) } else { Ok(()) }))
-}
-/// WolfTerminal shows what is written in the order it comes; a program can't
-/// ask how large it is or write elsewhere in it.
-pub extern "win64" fn terminal_screen(_handle: u64, _to: u64) -> u32 {
-    answer(Err(INVALID_HANDLE))
-}
 pub extern "win64" fn set_terminal_page(page: u32) -> u32 {
     answer(if page == text::UTF8 { Ok(()) } else { Err(INVALID_PARAMETER) })
 }
-pub extern "win64" fn terminal_handler(_handler: u64, _add: u32) -> u32 {
-    // Closing the terminal ends the program without asking, so what is handed
-    // over is never called; that is allowed.
-    1
-}
-pub extern "win64" fn set_title(_title: u64) -> u32 {
+pub extern "win64" fn set_title(_title: Word) -> u32 {
     1
 }
 pub extern "win64" fn debug_a(text: *const u8) {
@@ -907,8 +899,7 @@ pub extern "win64" fn verify_version(info: *const u32, kind: u32, mask: u64) -> 
     answer(holds.then_some(()).ok_or(1150))
 }
 pub extern "win64" fn feature(which: u32) -> u32 {
-    // SAFETY: CPUID is there on every x86-64 processor.
-    let (one, seven) = (core::arch::x86_64::__cpuid(1), core::arch::x86_64::__cpuid_count(7, 0));
+    let (one, seven) = (cpuid(1, 0), cpuid(7, 0));
     match which {
         // MMX, SSE, time stamps, SSE2, no-execute, CMPXCHG16B...: all x86-64.
         2 | 3 | 6 | 8 | 9 | 10 | 12 | 14 => 1,
@@ -924,29 +915,39 @@ pub extern "win64" fn feature(which: u32) -> u32 {
         _ => 0,
     }
 }
-pub extern "win64" fn no() -> u32 {
+pub extern "win64" fn no<const N: usize>(_: Unread<N>) -> u32 {
     0
 }
 pub extern "win64" fn yes() -> u32 {
     1
 }
-pub extern "win64" fn no_wow(_process: u64, to: *mut u32) -> u32 {
+/// `IsWow64Process`: whether it is a 32-bit program, where 64-bit ones run too.
+pub extern "win64" fn is_wow(_process: Word, to: *mut u32) -> u32 {
     // SAFETY: the program's.
-    unsafe { to.write(0) };
+    unsafe { to.write(either(0, 1)) };
     1
+}
+/// `GetNativeSystemInfo`: the machine as programs of 64 bits see it.
+pub extern "win64" fn whole_system_info(to: *mut u8) {
+    system_info(to);
+    // SAFETY: as there.
+    unsafe {
+        to.cast::<u16>().write_unaligned(9);
+        to.add(either(36, 24)).cast::<u32>().write_unaligned(8664);
+    }
 }
 pub extern "win64" fn system_info(to: *mut u8) {
     let count = process::processors();
-    // SAFETY: the program's SYSTEM_INFO: 48 bytes.
+    // SAFETY: the program's SYSTEM_INFO: 48 bytes, or 36.
     unsafe {
-        to.write_bytes(0, 48);
-        to.cast::<u16>().write_unaligned(9);
-        for (at, value) in [(4, 4096), (32, count), (36, 8664), (40, 0x1_0000)] {
+        to.write_bytes(0, either(48, 36));
+        to.cast::<u16>().write_unaligned(either(9, 0));
+        for (at, value) in either([(4, 4096), (32, count), (36, 8664), (40, 0x1_0000)], [(4, 4096), (20, count), (24, 586), (28, 0x1_0000)]) {
             to.add(at).cast::<u32>().write_unaligned(value);
         }
-        to.add(8).cast::<u64>().write_unaligned(0x1_0000);
-        to.add(16).cast::<u64>().write_unaligned(0x7fff_fffe_ffff);
-        to.add(24).cast::<u64>().write_unaligned((1 << count) - 1);
+        to.add(8).cast::<Word>().write_unaligned(0x1_0000);
+        to.add(either(16, 12)).cast::<Word>().write_unaligned(crate::machine::HIGHEST);
+        to.add(either(24, 16)).cast::<Word>().write_unaligned((1 << count) - 1);
     }
 }
 fn say_name(text: &str, to: *mut u16, room: *mut u32) -> u32 {
@@ -1036,7 +1037,7 @@ fn language_information(what: u32, to: *mut u16, room: i32) -> i32 {
 pub extern "win64" fn language_info_w(_language: u32, what: u32, to: *mut u16, room: i32) -> i32 {
     language_information(what, to, room)
 }
-pub extern "win64" fn language_info_ex(_language: u64, what: u32, to: *mut u16, room: i32) -> i32 {
+pub extern "win64" fn language_info_ex(_language: Word, what: u32, to: *mut u16, room: i32) -> i32 {
     language_information(what, to, room)
 }
 pub extern "win64" fn language_name(to: *mut u16, room: i32) -> i32 {
@@ -1051,14 +1052,14 @@ pub extern "win64" fn map_w(_language: u32, flags: u32, from: *const u16, count:
     text::map(flags, from, count, to, room)
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn map_ex(_language: u64, flags: u32, from: *const u16, count: i32, to: *mut u16, room: i32, _version: u64, _zero: u64, _sort: u64) -> i32 {
+pub extern "win64" fn map_ex(_language: Word, flags: u32, from: *const u16, count: i32, to: *mut u16, room: i32, _version: Word, _zero: Word, _sort: Word) -> i32 {
     text::map(flags, from, count, to, room)
 }
 pub extern "win64" fn compare_w(_language: u32, flags: u32, a: *const u16, a_count: i32, b: *const u16, b_count: i32) -> i32 {
     text::compare(flags, a, a_count, b, b_count)
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn compare_ex(_language: u64, flags: u32, a: *const u16, a_count: i32, b: *const u16, b_count: i32, _version: u64, _zero: u64, _sort: u64) -> i32 {
+pub extern "win64" fn compare_ex(_language: Word, flags: u32, a: *const u16, a_count: i32, b: *const u16, b_count: i32, _version: Word, _zero: Word, _sort: Word) -> i32 {
     text::compare(flags, a, a_count, b, b_count)
 }
 pub extern "win64" fn compare_a(_language: u32, flags: u32, a: *const u8, a_count: i32, b: *const u8, b_count: i32) -> i32 {
@@ -1121,7 +1122,7 @@ fn words(code: u32) -> Option<&'static str> {
 
 /// `FormatMessage`: an error in words, or the program's own text. What is to be
 /// put in (`%1`) is only offered for strings.
-fn message(flags: u32, source: Option<String>, code: u32, arguments: u64, wide_text: bool) -> Result<String, u32> {
+fn message(flags: u32, source: Option<String>, code: u32, arguments: Word, wide_text: bool) -> Result<String, u32> {
     let text = if flags & 0x400 != 0 {
         source.ok_or(INVALID_PARAMETER)?
     } else if flags & 0x1000 != 0 {
@@ -1133,9 +1134,9 @@ fn message(flags: u32, source: Option<String>, code: u32, arguments: u64, wide_t
         return Ok(text);
     }
     // FORMAT_MESSAGE_ARGUMENT_ARRAY, or a va_list: both are words in a row.
-    let argument = |n: u64| {
+    let argument = |n: Word| {
         // SAFETY: the program says that there are as many as its text asks for.
-        let at = unsafe { (arguments as *const u64).add(n as usize - 1).read_unaligned() };
+        let at = unsafe { (arguments as *const Word).add(n as usize - 1).read_unaligned() };
         if wide_text { wide(at as *const u16) } else { narrow(at as *const u8) }
     };
     let mut whole = String::new();
@@ -1161,7 +1162,7 @@ fn message(flags: u32, source: Option<String>, code: u32, arguments: u64, wide_t
     Ok(whole)
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn message_w(flags: u32, source: *const u16, code: u32, _language: u32, to: *mut u16, room: u32, arguments: u64) -> u32 {
+pub extern "win64" fn message_w(flags: u32, source: *const u16, code: u32, _language: u32, to: *mut u16, room: u32, arguments: Word) -> u32 {
     let source = if flags & 0x400 != 0 { maybe_wide(source) } else { None };
     match message(flags, source, code, arguments, true) {
         Ok(text) => said(flags, &text.encode_utf16().collect::<Vec<u16>>(), 0, to, room),
@@ -1169,7 +1170,7 @@ pub extern "win64" fn message_w(flags: u32, source: *const u16, code: u32, _lang
     }
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn message_a(flags: u32, source: *const u8, code: u32, _language: u32, to: *mut u8, room: u32, arguments: u64) -> u32 {
+pub extern "win64" fn message_a(flags: u32, source: *const u8, code: u32, _language: u32, to: *mut u8, room: u32, arguments: Word) -> u32 {
     let source = if flags & 0x400 != 0 { maybe_narrow(source) } else { None };
     match message(flags, source, code, arguments, false) {
         Ok(text) => said(flags, text.as_bytes(), 0, to, room),
@@ -1181,7 +1182,7 @@ fn said<T: Copy>(flags: u32, text: &[T], zero: T, to: *mut T, room: u32) -> u32 
     if flags & 0x100 != 0 {
         let whole: Vec<T> = text.iter().copied().chain([zero]).collect();
         // SAFETY: the program's.
-        unsafe { to.cast::<u64>().write_unaligned(block(&whole)) };
+        unsafe { to.cast::<Word>().write_unaligned(block(&whole)) };
         return text.len() as u32;
     }
     if room as usize <= text.len() {
@@ -1256,7 +1257,7 @@ pub extern "win64" fn language_info_a(_language: u32, what: u32, to: *mut u8, ro
     bytes.len() as i32
 }
 /// What is looked at in a folder is what it lists: names, sizes and dates.
-fn watch(path: &str, deep: u32) -> u64 {
+fn watch(path: &str, deep: u32) -> Word {
     match files::info(&files::full(path)) {
         Ok(info) if info.folder => object::add(Object::new(Kind::Watch(object::Watch::new(files::full(path), deep != 0))), false),
         Ok(_) => {
@@ -1269,13 +1270,13 @@ fn watch(path: &str, deep: u32) -> u64 {
         }
     }
 }
-pub extern "win64" fn watch_w(path: *const u16, deep: u32, _what: u32) -> u64 {
+pub extern "win64" fn watch_w(path: *const u16, deep: u32, _what: u32) -> Word {
     watch(&wide(path), deep)
 }
-pub extern "win64" fn watch_a(path: *const u8, deep: u32, _what: u32) -> u64 {
+pub extern "win64" fn watch_a(path: *const u8, deep: u32, _what: u32) -> Word {
     watch(&narrow(path), deep)
 }
-pub extern "win64" fn watch_on(handle: u64) -> u32 {
+pub extern "win64" fn watch_on(handle: Word) -> u32 {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::Watch(watch)) => {
             watch.on();
@@ -1284,7 +1285,7 @@ pub extern "win64" fn watch_on(handle: u64) -> u32 {
         _ => answer(Err(INVALID_HANDLE)),
     }
 }
-pub extern "win64" fn watch_end(handle: u64) -> u32 {
+pub extern "win64" fn watch_end(handle: Word) -> u32 {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::Watch(_)) => object::close(handle).into(),
         _ => answer(Err(INVALID_HANDLE)),
@@ -1303,14 +1304,14 @@ pub extern "win64" fn scale(number: i32, by: i32, over: i32) -> i32 {
 }
 
 /// The object a thread may have that is only its number.
-pub extern "win64" fn open_thread(_access: u32, inherit: u32, id: u32) -> u64 {
+pub extern "win64" fn open_thread(_access: u32, inherit: u32, id: u32) -> Word {
     if thread::with(id, |_| ()).is_none() {
         set_error(INVALID_PARAMETER);
         return 0;
     }
     object::add(Object::new(Kind::Thread(id)), inherit != 0)
 }
-pub extern "win64" fn open_process(_access: u32, inherit: u32, id: u32) -> u64 {
+pub extern "win64" fn open_process(_access: u32, inherit: u32, id: u32) -> Word {
     if u64::from(id) != wolfos::pid() {
         set_error(ACCESS_DENIED);
         return 0;
@@ -1319,7 +1320,7 @@ pub extern "win64" fn open_process(_access: u32, inherit: u32, id: u32) -> u64 {
 }
 
 /// Whether two handles are of one object.
-pub extern "win64" fn same_object(a: u64, b: u64) -> u32 {
+pub extern "win64" fn same_object(a: Word, b: Word) -> u32 {
     matches!((object::get(a), object::get(b)), (Some(a), Some(b)) if Rc::ptr_eq(&a, &b)).into()
 }
 
@@ -1332,27 +1333,27 @@ fn random(to: *mut u8, bytes: usize) -> bool {
 pub extern "win64" fn random_bytes(to: *mut u8, bytes: u32) -> u8 {
     random(to, bytes as usize).into()
 }
-pub extern "win64" fn random_prng(to: *mut u8, bytes: u64) -> u32 {
+pub extern "win64" fn random_prng(to: *mut u8, bytes: Word) -> u32 {
     random(to, bytes as usize).into()
 }
-pub extern "win64" fn random_bcrypt(_with: u64, to: *mut u8, bytes: u32, _flags: u32) -> u32 {
+pub extern "win64" fn random_bcrypt(_with: Word, to: *mut u8, bytes: u32, _flags: u32) -> u32 {
     if random(to, bytes as usize) { 0 } else { 0xc000_0001 }
 }
 
 // Processors, and what WolfOS's volumes do not have.
 
-pub extern "win64" fn affinity(_process: u64, ours: *mut u64, all: *mut u64) -> u32 {
-    crate::raw::put(ours, wolfos::affinity());
-    crate::raw::put(all, wolfos::affinity());
+pub extern "win64" fn affinity(_process: Word, ours: *mut Word, all: *mut Word) -> u32 {
+    crate::raw::put(ours, wolfos::affinity() as Word);
+    crate::raw::put(all, wolfos::affinity() as Word);
     1
 }
 /// `SetProcessAffinityMask`, for the program itself.
-pub extern "win64" fn set_affinity(process: u64, mask: u64) -> u32 {
-    if process != u64::MAX {
+pub extern "win64" fn set_affinity(process: Word, mask: Word) -> u32 {
+    if process != Word::MAX {
         set_error(NOT_SUPPORTED);
         return 0;
     }
-    match wolfos::set_affinity(mask) {
+    match wolfos::set_affinity(mask.into()) {
         Ok(_) => 1,
         Err(_) => {
             set_error(INVALID_PARAMETER);
@@ -1362,8 +1363,8 @@ pub extern "win64" fn set_affinity(process: u64, mask: u64) -> u32 {
 }
 /// `SetThreadAffinityMask`: a program's threads share its processor, so none
 /// can have one for itself. All of them is what it has already.
-pub extern "win64" fn set_thread_affinity(_thread: u64, mask: u64) -> u64 {
-    let all = wolfos::affinity();
+pub extern "win64" fn set_thread_affinity(_thread: Word, mask: Word) -> Word {
+    let all = wolfos::affinity() as Word;
     if mask & all == all {
         return all;
     }
@@ -1371,19 +1372,19 @@ pub extern "win64" fn set_thread_affinity(_thread: u64, mask: u64) -> u64 {
     0
 }
 /// `GetLargePageMinimum`: there are none.
-pub extern "win64" fn no_large_pages() -> u64 {
+pub extern "win64" fn no_large_pages() -> Word {
     0
 }
 /// `DeviceIoControl` and `CreateHardLink`, as a volume says that knows no such
 /// thing: ERROR_INVALID_FUNCTION.
-pub extern "win64" fn no_such_function() -> u32 {
+pub extern "win64" fn no_such_function<const N: usize>(_: Unread<N>) -> u32 {
     set_error(1);
     0
 }
 /// `FindFirstStreamW`: files have one stream, without a name.
-pub extern "win64" fn no_streams() -> u64 {
+pub extern "win64" fn no_streams<const N: usize>(_: Unread<N>) -> Word {
     set_error(INVALID_PARAMETER);
-    u64::MAX
+    Word::MAX
 }
 /// `SetFileApisToOEM`: both narrow alphabets are UTF-8.
 pub extern "win64" fn same_alphabet() {}
@@ -1396,6 +1397,6 @@ pub extern "win64" fn drive_names(room: u32, to: *mut u16) -> u32 {
     crate::raw::give(to, &names);
     count
 }
-pub extern "win64" fn open_mapping_w(_access: u32, inherit: u32, name: *const u16) -> u64 {
+pub extern "win64" fn open_mapping_w(_access: u32, inherit: u32, name: *const u16) -> Word {
     sync::open(maybe_wide(name), |kind| matches!(kind, Kind::Mapping { .. }), inherit != 0)
 }

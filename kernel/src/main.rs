@@ -482,6 +482,10 @@ mod dhcp6;
 mod net_stack;
 #[cfg(net_stack)]
 mod net_device;
+#[cfg(protected_desktop)]
+mod net_route;
+#[cfg(protected_desktop)]
+mod bond_keys;
 #[cfg(any(wolfos_desktop, net_session, net_stack, bluetooth))]
 mod entropy;
 #[cfg(any(wolfos_desktop, net_session, net_stack, bluetooth))]

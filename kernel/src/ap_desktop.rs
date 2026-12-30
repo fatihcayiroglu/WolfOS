@@ -45,7 +45,7 @@ use crate::{
     ipi_layout, lapic_layout, lapic_mmio, lapic_probe, pmm,
     smp::MAX_BOOT_CPUS,
     tlb_shootdown::{Round, ShootdownBarrier},
-    user_app::{Bases, set_bases},
+    user_app::{Bases, SHORT_CODE, set_bases, user_segments},
     user_syscall_abi::UserSyscallFrame,
 };
 
@@ -163,6 +163,8 @@ struct Mailbox {
     /// The program's GS base (ADR-0514).
     fs: AtomicU64,
     gs: AtomicU64,
+    /// Whether the program may have 32-bit code (ADR-0545).
+    loader: AtomicBool,
     /// The CR3 the AP read after loading the ordered root, then after
     /// loading the boot root again.
     cr3: AtomicU64,
@@ -216,6 +218,7 @@ static MAILBOXES: [Mailbox; MAX_APS] = [const {
         root: AtomicU64::new(0),
         fs: AtomicU64::new(0),
         gs: AtomicU64::new(0),
+        loader: AtomicBool::new(false),
         cr3: AtomicU64::new(0),
         kind: AtomicU8::new(0),
         fault_vector: AtomicU8::new(0),
@@ -513,6 +516,10 @@ fn slice(mailbox: &Mailbox) {
     crate::fpu_state::restore(unsafe { &*mailbox.fpu.get() });
     let bases = Bases { fs: mailbox.fs.load(Ordering::Relaxed), gs: mailbox.gs.load(Ordering::Relaxed) };
     set_bases(Bases::NONE, bases);
+    let loader = mailbox.loader.load(Ordering::Relaxed);
+    if loader {
+        user_segments(frame.hardware.ss, bases);
+    }
     mailbox.busy.store(true, Ordering::Relaxed);
     write(INITIAL_COUNT, 0);
     write(LVT_TIMER, u32::from(TIMER_VECTOR));
@@ -620,7 +627,10 @@ extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) {
         }
     }
     mailbox.beat.fetch_add(1, Ordering::Relaxed);
-    if frame.hardware.cs != mailbox.user_cs.load(Ordering::Relaxed) || !mailbox.busy.load(Ordering::Relaxed) {
+    // 32-bit code in a program that may have none is the BSP's to refuse.
+    let user_cs = mailbox.user_cs.load(Ordering::Relaxed);
+    let is_short = frame.hardware.cs == user_cs + SHORT_CODE;
+    if frame.hardware.cs != user_cs && !is_short || !mailbox.busy.load(Ordering::Relaxed) {
         // Otherwise only CPL3 code runs with interrupts on here.
         crate::halt_forever();
     }
@@ -628,9 +638,10 @@ extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) {
     // Normalize it before either the direct IRET or the BSP's saved-frame
     // validation. An otherwise invalid frame must go back for refusal.
     let irq_valid = if matches!(entry, ENTRY_TIMER | ENTRY_RECALL) {
-        if let Some(flags) = crate::user_syscall_abi::desktop_irq_rflags(frame.hardware.rflags) {
+        if let Some(flags) = crate::user_syscall_abi::program_irq_rflags(frame.hardware.rflags, mailbox.loader.load(Ordering::Relaxed)) {
             frame.hardware.rflags = flags;
             frame.hardware.ss == mailbox.user_ss.load(Ordering::Relaxed)
+                && (!is_short || mailbox.loader.load(Ordering::Relaxed))
                 && (crate::user_ring_entry::USER_MIN..crate::user_ring_entry::USER_END)
                     .contains(&frame.hardware.rip)
         } else {
@@ -801,7 +812,7 @@ pub fn state(cpu: usize) -> u8 {
 
 /// Order a slice of the process with `root` and registers `frame` on `cpu`.
 /// The mailbox must be idle.
-pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame, fpu: &crate::fpu_state::Area, bases: Bases) -> bool {
+pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame, fpu: &crate::fpu_state::Area, bases: Bases, loader: bool) -> bool {
     let Some(m) = mailbox(cpu) else { return false };
     if m.state.load(Ordering::Acquire) != IDLE {
         return false;
@@ -813,6 +824,7 @@ pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame, fpu: &crate::fpu_s
     }
     m.root.store(root, Ordering::Relaxed);
     m.fs.store(bases.fs, Ordering::Relaxed);
+    m.loader.store(loader, Ordering::Relaxed);
     m.gs.store(bases.gs, Ordering::Relaxed);
     m.kind.store(0, Ordering::Relaxed);
     publish(m, ORDERED);

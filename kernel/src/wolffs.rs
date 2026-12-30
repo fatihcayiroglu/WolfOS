@@ -93,7 +93,6 @@ pub use seal::Seal;
 #[path = "wolffs_pages.rs"]
 mod pages;
 use pages::{Index, MAX_PAGES, Page};
-#[cfg(any(test, wolfos_desktop, feature = "nvme-boot-volume-smoke"))]
 pub use pages::MOST_FILES;
 
 
@@ -1042,14 +1041,14 @@ fn directory_index<const FILES: usize>(entries: &Table<FILES>, id: u16) -> Optio
 #[cfg(any(test, wolffs_writer))]
 #[inline(never)]
 fn free_id<const FILES: usize>(entries: &Table<FILES>) -> Option<u16> {
-    let mut taken = [0u64; pages::MOST_FILES / 64 + 1];
+    let mut taken = [0u64; MOST_FILES / 64 + 1];
     for raw in entries.raw().iter().filter(|raw| Entry::kind_of(*raw) == 1) {
         let id = u64_at(raw, 40) as usize;
         if let Some(word) = taken.get_mut(id / 64) {
             *word |= 1 << (id % 64);
         }
     }
-    (1..=pages::MOST_FILES).find(|id| taken[id / 64] & 1 << (id % 64) == 0).map(|id| id as u16)
+    (1..=MOST_FILES).find(|id| taken[id / 64] & 1 << (id % 64) == 0).map(|id| id as u16)
 }
 
 /// How many names the path of `entries[index]` holds, or `None` for a
@@ -1448,6 +1447,34 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let len = out.len() - at;
         out.copy_within(at.., 0);
         core::str::from_utf8(&out[..len]).ok()
+    }
+
+    /// A file's first bytes, as many as there are of `out`: how many. They are
+    /// not checked against the file's checksum: they say what a file seems to
+    /// be, and whoever then uses it reads all of it with `read`.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn begins(&self, dev: &mut impl Disk, scratch: &mut [u8], name: &str, out: &mut [u8]) -> Result<usize, Error> {
+        if self.stale {
+            return Err(Error::Remount);
+        }
+        if scratch.len() != self.block_size {
+            return Err(Error::Geometry);
+        }
+        let (parent, last) = resolve(&self.entries, self.root, name)?;
+        let index = lookup(&self.entries, self.root, parent, last).ok_or(Error::NotFound)?;
+        let entry = self.entries.get(index);
+        if entry.dir {
+            return Err(Error::IsADirectory);
+        }
+        let len = out.len().min(self.block_size).min(usize::try_from(entry.size).unwrap_or(usize::MAX));
+        if let Some((first, _)) = runs_of(&self.entries, index, self.block_size).next().filter(|_| len > 0) {
+            dev.read(first, scratch)?;
+            if let Some(cipher) = self.root.opens(entry.tag)? {
+                cipher.block(first, scratch, false);
+            }
+            out[..len].copy_from_slice(&scratch[..len]);
+        }
+        Ok(len)
     }
 
     /// Blocks not used by the committed state.
@@ -2099,6 +2126,10 @@ impl<const FILES: usize> VolumeOf<FILES> {
                     (self.allocate_beside(count, &[], &before).ok_or(Error::NoSpace)?, count)
                 }
             };
+            // Never one that no kernel would mount.
+            if !self.files_apart() {
+                return Err(Error::Corrupt);
+            }
             self.commit(dev, scratch, block, count, clean)
         });
         if done.is_err() {

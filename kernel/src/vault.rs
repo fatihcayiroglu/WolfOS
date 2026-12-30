@@ -101,6 +101,8 @@ static mut PRIVATE: [u8; KEY] = [0; KEY];
 #[inline(never)]
 pub fn step(desk: &mut Desk<'_>, hhdm: u64) -> Result<(), DeskError> {
     file_keys::step(desk)?;
+    #[cfg(protected_desktop)]
+    crate::bond_keys::step(desk)?;
     // SAFETY: boot CPU only; nothing below comes back here.
     let trying = unsafe { &mut *(&raw mut TRYING) };
     let Some(made) = trying.made else {
@@ -166,14 +168,23 @@ fn conclude(desk: &mut Desk<'_>, made: Record, private: Result<[u8; KEY], &'stat
             }
             let made = Record { public, ..made };
             let known = desk.passphrase().filter(|known| known.public == public);
-            if desk.asks_for() == Some(Purpose::Unlock) && desk.volume_files().files_locked() && let Some(known) = known {
-                file_keys::open(desk.volume_files(), &known, &private);
-                desk.let_in();
+            if desk.asks_for() == Some(Purpose::Unlock) && let Some(known) = known {
+                #[cfg(protected_desktop)]
+                crate::bond_keys::open(desk.volume_files(), &known, &private);
+                if desk.volume_files().files_locked() {
+                    file_keys::open(desk.volume_files(), &known, &private);
+                    desk.let_in();
+                }
             }
-            vault::wipe(&mut private);
             // The files' key is there for a new passphrase before that is the
             // one.
-            if is_new(desk) && let Err(why) = file_keys::rewrap(desk.volume_files(), &made) {
+            let wrapped = if is_new(desk) { file_keys::rewrap(desk.volume_files(), &made) } else { Ok(()) };
+            #[cfg(protected_desktop)]
+            if is_new(desk) && wrapped.is_ok() {
+                crate::bond_keys::rewrap(desk.volume_files(), &made, &private);
+            }
+            vault::wipe(&mut private);
+            if let Err(why) = wrapped {
                 return desk.not_tried(why);
             }
             made
@@ -212,7 +223,15 @@ fn settle(desk: &mut Desk<'_>, made: Record) -> Result<(), DeskError> {
         if let Verdict::Keep(record) = &tried {
             desk.volume_files().drop_other_keys(record);
         }
-        for (_, name) in [(before.chip, part_name(&before)), (before.spare, spare_name(&before))].iter().filter(|(there, _)| *there) {
+        #[cfg(protected_desktop)]
+        if tried == Verdict::Remove {
+            crate::bond_keys::forget();
+        }
+        #[cfg(protected_desktop)]
+        let bonds = (desk.volume_files().exists(crate::bond_keys::file(&before).as_str()), crate::bond_keys::file(&before));
+        #[cfg(not(protected_desktop))]
+        let bonds = (false, part_name(&before));
+        for (_, name) in [(before.chip, part_name(&before)), (before.spare, spare_name(&before)), bonds].iter().filter(|(there, _)| *there) {
             if let Err(why) = desk.volume_files().remove(name.as_str()) {
                 serial::write_fmt(format_args!("WOLFOS_VAULT_ERROR reason=old_part_not_removed why={why:?}\n"));
             }

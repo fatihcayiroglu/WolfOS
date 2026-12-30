@@ -34,6 +34,9 @@ const USER_END: u64 = 0x0000_8000_0000_0000;
 
 /// The carry, parity, adjust, zero, sign, direction and overflow flags.
 const STATUS_FLAGS: u64 = 0xcd5;
+/// With a state's flags: its code is 32-bit code (ADR-0545). No processor has a
+/// flag there.
+const SHORT: u64 = 1 << 32;
 /// The bit that is always set, and interrupts: a program can't be without.
 const FIXED_FLAGS: u64 = 0x202;
 
@@ -43,6 +46,8 @@ pub struct State {
     pub rip: u64,
     pub rflags: u64,
     pub rsp: u64,
+    /// Whether it is 32-bit code, for programs that may have any.
+    pub short: bool,
 }
 
 /// What a program asked for.
@@ -89,7 +94,7 @@ impl Traps {
         self.busy = true;
         let mut registers = [0; REGISTERS];
         registers[RDI] = self.record;
-        State { registers, rip: self.entry, rflags: FIXED_FLAGS, rsp: self.record - 8 }
+        State { registers, rip: self.entry, rflags: FIXED_FLAGS, rsp: self.record - 8, short: false }
     }
 
     pub fn done(&mut self) {
@@ -103,7 +108,7 @@ const RDI: usize = 9;
 /// The record of a trap.
 pub fn record(state: &State, vector: u64, error: u64, address: u64) -> [u8; RECORD_BYTES] {
     let mut bytes = [0; RECORD_BYTES];
-    let tail = [state.rip, state.rflags, state.rsp, vector, error, address];
+    let tail = [state.rip, state.rflags | if state.short { SHORT } else { 0 }, state.rsp, vector, error, address];
     for (word, value) in bytes.chunks_exact_mut(8).zip(state.registers.iter().chain(&tail)) {
         word.copy_from_slice(&value.to_le_bytes());
     }
@@ -111,13 +116,16 @@ pub fn record(state: &State, vector: u64, error: u64, address: u64) -> [u8; RECO
 }
 
 /// What a program goes on with, if a program may: an address outside its half
-/// is refused, and flags it can't change are not its to say.
-pub fn resumed(bytes: &[u8; STATE * 8]) -> Option<State> {
+/// is refused, and flags it can't change are not its to say. `may` it have
+/// 32-bit code, that is below 4 GiB.
+pub fn resumed(bytes: &[u8; STATE * 8], may: bool) -> Option<State> {
     let mut words = bytes.chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap_or([0; 8])));
     let mut next = || words.next().unwrap_or(0);
     let registers = core::array::from_fn(|_| next());
     let (rip, rflags, rsp) = (next(), next(), next());
-    (user(rip) && rsp < USER_END).then_some(State { registers, rip, rflags: rflags & STATUS_FLAGS | FIXED_FLAGS, rsp })
+    let short = may && rflags & SHORT != 0;
+    let fits = !short || (rip | rsp) >> 32 == 0;
+    (user(rip) && rsp < USER_END && fits).then_some(State { registers, rip, rflags: rflags & STATUS_FLAGS | FIXED_FLAGS, rsp, short })
 }
 
 #[cfg(test)]
@@ -128,13 +136,13 @@ mod tests {
     const RECORD_AT: u64 = 0x80_0100_0f00;
 
     fn state() -> State {
-        State { registers: core::array::from_fn(|n| n as u64 + 1), rip: ENTRY + 4, rflags: 0x246, rsp: RECORD_AT - 0x500 }
+        State { registers: core::array::from_fn(|n| n as u64 + 1), rip: ENTRY + 4, rflags: 0x246, rsp: RECORD_AT - 0x500, short: false }
     }
 
     #[test]
     fn a_record_is_what_the_program_goes_on_with() {
         let bytes = record(&state(), 14, 6, 0x1234);
-        assert_eq!(resumed(bytes[..STATE * 8].try_into().unwrap()), Some(state()));
+        assert_eq!(resumed(bytes[..STATE * 8].try_into().unwrap(), false), Some(state()));
         let word = |n: usize| u64::from_le_bytes(bytes[n * 8..n * 8 + 8].try_into().unwrap());
         assert_eq!([word(STATE), word(STATE + 1), word(STATE + 2)], [14, 6, 0x1234]);
     }
@@ -144,7 +152,7 @@ mod tests {
         let with = |change: fn(&mut State)| {
             let mut state = state();
             change(&mut state);
-            resumed(record(&state, 0, 0, 0)[..STATE * 8].try_into().unwrap())
+            resumed(record(&state, 0, 0, 0)[..STATE * 8].try_into().unwrap(), false)
         };
         let refused: [fn(&mut State); 5] = [|s| s.rip = 0xffff_8000_0000_0000, |s| s.rip = USER_END, |s| s.rip = 0, |s| s.rsp = USER_END, |s| s.rsp = u64::MAX];
         for refused in refused {
@@ -154,6 +162,17 @@ mod tests {
         // resume or alignment flags.
         assert_eq!(with(|s| s.rflags = 0).unwrap().rflags, 0x202);
         assert_eq!(with(|s| s.rflags = u64::MAX).unwrap().rflags, 0xcd5 | 0x202);
+    }
+
+    #[test]
+    fn only_some_programs_have_32_bit_code() {
+        let low = State { rip: 0x40_1000, rsp: 0x50_0000, short: true, ..state() };
+        let again = |state: &State, may| resumed(record(state, 0, 0, 0)[..STATE * 8].try_into().unwrap(), may);
+        assert_eq!((again(&low, true), again(&low, false)), (Some(low), Some(State { short: false, ..low })));
+        assert_eq!(again(&State { rip: ENTRY, ..low }, true), None);
+        assert_eq!(again(&State { rsp: RECORD_AT, ..low }, true), None);
+        assert_eq!(again(&state(), true), Some(state()));
+        assert!(!Traps::ask(ENTRY, RECORD_AT).unwrap().enter().short);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Windows programs run on the desktop (WolfBridge, ADR-0515 and ADR-0518).
+"""Windows programs run on the desktop (WolfBridge, ADR-0515, ADR-0518 and ADR-0545).
 
 `check.exe` asks for what Windows programs rely on, `throw.exe` throws and
 catches as C++ does. Then Ninja, as it was
@@ -13,6 +13,9 @@ Direct3D 11, reads what it drew, and turns a box in its window.
 and then says what a person does with its window by keys and mouse. In
 Notepad2, as it was published, a program is written, saved, opened again and
 shown in its colours. On one processor and on two.
+
+Then all of it again with the same programs for 32-bit Windows, which `win32`
+runs. Ninja, of which there is only one, starts YASM for the other width.
 """
 from __future__ import annotations
 
@@ -25,16 +28,19 @@ import tempfile
 import time
 
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
+import terminal_keys
 from wolffs_image import Volume
 
 ROOT = Path(__file__).resolve().parent.parent
-PROGRAMS = ["check.exe", "part.dll", "more.dll", "throw.exe", "solid.exe", "play.exe", "SDL2.dll", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe", "7za.exe"]
+PROGRAMS = ["check.exe", "part.dll", "more.dll", "throw.exe", "solid.exe", "typed.exe", "play.exe", "SDL2.dll", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe", "7za.exe"]
 # What is run, how it ends, and how those end that it starts.
 RUNS = [
     ("win check", 0, [42]),
     ("win throw", 0, []),
     ("win solid", 0, []),
     ("win play", 0, []),
+    # Each part has a child, and one waits for Ctrl-C, which ends it.
+    ("win typed", terminal_keys.END, [*[0] * 8, 0xC000013A, 0, 0, 0]),
     ("win yasm --version", 0, []),
     ("win ninja", 0, [0, 0, 0, 0]),
     ("win hello", 36, []),
@@ -49,10 +55,16 @@ RUNS = [
     ("win notepad2", 0, []),
     ("win notepad2 wolf.c", 0, []),
 ]
+# There is no other Ninja, and what it builds is for 64 bits.
+SHORT_RUNS = [(words if words in ("win ninja", "win hello") else words.replace("win ", "win32 ", 1), *rest) for words, *rest in RUNS]
+# Each of the two gives the other what is for that one, and ends as it does.
+RUNS += [("win32 throw", 0, [0]), ("open data/win/throw.exe", 0, [])]
+SHORT_RUNS += [("win throw", 0, [0]), ("open data/win/throw.exe", 0, [0])]
 # What gui.exe says by itself, and then of what is done in its window.
 GROUPS = ["drawing", "windows", "menus", "controls", "dialogs", "system", "common", "failed=0", "ready"]
+# "wolf" is what was copied in gui.exe.
 WRITTEN = "int wolf = 7;"
-EXIT = re.compile(r"^WOLFOS_APP_EXIT name=win pid=(\d+) exit=(-?\d+) .*\bframes_freed=[1-9]\d* pmm_no_leak=1$", re.M)
+EXIT = re.compile(r"^WOLFOS_APP_EXIT name=win(?:32)? pid=(\d+) exit=(-?\d+) .*\bframes_freed=[1-9]\d* pmm_no_leak=1$", re.M)
 
 
 def check(text: str, runs: list[tuple[str, int, list[int]]]) -> str | None:
@@ -183,6 +195,9 @@ def use_gui(person: Person) -> str:
     person.press("alt", "f")
     person.press("s")
     says("command=100 by=0 text=wolf", begun)
+    # What is copied here is pasted in the next program.
+    person.press("shift", "home")
+    person.press("ctrl", "c")
     begun = len(desktop.output)
     person.click(280, 235)
     says("clicked", begun)
@@ -258,7 +273,10 @@ def write_with_notepad2(person: Person) -> None:
     desktop = person.desktop
     begun = len(desktop.output)
     time.sleep(1)
-    person.write(WRITTEN)
+    before, after = WRITTEN.split("wolf")
+    person.write(before)
+    person.press("ctrl", "v")
+    person.write(after)
     person.press("ctrl", "s")
     desktop.wait("title=Save As", begun)
     time.sleep(0.5)
@@ -280,7 +298,9 @@ def read_with_notepad2(person: Person) -> None:
 ACTIONS = {"win solid": use_solid, "win play": use_play, "win gui": use_gui, "win notepad2": write_with_notepad2, "win notepad2 wolf.c": read_with_notepad2}
 
 
-def run(iso: Path, programs: Path, cpus: int) -> str:
+def run(iso: Path, programs: Path, cpus: int, short: bool) -> str:
+    runs, where = (SHORT_RUNS, programs / "x86") if short else (RUNS, programs)
+    files = [(programs if name == "ninja.exe" else where) / name for name in PROGRAMS]
     sources = sorted((ROOT / "tests/windows/hello").iterdir())
     with tempfile.TemporaryDirectory(prefix="wolfos-windows-") as tmp:
         image = Path(tmp) / "disk.img"
@@ -292,23 +312,26 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
         volume.put("apps/win.elf", stranger())
         volume.mkdir("data")
         volume.mkdir("data/win")
-        for path in [*(programs / name for name in PROGRAMS), *sources]:
+        for path in [*files, *sources]:
             volume.put(f"data/win/{path.name}", path.read_bytes())
         # QEMU takes the last count it is given.
         desktop = Desktop(iso, Path(tmp), [*UNIT_DEVICE, *nvme(image), "-smp", str(cpus)])
         try:
             desktop.enter("layout us", "WOLFOS_DESKTOP_LAYOUT name=us\r\n")
             pid, person, said = 1, Person(desktop, Path(tmp)), ""
-            for words, _, started in RUNS:
+            for words, _, started in runs:
                 desktop.deadline = time.monotonic() + 60
                 begun = len(desktop.output)
-                if use := ACTIONS.get(words):
+                name = "win32" if words.startswith("win32 ") else "win"
+                if words.endswith(" typed"):
+                    terminal_keys.type_in(desktop, f"run {words}", name, terminal_keys.WINDOWS)
+                elif use := ACTIONS.get(words.replace("win32 ", "win ", 1)):
                     desktop.deadline += 60
                     desktop.enter(f"run {words}", f"WOLFOS_APP_WINDOW pid={pid} ")
                     said = use(person) or said
-                    desktop.wait(f"WOLFOS_APP_EXIT name=win pid={pid} ", begun)
+                    desktop.wait(f"WOLFOS_APP_EXIT name={name} pid={pid} ", begun)
                 else:
-                    desktop.enter(f"run {words}", f"WOLFOS_APP_EXIT name=win pid={pid} ")
+                    desktop.enter(words if words.startswith("open ") else f"run {words}", f"WOLFOS_APP_EXIT name={name} pid={pid} ")
                 desktop.wait("pmm_no_leak", begun)
                 pid += 1 + len(started)
             desktop.deadline = time.monotonic() + 30
@@ -323,18 +346,19 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
         back = [volume.get(f"data/win/back/{name}") for name in ("check.exe", "part.dll")]
         packed = len(volume.get("data/win/wolf.7z"))
         heard = volume.get("data/win/gui.txt").decode()
-    if problem := check(text, RUNS):
+    kind = f"{cpus} processors, {32 if short else 64} bits"
+    if problem := check(text, runs):
         print(text[-6000:], file=sys.stderr)
-        raise ValueError(f"{cpus} processors: {problem}")
+        raise ValueError(f"{kind}: {problem}")
     if len(built) != 0x800 or built[:2] != b"MZ" or b"Built inside WolfOS by Ninja and YASM\r\n" not in built:
-        raise ValueError(f"{cpus} processors: hello.exe is not what its sources say")
-    if back != [(programs / name).read_bytes() for name in ("check.exe", "part.dll")] or not 0 < packed < sum(map(len, back)):
-        raise ValueError(f"{cpus} processors: 7-Zip gave {[len(b) for b in back]} bytes back from {packed}")
+        raise ValueError(f"{kind}: hello.exe is not what its sources say")
+    if back != [(where / name).read_bytes() for name in ("check.exe", "part.dll")] or not 0 < packed < sum(map(len, back)):
+        raise ValueError(f"{kind}: 7-Zip gave {[len(b) for b in back]} bytes back from {packed}")
     if heard != said:
-        raise ValueError(f"{cpus} processors: gui.exe said {heard!r}, not {said!r}")
+        raise ValueError(f"{kind}: gui.exe said {heard!r}, not {said!r}")
     if wrote != WRITTEN.encode():
-        raise ValueError(f"{cpus} processors: Notepad2 wrote {wrote!r}")
-    return f"PASS: {cpus} processors: Windows programs run, Ninja built one with YASM, and windows are used by keys and mouse"
+        raise ValueError(f"{kind}: Notepad2 wrote {wrote!r}")
+    return f"PASS: {kind}: Windows programs run, Ninja built one with YASM, and windows are used by keys and mouse"
 
 
 def main() -> int:
@@ -343,7 +367,7 @@ def main() -> int:
         return 2
     try:
         with ThreadPoolExecutor(2) as pool:
-            for line in pool.map(lambda cpus: run(Path(sys.argv[1]), Path(sys.argv[2]), cpus), (1, 2)):
+            for line in pool.map(lambda kind: run(Path(sys.argv[1]), Path(sys.argv[2]), *kind), [(1, False), (2, False), (1, True), (2, True)]):
                 print(line, flush=True)
     except (ValueError, OSError, TimeoutError) as error:
         print(f"FAIL: {error}", file=sys.stderr)

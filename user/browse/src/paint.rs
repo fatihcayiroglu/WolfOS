@@ -1,8 +1,10 @@
 //! Painting the part of a page that is seen, strip by strip, with the
 //! window's own pixels.
 use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
+use core::ops::Range;
 
 use wolfos::{pixel, Gfx, Image, Window};
+use wolfos_page::choose::Chosen;
 use wolfos_page::form::{self, Filled, Kind, Press};
 use wolfos_page::html::{Document, Id};
 use wolfos_page::layout::{Layout, Letters, Piece, Show};
@@ -86,13 +88,17 @@ impl Strip {
 
 /// What the person does with the page, as far as it is seen.
 pub struct Hand<'a> {
-    /// The part the keyboard is on, and where in its text.
+    /// The part the keyboard is on, where in its text, and what is chosen of it.
     pub on: Option<Id>,
     pub at: usize,
+    pub part: Range<usize>,
+    /// The words that are chosen.
+    pub chosen: Option<Chosen>,
     /// The piece that was found.
     pub found: Option<usize>,
     pub filled: &'a Filled,
     pub accent: u32,
+    pub on_accent: u32,
 }
 
 /// Pictures as they are shown.
@@ -247,6 +253,18 @@ impl Rows<'_> {
         }
     }
 
+    /// The chosen `part` of letters that were drawn like this, over them.
+    fn chosen(&mut self, text: &str, part: Range<usize>, look: font::Look, (x, base): (i32, i32), (left, right): (i32, i32), hand: &Hand<'_>) {
+        if part.is_empty() {
+            return;
+        }
+        let wide = |to: usize| text.get(..to).unwrap_or(text).chars().map(|c| font::advance(look, c)).fold(0, i32::saturating_add);
+        let (up, down) = font::height(look);
+        let (from, to) = ((x + wide(part.start)).max(left), (x + wide(part.end)).min(right));
+        self.fill((from, base - up, to, base + down), hand.accent);
+        self.text(text, look, (x, base), (from, to), hand.on_accent);
+    }
+
     fn picture(&mut self, (x0, y0): (i32, i32), w: i32, pixels: &[u32]) {
         for (y, row) in (y0..).zip(pixels.chunks_exact(w as usize)) {
             if !(self.top..self.bottom).contains(&y) {
@@ -327,7 +345,10 @@ impl Painted<'_> {
                     } else {
                         colour
                     };
-                    rows.text(self.layout.text(piece), look, (at.0, at.1 + up), (i32::MIN, i32::MAX), colour);
+                    let text = self.layout.text(piece);
+                    rows.text(text, look, (at.0, at.1 + up), (i32::MIN, i32::MAX), colour);
+                    let part = hand.chosen.map_or(0..0, |chosen| chosen.part(self.layout, n));
+                    rows.chosen(text, part, look, (at.0, at.1 + up), (i32::MIN, i32::MAX), hand);
                     if under {
                         rows.fill((at.0, at.1 + up + thin, at.2, at.1 + up + 2 * thin), colour);
                     }
@@ -395,6 +416,8 @@ impl Painted<'_> {
                 let shift = if writes { (before - (inner.1 - inner.0) + 2 * thin).max(0) } else { 0 };
                 rows.text(&dots(&text), look, (inner.0 - shift, base), inner, ink);
                 if writes {
+                    let to = |at: usize| dots(text.get(..at).unwrap_or(&text)).len();
+                    rows.chosen(&dots(&text), to(hand.part.start)..to(hand.part.end), look, (inner.0 - shift, base), inner, hand);
                     let x = inner.0 - shift + before;
                     rows.fill((x, base - up, x + thin, base + down), ink);
                 }
@@ -411,6 +434,10 @@ impl Painted<'_> {
                     if n >= first && n < first + seen {
                         let base = y0 + 3 * thin + (n - first) as i32 * line + up;
                         rows.text(words, look, (inner.0, base), inner, ink);
+                        if writes {
+                            let to = |at: usize| at.saturating_sub(from).min(words.len());
+                            rows.chosen(words, to(hand.part.start)..to(hand.part.end), look, (inner.0, base), inner, hand);
+                        }
                         if writes && n == on {
                             let x = inner.0 + wide(words.get(..hand.at.saturating_sub(from)).unwrap_or(words));
                             rows.fill((x.min(inner.1), base - up, x.min(inner.1) + thin, base + down), ink);

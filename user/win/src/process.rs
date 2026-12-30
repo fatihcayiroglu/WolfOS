@@ -11,10 +11,11 @@ use alloc::{rc::Rc, string::String, vec::Vec};
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use crate::Word;
 use crate::files::{self, error::*};
 use crate::global::Global;
 use crate::object::{self, Kind, Object};
-use crate::{io, load, message, thread, window};
+use crate::{console, either, io, load, message, thread, window};
 use wolfos::sys;
 
 /// Bytes on their way from one program to another, in memory both have.
@@ -96,7 +97,7 @@ const REGION_PAGES: u64 = (MOST * PART / 4096) as u64;
 const RINGS: [(usize, u32); 3] = [(14 * 1024, 2 * 1024), (8 * 1024, 4 * 1024), (12 * 1024, 2 * 1024)];
 const TOLD: usize = 8 * 1024;
 const MAGIC: u32 = 0x4e49_5731;
-const WORDS: usize = 8;
+const WORDS: usize = 9;
 
 /// A standard handle of a program that is started.
 const NOTHING: u32 = 0;
@@ -130,7 +131,7 @@ struct Family {
     looked: u64,
     this: Option<Rc<Child>>,
     /// Our own standard handles: input, output, errors.
-    pub standard: [u64; 3],
+    pub standard: [Word; 3],
     /// Rings to the program that started this one.
     rings: Vec<Ring>,
     environment: Vec<(String, String)>,
@@ -165,11 +166,11 @@ pub fn this() -> Rc<Child> {
         .clone()
 }
 
-pub fn standard(n: usize) -> u64 {
+pub fn standard(n: usize) -> Word {
     FAMILY.get().standard[n]
 }
 
-pub fn set_standard(n: usize, handle: u64) {
+pub fn set_standard(n: usize, handle: Word) {
     FAMILY.get().standard[n] = handle;
 }
 
@@ -221,7 +222,7 @@ pub fn begin(command: String) {
         ("OS", "Windows_NT"),
         ("PATH", "C:\\bin;C:\\"),
         ("PATHEXT", ".COM;.EXE"),
-        ("PROCESSOR_ARCHITECTURE", "AMD64"),
+        ("PROCESSOR_ARCHITECTURE", either("AMD64", "x86")),
         ("SystemDrive", "C:"),
         ("SystemRoot", "C:\\Windows"),
         ("TEMP", "C:\\tmp"),
@@ -231,18 +232,23 @@ pub fn begin(command: String) {
     ] {
         set_variable(name, Some(value));
     }
-    let input = object::add(Object::new(Kind::Null), true);
+    console::begin();
+    let input = object::add(Object::new(console::keys()), true);
     let output = object::add(Object::new(Kind::Console), true);
     let errors = object::add(Object::new(Kind::Console), true);
     let mut family = FAMILY.get();
     (family.standard, family.command) = ([input, output, errors], command);
 }
 
+pub fn has_children() -> bool {
+    !FAMILY.get().children.is_empty()
+}
+
 /// The program another one starts, from its part of `region`: what to run.
 pub fn begin_child(region: u64, part: usize) -> Option<String> {
     // The starter lets us in as soon as it knows our number.
     let at = (0..500).find_map(|_| {
-        wolfos::shm_attach(region, true).ok().or_else(|| {
+        wolfos::attach(region, REGION_PAGES, true).ok().or_else(|| {
             wolfos::sleep(1);
             None
         })
@@ -270,10 +276,15 @@ pub fn begin_child(region: u64, part: usize) -> Option<String> {
         }
     }
     let _ = files::set_current(&folder);
+    console::begin();
+    if words[8] != 0 {
+        console::set_handler(0, 1);
+    }
     let rings = rings(part);
     let mut standard = [0; 3];
     for n in 0..3 {
         let kind = match words[1 + n] {
+            TERMINAL if n == 0 => console::keys(),
             TERMINAL => Kind::Console,
             RING => {
                 FAMILY.get().rings.push(rings[n]);
@@ -294,6 +305,8 @@ pub fn begin_child(region: u64, part: usize) -> Option<String> {
 
 /// What a program is started with.
 pub struct Start<'a> {
+    /// Ctrl-C is nothing to it.
+    pub deaf: bool,
     pub program: Option<&'a str>,
     pub command: &'a str,
     pub folder: Option<&'a str>,
@@ -343,9 +356,7 @@ pub fn start(start: Start<'_>) -> Result<Rc<Child>, u32> {
     if !files::info(&folder)?.folder {
         return Err(267);
     }
-    if !is_program(&program) {
-        return Err(BAD_EXE);
-    }
+    let runner = runner(&program).ok_or(BAD_EXE)?;
     let mut environment = String::new();
     for (name, value) in start.environment.unwrap_or_else(self::environment) {
         environment += &alloc::format!("{name}={value}\0");
@@ -372,7 +383,7 @@ pub fn start(start: Start<'_>) -> Result<Rc<Child>, u32> {
         let Some(object) = &start.standard[n] else { continue };
         kinds[n] = match &object.kind {
             Kind::Null => NOTHING,
-            Kind::Console => TERMINAL,
+            Kind::Console | Kind::Keys => TERMINAL,
             _ if n == 2 && start.standard[1].as_ref().is_some_and(|output| Rc::ptr_eq(output, object)) => SAME,
             _ => {
                 streams.push(Stream { ring: rings[n], object: object.clone(), into: n == 0 });
@@ -389,11 +400,12 @@ pub fn start(start: Start<'_>) -> Result<Rc<Child>, u32> {
             to = to.add(text.len());
         }
         let lengths = texts.map(|text| text.len() as u32);
-        at.cast::<[u32; WORDS]>().write_volatile([MAGIC, kinds[0], kinds[1], kinds[2], lengths[0], lengths[1], lengths[2], lengths[3]]);
+        at.cast::<[u32; WORDS]>().write_volatile([MAGIC, kinds[0], kinds[1], kinds[2], lengths[0], lengths[1], lengths[2], lengths[3], start.deaf.into()]);
     }
     let words = [alloc::format!("{region}"), alloc::format!("{part}")];
+    console::lend();
     let until = wolfos::ticks() + 3000;
-    let started = thread::wait(until, || match wolfos::Child::start("win", &["--child", &words[0], &words[1]]) {
+    let started = thread::wait(until, || match wolfos::Child::start(runner, &["--child", &words[0], &words[1]]) {
         // No room for a process now: another program may end.
         Err(11 | 12) => None,
         done => Some(done),
@@ -418,8 +430,17 @@ pub fn start(start: Start<'_>) -> Result<Rc<Child>, u32> {
     Ok(child)
 }
 
-fn is_program(path: &str) -> bool {
-    files::open(path, files::How::There, false).is_ok_and(|(data, _)| data.bytes.borrow().starts_with(b"MZ"))
+/// Which of WolfOS's programs runs a program: there is one for each width.
+/// What is wrong with a file that is neither, that one says.
+pub fn runner(path: &str) -> Option<&'static str> {
+    let (data, _) = files::open(path, files::How::There, false).ok()?;
+    let bytes = data.bytes.borrow();
+    if !bytes.starts_with(b"MZ") {
+        return None;
+    }
+    let header = bytes.get(0x3c..0x40).map(|at| u32::from_le_bytes([at[0], at[1], at[2], at[3]]) as usize);
+    let machine = header.and_then(|at| bytes.get(at.checked_add(4)?..at.checked_add(6)?));
+    Some(if machine == Some(&wolfos_winpe::pe::X86.to_le_bytes()[..]) { "win32" } else { "win" })
 }
 
 fn region() -> Result<(u64, *mut u8), u32> {
@@ -427,7 +448,7 @@ fn region() -> Result<(u64, *mut u8), u32> {
         return Ok(region);
     }
     let id = wolfos::shm_create(REGION_PAGES).map_err(|_| NOT_ENOUGH_MEMORY)?;
-    let at = wolfos::shm_attach(id, true).map_err(|_| NOT_ENOUGH_MEMORY)?;
+    let at = wolfos::attach(id, REGION_PAGES, true).map_err(|_| NOT_ENOUGH_MEMORY)?;
     FAMILY.get().region = Some((id, at));
     Ok((id, at))
 }

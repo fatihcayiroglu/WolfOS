@@ -198,8 +198,23 @@ impl Heap {
     /// themselves what should be (ADR-0541): no page is left free around them.
     fn map_at(&mut self, frames: &mut dyn Frames, addr: u64, count: u64, prot: u64) -> Result<u64, Fail> {
         let leaf = leaf_flags(prot)?;
+        let count = usize::try_from(count).map_err(|_| Fail::Invalid)?;
+        let first = self.room_at(frames, addr, count)?;
+        for at in first..first + count {
+            let Some(frame) = frames.allocate() else {
+                self.unmap_pages(frames, first, at - first);
+                return Err(Fail::NoMemory);
+            };
+            self.put(frames, at, frame, leaf);
+        }
+        Ok(addr)
+    }
+
+    /// The first of `count` pages at `addr`, none of which is mapped, within the
+    /// quota and with the tables they need in place.
+    fn room_at(&mut self, frames: &mut dyn Frames, addr: u64, count: usize) -> Result<usize, Fail> {
         let offset = addr.checked_sub(self.base).filter(|offset| offset % PAGE == 0).ok_or(Fail::Invalid)?;
-        let (first, count) = ((offset / PAGE) as usize, usize::try_from(count).map_err(|_| Fail::Invalid)?);
+        let first = (offset / PAGE) as usize;
         if count == 0 || count > MAX_MAP || first >= WINDOW_PAGES || count > WINDOW_PAGES - first {
             return Err(Fail::Invalid);
         }
@@ -212,14 +227,7 @@ impl Heap {
         for i in first / ENTRIES..=(first + count - 1) / ENTRIES {
             self.add_table(frames, i)?;
         }
-        for at in first..first + count {
-            let Some(frame) = frames.allocate() else {
-                self.unmap_pages(frames, first, at - first);
-                return Err(Fail::NoMemory);
-            };
-            self.put(frames, at, frame, leaf);
-        }
-        Ok(addr)
+        Ok(first)
     }
 
     /// Window page `at` is `frame` from now on.
@@ -277,12 +285,20 @@ impl Heap {
     /// Attach a shared region's `shared` frames with `prot`: their first
     /// address. The frames stay the region's; nothing here frees them.
     pub fn attach(&mut self, frames: &mut dyn Frames, shared: &[u64], prot: u64) -> Result<u64, Fail> {
+        self.borrow(frames, shared, prot, None)
+    }
+
+    /// The same at `addr`, where the program said, or where there is room.
+    fn borrow(&mut self, frames: &mut dyn Frames, shared: &[u64], prot: u64, addr: Option<u64>) -> Result<u64, Fail> {
         let leaf = leaf_flags(prot)?;
         let count = shared.len();
         if count == 0 || count > MAX_MAP || shared.iter().any(|&f| f == 0 || f % PAGE != 0) {
             return Err(Fail::Invalid);
         }
-        let first = self.room(frames, count)?;
+        let first = match addr {
+            Some(addr) => self.room_at(frames, addr, count)?,
+            None => self.room(frames, count)?,
+        };
         for (at, &frame) in (first..first + count).zip(shared) {
             self.put(frames, at, frame, leaf);
             self.borrowed.set(at, true);
@@ -397,6 +413,16 @@ impl Low {
     }
 
     pub fn map_at(&mut self, frames: &mut dyn Frames, addr: u64, count: u64, prot: u64) -> Result<u64, Fail> {
+        self.open(frames)?.map_at(frames, addr, count, prot)
+    }
+
+    /// As [`Heap::attach`], where the program says (ADR-0545).
+    pub fn attach_at(&mut self, frames: &mut dyn Frames, addr: u64, shared: &[u64], prot: u64) -> Result<u64, Fail> {
+        self.open(frames)?.borrow(frames, shared, prot, Some(addr))
+    }
+
+    /// The window, with its two tables in place.
+    fn open(&mut self, frames: &mut dyn Frames) -> Result<&mut Heap, Fail> {
         if self.upper == 0 {
             if frames.read(self.root, 0) != 0 {
                 return Err(Fail::Busy);
@@ -411,7 +437,7 @@ impl Low {
             self.upper = upper;
             self.heap.directory = directory;
         }
-        self.heap.map_at(frames, addr, count, prot)
+        Ok(&mut self.heap)
     }
 
     /// Frames this window holds, its tables too.
@@ -592,6 +618,29 @@ mod tests {
         let mut m = memory(1);
         assert_eq!(low.map_at(&mut m, LOW, 1, 1), Err(Fail::NoMemory));
         assert!(m.live.is_empty() && m.read(ROOT, 0) == 0);
+    }
+
+    #[test]
+    fn a_loader_says_where_a_shared_region_goes() {
+        let mut m = memory(100);
+        let shared = [m.allocate().unwrap(), m.allocate().unwrap()];
+        let mut low = Low::new(0x7000);
+        let at = LOW + 16 * PAGE;
+        assert_eq!(low.map_at(&mut m, at + 2 * PAGE, 1, PROT_READ), Ok(at + 2 * PAGE));
+        assert_eq!(low.attach_at(&mut m, at, &shared, PROT_READ | PROT_WRITE), Ok(at));
+        assert_eq!(low.record_of(0), None);
+        // Not over anything, not outside the window, and never executable.
+        for (at, prot) in [(at, 1), (at + PAGE, 1), (at - PAGE, 1), (LOW - PAGE, 1), (0, 1), (at + 1, 1), (LOW, 5)] {
+            assert_eq!(low.attach_at(&mut m, at, &shared, prot), Err(Fail::Invalid), "{at:x} {prot}");
+        }
+        // As borrowed as anywhere else.
+        assert_eq!(low.heap().unmap(&mut m, at, 2), Err(Fail::Invalid));
+        assert_eq!(low.heap().mapped(), 3);
+        low.heap().detach(&mut m, at, 2).unwrap();
+        low.heap().count_beside(QUOTA - 2);
+        assert_eq!(low.attach_at(&mut m, at, &shared, PROT_READ), Err(Fail::NoMemory));
+        low.release(&mut m);
+        assert_eq!(m.live.len(), 2, "the region's own frames");
     }
 
     #[test]

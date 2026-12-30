@@ -32,6 +32,7 @@ mod stream;
 mod string;
 mod sys;
 mod system;
+mod terminal;
 mod thread;
 mod time;
 mod unwind;

@@ -49,7 +49,7 @@ use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
 use wolfos_model::speech::Language;
 use wolfos_model::desk_words as words;
-use wolfos_model::file_kinds::{KIND, kind, shown_by};
+use wolfos_model::file_kinds::{BEGIN, KIND, kind, run_by, shown_by};
 use wolfos_model::gpt::{self, Extent};
 use wolfos_model::boot_slots::Manifest;
 #[cfg(any(test, wolfos_desktop))]
@@ -79,7 +79,7 @@ pub const SEED: [(&str, Option<&[u8]>); 6] = [
     ),
     (
         "docs/keys.txt",
-        Some(b"Alt-Tab      switch windows, with Shift the other way\nLeft GUI     open the launcher\nTab, Up/Down move in a list; Home, End and Page too\nEnter        open a folder or file\nBackspace    up one folder, or close a file\nAlt-F4       close a window\nLeft GUI-Tab all windows side by side: arrows and Enter,\n             Delete closes one, 1-4 another desktop\n\nIn WolfFiles Space marks, Ctrl-A all, Escape none.\nCtrl-T opens a tab, Ctrl-W closes it, Ctrl-Tab goes on.\n\nWith Left GUI held:\n1-5          WolfTerminal, WolfMonitor, WolfSettings,\n             WolfFiles, WolfEditor\nT            the taskbar, by the arrows\nL            lock the desktop (\"vault set\" first)\nUp/Down      a window as large as the screen, and back\nLeft/Right   half of it, then Up/Down a quarter;\n             with Shift the other screen\nAlt-arrows   move a window; with Shift change its size\nCtrl-arrows  the desktop beside; Shift takes a window along\nCtrl-1 to 4  a desktop\n+ and -      the magnifier\nR, P         read all of a window; hold the voice\nPage         the reader's words before and after\nLeft Ctrl alone hushes the voice.\n\"access\" in WolfTerminal sets the rest.\n"),
+        Some(b"Alt-Tab      switch windows, with Shift the other way\nLeft GUI     open the launcher\nTab, Up/Down move in a list; Home, End and Page too\nEnter        open a folder or file\nBackspace    up one folder, or close a file\nAlt-F4       close a window\nLeft GUI-Tab all windows side by side: arrows and Enter,\n             Delete closes one, 1-4 another desktop\n\nIn WolfFiles Space marks, Ctrl-A all, Escape none.\nCtrl-T opens a tab, Ctrl-W closes it, Ctrl-Tab goes on.\n\nWith Left GUI held:\n1-5          WolfTerminal, WolfMonitor, WolfSettings,\n             WolfFiles, WolfEditor\nT            the taskbar, by the arrows\nL            lock the desktop (\"vault set\" first)\nUp/Down      a window as large as the screen, and back\nLeft/Right   half of it, then Up/Down a quarter;\n             with Shift the other screen\nAlt-arrows   move a window; with Shift change its size\nCtrl-arrows  the desktop beside; Shift takes a window along\nCtrl-1 to 4  a desktop\n+ and -      the magnifier\nR, P         read all of a window; hold the voice\nPage         the reader's words before and after\nLeft Ctrl alone hushes the voice.\n\"access\" in WolfTerminal sets the rest.\n\nShift-Page, Shift-Home and the wheel show WolfTerminal's older lines.\n"),
     ),
     ("notes/today.txt", Some(b"Try WolfFiles from the taskbar or the launcher.\n")),
     ("hello.txt", Some(b"Hello from WolfFS.\n")),
@@ -1203,6 +1203,20 @@ impl<'a> Files<'a> {
         volume.read(&mut self.disk, &mut self.scratch, path, out)
     }
 
+    /// The program that shows or runs the user's file at `path`, if there is
+    /// one for it.
+    pub fn program_for(&mut self, path: &str) -> Option<&'static str> {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if self.archive_path(path) {
+            return None;
+        }
+        shown_by(name).or_else(|| {
+            let mut begin = [0; BEGIN];
+            let len = self.volume.as_ref()?.begins(&mut self.disk, &mut self.scratch, path, &mut begin).ok()?;
+            run_by(name, &begin[..len])
+        })
+    }
+
     /// Whether reading `path`, or with `copies` copying it, would not wait for
     /// the disk (ADR-0481). If not, it is on its way: ask again as `who`.
     pub fn ready(&mut self, who: u64, path: &str, copies: bool) -> bool {
@@ -1292,15 +1306,15 @@ impl<'a> Files<'a> {
         let size = self.volume.as_mut().ok_or(Error::NotFormatted)?.hold(self.holds, path)?;
         Ok((self.holds, size))
     }
-    #[cfg(any(test, wolfos_desktop))]
+    #[cfg(wolfos_desktop)]
     pub fn check_hold(&mut self, who: u64, id: u64) -> Result<Step, Error> {
         self.volume.as_mut().ok_or(Error::NotFormatted)?.check_hold(&mut self.disk, &mut self.scratch, who, id)
     }
-    #[cfg(any(test, wolfos_desktop))]
+    #[cfg(wolfos_desktop)]
     pub fn hold_ready(&mut self, who: u64, id: u64, offset: u64, len: usize) -> bool {
         self.volume.as_ref().is_none_or(|volume| volume.hold_ready(&mut self.disk, who, id, offset, len))
     }
-    #[cfg(any(test, wolfos_desktop))]
+    #[cfg(wolfos_desktop)]
     pub fn read_hold(&mut self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
         self.volume.as_ref().ok_or(Error::NotFormatted)?.read_hold(&mut self.disk, &mut self.scratch, id, offset, out)
     }
@@ -1310,7 +1324,7 @@ impl<'a> Files<'a> {
         self.volume.as_mut().ok_or(Error::NotFormatted)?.draft(self.holds)?;
         Ok(self.holds)
     }
-    #[cfg(any(test, wolfos_desktop))]
+    #[cfg(wolfos_desktop)]
     pub fn append(&mut self, id: u64, data: &[u8]) -> Result<(), Error> {
         self.volume.as_mut().ok_or(Error::NotFormatted)?.append(&mut self.disk, &mut self.scratch, id, data)
     }
@@ -2390,7 +2404,7 @@ impl<'a> Files<'a> {
     /// file larger than the viewer is refused (`BufferTooSmall`), never cut.
     fn open(&mut self, entry: BrowserEntry) -> Event {
         let Some(path) = self.selected_path() else { return self.refused(Error::NotFound); };
-        if let (BrowserEntry::Primary(_), Some(program)) = (&entry, shown_by(entry.name())) {
+        if let (BrowserEntry::Primary(_), Some(program)) = (&entry, self.program_for(path.as_str())) {
             return Event::Show(program);
         }
         let result = match entry {
@@ -3249,6 +3263,24 @@ mod tests {
         assert_eq!([shown_by("a.bmp"), shown_by("A.BMP"), shown_by(".wav"), shown_by("bmp"), shown_by("a.bmp.txt"), shown_by("ağ.x"), shown_by("")],
             [Some("view"), Some("view"), Some("media"), None, None, None, None]);
         assert_eq!([shown_by("a.png"), shown_by("a.b.JPG"), shown_by("ğ.jpeg"), shown_by("a.jpgs")], [Some("view"), Some("view"), Some("view"), None]);
+    }
+
+    #[test]
+    fn a_program_for_another_system_is_run_by_what_runs_those() {
+        let mut files = started();
+        let mut elf = vec![7u8; 300_000];
+        elf[..20].copy_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x3e\0");
+        files.write_file("notes/rg", &elf).unwrap();
+        files.write_file("notes/own.elf", &elf).unwrap();
+        files.write_file("notes/empty", b"").unwrap();
+        assert_eq!(["notes/rg", "notes/own.elf", "notes/empty", "notes", "notes/none", "hello.txt", "notes/a.png"].map(|path| files.program_for(path)),
+            [Some("linux"), None, None, None, None, None, Some("view")]);
+        // Larger than what the viewer holds.
+        assert_eq!((files.key(DOWN, true, b""), files.key(ENTER, true, b"")), (Event::Changed, Event::Changed));
+        while files.selected_path().unwrap().as_str() != "notes/rg" { files.key(DOWN, true, b""); }
+        assert_eq!(files.key(ENTER, true, b""), Event::Show("linux"));
+        let mut path = [0; PATH_BYTES];
+        assert_eq!(files.shown_path(&mut path), Some("notes/rg"));
     }
 
     #[test]

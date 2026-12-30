@@ -9,14 +9,16 @@ from windows_programs import checked
 RUNS = [("win a", 0, [42]), ("win b", 36, [])]
 
 
-def ended(pid: int, code: int, whole: int = 1) -> str:
-    return f"WOLFOS_APP_EXIT name=win pid={pid} exit={code} cpl3=1 frames_freed=9 pmm_no_leak={whole}\r\n"
+def ended(pid: int, code: int, whole: int = 1, by: str = "win") -> str:
+    return f"WOLFOS_APP_EXIT name={by} pid={pid} exit={code} cpl3=1 frames_freed=9 pmm_no_leak={whole}\r\n"
 
 
 class WindowsTest(unittest.TestCase):
     def test_every_end_counts(self):
         good = ended(2, 42) + ended(1, 0) + ended(3, 36)
         self.assertIsNone(check(good, RUNS))
+        # 64-bit Ninja starts 32-bit YASM.
+        self.assertIsNone(check(ended(2, 42, by="win32") + ended(1, 0) + ended(3, 36, by="win32"), RUNS))
         self.assertIn("win a", check(ended(2, 41) + ended(1, 0) + ended(3, 36), RUNS))
         self.assertIn("win b", check(ended(2, 42) + ended(1, 0), RUNS))
         self.assertIn("win b", check(ended(2, 42) + ended(1, 0) + ended(3, 36, 0), RUNS), "frames were lost")

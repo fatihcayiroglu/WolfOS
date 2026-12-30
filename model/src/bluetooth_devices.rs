@@ -7,7 +7,8 @@
 //! encrypted with the key of its pairing whenever it calls. Whatever a
 //! device does not do in time ends its link, never the others'.
 //!
-//! Keys are only held here, in memory. Nothing prints or stores them.
+//! Keys are held here in memory, and nothing prints them. Which of them may be
+//! kept over a restart, `kept` says; `bond_seal` seals those.
 
 use crate::bluetooth::{Address, Error, Found, Host, LINKS, Name, News, Packet, SERVICE_HID};
 use crate::pairing::{Bond, Cipher, resolves};
@@ -32,8 +33,19 @@ pub struct Known {
     /// Its lasting address where it told one, else the one it was paired at.
     pub address: Address,
     pub bond: Bond,
+    /// The address it knows this computer by.
+    pub ours: [u8; 6],
+    /// Paired by who is here now, whose file may have it.
+    mine: bool,
     /// Not to be called before.
     rest: u64,
+}
+
+impl Known {
+    /// One that was kept.
+    pub const fn kept(name: Name, address: Address, bond: Bond, ours: [u8; 6]) -> Self {
+        Self { name, address, bond, ours, mine: true, rest: 0 }
+    }
 }
 
 /// What the caller is to do, or to tell the user.
@@ -91,6 +103,10 @@ enum Scan {
 pub struct Devices {
     pub host: Host,
     known: [Option<Known>; KNOWN],
+    /// What is to be kept is not what it was.
+    changed: bool,
+    /// The address devices paired from now on know us by.
+    lasting: [u8; 6],
     links: [Link; LINKS],
     scan: Scan,
     /// When the look around that the user wants ends.
@@ -103,7 +119,7 @@ pub struct Devices {
 
 impl Devices {
     pub const OFF: Self = Self {
-        host: Host::OFF, known: [None; KNOWN], links: [Link::FREE; LINKS], scan: Scan::Off, look: None, call: None,
+        host: Host::OFF, known: [None; KNOWN], changed: false, lasting: [0; 6], links: [Link::FREE; LINKS], scan: Scan::Off, look: None, call: None,
         now: 0, ready: false,
     };
 
@@ -113,7 +129,8 @@ impl Devices {
     pub fn begin(&mut self, passing: [u8; 6], lasting: [u8; 6]) {
         self.host = Host::OFF;
         self.host.begin(passing);
-        self.host.known_as(lasting);
+        self.lasting = lasting;
+        self.lasting[5] |= 0xc0;
         self.end();
     }
 
@@ -141,6 +158,44 @@ impl Devices {
             let known = known.as_ref()?;
             Some((at, known, (0..LINKS).any(|link| self.links[link].open && self.links[link].known == Some(at))))
         })
+    }
+
+    /// The devices of who is here now, to be kept: none whose pairing is not
+    /// over.
+    pub fn kept(&self) -> impl Iterator<Item = &Known> {
+        self.known.iter().enumerate().filter(|(at, _)| !self.links.iter().any(|link| link.used && link.new && link.known == Some(*at)))
+            .filter_map(|(_, known)| known.as_ref().filter(|known| known.mine))
+    }
+
+    /// Whether `kept` has something else to say than when it was last asked
+    /// this.
+    pub fn changed(&mut self) -> bool {
+        core::mem::take(&mut self.changed)
+    }
+
+    /// Who was here has left. Their devices may be used until the restart, as
+    /// somebody has to type the next passphrase, but nobody keeps them.
+    pub fn leave_all(&mut self) {
+        self.known.iter_mut().flatten().for_each(|known| known.mine = false);
+        self.changed = false;
+    }
+
+    /// These were kept by who came in now.
+    pub fn take_back(&mut self, kept: &[Option<Known>]) {
+        for known in kept.iter().flatten() {
+            let same = |other: &Known| other.address == known.address;
+            if let Some(there) = self.known.iter_mut().flatten().find(|there| same(there)) {
+                // Paired again since the restart, or the very same.
+                there.mine |= there.bond.key == known.bond.key;
+                continue;
+            }
+            let place = self.known.iter().position(Option::is_none).or_else(|| {
+                (0..KNOWN).find(|&at| self.known[at].is_some_and(|known| !known.mine) && !self.links.iter().any(|link| link.used && link.known == Some(at)))
+            });
+            if let Some(place) = place {
+                self.known[place] = Some(Known { rest: 0, ..*known });
+            }
+        }
     }
 
     /// Look for devices for a while.
@@ -171,7 +226,7 @@ impl Devices {
             return Err("it is in use");
         }
         if self.room_for(found.address).is_none() {
-            return Err("too many devices are known: forget one");
+            return Err("too many are known: forget one");
         }
         (self.call, self.look) = (Some((found.address, found.name, None)), None);
         Ok(found.name)
@@ -185,6 +240,7 @@ impl Devices {
             self.links[link].known = None;
         }
         self.known[at] = None;
+        self.changed |= known.mine;
         Ok(known.name)
     }
 
@@ -196,6 +252,7 @@ impl Devices {
     /// The input of this link is used from now on.
     pub fn accept(&mut self, link: usize) {
         let link = &mut self.links[link];
+        self.changed |= link.new;
         (link.open, link.new) = (true, false);
     }
 
@@ -266,6 +323,7 @@ impl Devices {
             return;
         }
         if let Some((address, name, known)) = self.call.take() {
+            self.host.known_as(known.and_then(|at| self.known[at]).map_or(self.lasting, |known| known.ours));
             if self.host.connect_input(address).is_ok() {
                 self.links[self.host.at] = Link { used: true, name, known, new: known.is_none(), until: now + CALL, ..Link::FREE };
             }
@@ -363,8 +421,8 @@ impl Devices {
             }
             News::Paired(bond) => {
                 let address = bond.identity.map_or(self.host.peer(), |(_, address)| address);
-                let Some(place) = self.room_for(address) else { return self.refuse(at, "too many devices are known: forget one") };
-                self.known[place] = Some(Known { name: self.links[at].name, address, bond, rest: 0 });
+                let Some(place) = self.room_for(address) else { return self.refuse(at, "too many are known: forget one") };
+                self.known[place] = Some(Known::kept(self.links[at].name, address, bond, self.lasting));
                 self.links[at].known = Some(place);
                 self.then(at, Next::Open, STEP)
             }
@@ -435,6 +493,8 @@ mod tests {
         forgot: bool,
         happened: Vec<Happening>,
         random: u8,
+        /// The address we have on the air.
+        air: [u8; 6],
     }
 
     fn event(code: u8, body: &[u8]) -> Vec<u8> {
@@ -447,7 +507,7 @@ mod tests {
             devices.begin([1, 2, 3, 4, 5, 6], LASTING);
             let mut air = Self {
                 devices, now: 0, near: vec![], handles: vec![], calls: None, whole: vec![], pairs: None, wrong: false,
-                forgot: false, happened: vec![], random: 0,
+                forgot: false, happened: vec![], random: 0, air: [0; 6],
             };
             air.run(50);
             assert!(air.devices.is_ready());
@@ -503,6 +563,10 @@ mod tests {
                 0x1005 => self.tell(false, &complete(&[0, 27, 0, 0, 3, 0, 0, 0])),
                 0x1009 => self.tell(false, &complete(&[0; 7])),
                 0x2002 => self.tell(false, &complete(&[0, 27, 0, 3])),
+                0x2005 => {
+                    self.air = body.try_into().unwrap();
+                    self.tell(false, &complete(&[0]));
+                }
                 0x200c => {
                     self.tell(false, &complete(&[0]));
                     if body[0] == 1 { self.advertise(); }
@@ -540,7 +604,7 @@ mod tests {
         fn connected(&mut self, to: Address) {
             let handle = (0x40..).find(|handle| self.handles.iter().all(|(there, _)| there != handle)).unwrap();
             self.handles.push((handle, to));
-            let mut pairs = Pairs::between(Address { bytes: LASTING, random: true }, to, if self.near.iter().any(|n| n.0 == to && n.1) { 2 } else { 3 });
+            let mut pairs = Pairs::between(Address { bytes: self.air, random: true }, to, if self.near.iter().any(|n| n.0 == to && n.1) { 2 } else { 3 });
             pairs.gives = 0;
             self.pairs = Some(pairs);
             self.tell(false, &event(0x3e, &[&[1, 0][..], &handle.to_le_bytes(), &[0, 1], &to.bytes, &[12, 0, 0, 0, 0x90, 1, 0]].concat()));
@@ -633,6 +697,52 @@ mod tests {
         air.advertise();
         air.run(5_000);
         assert_eq!((air.handles.len(), air.devices.known().count()), (1, 1));
+    }
+
+    #[test]
+    fn what_is_kept_comes_back_in_another_start() {
+        let mut air = Air::paired((KEYS, true, true));
+        assert!(air.devices.changed() && !air.devices.changed());
+        let kept: Vec<Option<Known>> = air.devices.kept().copied().map(Some).collect();
+        assert_eq!((kept.len(), kept[0].unwrap().ours), (1, LASTING));
+        // The next start has another address for whom it pairs.
+        let mut next = Air::new();
+        next.devices.begin([1, 2, 3, 4, 5, 6], [7; 6]);
+        next.run(50);
+        next.near.push((KEYS, true, true));
+        next.advertise();
+        next.run(1_000);
+        assert!(next.handles.is_empty(), "nobody is known yet");
+        next.devices.take_back(&kept);
+        next.devices.take_back(&kept);
+        assert_eq!((next.devices.known().count(), next.devices.changed()), (1, false));
+        next.run(500);
+        next.advertise();
+        next.run(200);
+        assert_eq!((next.happened.pop(), next.air), (Some(Happening::Opened(0)), LASTING), "it is called from the address it knows");
+        next.devices.accept(0);
+        assert!(!next.devices.changed(), "nothing new to keep");
+        // Somebody else comes: it goes on, and is not theirs.
+        next.devices.leave_all();
+        assert_eq!((next.devices.known().count(), next.devices.kept().count()), (1, 0));
+        next.devices.forget(0).unwrap();
+        assert!(!next.devices.changed());
+    }
+
+    #[test]
+    fn who_comes_in_has_their_devices_before_those_of_others() {
+        let device = |n: u8| Known::kept(Name::EMPTY, Address { bytes: [n; 6], random: true }, Bond { key: [n; 16], proven: true, identity: None }, LASTING);
+        let mut devices = Devices::OFF;
+        devices.take_back(&(0..KNOWN as u8).map(|n| Some(device(n))).collect::<Vec<_>>());
+        devices.leave_all();
+        devices.links[0] = Link { used: true, known: Some(0), open: true, ..Link::FREE };
+        devices.take_back(&[Some(device(20)), None, Some(device(3)), Some(device(21))]);
+        assert_eq!(devices.kept().map(|known| known.bond.key[0]).collect::<Vec<_>>(), [20, 21, 3]);
+        assert!(devices.known[0].is_some_and(|known| known.bond.key[0] == 0), "in use");
+        // Another key at the same address is newer than the file.
+        let old = Known { bond: Bond { key: [99; 16], ..device(0).bond }, ..device(0) };
+        devices.take_back(&[Some(old)]);
+        assert_eq!((devices.kept().count(), devices.known[0].unwrap().bond.key), (3, [0; 16]));
     }
 
     #[test]

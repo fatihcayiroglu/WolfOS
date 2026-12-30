@@ -3,11 +3,12 @@
 use alloc::{collections::VecDeque, rc::Rc, string::String, vec::Vec};
 use core::cell::{Cell, RefCell};
 
+use crate::{Word, either, joined};
 use crate::files::{self, How, Info, error::*};
 use crate::object::{self, End, INVALID, Kind, Object, Overlapped, PENDING, Packet, Waiting, Way};
 use crate::text::{maybe_narrow, maybe_wide, narrow, wide};
 use crate::thread::{self, set_error};
-use crate::{sync, time};
+use crate::{console, sync, time};
 
 const READ: u32 = 0x8000_0000;
 const WRITE: u32 = 0x4000_0000;
@@ -25,10 +26,10 @@ pub fn answer(done: Result<(), u32>) -> u32 {
 /// Windows' SECURITY_ATTRIBUTES: whether the handle is passed on.
 pub fn passed_on(attributes: *const u32) -> bool {
     // SAFETY: the program's: its length, a pointer, and this.
-    !attributes.is_null() && unsafe { attributes.add(4).read_unaligned() } != 0
+    !attributes.is_null() && unsafe { attributes.add(either(4, 2)).read_unaligned() } != 0
 }
 
-pub fn create(path: &str, access: u32, attributes: *const u32, how: u32, flags: u32) -> Result<(u64, bool), u32> {
+pub fn create(path: &str, access: u32, attributes: *const u32, how: u32, flags: u32) -> Result<(Word, bool), u32> {
     let inherit = passed_on(attributes);
     let last = path.rsplit(['\\', '/']).next().unwrap_or(path);
     let device = last.trim_end_matches(':').to_ascii_lowercase();
@@ -40,8 +41,9 @@ pub fn create(path: &str, access: u32, attributes: *const u32, how: u32, flags: 
         "conout$" | "con" if access & (WRITE | WRITE_DATA) != 0 => {
             return Ok((object::add(Object::new(Kind::Console), inherit), false));
         }
-        // The terminal gives a program nothing to read.
-        "conin$" | "con" => return Err(ACCESS_DENIED),
+        // Nobody types for this one.
+        "conin$" | "con" if !console::is_there() => return Err(ACCESS_DENIED),
+        "conin$" | "con" => return Ok((object::add(Object::new(Kind::Keys), inherit), false)),
         _ => {}
     }
     let full = files::full(path);
@@ -69,7 +71,7 @@ pub fn create(path: &str, access: u32, attributes: *const u32, how: u32, flags: 
     Ok((object::add(Object::new(kind), inherit), was && matches!(how, How::Always | How::OpenOrNew)))
 }
 
-fn created(done: Result<(u64, bool), u32>) -> u64 {
+fn created(done: Result<(Word, bool), u32>) -> Word {
     match done {
         Ok((handle, was)) => {
             set_error(if was { ALREADY_EXISTS } else { 0 });
@@ -82,14 +84,14 @@ fn created(done: Result<(u64, bool), u32>) -> u64 {
     }
 }
 
-pub extern "win64" fn create_file_w(path: *const u16, access: u32, _share: u32, attributes: *const u32, how: u32, flags: u32, _like: u64) -> u64 {
+pub extern "win64" fn create_file_w(path: *const u16, access: u32, _share: u32, attributes: *const u32, how: u32, flags: u32, _like: Word) -> Word {
     created(create(&wide(path), access, attributes, how, flags))
 }
-pub extern "win64" fn create_file_a(path: *const u8, access: u32, _share: u32, attributes: *const u32, how: u32, flags: u32, _like: u64) -> u64 {
+pub extern "win64" fn create_file_a(path: *const u8, access: u32, _share: u32, attributes: *const u32, how: u32, flags: u32, _like: Word) -> Word {
     created(create(&narrow(path), access, attributes, how, flags))
 }
 
-pub extern "win64" fn close(handle: u64) -> u32 {
+pub extern "win64" fn close(handle: Word) -> u32 {
     if handle as u32 >= 0xffff_fffe {
         return 1;
     }
@@ -98,8 +100,8 @@ pub extern "win64" fn close(handle: u64) -> u32 {
     answer(done.then_some(()).ok_or(INVALID_HANDLE))
 }
 
-pub extern "win64" fn duplicate(from: u64, handle: u64, to: u64, copy: *mut u64, _access: u32, inherit: u32, options: u32) -> u32 {
-    let this = |process: u64| match object::get(process).as_deref().map(|o| &o.kind) {
+pub extern "win64" fn duplicate(from: Word, handle: Word, to: Word, copy: *mut Word, _access: u32, inherit: u32, options: u32) -> u32 {
+    let this = |process: Word| match object::get(process).as_deref().map(|o| &o.kind) {
         Some(Kind::Process(child)) => child.pid == wolfos::pid(),
         _ => false,
     };
@@ -131,6 +133,7 @@ pub fn read_now(object: &Object, to: &mut [u8]) -> Option<Result<usize, u32>> {
             at.set(at.get() + count as u64);
             count
         }
+        Kind::Keys => console::read_now(to)?,
         Kind::Null => 0,
         Kind::Outside(ring) => match ring.take(to) {
             0 if ring.over() => return Some(Err(BROKEN_PIPE)),
@@ -168,9 +171,7 @@ pub fn write_now(object: &Object, from: &[u8]) -> Result<usize, u32> {
             Ok(from.len())
         }
         Kind::Console => {
-            for &byte in from.iter().filter(|&&byte| byte != b'\r') {
-                wolfos::call(wolfos::sys::PUTC, byte.into(), 0, 0);
-            }
+            console::say(from);
             Ok(from.len())
         }
         Kind::Null => Ok(from.len()),
@@ -199,11 +200,12 @@ fn seek_to(object: &Object, overlapped: *mut Overlapped) {
         && !overlapped.is_null()
     {
         // SAFETY: the program's.
-        at.set(unsafe { (*overlapped).offset });
+        let [low, high] = unsafe { (*overlapped).offset };
+        at.set(joined(low, high));
     }
 }
 
-pub extern "win64" fn read(handle: u64, to: *mut u8, most: u32, count: *mut u32, overlapped: *mut Overlapped) -> u32 {
+pub extern "win64" fn read(handle: Word, to: *mut u8, most: u32, count: *mut u32, overlapped: *mut Overlapped) -> u32 {
     let give = |n: u32| {
         if !count.is_null() {
             // SAFETY: the program's.
@@ -229,7 +231,8 @@ pub extern "win64" fn read(handle: u64, to: *mut u8, most: u32, count: *mut u32,
         way.serve();
         return answer(Err(IO_PENDING));
     }
-    let done = match read_now(&object, room) {
+    let keys = matches!(object.kind, Kind::Keys);
+    let done = match if keys { Some(Ok(console::read(room))) } else { read_now(&object, room) } {
         Some(done) => done,
         None => thread::wait(thread::FOREVER, || read_now(&object, room)).unwrap_or(Err(BROKEN_PIPE)),
     };
@@ -248,7 +251,7 @@ pub extern "win64" fn read(handle: u64, to: *mut u8, most: u32, count: *mut u32,
     }
 }
 
-pub extern "win64" fn write(handle: u64, from: *const u8, bytes: u32, count: *mut u32, overlapped: *mut Overlapped) -> u32 {
+pub extern "win64" fn write(handle: Word, from: *const u8, bytes: u32, count: *mut u32, overlapped: *mut Overlapped) -> u32 {
     let Some(object) = object::get(handle) else { return answer(Err(INVALID_HANDLE)) };
     seek_to(&object, overlapped);
     // SAFETY: the program says that there are so many.
@@ -264,7 +267,7 @@ pub extern "win64" fn write(handle: u64, from: *const u8, bytes: u32, count: *mu
     answer(done)
 }
 
-pub extern "win64" fn write_console_w(handle: u64, from: *const u16, units: u32, count: *mut u32, _zero: u64) -> u32 {
+pub extern "win64" fn write_console_w(handle: Word, from: *const u16, units: u32, count: *mut u32, _zero: Word) -> u32 {
     let Some(object) = object::get(handle).filter(|o| matches!(o.kind, Kind::Console)) else {
         return answer(Err(INVALID_HANDLE));
     };
@@ -277,11 +280,11 @@ pub extern "win64" fn write_console_w(handle: u64, from: *const u16, units: u32,
     }
     answer(done)
 }
-pub extern "win64" fn write_console_a(handle: u64, from: *const u8, bytes: u32, count: *mut u32, _zero: u64) -> u32 {
+pub extern "win64" fn write_console_a(handle: Word, from: *const u8, bytes: u32, count: *mut u32, _zero: Word) -> u32 {
     write(handle, from, bytes, count, core::ptr::null_mut())
 }
 
-pub extern "win64" fn flush(handle: u64) -> u32 {
+pub extern "win64" fn flush(handle: Word) -> u32 {
     answer(match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::File { data, .. }) => data.save(),
         Some(Kind::Pipe(End { goes: Some(way), .. })) => {
@@ -293,7 +296,7 @@ pub extern "win64" fn flush(handle: u64) -> u32 {
     })
 }
 
-pub fn seek(handle: u64, by: i64, from: u32) -> Result<u64, u32> {
+pub fn seek(handle: Word, by: i64, from: u32) -> Result<u64, u32> {
     let object = object::get(handle).ok_or(INVALID_HANDLE)?;
     let Kind::File { data, at, .. } = &object.kind else {
         // ERROR_SEEK_ON_DEVICE has no use here: a pipe has no places.
@@ -310,7 +313,7 @@ pub fn seek(handle: u64, by: i64, from: u32) -> Result<u64, u32> {
     Ok(to)
 }
 
-pub extern "win64" fn set_pointer_ex(handle: u64, by: i64, to: *mut i64, from: u32) -> u32 {
+pub extern "win64" fn set_pointer_ex(handle: Word, by: i64, to: *mut i64, from: u32) -> u32 {
     answer(seek(handle, by, from).map(|at| {
         if !to.is_null() {
             // SAFETY: the program's.
@@ -318,7 +321,7 @@ pub extern "win64" fn set_pointer_ex(handle: u64, by: i64, to: *mut i64, from: u
         }
     }))
 }
-pub extern "win64" fn set_pointer(handle: u64, low: i32, high: *mut i32, from: u32) -> u32 {
+pub extern "win64" fn set_pointer(handle: Word, low: i32, high: *mut i32, from: u32) -> u32 {
     let by = match high.is_null() {
         true => i64::from(low),
         // SAFETY: the program's.
@@ -339,7 +342,7 @@ pub extern "win64" fn set_pointer(handle: u64, low: i32, high: *mut i32, from: u
         }
     }
 }
-pub extern "win64" fn set_end(handle: u64) -> u32 {
+pub extern "win64" fn set_end(handle: Word) -> u32 {
     let object = object::get(handle);
     answer(match object.as_deref().map(|o| &o.kind) {
         Some(Kind::File { data, at, writes: true, .. }) => set_size(data, at.get()),
@@ -360,7 +363,7 @@ fn set_size(data: &files::Data, size: u64) -> Result<(), u32> {
     Ok(())
 }
 
-pub fn about(handle: u64) -> Result<Info, u32> {
+pub fn about(handle: Word) -> Result<Info, u32> {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::File { data, .. }) => Ok(data.info()),
         Some(Kind::Folder(path)) => files::info(path),
@@ -369,11 +372,11 @@ pub fn about(handle: u64) -> Result<Info, u32> {
     }
 }
 
-pub extern "win64" fn size_ex(handle: u64, to: *mut u64) -> u32 {
+pub extern "win64" fn size_ex(handle: Word, to: *mut u64) -> u32 {
     // SAFETY: the program's.
     answer(about(handle).map(|info| unsafe { to.write_unaligned(info.size) }))
 }
-pub extern "win64" fn size(handle: u64, high: *mut u32) -> u32 {
+pub extern "win64" fn size(handle: Word, high: *mut u32) -> u32 {
     match about(handle) {
         Ok(info) => {
             set_error(0);
@@ -391,10 +394,10 @@ pub extern "win64" fn size(handle: u64, high: *mut u32) -> u32 {
 }
 
 /// 1 a file, 2 a terminal or nothing, 3 a pipe.
-pub extern "win64" fn kind(handle: u64) -> u32 {
+pub extern "win64" fn kind(handle: Word) -> u32 {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::File { .. } | Kind::Folder(_)) => 1,
-        Some(Kind::Console | Kind::Null) => 2,
+        Some(Kind::Console | Kind::Keys | Kind::Null) => 2,
         Some(Kind::Pipe(_) | Kind::Outside(_)) => 3,
         Some(_) => {
             set_error(0);
@@ -460,7 +463,7 @@ pub extern "win64" fn set_attributes_a(path: *const u8, to: u32) -> u32 {
 }
 
 /// `GetFileInformationByHandle`: 13 words, with a number for each file.
-pub extern "win64" fn information(handle: u64, to: *mut [u32; 13]) -> u32 {
+pub extern "win64" fn information(handle: Word, to: *mut [u32; 13]) -> u32 {
     answer(about(handle).map(|info| {
         let r = record(&info);
         let number = match object::get(handle).as_deref().map(|o| &o.kind) {
@@ -480,7 +483,7 @@ fn number(path: &str) -> u64 {
 
 /// `GetFileInformationByHandleEx`: FileBasicInfo, FileStandardInfo and
 /// FileAttributeTagInfo.
-pub extern "win64" fn information_ex(handle: u64, class: u32, to: *mut u8, room: u32) -> u32 {
+pub extern "win64" fn information_ex(handle: Word, class: u32, to: *mut u8, room: u32) -> u32 {
     let info = match about(handle) {
         Ok(info) => info,
         Err(code) => return answer(Err(code)),
@@ -501,7 +504,7 @@ pub extern "win64" fn information_ex(handle: u64, class: u32, to: *mut u8, room:
 }
 
 /// `SetFileInformationByHandle`: dates, name, whether it goes, and size.
-pub extern "win64" fn set_information(handle: u64, class: u32, from: *const u8, _bytes: u32) -> u32 {
+pub extern "win64" fn set_information(handle: Word, class: u32, from: *const u8, _bytes: u32) -> u32 {
     let object = object::get(handle);
     let Some(Kind::File { data, path, .. }) = object.as_deref().map(|o| &o.kind) else {
         return answer(Err(INVALID_HANDLE));
@@ -518,8 +521,8 @@ pub extern "win64" fn set_information(handle: u64, class: u32, from: *const u8, 
             }
             // Flags, a handle, the length in bytes, the name.
             3 => {
-                let units = from.add(16).cast::<u32>().read_unaligned() as usize / 2;
-                let name: Vec<u16> = (0..units).map(|n| from.add(20 + n * 2).cast::<u16>().read_unaligned()).collect();
+                let units = from.add(either(16, 8)).cast::<u32>().read_unaligned() as usize / 2;
+                let name: Vec<u16> = (0..units).map(|n| from.add(either(20, 12) + n * 2).cast::<u16>().read_unaligned()).collect();
                 files::rename(path, &files::full(&String::from_utf16_lossy(&name)), from.read() != 0)
             }
             4 => {
@@ -537,7 +540,7 @@ pub extern "win64" fn set_information(handle: u64, class: u32, from: *const u8, 
     })
 }
 
-pub extern "win64" fn file_time(handle: u64, made: *mut u64, read: *mut u64, written: *mut u64) -> u32 {
+pub extern "win64" fn file_time(handle: Word, made: *mut u64, read: *mut u64, written: *mut u64) -> u32 {
     answer(about(handle).map(|info| {
         for to in [made, read, written] {
             if !to.is_null() {
@@ -550,7 +553,7 @@ pub extern "win64" fn file_time(handle: u64, made: *mut u64, read: *mut u64, wri
 
 /// `SetFileTime`. WolfOS dates a file when it is saved, so another date is only
 /// kept while the file is open; saying otherwise would be wrong.
-pub extern "win64" fn set_file_time(handle: u64, _made: *const u64, _read: *const u64, written: *const u64) -> u32 {
+pub extern "win64" fn set_file_time(handle: Word, _made: *const u64, _read: *const u64, written: *const u64) -> u32 {
     if written.is_null() {
         return answer(about(handle).map(drop));
     }
@@ -567,7 +570,7 @@ pub extern "win64" fn set_file_time(handle: u64, _made: *const u64, _read: *cons
     })
 }
 
-pub extern "win64" fn final_path(handle: u64, to: *mut u16, room: u32, _flags: u32) -> u32 {
+pub extern "win64" fn final_path(handle: Word, to: *mut u16, room: u32, _flags: u32) -> u32 {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::File { path, .. } | Kind::Folder(path)) => {
             crate::text::give_wide(&alloc::format!("\\\\?\\{}", files::spelled(path)), to, room as usize)
@@ -594,10 +597,10 @@ by_path! {
     remove_folder_w remove_folder_a files::remove_folder;
     set_current_w set_current_a files::set_current;
 }
-pub extern "win64" fn make_folder_w(path: *const u16, _attributes: u64) -> u32 {
+pub extern "win64" fn make_folder_w(path: *const u16, _attributes: Word) -> u32 {
     answer(files::make_folder(&files::full(&wide(path))))
 }
-pub extern "win64" fn make_folder_a(path: *const u8, _attributes: u64) -> u32 {
+pub extern "win64" fn make_folder_a(path: *const u8, _attributes: Word) -> u32 {
     answer(files::make_folder(&files::full(&narrow(path))))
 }
 
@@ -649,7 +652,7 @@ fn matches(pattern: &[char], name: &[char]) -> bool {
     }
 }
 
-fn find(path: &str) -> Result<(u64, (String, Info)), u32> {
+fn find(path: &str) -> Result<(Word, (String, Info)), u32> {
     let full = files::full(path);
     let (folder, pattern) = full.rsplit_once('\\').ok_or(INVALID_NAME)?;
     let folder = if folder.len() == 2 { String::from(folder) + "\\" } else { String::from(folder) };
@@ -675,7 +678,7 @@ fn find(path: &str) -> Result<(u64, (String, Info)), u32> {
     Ok((object::add(Object::new(Kind::Find { left: RefCell::new(left) }), false), first))
 }
 
-fn found_next(handle: u64) -> Result<(String, Info), u32> {
+fn found_next(handle: Word) -> Result<(String, Info), u32> {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::Find { left }) => left.borrow_mut().pop_front().ok_or(NO_MORE_FILES),
         _ => Err(INVALID_HANDLE),
@@ -698,7 +701,7 @@ fn give_found(to: *mut u8, found: &(String, Info), units: usize) {
     }
 }
 
-fn find_first(path: &str, to: *mut u8, units: usize) -> u64 {
+fn find_first(path: &str, to: *mut u8, units: usize) -> Word {
     match find(path) {
         Ok((handle, first)) => {
             give_found(to, &first, units);
@@ -710,23 +713,23 @@ fn find_first(path: &str, to: *mut u8, units: usize) -> u64 {
         }
     }
 }
-pub extern "win64" fn find_first_w(path: *const u16, to: *mut u8) -> u64 {
+pub extern "win64" fn find_first_w(path: *const u16, to: *mut u8) -> Word {
     find_first(&wide(path), to, 2)
 }
-pub extern "win64" fn find_first_a(path: *const u8, to: *mut u8) -> u64 {
+pub extern "win64" fn find_first_a(path: *const u8, to: *mut u8) -> Word {
     find_first(&narrow(path), to, 1)
 }
 /// The level says whether short names are wanted, which there are none of.
-pub extern "win64" fn find_first_ex_w(path: *const u16, _level: u32, to: *mut u8, _by: u32, _filter: u64, _flags: u32) -> u64 {
+pub extern "win64" fn find_first_ex_w(path: *const u16, _level: u32, to: *mut u8, _by: u32, _filter: Word, _flags: u32) -> Word {
     find_first(&wide(path), to, 2)
 }
-pub extern "win64" fn find_first_ex_a(path: *const u8, _level: u32, to: *mut u8, _by: u32, _filter: u64, _flags: u32) -> u64 {
+pub extern "win64" fn find_first_ex_a(path: *const u8, _level: u32, to: *mut u8, _by: u32, _filter: Word, _flags: u32) -> Word {
     find_first(&narrow(path), to, 1)
 }
-pub extern "win64" fn find_next_w(handle: u64, to: *mut u8) -> u32 {
+pub extern "win64" fn find_next_w(handle: Word, to: *mut u8) -> u32 {
     answer(found_next(handle).map(|found| give_found(to, &found, 2)))
 }
-pub extern "win64" fn find_next_a(handle: u64, to: *mut u8) -> u32 {
+pub extern "win64" fn find_next_a(handle: Word, to: *mut u8) -> u32 {
     answer(found_next(handle).map(|found| give_found(to, &found, 1)))
 }
 
@@ -737,7 +740,7 @@ fn pipe_name(path: &str) -> Option<&str> {
     rest.or_else(|| path.get(..9).filter(|start| start.eq_ignore_ascii_case("\\\\.\\pipe\\")).map(|_| &path[9..]))
 }
 
-pub extern "win64" fn create_pipe(reads: *mut u64, writes: *mut u64, attributes: *const u32, _bytes: u32) -> u32 {
+pub extern "win64" fn create_pipe(reads: *mut Word, writes: *mut Word, attributes: *const u32, _bytes: u32) -> u32 {
     let way = Way::new();
     let inherit = passed_on(attributes);
     let (read, write) = (End::new(Some(way.clone()), None), End::new(None, Some(way)));
@@ -750,7 +753,7 @@ pub extern "win64" fn create_pipe(reads: *mut u64, writes: *mut u64, attributes:
 }
 
 /// `CreateNamedPipe`: it can be opened by its name in this program.
-fn named_pipe(path: &str, open: u32, mode: u32, attributes: *const u32) -> Result<u64, u32> {
+fn named_pipe(path: &str, open: u32, mode: u32, attributes: *const u32) -> Result<Word, u32> {
     let name = pipe_name(path).ok_or(INVALID_NAME)?;
     // Messages of their own length are not kept apart here.
     if mode & 4 != 0 {
@@ -770,15 +773,15 @@ fn named_pipe(path: &str, open: u32, mode: u32, attributes: *const u32) -> Resul
     Ok(object::add(Object::new(Kind::Pipe(end)), passed_on(attributes)))
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn named_pipe_w(path: *const u16, open: u32, mode: u32, _most: u32, _out: u32, _in: u32, _time: u32, attributes: *const u32) -> u64 {
+pub extern "win64" fn named_pipe_w(path: *const u16, open: u32, mode: u32, _most: u32, _out: u32, _in: u32, _time: u32, attributes: *const u32) -> Word {
     named_pipe(&wide(path), open, mode, attributes).map_err(set_error).unwrap_or(INVALID)
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn named_pipe_a(path: *const u8, open: u32, mode: u32, _most: u32, _out: u32, _in: u32, _time: u32, attributes: *const u32) -> u64 {
+pub extern "win64" fn named_pipe_a(path: *const u8, open: u32, mode: u32, _most: u32, _out: u32, _in: u32, _time: u32, attributes: *const u32) -> Word {
     named_pipe(&narrow(path), open, mode, attributes).map_err(set_error).unwrap_or(INVALID)
 }
 
-fn open_pipe(name: &str, access: u32, inherit: bool) -> Result<u64, u32> {
+fn open_pipe(name: &str, access: u32, inherit: bool) -> Result<Word, u32> {
     let server = object::waiting_pipe(name).ok_or(FILE_NOT_FOUND)?;
     let Kind::Pipe(end) = &server.kind else { return Err(FILE_NOT_FOUND) };
     let goes = (access & (WRITE | ALL | WRITE_DATA) != 0).then(|| end.comes.clone().ok_or(ACCESS_DENIED)).transpose()?;
@@ -795,7 +798,7 @@ fn open_pipe(name: &str, access: u32, inherit: bool) -> Result<u64, u32> {
     Ok(object::add(Object::new(Kind::Pipe(other)), inherit))
 }
 
-pub extern "win64" fn connect_pipe(handle: u64, overlapped: *mut Overlapped) -> u32 {
+pub extern "win64" fn connect_pipe(handle: Word, overlapped: *mut Overlapped) -> u32 {
     let object = object::get(handle);
     let Some((object, end)) = object.as_ref().and_then(|o| match &o.kind {
         Kind::Pipe(end) => Some((o, end)),
@@ -818,7 +821,7 @@ pub extern "win64" fn connect_pipe(handle: u64, overlapped: *mut Overlapped) -> 
     answer(Err(IO_PENDING))
 }
 
-pub extern "win64" fn peek_pipe(handle: u64, to: *mut u8, room: u32, count: *mut u32, there: *mut u32, left: *mut u32) -> u32 {
+pub extern "win64" fn peek_pipe(handle: Word, to: *mut u8, room: u32, count: *mut u32, there: *mut u32, left: *mut u32) -> u32 {
     let object = object::get(handle);
     let Some(Kind::Pipe(End { comes: Some(way), .. })) = object.as_deref().map(|o| &o.kind) else {
         return answer(Err(INVALID_HANDLE));
@@ -843,7 +846,7 @@ pub extern "win64" fn peek_pipe(handle: u64, to: *mut u8, room: u32, count: *mut
 }
 
 /// `SetNamedPipeHandleState`: reading as bytes, waiting, is all there is.
-pub extern "win64" fn pipe_state(handle: u64, mode: *const u32, _most: u64, _time: u64) -> u32 {
+pub extern "win64" fn pipe_state(handle: Word, mode: *const u32, _most: Word, _time: Word) -> u32 {
     let pipe = matches!(object::get(handle).as_deref().map(|o| &o.kind), Some(Kind::Pipe(_) | Kind::Outside(_)));
     // SAFETY: the program's.
     let mode = if mode.is_null() { 0 } else { unsafe { mode.read() } };
@@ -856,7 +859,7 @@ pub extern "win64" fn pipe_state(handle: u64, mode: *const u32, _most: u64, _tim
 
 // Ports, where finished operations are told.
 
-pub extern "win64" fn create_port(file: u64, port: u64, key: u64, _threads: u32) -> u64 {
+pub extern "win64" fn create_port(file: Word, port: Word, key: Word, _threads: u32) -> Word {
     let (port, handle) = if port == 0 {
         let port = Object::new(Kind::Port(RefCell::new(VecDeque::new())));
         (Some(port.clone()), object::add(port, false))
@@ -879,13 +882,13 @@ pub extern "win64" fn create_port(file: u64, port: u64, key: u64, _threads: u32)
     handle
 }
 
-fn packet(port: u64, milliseconds: u32) -> Result<Packet, u32> {
+fn packet(port: Word, milliseconds: u32) -> Result<Packet, u32> {
     let port = object::get(port).ok_or(INVALID_HANDLE)?;
     let Kind::Port(packets) = &port.kind else { return Err(INVALID_HANDLE) };
     thread::wait(thread::after(milliseconds), || packets.borrow_mut().pop_front()).ok_or(WAIT_TIMEOUT)
 }
 
-pub extern "win64" fn port_status(port: u64, bytes: *mut u32, key: *mut u64, overlapped: *mut *mut Overlapped, milliseconds: u32) -> u32 {
+pub extern "win64" fn port_status(port: Word, bytes: *mut u32, key: *mut Word, overlapped: *mut *mut Overlapped, milliseconds: u32) -> u32 {
     match packet(port, milliseconds) {
         Ok(packet) => {
             // SAFETY: the program's.
@@ -905,12 +908,12 @@ pub extern "win64" fn port_status(port: u64, bytes: *mut u32, key: *mut u64, ove
 }
 
 /// `GetQueuedCompletionStatusEx`: entries of four words.
-pub extern "win64" fn port_status_ex(port: u64, to: *mut [u64; 4], room: u32, count: *mut u32, milliseconds: u32, _alertable: u32) -> u32 {
+pub extern "win64" fn port_status_ex(port: Word, to: *mut [Word; 4], room: u32, count: *mut u32, milliseconds: u32, _alertable: u32) -> u32 {
     let mut n = 0;
     while n < room {
         match packet(port, if n == 0 { milliseconds } else { 0 }) {
             // SAFETY: the program says that there is so much room.
-            Ok(p) => unsafe { to.add(n as usize).write([p.key, p.overlapped as u64, p.status.into(), p.bytes.into()]) },
+            Ok(p) => unsafe { to.add(n as usize).write([p.key, p.overlapped as Word, p.status.into(), p.bytes.into()]) },
             Err(code) if n == 0 => {
                 // SAFETY: the program's.
                 unsafe { count.write(0) };
@@ -925,7 +928,7 @@ pub extern "win64" fn port_status_ex(port: u64, to: *mut [u64; 4], room: u32, co
     1
 }
 
-pub extern "win64" fn post_port(port: u64, bytes: u32, key: u64, overlapped: *mut Overlapped) -> u32 {
+pub extern "win64" fn post_port(port: Word, bytes: u32, key: Word, overlapped: *mut Overlapped) -> u32 {
     let object = object::get(port);
     let Some(Kind::Port(packets)) = object.as_deref().map(|o| &o.kind) else { return answer(Err(INVALID_HANDLE)) };
     packets.borrow_mut().push_back(Packet { bytes, key, overlapped, status: 0 });
@@ -933,7 +936,7 @@ pub extern "win64" fn post_port(port: u64, bytes: u32, key: u64, overlapped: *mu
     1
 }
 
-pub extern "win64" fn overlapped_result(_file: u64, overlapped: *mut Overlapped, bytes: *mut u32, wait: u32) -> u32 {
+pub extern "win64" fn overlapped_result(_file: Word, overlapped: *mut Overlapped, bytes: *mut u32, wait: u32) -> u32 {
     let done = || {
         // SAFETY: the program's; `finish` writes it.
         let (status, count) = unsafe { ((&raw const (*overlapped).status).read_volatile(), (*overlapped).bytes) };
@@ -950,22 +953,22 @@ pub extern "win64" fn overlapped_result(_file: u64, overlapped: *mut Overlapped,
     }
 }
 
-pub extern "win64" fn cancel_ex(handle: u64, overlapped: *mut Overlapped) -> u32 {
+pub extern "win64" fn cancel_ex(handle: Word, overlapped: *mut Overlapped) -> u32 {
     answer(match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::Pipe(End { comes: Some(way), .. })) if way.cancel(overlapped) != 0 => Ok(()),
         Some(_) => Err(1168),
         None => Err(INVALID_HANDLE),
     })
 }
-pub extern "win64" fn cancel(handle: u64) -> u32 {
+pub extern "win64" fn cancel(handle: Word) -> u32 {
     cancel_ex(handle, core::ptr::null_mut())
 }
 
-pub extern "win64" fn handle_information(handle: u64, to: *mut u32) -> u32 {
+pub extern "win64" fn handle_information(handle: Word, to: *mut u32) -> u32 {
     // SAFETY: the program's.
     answer(object::inherits(handle).map(|inherit| unsafe { to.write(inherit.into()) }).ok_or(INVALID_HANDLE))
 }
-pub extern "win64" fn set_handle_information(handle: u64, what: u32, to: u32) -> u32 {
+pub extern "win64" fn set_handle_information(handle: Word, what: u32, to: u32) -> u32 {
     if what & 1 == 0 {
         return answer(object::get(handle).map(drop).ok_or(INVALID_HANDLE));
     }
@@ -998,7 +1001,7 @@ pub fn temporary(folder: &str, prefix: &str, unique: u32) -> Result<(u32, String
 
 // Files as memory: a copy, which goes back when it is let go.
 
-pub fn mapping(file: u64, protect: u32, size: u64, name: Option<String>, inherit: bool) -> u64 {
+pub fn mapping(file: Word, protect: u32, size: u64, name: Option<String>, inherit: bool) -> Word {
     let writes = matches!(protect & 0xff, 4 | 0x40);
     let kind = if file == INVALID {
         Kind::Mapping { data: None, size, writes }
@@ -1033,7 +1036,7 @@ pub fn mapping(file: u64, protect: u32, size: u64, name: Option<String>, inherit
 
 /// Something mapped: where, how many pages, and what it is of.
 struct View {
-    at: u64,
+    at: Word,
     pages: u64,
     object: Rc<Object>,
     from: usize,
@@ -1042,7 +1045,7 @@ struct View {
 }
 static VIEWS: crate::global::Global<Vec<View>> = crate::global::Global::new(Vec::new());
 
-pub extern "win64" fn map_view(mapping: u64, access: u32, high: u32, low: u32, bytes: u64) -> u64 {
+pub extern "win64" fn map_view(mapping: Word, access: u32, high: u32, low: u32, bytes: Word) -> Word {
     let Some(object) = object::get(mapping) else {
         set_error(INVALID_HANDLE);
         return 0;
@@ -1051,8 +1054,8 @@ pub extern "win64" fn map_view(mapping: u64, access: u32, high: u32, low: u32, b
         set_error(INVALID_HANDLE);
         return 0;
     };
-    let from = u64::from(high) << 32 | u64::from(low);
-    let bytes = if bytes == 0 { size.saturating_sub(from) } else { bytes };
+    let from = joined(low, high);
+    let bytes = if bytes == 0 { size.saturating_sub(from) } else { bytes.into() };
     // FILE_MAP_WRITE writes; FILE_MAP_COPY never comes back.
     let write = access & 2 != 0;
     let fault = if bytes == 0 || from.checked_add(bytes).is_none_or(|end| end > *size) || from % 0x1_0000 != 0 {
@@ -1084,8 +1087,8 @@ pub extern "win64" fn map_view(mapping: u64, access: u32, high: u32, low: u32, b
         let _ = wolfos::call(wolfos::sys::MEM_PROTECT, at as u64, pages, 1);
     }
     let back = write && data.is_some();
-    VIEWS.get().push(View { at: at as u64, pages, object: object.clone(), from: from as usize, bytes: bytes as usize, back });
-    at as u64
+    VIEWS.get().push(View { at: at as Word, pages, object: object.clone(), from: from as usize, bytes: bytes as usize, back });
+    at as Word
 }
 
 fn view_back(view: &View) {
@@ -1101,13 +1104,13 @@ fn view_back(view: &View) {
     }
 }
 
-pub extern "win64" fn flush_view(at: u64, _bytes: u64) -> u32 {
+pub extern "win64" fn flush_view(at: Word, _bytes: Word) -> u32 {
     let views = VIEWS.get();
-    let view = views.iter().find(|v| (v.at..v.at + v.pages * 4096).contains(&at));
+    let view = views.iter().find(|v| (u64::from(v.at)..u64::from(v.at) + v.pages * 4096).contains(&at.into()));
     view.map(view_back);
     answer(view.map(drop).ok_or(INVALID_PARAMETER))
 }
-pub extern "win64" fn unmap_view(at: u64) -> u32 {
+pub extern "win64" fn unmap_view(at: Word) -> u32 {
     let view = {
         let mut views = VIEWS.get();
         views.iter().position(|v| v.at == at).map(|n| views.remove(n))
@@ -1127,6 +1130,6 @@ pub fn views_back() {
     VIEWS.get().iter().for_each(view_back);
 }
 /// `MoveFileWithProgressW`: a rename has no progress to tell of.
-pub extern "win64" fn rename_telling(from: *const u16, to: *const u16, _call: u64, _with: u64, flags: u32) -> u32 {
+pub extern "win64" fn rename_telling(from: *const u16, to: *const u16, _call: Word, _with: Word, flags: u32) -> u32 {
     rename_ex_w(from, to, flags)
 }

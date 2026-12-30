@@ -565,7 +565,7 @@ pub fn paint<const COLS: usize, const ROWS: usize, const NAMES: usize>(
     let cols = cols.start..cols.end.min(all_cols);
     for row in rows.start..rows.end.min(all_rows) {
         let look = |col: usize| {
-            let (fg, bg) = colours_on(term.cell(row, col), cursor == Some((row, col)), ground, palette(theme));
+            let (fg, bg) = colours_on(term.cell(row, col), (cursor == Some((row, col))) != term.is_chosen(row, col), ground, palette(theme));
             (wolfos_model::ease::readable(fg, bg, theme.least()), bg)
         };
         let y = (row * CELL_H) as i32;

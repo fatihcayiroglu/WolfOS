@@ -16,15 +16,29 @@ extern crate alloc;
 use alloc::string::String;
 use wolfos::Args;
 
+/// A structure of Windows' is as many bytes as in its own headers, in programs for
+/// x86 and in those for x86-64: one byte more and theirs would be damaged.
+macro_rules! as_large {
+    ($what:ty: $short:expr, $long:expr) => {
+        const _: () = assert!(core::mem::size_of::<$what>() == $crate::either($long, $short));
+    };
+}
+
 mod ask;
+#[cfg_attr(target_pointer_width = "32", path = "short/catch.rs")]
+mod catch;
+mod com;
 mod common;
+mod console;
 mod control;
 mod crt;
 mod cxx;
 mod devices;
 mod dialog;
+mod dsound;
 mod dx;
 mod edit;
+#[cfg_attr(target_pointer_width = "32", path = "short/fault.rs")]
 mod fault;
 mod files;
 mod font;
@@ -34,6 +48,8 @@ mod io;
 mod kernel;
 mod library;
 mod load;
+#[cfg_attr(target_pointer_width = "32", path = "short/machine.rs")]
+mod machine;
 mod math;
 mod memory;
 mod menu;
@@ -62,7 +78,40 @@ mod thread;
 mod time;
 mod user;
 mod version;
+mod wasapi;
 mod window;
+#[cfg(target_pointer_width = "32")]
+#[path = "short/x86.rs"]
+mod x86;
+
+/// What Windows calls a word that holds an address: handles, messages' two
+/// parameters and what a window answers.
+#[cfg(target_pointer_width = "64")]
+pub type Word = u64;
+/// The same with a sign.
+#[cfg(target_pointer_width = "64")]
+pub type Long = i64;
+#[cfg(target_pointer_width = "32")]
+pub type Word = u32;
+#[cfg(target_pointer_width = "32")]
+pub type Long = i32;
+/// How many bytes one takes.
+pub const WORD: usize = size_of::<Word>();
+/// How far something is in a structure of Windows' in programs for x86-64, and in
+/// those for x86.
+pub const fn either<T: Copy>(long: T, short: T) -> T {
+    if WORD == 8 { long } else { short }
+}
+/// So many words of arguments that a function has and does not look at: in
+/// programs for x86 it is the function that takes them off the stack.
+#[repr(C)]
+pub struct Unread<const N: usize>([Word; N]);
+/// A 64-bit number out of the two words it is given in.
+pub const fn joined(low: u32, high: u32) -> u64 {
+    low as u64 | (high as u64) << 32
+}
+/// The processor the programs are made for.
+pub const MACHINE: u16 = if WORD == 8 { wolfos_winpe::pe::X64 } else { wolfos_winpe::pe::X86 };
 
 /// The program to run, from where its first thread takes it.
 static PROGRAM: global::Global<Option<String>> = global::Global::new(None);
@@ -102,7 +151,7 @@ fn main(args: Args) -> i32 {
             }
         }
     } else if args.len() < 2 {
-        println!("usage: win PROGRAM.exe [WORDS]   (programs are in data/win, which is C:)");
+        println!("usage: {} PROGRAM.exe [WORDS]   (programs are in data/win, which is C:)", either("win", "win32"));
         return 2;
     } else {
         // Only a name is one in `data/win`; a path is WolfOS's own.
@@ -125,6 +174,9 @@ fn main(args: Args) -> i32 {
         println!("win: {}: there is no such program", program);
         return 1;
     }
+    if word(1) != "--child" && process::runner(&program) == Some(either("win32", "win")) {
+        return other(&args);
+    }
     *PROGRAM.get() = Some(program);
     // The program's own size of stack is only known after it is loaded, for
     // which there is enough in this one.
@@ -133,6 +185,23 @@ fn main(args: Args) -> i32 {
         None => {
             println!("win: there is not enough memory");
             1
+        }
+    }
+}
+
+/// Let the runner for programs of the other width do it, and end as it does.
+fn other(args: &Args) -> i32 {
+    let runner = either("win32", "win");
+    let words: alloc::vec::Vec<&str> = (1..args.len()).filter_map(|n| args.get(n)).collect();
+    let Ok(child) = wolfos::Child::start(runner, &words) else {
+        println!("win: `{runner}` runs this program, but could not be started");
+        return 1;
+    };
+    loop {
+        match child.wait(1000) {
+            Ok(Some(status)) => return status,
+            Ok(None) => {}
+            Err(_) => return 1,
         }
     }
 }

@@ -94,6 +94,14 @@ impl<N: Nic> Online<'_, N> {
         }
         self.now = now;
         self.fill()?;
+        #[cfg(protected_desktop)]
+        if let Some(mac) = self.nic.moved() {
+            let number = self.random.u32().map_err(|_| "entropy_failed")?;
+            if self.stack.link() {
+                serial::write_line("WOLFOS_NET_LINK up=0");
+            }
+            self.stack.reopen(now, mac, number);
+        }
         let (link, address) = (self.stack.link(), self.stack.lease().map(|lease| lease.address));
         let global = self.stack.six().global();
         if let Some(up) = self.nic.link_up() {
@@ -142,13 +150,13 @@ impl<N: Nic> Online<'_, N> {
     }
 
     fn working(&self) -> Result<(), Error> {
-        if self.fault.is_none() { Ok(()) } else { Err(Error::NoDevice) }
+        if self.fault.is_none() && self.nic.present() { Ok(()) } else { Err(Error::NoDevice) }
     }
 }
 
 impl<N: Nic> Backend for Online<'_, N> {
     fn network(&self) -> Network {
-        if self.fault.is_some() {
+        if self.working().is_err() {
             return Network::default();
         }
         let link = self.stack.link();
@@ -298,9 +306,10 @@ impl<N: Nic> Backend for Online<'_, N> {
 }
 
 /// `desktop`, which runs until `halt`, with `nic` behind its network service.
+/// Without an address there is no device yet.
 pub(crate) fn run<N: Nic>(
     nic: &mut N,
-    mac: Mac,
+    mac: Option<Mac>,
     random: &mut Generator,
     desktop: impl FnOnce(&mut dyn Backend) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
@@ -316,10 +325,10 @@ pub(crate) fn run<N: Nic>(
     let again = false;
     if again {
         #[cfg(protected_desktop)]
-        stack.reopen(now, mac, number);
+        stack.reopen(now, mac.unwrap_or(stack.mac()), number);
     } else {
         // SAFETY: as above, and only the first call takes them.
-        stack.start(mac, number, unsafe { &mut *(&raw mut BUFFERS) });
+        stack.start(mac.unwrap_or(Mac([0; 6])), number, unsafe { &mut *(&raw mut BUFFERS) });
     }
     let mut online = Online { nic, stack, random, now, spread: 0, off: false, fault: None, more: false, settled: now + SETTLING_MS };
     desktop(&mut online)?;
@@ -327,6 +336,9 @@ pub(crate) fn run<N: Nic>(
         return Err(why);
     }
     let counts = online.stack.counts;
+    if !online.nic.present() && counts.sent == 0 {
+        return Ok(());
+    }
     serial::write_fmt(format_args!(
         "WOLFOS_NET_DESKTOP_OK received={} sent={} dropped={} refused={} leases={} links_lost={}\n",
         counts.received, counts.sent, counts.dropped, counts.refused, counts.leases, counts.links_lost,

@@ -11,6 +11,8 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
 
 type Handle = *mut c_void;
 const INVALID: Handle = usize::MAX as Handle;
+/// Enough for a CRITICAL_SECTION: six words, of which two are always 32 bits.
+type Section = [u64; 5];
 
 #[repr(C)]
 #[derive(Default)]
@@ -48,11 +50,13 @@ struct Region {
     base: usize,
     all: usize,
     all_protect: u32,
+    #[cfg(target_pointer_width = "64")]
     part: u32,
     size: usize,
     state: u32,
     protect: u32,
     kind: u32,
+    #[cfg(target_pointer_width = "64")]
     gap: u32,
 }
 #[repr(C)]
@@ -72,7 +76,8 @@ struct Pointers {
 
 type Start = extern "system" fn(usize) -> u32;
 
-#[link(name = "kernel32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "kernel32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn AddVectoredExceptionHandler(first: u32, handler: extern "system" fn(*mut Pointers) -> i32) -> usize;
     fn RemoveVectoredExceptionHandler(handler: usize) -> u32;
@@ -96,7 +101,7 @@ unsafe extern "system" {
     fn CreateSemaphoreW(security: usize, count: i32, most: i32, name: *const u16) -> Handle;
     fn CreateThread(security: usize, stack: usize, start: Start, with: usize, flags: u32, id: *mut u32) -> Handle;
     fn DeleteFileW(path: *const u16) -> i32;
-    fn EnterCriticalSection(section: *mut [usize; 5]);
+    fn EnterCriticalSection(section: *mut Section);
     fn ExitProcess(code: u32) -> !;
     fn FindClose(handle: Handle) -> i32;
     fn FindFirstFileW(path: *const u16, found: *mut [u32; 148]) -> Handle;
@@ -123,9 +128,9 @@ unsafe extern "system" {
     fn HeapFree(heap: Handle, flags: u32, at: *mut u8) -> i32;
     fn HeapReAlloc(heap: Handle, flags: u32, at: *mut u8, bytes: usize) -> *mut u8;
     fn HeapSize(heap: Handle, flags: u32, at: *mut u8) -> usize;
-    fn InitializeCriticalSection(section: *mut [usize; 5]);
+    fn InitializeCriticalSection(section: *mut Section);
     fn InitOnceExecuteOnce(once: *mut usize, does: extern "system" fn(*mut usize, usize, *mut usize) -> i32, with: usize, to: *mut usize) -> i32;
-    fn LeaveCriticalSection(section: *mut [usize; 5]);
+    fn LeaveCriticalSection(section: *mut Section);
     fn LoadLibraryW(name: *const u16) -> Handle;
     fn MapViewOfFile(mapping: Handle, access: u32, high: u32, low: u32, bytes: usize) -> *mut u8;
     fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
@@ -168,6 +173,7 @@ unsafe extern "C" {
     fn memmove(to: *mut c_void, from: *const c_void, count: usize) -> *mut c_void;
     fn memset(to: *mut c_void, byte: i32, count: usize) -> *mut c_void;
     fn memcmp(a: *const c_void, b: *const c_void, count: usize) -> i32;
+    #[cfg_attr(target_arch = "x86", link_name = "__snprintf")]
     fn _snprintf(to: *mut u8, room: usize, format: *const u8, ...) -> i32;
     fn sscanf(from: *const u8, format: *const u8, ...) -> i32;
     fn strtol(from: *const u8, end: *mut *const u8, base: i32) -> i32;
@@ -185,12 +191,15 @@ unsafe extern "C" {
     fn ftell(file: *mut u8) -> i32;
     fn feof(file: *mut u8) -> i32;
     fn remove(path: *const u8) -> i32;
+    #[cfg_attr(target_arch = "x86", link_name = "__errno")]
     fn _errno() -> *mut i32;
     fn wcslen(at: *const u16) -> usize;
+    #[cfg_attr(target_arch = "x86", link_name = "__beginthreadex")]
     fn _beginthreadex(security: usize, stack: u32, start: Start, with: usize, flags: u32, id: *mut u32) -> Handle;
 }
 
-#[link(name = "part", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "part", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "part", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn part_told(why: u32) -> u32;
     fn part_module() -> usize;
@@ -204,7 +213,7 @@ unsafe extern "system" {
 static _fltused: i32 = 0;
 /// `core` names it in functions a panic would unwind; here a panic ends all.
 #[unsafe(no_mangle)]
-extern "system" fn __CxxFrameHandler3() -> ! {
+extern "C" fn __CxxFrameHandler3() -> ! {
     // SAFETY: ends the process.
     unsafe { ExitProcess(102) }
 }
@@ -304,7 +313,7 @@ unsafe fn memory() {
 // Threads and what they wait for.
 
 static COUNT: AtomicU32 = AtomicU32::new(0);
-static mut SECTION: [usize; 5] = [0; 5];
+static mut SECTION: Section = [0; 5];
 static mut PLAIN: u32 = 0;
 extern "system" fn counts(with: usize) -> u32 {
     for _ in 0..200 {
@@ -447,7 +456,10 @@ fn own() -> *mut u64 {
     // SAFETY: how every program reaches its storage.
     unsafe {
         let all: *const *mut u64;
+        #[cfg(target_arch = "x86_64")]
         core::arch::asm!("mov {}, gs:[0x58]", out(reg) all);
+        #[cfg(target_arch = "x86")]
+        core::arch::asm!("mov {}, fs:[0x2c]", out(reg) all);
         all.add((&raw const TLS_INDEX).read_volatile() as usize).read()
     }
 }
@@ -498,6 +510,69 @@ unsafe fn storage() {
 // Exceptions. `guarded(does, with, filter)` is `__try { does(with) }
 // __except (filter(...)) { return code }`, and `finally` is `__finally`.
 
+// Programs for x86 have a chain of who is to be asked, on the stack, from FS:0
+// on: here the frame that Microsoft's compiler makes, with its table of a level
+// around, a filter and what follows.
+#[cfg(target_arch = "x86")]
+core::arch::global_asm!(
+    ".macro guard name, table",
+    ".globl _\\name\\()@8",
+    "_\\name\\()@8:",
+    "    push ebp",
+    "    mov ebp, esp",
+    "    push -1",
+    "    mov eax, offset \\table",
+    "    push eax",
+    "    mov eax, offset __except_handler3",
+    "    push eax",
+    "    push dword ptr fs:[0]",
+    "    mov dword ptr fs:[0], esp",
+    "    sub esp, 12",
+    "    push ebx",
+    "    push esi",
+    "    push edi",
+    "    mov [ebp - 0x18], esp",
+    "    mov dword ptr [ebp - 4], 0",
+    "    push dword ptr [ebp + 12]",
+    "    call dword ptr [ebp + 8]",
+    "    jmp guard_out",
+    ".endm",
+    "guard guarded, guard_table",
+    "guard finally, last_table",
+    "guard_out:",
+    "    mov ecx, [ebp - 0x10]",
+    "    mov dword ptr fs:[0], ecx",
+    "    pop edi",
+    "    pop esi",
+    "    pop ebx",
+    "    mov esp, ebp",
+    "    pop ebp",
+    "    ret 8",
+    "guard_asks:",
+    "    mov eax, [ebp - 0x14]",
+    "    mov ecx, [eax]",
+    "    mov ecx, [ecx]",
+    "    mov [ebp - 0x1c], ecx",
+    "    push ebp",
+    "    push eax",
+    "    call _guard_filter@8",
+    "    ret",
+    "guard_caught:",
+    "    mov esp, [ebp - 0x18]",
+    "    mov eax, [ebp - 0x1c]",
+    "    jmp guard_out",
+    "last_does:",
+    "    push ebp",
+    "    push 1",
+    "    call _at_last@8",
+    "    ret",
+    ".section .rdata, \"dr\"",
+    ".balign 4",
+    "guard_table: .long -1, guard_asks, guard_caught",
+    "last_table: .long -1, 0, last_does",
+    ".text",
+);
+#[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".globl guarded",
     ".def guarded; .scl 2; .type 32; .endef",
@@ -551,11 +626,18 @@ core::arch::global_asm!(
     ".seh_endproc",
 );
 #[link(name = "ntdll", kind = "raw-dylib")]
-unsafe extern "system" {
+unsafe extern "C" {
+    #[cfg(target_arch = "x86_64")]
     fn __C_specific_handler();
+    #[cfg(target_arch = "x86")]
+    fn _except_handler3();
 }
+#[cfg(target_arch = "x86_64")]
 #[used]
-static HANDLER: unsafe extern "system" fn() = __C_specific_handler;
+static HANDLER: unsafe extern "C" fn() = __C_specific_handler;
+#[cfg(target_arch = "x86")]
+#[used]
+static HANDLER: unsafe extern "C" fn() = _except_handler3;
 unsafe extern "system" {
     fn guarded(does: extern "system" fn(usize) -> i32, with: usize) -> i32;
     fn finally(does: extern "system" fn(usize) -> i32, with: usize) -> i32;
@@ -616,8 +698,9 @@ extern "system" fn mends(pointers: *mut Pointers) -> i32 {
             0xe000_0099 if record.count == 2 && record.information[1] == 22 => -1,
             0xc000_0005 if record.information[1] == 8 => {
                 // Whichever register held it.
-                for register in 0..16 {
-                    let register = context.add(0x78 + register * 8).cast::<usize>();
+                let (first, count) = if cfg!(target_arch = "x86") { (0x9c, 6) } else { (0x78, 16) };
+                for register in 0..count {
+                    let register = context.add(first + register * size_of::<usize>()).cast::<usize>();
                     if register.read() == 8 {
                         register.write(&raw const THERE as usize);
                     }
@@ -714,7 +797,7 @@ unsafe fn text_is(file: Handle, wanted: &[u8]) -> bool {
 }
 unsafe fn processes() {
     unsafe {
-        let security = Security { size: 24, descriptor: 0, inherit: 1 };
+        let security = Security { size: size_of::<Security>() as u32, descriptor: 0, inherit: 1 };
         let (mut from, mut into, mut there, mut to) = (null_mut(), null_mut(), null_mut(), null_mut());
         CreatePipe(&mut from, &mut into, &security, 0);
         CreatePipe(&mut there, &mut to, &security, 0);

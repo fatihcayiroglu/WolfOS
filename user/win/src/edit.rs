@@ -2,6 +2,7 @@
 
 use alloc::{boxed::Box, string::String, vec, vec::Vec};
 
+use crate::{Long, Word};
 use crate::gdi;
 use crate::message::{self, focused, send, vk};
 use crate::raw::{get, maybe, put};
@@ -37,7 +38,7 @@ struct Edit {
     /// Where the selection began, and where the caret is.
     anchor: usize,
     caret: usize,
-    font: u64,
+    font: Word,
     height: i32,
     /// First line and first pixel seen.
     top: usize,
@@ -56,22 +57,22 @@ struct Edit {
     place: Option<Place>,
 }
 
-fn with<R>(window: u64, f: impl FnOnce(&mut Edit) -> R) -> Option<R> {
+fn with<R>(window: Word, f: impl FnOnce(&mut Edit) -> R) -> Option<R> {
     state::<Edit, R>(window, f)
 }
-fn told(window: u64, code: u32) {
+fn told(window: Word, code: u32) {
     let id = window::with(window, |w| w.menu & 0xffff).unwrap_or(0);
-    send(window::get_ancestor(window, 1), wm::COMMAND, id | u64::from(code) << 16, window as i64);
+    send(window::get_ancestor(window, 1), wm::COMMAND, id | Word::from(code) << 16, window as Long);
 }
-fn is_multi(window: u64) -> bool {
+fn is_multi(window: Word) -> bool {
     window::style(window) & MULTILINE != 0
 }
-fn wraps(window: u64) -> bool {
+fn wraps(window: Word) -> bool {
     window::style(window) & (MULTILINE | AUTOHSCROLL) == MULTILINE && window::style(window) & ws::HSCROLL == 0
 }
 
 /// Ask how wide text is, with the control's font.
-fn measured<R>(window: u64, f: impl FnOnce(&dyn Fn(&[u16]) -> i32) -> R) -> R {
+fn measured<R>(window: Word, f: impl FnOnce(&dyn Fn(&[u16]) -> i32) -> R) -> R {
     let dc = window::get_dc(window);
     let (font, tab, hidden) = with(window, |e| (e.font, e.tab, e.hidden)).unwrap_or((0, 32, 0));
     let secret = window::style(window) & PASSWORD != 0;
@@ -91,7 +92,7 @@ fn measured<R>(window: u64, f: impl FnOnce(&dyn Fn(&[u16]) -> i32) -> R) -> R {
     answer
 }
 /// The place text is in.
-fn inner(window: u64) -> Place {
+fn inner(window: Word) -> Place {
     let (width, height) = window::client_size(window);
     let edge = i32::from(window::style(window) & ws::BORDER != 0 && window::with(window, |w| w.ex & ws::EX_CLIENTEDGE == 0) == Some(true));
     with(window, |e| {
@@ -114,7 +115,7 @@ fn whole(text: &[u16], at: usize) -> usize {
     if inside || pair { at - 1 } else { at }
 }
 /// Where lines are, after the text changed.
-fn lay_out(window: u64) {
+fn lay_out(window: Word) {
     let wide = if wraps(window) { Some(inner(window).width().max(16)) } else { None };
     let multi = is_multi(window);
     let Some(text) = with(window, |e| core::mem::take(&mut e.text)) else { return };
@@ -166,12 +167,12 @@ impl Edit {
         self.text[line.from..line.to].to_vec()
     }
 }
-fn rows(window: u64) -> usize {
+fn rows(window: Word) -> usize {
     let height = with(window, |e| e.height).unwrap_or(16).max(1);
     (inner(window).height() / height).max(1) as usize
 }
 /// The scroll bars show where the text is.
-fn bars(window: u64) {
+fn bars(window: Word) {
     let style = window::style(window);
     if style & (ws::VSCROLL | ws::HSCROLL) == 0 {
         return;
@@ -185,7 +186,7 @@ fn bars(window: u64) {
         let widest = {
             let lines = with(window, |e| {
                 let mut lines = e.lines.clone();
-                lines.sort_by_key(|l| l.from as i64 - l.to as i64);
+                lines.sort_by_key(|l| l.from as Long - l.to as Long);
                 lines.truncate(8);
                 lines.into_iter().map(|l| e.part(l)).collect::<Vec<_>>()
             }).unwrap_or_default();
@@ -194,7 +195,7 @@ fn bars(window: u64) {
         scroll::info(window, 0, [28, 15, 0, widest + 20, inner(window).width(), left, 0].as_ptr(), true);
     }
 }
-fn indent(window: u64, line: &[u16], measure: &dyn Fn(&[u16]) -> i32) -> i32 {
+fn indent(window: Word, line: &[u16], measure: &dyn Fn(&[u16]) -> i32) -> i32 {
     match window::style(window) & 3 {
         0 => 0,
         way => {
@@ -204,7 +205,7 @@ fn indent(window: u64, line: &[u16], measure: &dyn Fn(&[u16]) -> i32) -> i32 {
     }
 }
 /// Where a character is, in the client area.
-fn point_of(window: u64, at: usize) -> Point {
+fn point_of(window: Word, at: usize) -> Point {
     let place = inner(window);
     let Some((line, n, text, top, left, height)) = with(window, |e| {
         let n = e.line_of(at);
@@ -214,7 +215,7 @@ fn point_of(window: u64, at: usize) -> Point {
     let x = measured(window, |measure| measure(&text[..at.min(line.to) - line.from]) + indent(window, &text, measure));
     (place.left + x - left, place.top + (n as i32 - top as i32) * height)
 }
-fn char_at(window: u64, (x, y): Point) -> usize {
+fn char_at(window: Word, (x, y): Point) -> usize {
     let place = inner(window);
     let Some((line, text, left)) = with(window, |e| {
         let n = (e.top as i32 + (y - place.top).div_euclid(e.height.max(1))).clamp(0, e.lines.len() as i32 - 1) as usize;
@@ -235,7 +236,7 @@ fn char_at(window: u64, (x, y): Point) -> usize {
         line.from + n
     })
 }
-fn place_caret(window: u64) {
+fn place_caret(window: Word) {
     if focused() != window {
         return;
     }
@@ -244,7 +245,7 @@ fn place_caret(window: u64) {
     window::set_caret(x, y);
 }
 /// Scroll until the caret is seen.
-fn follow(window: u64) {
+fn follow(window: Word) {
     let place = inner(window);
     let page = rows(window);
     let caret = with(window, |e| e.caret).unwrap_or(0);
@@ -272,10 +273,10 @@ fn follow(window: u64) {
     }
     place_caret(window);
 }
-fn redraw(window: u64) {
+fn redraw(window: Word) {
     window::invalidate(window, None, true);
 }
-fn select(window: u64, anchor: usize, caret: usize) {
+fn select(window: Word, anchor: usize, caret: usize) {
     let changed = with(window, |e| {
         let before = e.selected();
         let end = e.text.len();
@@ -290,7 +291,7 @@ fn select(window: u64, anchor: usize, caret: usize) {
     follow(window);
 }
 /// Put text where the selection is.
-fn replace(window: u64, new: &[u16], undo: bool, typing: bool) -> bool {
+fn replace(window: Word, new: &[u16], undo: bool, typing: bool) -> bool {
     let style = window::style(window);
     let mut new: Vec<u16> = new.to_vec();
     if style & MULTILINE == 0 {
@@ -335,11 +336,11 @@ fn replace(window: u64, new: &[u16], undo: bool, typing: bool) -> bool {
     !full
 }
 /// What the window's text is elsewhere: for what tells about it.
-fn sync(window: u64) {
+fn sync(window: Word) {
     let text = with(window, |e| e.text.clone()).unwrap_or_default();
     window::with(window, |w| w.text = text);
 }
-fn set_text(window: u64, new: Vec<u16>) {
+fn set_text(window: Word, new: Vec<u16>) {
     with(window, |e| {
         e.text = new;
         (e.anchor, e.caret, e.top, e.left) = (0, 0, 0, 0);
@@ -353,7 +354,7 @@ fn set_text(window: u64, new: Vec<u16>) {
         place_caret(window);
     }
 }
-fn copy(window: u64) -> bool {
+fn copy(window: Word) -> bool {
     if window::style(window) & PASSWORD != 0 {
         return false;
     }
@@ -364,7 +365,7 @@ fn copy(window: u64) -> bool {
     user::set_clipboard_text(&part);
     true
 }
-fn undo(window: u64) -> bool {
+fn undo(window: Word) -> bool {
     let done = with(window, |e| {
         let (text, anchor, caret) = e.undo.take()?;
         e.undo = Some((core::mem::replace(&mut e.text, text), e.anchor, e.caret));
@@ -418,7 +419,7 @@ fn beside(text: &[u16], at: usize, forward: bool) -> usize {
         whole(text, at.saturating_sub(1))
     }
 }
-fn key(window: u64, key: u16) -> bool {
+fn key(window: Word, key: u16) -> bool {
     let (shift, control) = (message::key_state(vk::SHIFT.into()) < 0, message::key_state(vk::CONTROL.into()) < 0);
     let style = window::style(window);
     let page = rows(window) as i32;
@@ -471,7 +472,7 @@ fn key(window: u64, key: u16) -> bool {
     with(window, |e| e.wish = wish);
     true
 }
-fn character(window: u64, unit: u16) {
+fn character(window: Word, unit: u16) {
     let style = window::style(window);
     let writable = style & READONLY == 0;
     match unit {
@@ -518,12 +519,12 @@ fn character(window: u64, unit: u16) {
         }
     }
 }
-fn paint(window: u64, given: u64) {
+fn paint(window: Word, given: Word) {
     let mut paint = Paint::default();
     let dc = if given != 0 { given } else { window::begin_paint(window, &mut paint) };
     let style = window::style(window);
     let gray = style & (READONLY | ws::DISABLED) != 0;
-    let brush = send(window::get_ancestor(window, 1), if gray { wm::CTLCOLORSTATIC } else { wm::CTLCOLOREDIT }, dc, window as i64) as u64;
+    let brush = send(window::get_ancestor(window, 1), if gray { wm::CTLCOLORSTATIC } else { wm::CTLCOLOREDIT }, dc, window as Long) as Word;
     let brush = if brush == 0 { gdi::system_brush(if gray { 15 } else { 5 }) } else { brush };
     let (width, height) = window::client_size(window);
     let all = Place::new(0, 0, width, height);
@@ -592,7 +593,7 @@ fn paint(window: u64, given: u64) {
         window::end_paint(window, &paint);
     }
 }
-fn follow_pointer(window: u64) {
+fn follow_pointer(window: Word) {
     let anchor = with(window, |e| e.anchor).unwrap_or(0);
     message::set_capture(window);
     message::modal(|m| {
@@ -609,7 +610,7 @@ fn follow_pointer(window: u64) {
         message::release_capture();
     }
 }
-fn new_font(window: u64, font: u64) {
+fn new_font(window: Word, font: Word) {
     with(window, |e| e.font = font);
     let dc = window::get_dc(window);
     if font != 0 {
@@ -624,7 +625,7 @@ fn new_font(window: u64, font: u64) {
     });
     lay_out(window);
 }
-fn popup(window: u64, at: Point) {
+fn popup(window: Word, at: Point) {
     let style = window::style(window);
     let Some((selected, any, undoes)) = with(window, |e| (e.anchor != e.caret, !e.text.is_empty(), e.undo.is_some())) else { return };
     let writable = style & READONLY == 0;
@@ -648,7 +649,7 @@ fn popup(window: u64, at: Point) {
     }
 }
 
-pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn proc(window: Word, what: u32, w: Word, l: Long) -> Long {
     match what {
         wm::NCCREATE => {
             let edit = Edit {
@@ -684,8 +685,8 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             told(window, CHANGE);
             return 1;
         }
-        wm::GETTEXT => return with(window, |e| message::give_text(&e.text, l as *mut u16, w as usize)).unwrap_or(0) as i64,
-        wm::GETTEXTLENGTH => return with(window, |e| e.text.len()).unwrap_or(0) as i64,
+        wm::GETTEXT => return with(window, |e| message::give_text(&e.text, l as *mut u16, w as usize)).unwrap_or(0) as Long,
+        wm::GETTEXTLENGTH => return with(window, |e| e.text.len()).unwrap_or(0) as Long,
         wm::SETFONT => {
             new_font(window, w);
             redraw(window);
@@ -697,7 +698,7 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             }
             return 0;
         }
-        wm::GETFONT => return with(window, |e| e.font).unwrap_or(0) as i64,
+        wm::GETFONT => return with(window, |e| e.font).unwrap_or(0) as Long,
         wm::SIZE => {
             lay_out(window);
             redraw(window);
@@ -784,7 +785,7 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             return 0;
         }
         wm::VSCROLL => {
-            let page = rows(window) as i64;
+            let page = rows(window) as Long;
             let by = match w & 0xffff {
                 0 => -1,
                 1 => 1,
@@ -793,10 +794,10 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
                 4 | 5 => {
                     let mut info = [28, 0x17, 0, 0, 0, 0, 0];
                     scroll::get_info(window, 1, info.as_mut_ptr());
-                    i64::from(info[6]) - with(window, |e| e.top).unwrap_or(0) as i64
+                    Long::from(info[6]) - with(window, |e| e.top).unwrap_or(0) as Long
                 }
-                6 => i64::from(i32::MIN),
-                7 => i64::from(i32::MAX),
+                6 => Long::from(i32::MIN),
+                7 => Long::from(i32::MAX),
                 _ => return 0,
             };
             send(window, 0xb6, 0, by);
@@ -849,7 +850,7 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
         _ => {}
     }
     // EM_*
-    let edit = |f: &mut dyn FnMut(&mut Edit) -> i64| with(window, |e| f(e)).unwrap_or(0);
+    let edit = |f: &mut dyn FnMut(&mut Edit) -> Long| with(window, |e| f(e)).unwrap_or(0);
     match what {
         // GETSEL
         0xb0 => {
@@ -894,7 +895,7 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             }
             let last = with(window, |e| e.lines.len()).unwrap_or(1).saturating_sub(rows(window));
             edit(&mut |e| {
-                e.top = (e.top as i64 + l).clamp(0, last as i64) as usize;
+                e.top = (e.top as Long + l).clamp(0, last as Long) as usize;
                 0
             });
             bars(window);
@@ -913,23 +914,23 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             0
         }),
         // GETLINECOUNT, LINEINDEX, LINELENGTH, LINEFROMCHAR, GETLINE
-        0xba => edit(&mut |e| e.lines.len() as i64),
+        0xba => edit(&mut |e| e.lines.len() as Long),
         0xbb => edit(&mut |e| {
             let n = if w as i32 == -1 { e.line_of(e.caret) } else { w as usize };
-            e.lines.get(n).map_or(-1, |l| l.from as i64)
+            e.lines.get(n).map_or(-1, |l| l.from as Long)
         }),
         0xc1 => edit(&mut |e| {
             let at = if w as i32 == -1 { e.caret } else { w as usize };
             let line = e.lines[e.line_of(at)];
-            (line.to - line.from) as i64
+            (line.to - line.from) as Long
         }),
-        0xc9 => edit(&mut |e| e.line_of(if w as i32 == -1 { e.caret } else { w as usize }) as i64),
+        0xc9 => edit(&mut |e| e.line_of(if w as i32 == -1 { e.caret } else { w as usize }) as Long),
         0xc4 => {
             let room = usize::from(get(l as *const u16));
             let Some(line) = with(window, |e| e.lines.get(w as usize).map(|&l| e.part(l))).flatten() else { return 0 };
             let count = line.len().min(room);
             line[..count].iter().enumerate().for_each(|(n, &u)| put((l as *mut u16).wrapping_add(n), u));
-            count as i64
+            count as Long
         }
         // REPLACESEL
         0xc2 => {
@@ -941,7 +942,7 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             e.limit = if w == 0 { 0x7fff_fffe } else { w as usize };
             0
         }),
-        0xd5 => edit(&mut |e| e.limit as i64),
+        0xd5 => edit(&mut |e| e.limit as Long),
         // CANUNDO, EMPTYUNDOBUFFER
         0xc6 => edit(&mut |e| e.undo.is_some().into()),
         0xcd => edit(&mut |e| {
@@ -965,14 +966,14 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
         0xcc => {
             window::with(window, |v| v.style = if w != 0 { v.style | PASSWORD } else { v.style & !PASSWORD });
             edit(&mut |e| {
-                e.hidden = if w == u64::from(b'*') { 0x25cf } else { w as u16 };
+                e.hidden = if w == Word::from(b'*') { 0x25cf } else { w as u16 };
                 0
             });
             redraw(window);
             0
         }
         0xd2 => if window::style(window) & PASSWORD != 0 { edit(&mut |e| e.hidden.into()) } else { 0 },
-        0xce => edit(&mut |e| e.top as i64),
+        0xce => edit(&mut |e| e.top as Long),
         // SETREADONLY
         0xcf => {
             window::with(window, |v| v.style = if w != 0 { v.style | READONLY } else { v.style & !READONLY });

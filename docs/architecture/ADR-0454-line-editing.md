@@ -31,5 +31,5 @@ made, listed, selected, copied and pasted.
 
 - In a row of more than 256 clusters the arrows go by the text's order.
 - In a row that wraps the arrows take it as one row.
-- Programs draw their own text and have no selection yet.
-- The clipboard holds 1024 bytes.
+- Programs draw their own text; their clipboard is ADR-0553, which also made it
+  larger than the 1024 bytes it had here.

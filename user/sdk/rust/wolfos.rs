@@ -12,6 +12,7 @@
 
 #![no_std]
 
+#[cfg(not(target_arch = "x86"))]
 use core::arch::asm;
 
 pub mod access;
@@ -23,6 +24,10 @@ pub use date::Date;
 pub extern crate alloc;
 
 mod heap;
+#[cfg(target_arch = "x86")]
+mod short;
+#[cfg(target_arch = "x86")]
+pub use short::{SHORT_CODE, attach, call, detach, map, map_at, taken, unmap};
 
 struct Mapped;
 
@@ -79,6 +84,9 @@ pub mod sys {
     pub const TRAPS: u64 = 38;
     pub const TRAP_RETURN: u64 = 39;
     pub const FS_BASE: u64 = 97;
+    pub const TERM_READ: u64 = 98;
+    pub const TERM_MODE: u64 = 99;
+    pub const TERM_WRITE: u64 = 100;
     pub const MEM_MAP: u64 = 40;
     pub const MEM_UNMAP: u64 = 41;
     pub const MEM_PROTECT: u64 = 42;
@@ -105,6 +113,8 @@ pub mod sys {
     pub const WIN_ACCESS: u64 = 81;
     pub const WIN_TITLE: u64 = 93;
     pub const WIN_SIZE: u64 = 94;
+    pub const CLIP_SET: u64 = 101;
+    pub const CLIP_GET: u64 = 102;
     pub const FONTS: u64 = 95;
     pub const ASK: u64 = 96;
     pub const AUDIO_STATUS: u64 = 63;
@@ -131,6 +141,7 @@ pub mod sys {
 }
 
 /// A system call: the result, or a negative errno.
+#[cfg(not(target_arch = "x86"))]
 #[inline(always)]
 pub fn call(number: u64, a: u64, b: u64, c: u64) -> i64 {
     let result: i64;
@@ -312,6 +323,84 @@ macro_rules! print {
 macro_rules! println {
     () => {{ $crate::print!("\n"); }};
     ($($t:tt)*) => {{ $crate::print!($($t)*); $crate::print!("\n"); }};
+}
+
+/// What the user types in WolfTerminal (ADR-0551), for the program it waits for
+/// and those that one started.
+pub mod terminal {
+    use super::{call, check, sys};
+    /// Whole lines, which the user can still change; what is typed is shown.
+    /// Both are so at the start.
+    pub const LINES: u64 = 1;
+    pub const ECHO: u64 = 2;
+    /// Ctrl-C does not end the program but is counted.
+    pub const NOTICE: u64 = 4;
+    /// Ctrl-C is read like any other key.
+    pub const KEY: u64 = 8;
+    /// `\n` goes down only.
+    pub const PLAIN: u64 = 16;
+    const KEEP: u64 = u64::MAX;
+    /// No input came in that time.
+    pub const EAGAIN: u64 = 11;
+    /// Ctrl-C was pressed: `state` says how often.
+    pub const EINTR: u64 = 4;
+    /// Nobody types for this program.
+    pub const ENOTTY: u64 = 25;
+    const MOST: usize = 1024;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct State {
+        pub mode: u64,
+        pub columns: u16,
+        pub rows: u16,
+        /// How often Ctrl-C was pressed, modulo 256.
+        pub stops: u8,
+    }
+
+    fn told(answer: i64) -> Result<State, u64> {
+        check(answer).map(|told| State { mode: told & 0xffff, columns: (told >> 16) as u16, rows: (told >> 32) as u16, stops: (told >> 48) as u8 })
+    }
+
+    pub fn state() -> Result<State, u64> { told(call(sys::TERM_MODE, KEEP, 0, 0)) }
+    pub fn set(mode: u64) -> Result<State, u64> { told(call(sys::TERM_MODE, mode, 0, 0)) }
+
+    /// What was typed, a line at the most where lines are read, waiting up to
+    /// `ticks` of at most 1000; 0 at the end (Ctrl-D).
+    pub fn read(to: &mut [u8], ticks: u64) -> Result<usize, u64> {
+        if to.is_empty() {
+            return Ok(0);
+        }
+        check(call(sys::TERM_READ, to.as_mut_ptr() as u64, to.len() as u64, ticks)).map(|n| n as usize)
+    }
+
+    /// How much can be read, waiting as long.
+    pub fn ready(ticks: u64) -> Result<usize, u64> { check(call(sys::TERM_READ, 0, 0, ticks)).map(|n| n as usize) }
+
+    /// The next line without its end, or None after the last. One longer than
+    /// `to` comes in pieces.
+    pub fn line(to: &mut [u8]) -> Option<&str> {
+        let n = loop {
+            match read(to, 1000) {
+                Ok(0) => return None,
+                Ok(n) => break n,
+                Err(EAGAIN | EINTR) => {}
+                Err(_) => return None,
+            }
+        };
+        let line = to[..n].strip_suffix(b"\n").unwrap_or(&to[..n]);
+        Some(core::str::from_utf8(line).unwrap_or("?"))
+    }
+
+    /// Show all of it at once: also colours and the cursor's movements. The
+    /// column and row the cursor then is in, from 0 on.
+    pub fn write(bytes: &[u8]) -> (u16, u16) {
+        let place = bytes.chunks(MOST).map(|part| call(sys::TERM_WRITE, part.as_ptr() as u64, part.len() as u64, 0)).last().unwrap_or(0);
+        (place as u16, (place >> 16) as u16)
+    }
+    pub fn place() -> (u16, u16) {
+        let place = call(sys::TERM_WRITE, b"".as_ptr() as u64, 0, 0);
+        (place as u16, (place >> 16) as u16)
+    }
 }
 
 /// Byte streams to a host's TCP port (ADR-0431), once the user typed
@@ -644,9 +733,11 @@ pub fn each_entry(path: &str, mut each: impl FnMut(&str, bool)) -> Result<usize,
 }
 
 /// Pages from MEM_MAP: never executable, freed when the program ends.
+#[cfg(not(target_arch = "x86"))]
 pub fn map(pages: u64, writable: bool) -> Result<*mut u8, u64> {
     check(call(sys::MEM_MAP, pages, if writable { 3 } else { 1 }, 0)).map(|a| a as *mut u8)
 }
+#[cfg(not(target_arch = "x86"))]
 pub fn unmap(at: *mut u8, pages: u64) -> Result<(), u64> {
     check(call(sys::MEM_UNMAP, at as u64, pages, 0)).map(|_| ())
 }
@@ -731,6 +822,10 @@ pub fn shm_grant(region: u64, pid: u64, writable: Option<bool>) -> Result<(), u6
 pub fn shm_attach(region: u64, writable: bool) -> Result<*mut u8, u64> {
     check(call(sys::SHM_ATTACH, region, if writable { 3 } else { 1 }, 0)).map(|a| a as *mut u8)
 }
+/// The same by a program that knows how many pages the region has: one of
+/// 32-bit code finds the place itself (`short.rs`).
+#[cfg(not(target_arch = "x86"))]
+pub fn attach(region: u64, _pages: u64, writable: bool) -> Result<*mut u8, u64> { shm_attach(region, writable) }
 pub fn shm_detach(at: *mut u8) -> Result<(), u64> {
     check(call(sys::SHM_DETACH, at as u64, 0, 0)).map(|_| ())
 }
@@ -823,6 +918,40 @@ impl Window {
     /// an EV_RESIZE says how large it became (ADR-0517).
     pub fn size(&self, width: u32, height: u32) -> Result<(), u64> {
         check(call(sys::WIN_SIZE, self.0, ((width as u64) << 16) | height as u64, 0)).map(|_| ())
+    }
+    /// Put `text` on the desktop's clipboard, at most 32 KiB, after the person
+    /// did something in this window; EACCES (13) if they did not (ADR-0553).
+    pub fn copy(&self, text: &str) -> Result<(), u64> {
+        if text.len() > 32 * 1024 {
+            return Err(22);
+        }
+        let mut at = 0u64;
+        loop {
+            let part = text.as_bytes()[at as usize..].chunks(4096).next().unwrap_or(b"");
+            check(call(sys::CLIP_SET, self.0, part.as_ptr() as u64, at << 32 | part.len() as u64))?;
+            at += part.len() as u64;
+            if at as usize == text.len() {
+                return Ok(());
+            }
+        }
+    }
+    /// What is on the clipboard, for `take`, a part at a time that may end within
+    /// a letter: once the person pressed Ctrl+V or Shift+Insert in this window;
+    /// EACCES (13) if they did not.
+    pub fn paste(&self, mut take: impl FnMut(&[u8])) -> Result<(), u64> {
+        let (mut part, mut at) = ([0u8; 1024], 0u64);
+        loop {
+            let len = check(call(sys::CLIP_GET, self.0, part.as_mut_ptr() as u64, at << 32 | part.len() as u64))?;
+            if len == 0 {
+                return Ok(());
+            }
+            take(&part[..(len as usize).min(part.len())]);
+            at += len;
+        }
+    }
+    /// Whether there is a text to paste.
+    pub fn can_paste(&self) -> bool {
+        call(sys::CLIP_GET, self.0, 0, 0) == 1
     }
     /// The next event, waiting up to `timeout` ticks; None if none came.
     pub fn event(&self, timeout: u64) -> Result<Option<Event>, u64> {
@@ -1041,6 +1170,7 @@ pub fn start(argc: usize, argv: *const *const u8, main: fn(Args) -> i32) -> ! {
 }
 
 /// `_start` for a program whose main is `fn(Args) -> i32`.
+#[cfg(not(target_arch = "x86"))]
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {

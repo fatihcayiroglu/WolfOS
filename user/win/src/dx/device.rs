@@ -6,6 +6,7 @@ use core::cell::{Cell, RefCell};
 
 use super::context::Context;
 use super::object::*;
+use crate::Word;
 use crate::raw::{bytes, get, maybe, put, room};
 use crate::text;
 use wolfos_wolfdx::draw::{Attribute, Blend, Counts, DepthStencil, Face, Raster, Target};
@@ -191,7 +192,7 @@ pub fn make(adapter: &Object, flags: u32) -> &'static Object {
 }
 
 /// Hand out what was made, or only say that it could be.
-fn hand(this: u64, kind: Kind, to: *mut u64) -> u32 {
+fn hand(this: Word, kind: Kind, to: *mut Word) -> u32 {
     if to.is_null() {
         return 1;
     }
@@ -207,15 +208,23 @@ fn memory_for(count: usize) -> Option<Box<[Cell<u128>]>> {
     memory.resize(count, Cell::new(0));
     Some(memory.into_boxed_slice())
 }
-/// D3D11_SUBRESOURCE_DATA for every size of every layer.
-fn bring(resource: &Resource, from: *const [u64; 2]) {
+/// D3D11_SUBRESOURCE_DATA
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Given {
+    at: *const u8,
+    row: u32,
+    slice: u32,
+}
+/// One for every size of every layer.
+fn bring(resource: &Resource, from: *const Given) {
     if from.is_null() {
         return;
     }
     let count = resource.count_levels() * resource.layout.layers;
     for n in 0..count.max(1) {
-        let [at, pitches] = get(from.wrapping_add(n as usize));
-        write(resource, n, None, at as *const u8, pitches as u32 as usize, (pitches >> 32) as usize);
+        let Given { at, row, slice } = get(from.wrapping_add(n as usize));
+        write(resource, n, None, at, row as usize, slice as usize);
     }
 }
 /// Bring a program's bytes into a part; of a buffer the part's left and right.
@@ -311,7 +320,7 @@ fn new_resource(new: &New, has_data: bool) -> Result<Resource, u32> {
         filled: Cell::new(0), shown: false, important: Cell::new(0),
     })
 }
-fn make_resource(this: u64, new: &New, data: *const [u64; 2], to: *mut u64) -> u32 {
+fn make_resource(this: Word, new: &New, data: *const Given, to: *mut Word) -> u32 {
     maybe(to, 0);
     match new_resource(new, !data.is_null()) {
         Ok(resource) => {
@@ -326,15 +335,15 @@ pub fn picture(format: u32, width: u32, height: u32, bind: u32) -> Result<Resour
     let new = New { shape: Shape::Two, format, sides: [width, height, 1], levels: 1, layers: 1, usage: 0, bind, cpu: 0, misc: 0, stride: 0 };
     new_resource(&new, false).map(|r| Resource { shown: true, ..r })
 }
-extern "win64" fn create_buffer(this: u64, from: *const [u32; 6], data: *const [u64; 2], to: *mut u64) -> u32 {
+extern "win64" fn create_buffer(this: Word, from: *const [u32; 6], data: *const Given, to: *mut Word) -> u32 {
     let [size, usage, bind, cpu, misc, stride] = get(from);
     make_resource(this, &New { shape: Shape::Buffer, format: 0, sides: [size, 1, 1], levels: 1, layers: 1, usage, bind, cpu, misc, stride }, data, to)
 }
-extern "win64" fn create_texture_1(this: u64, from: *const [u32; 8], data: *const [u64; 2], to: *mut u64) -> u32 {
+extern "win64" fn create_texture_1(this: Word, from: *const [u32; 8], data: *const Given, to: *mut Word) -> u32 {
     let [width, levels, layers, format, usage, bind, cpu, misc] = get(from);
     make_resource(this, &New { shape: Shape::One, format, sides: [width, 1, 1], levels, layers, usage, bind, cpu, misc, stride: 0 }, data, to)
 }
-extern "win64" fn create_texture_2(this: u64, from: *const [u32; 11], data: *const [u64; 2], to: *mut u64) -> u32 {
+extern "win64" fn create_texture_2(this: Word, from: *const [u32; 11], data: *const Given, to: *mut Word) -> u32 {
     let [width, height, levels, layers, format, samples, quality, usage, bind, cpu, misc] = get(from);
     if (samples, quality) != (1, 0) {
         maybe(to, 0);
@@ -342,12 +351,12 @@ extern "win64" fn create_texture_2(this: u64, from: *const [u32; 11], data: *con
     }
     make_resource(this, &New { shape: Shape::Two, format, sides: [width, height, 1], levels, layers, usage, bind, cpu, misc, stride: 0 }, data, to)
 }
-extern "win64" fn create_texture_3(this: u64, from: *const [u32; 9], data: *const [u64; 2], to: *mut u64) -> u32 {
+extern "win64" fn create_texture_3(this: Word, from: *const [u32; 9], data: *const Given, to: *mut Word) -> u32 {
     let [width, height, depth, levels, format, usage, bind, cpu, misc] = get(from);
     make_resource(this, &New { shape: Shape::Three, format, sides: [width, height, depth], levels, layers: 1, usage, bind, cpu, misc, stride: 0 }, data, to)
 }
 /// The description a resource was made by, for each shape.
-extern "win64" fn resource_desc(this: u64, to: *mut u8) {
+extern "win64" fn resource_desc(this: Word, to: *mut u8) {
     let Some(r) = of(this).resource() else { return };
     let [width, height, depth] = r.sides;
     let (levels, layers, format) = (r.count_levels(), r.layout.layers, r.layout.format);
@@ -359,16 +368,16 @@ extern "win64" fn resource_desc(this: u64, to: *mut u8) {
         Shape::Three => put(to.cast(), ([width, height, depth, levels, format], rest)),
     }
 }
-extern "win64" fn resource_type(this: u64, to: *mut u32) {
+extern "win64" fn resource_type(this: Word, to: *mut u32) {
     // D3D11_RESOURCE_DIMENSION_*
     put(to, of(this).resource().map_or(0, |r| r.shape as u32 + 1));
 }
-pub extern "win64" fn set_important(this: u64, how: u32) {
+pub extern "win64" fn set_important(this: Word, how: u32) {
     if let Some(r) = of(this).resource() {
         r.important.set(how);
     }
 }
-pub extern "win64" fn important(this: u64) -> u32 {
+pub extern "win64" fn important(this: Word) -> u32 {
     of(this).resource().map_or(0, |r| r.important.get())
 }
 
@@ -570,29 +579,29 @@ impl View {
                 || overlap(self.first_level, self.levels, other.first_level, other.levels) && (self.dimension == Dimension::Three || overlap(self.first_layer, self.layers, other.first_layer, other.layers)))
     }
 }
-fn make_view(this: u64, what: ViewOf, resource: u64, from: *const u32, to: *mut u64) -> u32 {
+fn make_view(this: Word, what: ViewOf, resource: Word, from: *const u32, to: *mut Word) -> u32 {
     maybe(to, 0);
     match maybe_of(resource).and_then(|r| new_view(what, r, from)) {
         Some(view) => hand(this, Kind::View(view), to),
         None => INVALID,
     }
 }
-extern "win64" fn create_resource_view(this: u64, resource: u64, from: *const u32, to: *mut u64) -> u32 {
+extern "win64" fn create_resource_view(this: Word, resource: Word, from: *const u32, to: *mut Word) -> u32 {
     make_view(this, ViewOf::Resource, resource, from, to)
 }
-extern "win64" fn create_unordered_view(this: u64, resource: u64, from: *const u32, to: *mut u64) -> u32 {
+extern "win64" fn create_unordered_view(this: Word, resource: Word, from: *const u32, to: *mut Word) -> u32 {
     make_view(this, ViewOf::Unordered, resource, from, to)
 }
-extern "win64" fn create_target_view(this: u64, resource: u64, from: *const u32, to: *mut u64) -> u32 {
+extern "win64" fn create_target_view(this: Word, resource: Word, from: *const u32, to: *mut Word) -> u32 {
     make_view(this, ViewOf::Target, resource, from, to)
 }
-extern "win64" fn create_depth_view(this: u64, resource: u64, from: *const u32, to: *mut u64) -> u32 {
+extern "win64" fn create_depth_view(this: Word, resource: Word, from: *const u32, to: *mut Word) -> u32 {
     make_view(this, ViewOf::Depth, resource, from, to)
 }
-extern "win64" fn view_resource(this: u64, to: *mut u64) {
+extern "win64" fn view_resource(this: Word, to: *mut Word) {
     put(to, of(this).view().map_or(0, |v| v.resource.given()));
 }
-extern "win64" fn view_desc(this: u64, to: *mut u32) {
+extern "win64" fn view_desc(this: Word, to: *mut u32) {
     if let Some(view) = of(this).view() {
         // Those of resources and of depths have six words, the others five.
         let count = if matches!(view.of, ViewOf::Resource | ViewOf::Depth) { 6 } else { 5 };
@@ -603,16 +612,16 @@ extern "win64" fn view_desc(this: u64, to: *mut u32) {
 // Shaders.
 
 /// The bytes of a container, whose length is in it.
-fn code<'a>(from: *const u8, count: u64) -> &'a [u8] {
+fn code<'a>(from: *const u8, count: Word) -> &'a [u8] {
     if from.is_null() { &[] } else { bytes(from, count as usize) }
 }
-fn read_shader(from: *const u8, count: u64) -> Option<Shader> {
+fn read_shader(from: *const u8, count: Word) -> Option<Shader> {
     let shader = shader::read(code(from, count)).ok()?;
     // Groups of threads are the one thing older devices may have more of.
     let fine = shader.model <= MODEL || shader.stage == Stage::Compute && shader.model <= 41;
     fine.then_some(shader)
 }
-fn make_shader(this: u64, stage: Stage, from: *const u8, count: u64, linkage: u64, to: *mut u64) -> u32 {
+fn make_shader(this: Word, stage: Stage, from: *const u8, count: Word, linkage: Word, to: *mut Word) -> u32 {
     maybe(to, 0);
     match read_shader(from, count).filter(|s| s.stage == stage && linkage == 0) {
         Some(shader) => hand(this, Kind::Shader(Box::new(shader), None), to),
@@ -621,7 +630,7 @@ fn make_shader(this: u64, stage: Stage, from: *const u8, count: u64, linkage: u6
 }
 macro_rules! shaders {
     ($($name:ident $stage:ident),*) => {
-        $(extern "win64" fn $name(this: u64, from: *const u8, count: u64, linkage: u64, to: *mut u64) -> u32 {
+        $(extern "win64" fn $name(this: Word, from: *const u8, count: Word, linkage: Word, to: *mut Word) -> u32 {
             make_shader(this, Stage::$stage, from, count, linkage, to)
         })*
     };
@@ -645,7 +654,7 @@ struct Entry {
 }
 #[allow(clippy::too_many_arguments)]
 extern "win64" fn create_capturing(
-    this: u64, from: *const u8, count: u64, entries: *const Entry, entry_count: u32, strides: *const u32, stride_count: u32, drawn: u32, linkage: u64, to: *mut u64,
+    this: Word, from: *const u8, count: Word, entries: *const Entry, entry_count: u32, strides: *const u32, stride_count: u32, drawn: u32, linkage: Word, to: *mut Word,
 ) -> u32 {
     maybe(to, 0);
     let Some(shader) = read_shader(from, count).filter(|s| matches!(s.stage, Stage::Vertex | Stage::Geometry) && linkage == 0) else { return INVALID };
@@ -686,7 +695,7 @@ struct InputElement {
     by_instance: u32,
     rate: u32,
 }
-extern "win64" fn create_input_layout(this: u64, from: *const InputElement, count: u32, bytecode: *const u8, size: u64, to: *mut u64) -> u32 {
+extern "win64" fn create_input_layout(this: Word, from: *const InputElement, count: u32, bytecode: *const u8, size: Word, to: *mut Word) -> u32 {
     maybe(to, 0);
     let Ok(shader) = shader::read(code(bytecode, size)) else { return INVALID };
     let mut attributes = Vec::new();
@@ -747,15 +756,15 @@ fn new_blending(from: *const u32, later: bool) -> Option<Blending> {
     }
     Some(Blending { to_coverage: word(0) != 0, independent, targets })
 }
-extern "win64" fn create_blend(this: u64, from: *const u32, to: *mut u64) -> u32 {
+extern "win64" fn create_blend(this: Word, from: *const u32, to: *mut Word) -> u32 {
     maybe(to, 0);
     new_blending(from, false).map_or(INVALID, |b| hand(this, Kind::State(State::Blend(b)), to))
 }
-extern "win64" fn create_blend_1(this: u64, from: *const u32, to: *mut u64) -> u32 {
+extern "win64" fn create_blend_1(this: Word, from: *const u32, to: *mut Word) -> u32 {
     maybe(to, 0);
     new_blending(from, true).map_or(INVALID, |b| hand(this, Kind::State(State::Blend(b)), to))
 }
-fn make_raster(this: u64, from: *const u32, later: bool, to: *mut u64) -> u32 {
+fn make_raster(this: Word, from: *const u32, later: bool, to: *mut Word) -> u32 {
     maybe(to, 0);
     let mut words = [3, 3, 0, 0, 0, 0, 1, 0, 0, 0, 0];
     if !from.is_null() {
@@ -777,13 +786,13 @@ fn make_raster(this: u64, from: *const u32, later: bool, to: *mut u64) -> u32 {
     };
     hand(this, Kind::State(State::Raster(raster, words)), to)
 }
-extern "win64" fn create_raster(this: u64, from: *const u32, to: *mut u64) -> u32 {
+extern "win64" fn create_raster(this: Word, from: *const u32, to: *mut Word) -> u32 {
     make_raster(this, from, false, to)
 }
-extern "win64" fn create_raster_1(this: u64, from: *const u32, to: *mut u64) -> u32 {
+extern "win64" fn create_raster_1(this: Word, from: *const u32, to: *mut Word) -> u32 {
     make_raster(this, from, true, to)
 }
-extern "win64" fn create_depth_stencil(this: u64, from: *const [u32; 13], to: *mut u64) -> u32 {
+extern "win64" fn create_depth_stencil(this: Word, from: *const [u32; 13], to: *mut Word) -> u32 {
     maybe(to, 0);
     // Enabled, all written, less, no stencil, both masks, and faces that keep.
     let words = if from.is_null() { [1, 1, 2, 0, 0xffff, 1, 1, 1, 8, 1, 1, 1, 8] } else { get(from) };
@@ -797,7 +806,7 @@ extern "win64" fn create_depth_stencil(this: u64, from: *const [u32; 13], to: *m
     }
     hand(this, Kind::State(State::DepthStencil(state, words)), to)
 }
-extern "win64" fn create_sampler(this: u64, from: *const [u32; 13], to: *mut u64) -> u32 {
+extern "win64" fn create_sampler(this: Word, from: *const [u32; 13], to: *mut Word) -> u32 {
     maybe(to, 0);
     if from.is_null() {
         return INVALID;
@@ -824,7 +833,7 @@ extern "win64" fn create_sampler(this: u64, from: *const [u32; 13], to: *mut u64
     };
     hand(this, Kind::State(State::Sampler(sampler, words)), to)
 }
-extern "win64" fn state_desc(this: u64, to: *mut u32) {
+extern "win64" fn state_desc(this: Word, to: *mut u32) {
     let Kind::State(state) = &of(this).kind else { return };
     let give = |words: &[u32]| words.iter().enumerate().for_each(|(n, w)| put(to.wrapping_add(n), *w));
     match state {
@@ -834,7 +843,7 @@ extern "win64" fn state_desc(this: u64, to: *mut u32) {
     }
 }
 /// The later descriptions of blending and of the rasterizer.
-extern "win64" fn state_desc_1(this: u64, to: *mut u32) {
+extern "win64" fn state_desc_1(this: Word, to: *mut u32) {
     match &of(this).kind {
         Kind::State(State::Blend(b)) => give_blending(b, true, to),
         Kind::State(State::Raster(_, words)) => put(to.cast(), *words),
@@ -859,7 +868,7 @@ fn give_blending(b: &Blending, later: bool, to: *mut u32) {
 
 // Questions about what was drawn.
 
-extern "win64" fn create_query(this: u64, from: *const [u32; 2], to: *mut u64) -> u32 {
+extern "win64" fn create_query(this: Word, from: *const [u32; 2], to: *mut Word) -> u32 {
     maybe(to, 0);
     let [what, flags] = get(from);
     if what > 15 {
@@ -867,17 +876,17 @@ extern "win64" fn create_query(this: u64, from: *const [u32; 2], to: *mut u64) -
     }
     hand(this, Kind::Query(Query { what, flags, from: Cell::default(), to: Cell::default(), time: Cell::new(0) }), to)
 }
-extern "win64" fn create_predicate(this: u64, from: *const [u32; 2], to: *mut u64) -> u32 {
+extern "win64" fn create_predicate(this: Word, from: *const [u32; 2], to: *mut Word) -> u32 {
     if !matches!(get(from)[0], 5 | 7 | 9 | 11 | 13 | 15) {
         maybe(to, 0);
         return INVALID;
     }
     create_query(this, from, to)
 }
-extern "win64" fn query_size(this: u64) -> u32 {
+extern "win64" fn query_size(this: Word) -> u32 {
     of(this).query().map_or(0, |q| q.result().1 as u32)
 }
-extern "win64" fn query_desc(this: u64, to: *mut [u32; 2]) {
+extern "win64" fn query_desc(this: Word, to: *mut [u32; 2]) {
     if let Some(query) = of(this).query() {
         put(to, [query.what, query.flags]);
     }
@@ -901,20 +910,20 @@ pub fn answer(query: &Query, to: *mut u8, count: u32) -> u32 {
 
 // What there is.
 
-extern "win64" fn create_deferred(_this: u64, _flags: u32, to: *mut u64) -> u32 {
+extern "win64" fn create_deferred(_this: Word, _flags: u32, to: *mut Word) -> u32 {
     maybe(to, 0);
     NOT_THERE
 }
 /// Those that give an object in the third and the fourth word.
-extern "win64" fn none_in_2(_this: u64, _a: u64, to: *mut u64) -> u32 {
+extern "win64" fn none_in_2(_this: Word, _a: Word, to: *mut Word) -> u32 {
     maybe(to, 0);
     NOT_THERE
 }
-extern "win64" fn none_in_3(_this: u64, _a: u64, _b: u64, to: *mut u64) -> u32 {
+extern "win64" fn none_in_3(_this: Word, _a: Word, _b: Word, to: *mut Word) -> u32 {
     maybe(to, 0);
     NOT_THERE
 }
-extern "win64" fn create_linkage(_this: u64, to: *mut u64) -> u32 {
+extern "win64" fn create_linkage(_this: Word, to: *mut Word) -> u32 {
     maybe(to, 0);
     NOT_THERE
 }
@@ -967,19 +976,19 @@ fn support(format: u32) -> u32 {
     }
     all
 }
-extern "win64" fn check_format(_this: u64, format: u32, to: *mut u32) -> u32 {
+extern "win64" fn check_format(_this: Word, format: u32, to: *mut u32) -> u32 {
     let all = support(format);
     maybe(to, all);
     if all == 0 { FAIL } else { OK }
 }
-extern "win64" fn check_samples(_this: u64, format: u32, count: u32, to: *mut u32) -> u32 {
+extern "win64" fn check_samples(_this: Word, format: u32, count: u32, to: *mut u32) -> u32 {
     put(to, u32::from(count == 1 && format::known(format)));
     if count == 0 { FAIL } else { OK }
 }
-extern "win64" fn counter_info(_this: u64, to: *mut [u32; 3]) {
+extern "win64" fn counter_info(_this: Word, to: *mut [u32; 3]) {
     put(to, [0; 3]);
 }
-extern "win64" fn check_feature(_this: u64, what: u32, to: *mut u32, size: u32) -> u32 {
+extern "win64" fn check_feature(_this: Word, what: u32, to: *mut u32, size: u32) -> u32 {
     // Each is so many words, of which the first ones say yes to something.
     let words: &[u32] = match what {
         // THREADING: neither at the same time nor lists made by a driver.
@@ -1018,23 +1027,23 @@ extern "win64" fn check_feature(_this: u64, what: u32, to: *mut u32, size: u32) 
     words.iter().enumerate().for_each(|(n, w)| put(to.wrapping_add(n), *w));
     OK
 }
-extern "win64" fn level(this: u64) -> u32 {
+extern "win64" fn level(this: Word) -> u32 {
     of(this).device().level
 }
-extern "win64" fn flags(this: u64) -> u32 {
+extern "win64" fn flags(this: Word) -> u32 {
     of(this).device().flags
 }
-extern "win64" fn why_gone(_this: u64) -> u32 {
+extern "win64" fn why_gone(_this: Word) -> u32 {
     OK
 }
-extern "win64" fn get_context(this: u64, to: *mut u64) {
+extern "win64" fn get_context(this: Word, to: *mut Word) {
     put(to, of(this).device().context.borrow().as_ref().map_or(0, |c| c.given()));
 }
-extern "win64" fn set_raises(this: u64, how: u32) -> u32 {
+extern "win64" fn set_raises(this: Word, how: u32) -> u32 {
     of(this).device().raises.set(how);
     OK
 }
-extern "win64" fn raises(this: u64) -> u32 {
+extern "win64" fn raises(this: Word) -> u32 {
     of(this).device().raises.get()
 }
 
@@ -1047,8 +1056,8 @@ pub static DEVICE: Table<50> = table![
     query_interface, add_ref, release, create_buffer, create_texture_1, create_texture_2, create_texture_3, create_resource_view, create_unordered_view,
     create_target_view, create_depth_view, create_input_layout, create_vertex, create_geometry, create_capturing, create_pixel, create_hull, create_domain,
     create_compute, create_linkage, create_blend, create_depth_stencil, create_raster, create_sampler, create_query, create_predicate, none_in_2,
-    create_deferred, none_in_3, check_format, check_samples, counter_info, not_there, check_feature, get_own, set_own, set_own_object, level, flags,
-    why_gone, get_context, set_raises, raises, get_context, create_deferred, create_blend_1, create_raster_1, not_there, none_in_3, not_there,
+    create_deferred, none_in_3, check_format, check_samples, counter_info, not_there::<10>, check_feature, get_own, set_own, set_own_object, level, flags,
+    why_gone, get_context, set_raises, raises, get_context, create_deferred, create_blend_1, create_raster_1, not_there::<8>, none_in_3, not_there::<5>,
 ];
 pub static CHILD: Table<7> = table![query_interface, add_ref, release, get_device, get_own, set_own, set_own_object];
 pub static RESOURCE: Table<11> =

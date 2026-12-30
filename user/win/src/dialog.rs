@@ -4,6 +4,7 @@
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::mem;
 
+use crate::{Long, WORD, Word};
 use crate::gdi::{self, Font};
 use crate::message::{self, Message, call_as, focused, proc_of, send, vk};
 use crate::raw::{get, maybe, put};
@@ -17,48 +18,48 @@ use wolfos_winpe::resource::{self, Name};
 /// bytes of its window at 0, 8 and 16, as programs know them.
 #[derive(Default)]
 struct Dialog {
-    font: u64,
+    font: Word,
     unit: Point,
     /// EndDialog was called, and with what.
-    over: Option<i64>,
+    over: Option<Long>,
     /// The button Return presses, when none has the keys.
     default: u32,
     /// Who had the keys when it was left.
-    kept: u64,
+    kept: Word,
     /// Whether the procedure takes UTF-16.
     wide: bool,
     made: bool,
 }
-fn with<R>(window: u64, f: impl FnOnce(&mut Dialog) -> R) -> Option<R> {
+fn with<R>(window: Word, f: impl FnOnce(&mut Dialog) -> R) -> Option<R> {
     window::state::<Dialog, R>(window, f)
 }
-fn extra(window: u64, at: usize) -> u64 {
-    window::with(window, |w| w.extra.get(at..at + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])))).unwrap_or(0)
+fn extra(window: Word, at: usize) -> Word {
+    window::with(window, |w| w.extra.get(at..at + WORD).map_or(0, |b| Word::from_le_bytes(b.try_into().unwrap_or([0; WORD])))).unwrap_or(0)
 }
-fn set_extra(window: u64, at: usize, to: u64) {
+fn set_extra(window: Word, at: usize, to: Word) {
     window::with(window, |w| {
-        if let Some(place) = w.extra.get_mut(at..at + 8) {
+        if let Some(place) = w.extra.get_mut(at..at + WORD) {
             place.copy_from_slice(&to.to_le_bytes());
         }
     });
 }
-fn style(window: u64) -> u32 {
+fn style(window: Word) -> u32 {
     window::style(window)
 }
-fn code(window: u64) -> i64 {
+fn code(window: Word) -> Long {
     send(window, wm::GETDLGCODE, 0, 0)
 }
 
 /// The average width and the height of a font, as dialogs count them.
-fn units(dc: u64) -> Point {
+fn units(dc: Word) -> Point {
     let letters: Vec<u16> = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".encode_utf16().collect();
     let (wide, high) = gdi::extent(dc, &letters);
     ((wide / 26 + 1) / 2, high)
 }
 /// Of the font a control has.
-pub fn units_of_font(window: u64) -> Point {
+pub fn units_of_font(window: Word) -> Point {
     let dc = window::get_dc(window);
-    let font = send(window, wm::GETFONT, 0, 0) as u64;
+    let font = send(window, wm::GETFONT, 0, 0) as Word;
     if font != 0 {
         gdi::select_object(dc, font);
     }
@@ -72,7 +73,7 @@ pub extern "win64" fn base_units() -> u32 {
     window::release_dc(0, dc);
     (x | y << 16) as u32
 }
-pub extern "win64" fn map_rect(window: u64, place: *mut Place) -> u32 {
+pub extern "win64" fn map_rect(window: Word, place: *mut Place) -> u32 {
     let Some((x, y)) = with(window, |d| d.unit) else { return 0 };
     let p = get(place);
     let (across, down) = (|v: i32| (v * x + 2) / 4, |v: i32| (v * y + 4) / 8);
@@ -83,7 +84,7 @@ pub extern "win64" fn map_rect(window: u64, place: *mut Place) -> u32 {
 // Making them.
 
 /// `template` is read half by half, as nobody says how long it is.
-fn make(module: u64, template: *const u8, owner: u64, call: u64, with_: i64, wide: bool) -> u64 {
+fn make(module: Word, template: *const u8, owner: Word, call: Word, with_: Long, wide: bool) -> Word {
     let read = |n: usize| Some(get(template.cast::<u16>().wrapping_add(n)));
     let Some(d) = resource::dialog(&read) else {
         set_error(1812);
@@ -153,7 +154,7 @@ fn make(module: u64, template: *const u8, owner: u64, call: u64, with_: i64, wid
         }
     });
     with(window, |v| (v.font, v.unit, v.wide) = (font, unit, wide));
-    set_extra(window, 8, call);
+    set_extra(window, WORD, call);
     if font != 0 && call != 0 {
         send(window, wm::SETFONT, font, 0);
     }
@@ -177,7 +178,7 @@ fn make(module: u64, template: *const u8, owner: u64, call: u64, with_: i64, wid
             Name::Number(n) => alloc::format!("#{n}").encode_utf16().collect(),
             Name::None => Vec::new(),
         };
-        let data = item.data.map_or(0, |at| template as u64 + at as u64 * 2);
+        let data = item.data.map_or(0, |at| template as Word + at as Word * 2);
         let control = window::make(New {
             ex: item.ex_style | ws::EX_NOPARENTNOTIFY,
             class: &class,
@@ -227,13 +228,13 @@ fn make(module: u64, template: *const u8, owner: u64, call: u64, with_: i64, wid
     window
 }
 /// The keys go to a control, all of what is in a field selected.
-fn go(control: u64) {
+fn go(control: Word) {
     if code(control) & 8 != 0 {
         send(control, 0xb1, 0, -1);
     }
     message::focus(control);
 }
-fn template(module: u64, name: Name) -> Option<*const u8> {
+fn template(module: Word, name: Name) -> Option<*const u8> {
     let found = user::resource(module, &Name::Number(resource::DIALOG), &name);
     if found.is_none() {
         // ERROR_RESOURCE_NAME_NOT_FOUND
@@ -242,13 +243,13 @@ fn template(module: u64, name: Name) -> Option<*const u8> {
     found.map(<[u8]>::as_ptr)
 }
 /// Run a dialog until it is ended.
-fn run(module: u64, template: Option<*const u8>, owner: u64, call: u64, with_: i64, wide: bool) -> i64 {
+fn run(module: Word, template: Option<*const u8>, owner: Word, call: Word, with_: Long, wide: bool) -> Long {
     let Some(template) = template else { return -1 };
     let owner = window::all().outermost(owner);
     let window = make(module, template, owner, call, with_, wide);
     if window == 0 { -1 } else { run_window(window, owner) }
 }
-fn run_window(window: u64, owner: u64) -> i64 {
+fn run_window(window: Word, owner: Word) -> Long {
     let was_on = owner != 0 && window::is_enabled(owner) != 0;
     if with(window, |d| d.over.is_none()) == Some(true) {
         window::show_window_as(window, 5);
@@ -263,7 +264,7 @@ fn run_window(window: u64, owner: u64) -> i64 {
             break;
         }
         // WH_MSGFILTER
-        if message::hook(-1, 0, 0, &raw mut m as i64).unwrap_or(0) == 0 && is_message(window, &m) == 0 {
+        if message::hook(-1, 0, 0, &raw mut m as Long).unwrap_or(0) == 0 && is_message(window, &m) == 0 {
             message::dispatch_own(&m);
         }
     }
@@ -279,31 +280,31 @@ fn run_window(window: u64, owner: u64) -> i64 {
     }
     answer
 }
-pub extern "win64" fn box_a(module: u64, name: u64, owner: u64, call: u64, with: i64) -> i64 {
+pub extern "win64" fn box_a(module: Word, name: Word, owner: Word, call: Word, with: Long) -> Long {
     run(module, template(module, user::name(name, false)), owner, call, with, false)
 }
-pub extern "win64" fn box_w(module: u64, name: u64, owner: u64, call: u64, with: i64) -> i64 {
+pub extern "win64" fn box_w(module: Word, name: Word, owner: Word, call: Word, with: Long) -> Long {
     run(module, template(module, user::name(name, true)), owner, call, with, true)
 }
-pub extern "win64" fn box_indirect_a(module: u64, template: *const u8, owner: u64, call: u64, with: i64) -> i64 {
+pub extern "win64" fn box_indirect_a(module: Word, template: *const u8, owner: Word, call: Word, with: Long) -> Long {
     run(module, Some(template), owner, call, with, false)
 }
-pub extern "win64" fn box_indirect_w(module: u64, template: *const u8, owner: u64, call: u64, with: i64) -> i64 {
+pub extern "win64" fn box_indirect_w(module: Word, template: *const u8, owner: Word, call: Word, with: Long) -> Long {
     run(module, Some(template), owner, call, with, true)
 }
-pub extern "win64" fn create_a(module: u64, name: u64, owner: u64, call: u64, with: i64) -> u64 {
+pub extern "win64" fn create_a(module: Word, name: Word, owner: Word, call: Word, with: Long) -> Word {
     template(module, user::name(name, false)).map_or(0, |t| make(module, t, owner, call, with, false))
 }
-pub extern "win64" fn create_w(module: u64, name: u64, owner: u64, call: u64, with: i64) -> u64 {
+pub extern "win64" fn create_w(module: Word, name: Word, owner: Word, call: Word, with: Long) -> Word {
     template(module, user::name(name, true)).map_or(0, |t| make(module, t, owner, call, with, true))
 }
-pub extern "win64" fn create_indirect_a(module: u64, template: *const u8, owner: u64, call: u64, with: i64) -> u64 {
+pub extern "win64" fn create_indirect_a(module: Word, template: *const u8, owner: Word, call: Word, with: Long) -> Word {
     make(module, template, owner, call, with, false)
 }
-pub extern "win64" fn create_indirect_w(module: u64, template: *const u8, owner: u64, call: u64, with: i64) -> u64 {
+pub extern "win64" fn create_indirect_w(module: Word, template: *const u8, owner: Word, call: Word, with: Long) -> Word {
     make(module, template, owner, call, with, true)
 }
-pub extern "win64" fn end(window: u64, answer: i64) -> u32 {
+pub extern "win64" fn end(window: Word, answer: Long) -> u32 {
     if with(window, |d| d.over = Some(answer)).is_none() {
         return 0;
     }
@@ -315,10 +316,10 @@ pub extern "win64" fn end(window: u64, answer: i64) -> u32 {
 
 // The window's own procedure, which asks the dialog's first.
 
-pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn proc(window: Word, what: u32, w: Word, l: Long) -> Long {
     default(window, what, w, l, true)
 }
-fn default(window: u64, what: u32, w: u64, l: i64, wide: bool) -> i64 {
+fn default(window: Word, what: u32, w: Word, l: Long, wide: bool) -> Long {
     if what == wm::NCCREATE {
         window::with(window, |v| {
             if v.state.is_none() {
@@ -327,7 +328,7 @@ fn default(window: u64, what: u32, w: u64, l: i64, wide: bool) -> i64 {
         });
         return call_as(Proc::own(window::default_w), wide, window, what, w, l);
     }
-    let call = extra(window, 8);
+    let call = extra(window, WORD);
     if call != 0 {
         set_extra(window, 0, 0);
         let kind = with(window, |d| d.wide).unwrap_or(true);
@@ -339,7 +340,7 @@ fn default(window: u64, what: u32, w: u64, l: i64, wide: bool) -> i64 {
                     return done;
                 }
             }
-            _ if done as i32 != 0 => return extra(window, 0) as i64,
+            _ if done as i32 != 0 => return extra(window, 0) as Long,
             _ => {}
         }
         if window::is_window(window) == 0 {
@@ -348,7 +349,7 @@ fn default(window: u64, what: u32, w: u64, l: i64, wide: bool) -> i64 {
     }
     match what {
         wm::ERASEBKGND => {
-            let brush = send(window, wm::CTLCOLORDLG, w, window as i64) as u64;
+            let brush = send(window, wm::CTLCOLORDLG, w, window as Long) as Word;
             let mut place = Place::default();
             gdi::clip_box(w, &mut place);
             gdi::fill(w, place, if brush == 0 { gdi::system_brush(15) } else { brush });
@@ -358,13 +359,13 @@ fn default(window: u64, what: u32, w: u64, l: i64, wide: bool) -> i64 {
             with(window, |d| d.font = w);
             0
         }
-        wm::GETFONT => with(window, |d| d.font).unwrap_or(0) as i64,
+        wm::GETFONT => with(window, |d| d.font).unwrap_or(0) as Long,
         wm::CLOSE => {
             let cancel = item(window, 2);
             if cancel != 0 && window::is_enabled(cancel) == 0 {
                 message::beep();
             } else {
-                message::post(window, wm::COMMAND, 2, cancel as i64);
+                message::post(window, wm::COMMAND, 2, cancel as Long);
             }
             0
         }
@@ -398,7 +399,7 @@ fn default(window: u64, what: u32, w: u64, l: i64, wide: bool) -> i64 {
         }
         // DM_GETDEFID, DM_SETDEFID
         0x400 => match with(window, |d| d.default) {
-            Some(id) if id != 0 => i64::from(id) | 0x534b_0000,
+            Some(id) if id != 0 => id as Long | 0x534b_0000,
             _ => 0,
         },
         0x401 => {
@@ -416,21 +417,21 @@ fn default(window: u64, what: u32, w: u64, l: i64, wide: bool) -> i64 {
         _ => call_as(Proc::own(window::default_w), wide, window, what, w, l),
     }
 }
-pub extern "win64" fn default_a(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn default_a(window: Word, what: u32, w: Word, l: Long) -> Long {
     default(window, what, w, l, false)
 }
-pub extern "win64" fn default_w(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn default_w(window: Word, what: u32, w: Word, l: Long) -> Long {
     default(window, what, w, l, true)
 }
 
 // Going from control to control.
 
-pub fn item(window: u64, id: i32) -> u64 {
+pub fn item(window: Word, id: i32) -> Word {
     let windows = window::all();
     let Some(w) = windows.all.get(&window) else { return 0 };
     w.children.iter().copied().find(|c| windows.all[c].menu as i32 == id).unwrap_or(0)
 }
-pub extern "win64" fn get_item(window: u64, id: i32) -> u64 {
+pub extern "win64" fn get_item(window: Word, id: i32) -> Word {
     let found = item(window, id);
     if found == 0 {
         // ERROR_CONTROL_ID_NOT_FOUND
@@ -438,22 +439,22 @@ pub extern "win64" fn get_item(window: u64, id: i32) -> u64 {
     }
     found
 }
-pub extern "win64" fn control_id(window: u64) -> i32 {
+pub extern "win64" fn control_id(window: Word) -> i32 {
     window::with(window, |w| w.menu as i32).unwrap_or(0)
 }
 /// The controls in the order of the keys, those in panes among them.
-fn controls(window: u64) -> Vec<u64> {
+fn controls(window: Word) -> Vec<Word> {
     let children = window::with(window, |w| w.children.clone()).unwrap_or_default();
     children.into_iter().flat_map(|c| {
         let pane = window::with(c, |w| w.ex & ws::EX_CONTROLPARENT != 0 && w.style & (ws::VISIBLE | ws::DISABLED) == ws::VISIBLE);
         if pane == Some(true) { controls(c) } else { [c].into() }
     }).collect()
 }
-fn takes(control: u64, need: u32) -> bool {
+fn takes(control: Word, need: u32) -> bool {
     let style = style(control);
     style & (ws::VISIBLE | ws::DISABLED) == ws::VISIBLE && style & need == need
 }
-fn next_tab(window: u64, from: u64, back: bool) -> u64 {
+fn next_tab(window: Word, from: Word, back: bool) -> Word {
     let all = controls(window);
     let count = all.len();
     let at = all.iter().position(|&c| c == from || window::is_child(c, from) != 0);
@@ -476,11 +477,11 @@ fn next_tab(window: u64, from: u64, back: bool) -> u64 {
         }
     })
 }
-pub extern "win64" fn next_tab_item(window: u64, from: u64, back: u32) -> u64 {
+pub extern "win64" fn next_tab_item(window: Word, from: Word, back: u32) -> Word {
     next_tab(window, from, back != 0)
 }
 /// The next one between two that begin a group, and around.
-pub extern "win64" fn next_in_group(window: u64, from: u64, back: u32) -> u64 {
+pub extern "win64" fn next_in_group(window: Word, from: Word, back: u32) -> Word {
     let all = controls(window);
     let Some(at) = all.iter().position(|&c| c == from) else { return all.first().copied().unwrap_or(0) };
     let begins = |n: usize| style(all[n]) & ws::GROUP != 0;
@@ -490,22 +491,22 @@ pub extern "win64" fn next_in_group(window: u64, from: u64, back: u32) -> u64 {
     (1..=count).map(|n| first + (at - first + if back != 0 { count * 2 - n } else { n }) % count).map(|n| all[n]).find(|&c| takes(c, 0)).unwrap_or(from)
 }
 /// The button Return presses now is drawn as one.
-fn mark_default(window: u64, focus: u64) {
-    let is_button = |c: u64| code(c) & 0x2010 != 0 && style(c) & 0xf <= 1;
+fn mark_default(window: Word, focus: Word) {
+    let is_button = |c: Word| code(c) & 0x2010 != 0 && style(c) & 0xf <= 1;
     let usual = with(window, |d| d.default).map_or(0, |id| item(window, id as i32));
     let now = if focus != 0 && is_button(focus) { focus } else { usual };
     for c in controls(window) {
-        let want = u64::from(c == now);
-        if window::is_window(c) != 0 && code(c) & 0x2010 != 0 && style(c) & 0xf <= 1 && u64::from(style(c) & 0xf) != want {
+        let want = Word::from(c == now);
+        if window::is_window(c) != 0 && code(c) & 0x2010 != 0 && style(c) & 0xf <= 1 && Word::from(style(c) & 0xf) != want {
             send(c, 0xf4, want, 1);
         }
     }
 }
 /// The control a letter with Alt goes to.
-fn by_letter(window: u64, wanted: char) -> Option<u64> {
+fn by_letter(window: Word, wanted: char) -> Option<Word> {
     let all = controls(window);
     let now = all.iter().position(|&c| c == focused()).map_or(0, |n| n + 1);
-    let has = |&c: &u64| {
+    let has = |&c: &Word| {
         // Not the text of a field, and not labels that mean what they say.
         if code(c) & 0x80 != 0 || !takes(c, 0) || code(c) & 0x100 != 0 && style(c) & 0x80 != 0 && style(c) & 0xf != 7 {
             return false;
@@ -517,19 +518,19 @@ fn by_letter(window: u64, wanted: char) -> Option<u64> {
     let count = all.len();
     (0..count).map(|n| (now + n) % count).find(|&n| has(&all[n])).map(|n| all[n])
 }
-fn press(window: u64, control: u64, id: u32) {
+fn press(window: Word, control: Word, id: u32) {
     if control != 0 && window::is_enabled(control) == 0 {
         message::beep();
         return;
     }
-    send(window, wm::COMMAND, id.into(), control as i64);
+    send(window, wm::COMMAND, id.into(), control as Long);
 }
-pub extern "win64" fn is_message(window: u64, m: *const Message) -> u32 {
+pub extern "win64" fn is_message(window: Word, m: *const Message) -> u32 {
     let m = get(m);
     if m.window != window && window::is_child(window, m.window) == 0 || window::is_window(window) == 0 {
         return 0;
     }
-    let wants = |m: &Message| send(m.window, wm::GETDLGCODE, m.w, m as *const Message as i64);
+    let wants = |m: &Message| send(m.window, wm::GETDLGCODE, m.w, m as *const Message as Long);
     let shift = message::key_state(vk::SHIFT.into()) < 0;
     match m.what {
         wm::KEYDOWN => {
@@ -614,42 +615,42 @@ pub extern "win64" fn is_message(window: u64, m: *const Message) -> u32 {
 
 // Asking controls by their numbers.
 
-pub extern "win64" fn send_item_a(window: u64, id: i32, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn send_item_a(window: Word, id: i32, what: u32, w: Word, l: Long) -> Long {
     match get_item(window, id) {
         0 => 0,
         item => message::send_a(item, what, w, l),
     }
 }
-pub extern "win64" fn send_item_w(window: u64, id: i32, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn send_item_w(window: Word, id: i32, what: u32, w: Word, l: Long) -> Long {
     match get_item(window, id) {
         0 => 0,
         item => send(item, what, w, l),
     }
 }
-pub extern "win64" fn set_item_text_a(window: u64, id: i32, text: *const u8) -> u32 {
-    send_item_a(window, id, wm::SETTEXT, 0, text as i64) as u32
+pub extern "win64" fn set_item_text_a(window: Word, id: i32, text: *const u8) -> u32 {
+    send_item_a(window, id, wm::SETTEXT, 0, text as Long) as u32
 }
-pub extern "win64" fn set_item_text_w(window: u64, id: i32, text: *const u16) -> u32 {
-    send_item_w(window, id, wm::SETTEXT, 0, text as i64) as u32
+pub extern "win64" fn set_item_text_w(window: Word, id: i32, text: *const u16) -> u32 {
+    send_item_w(window, id, wm::SETTEXT, 0, text as Long) as u32
 }
-pub extern "win64" fn get_item_text_a(window: u64, id: i32, to: *mut u8, room: i32) -> u32 {
+pub extern "win64" fn get_item_text_a(window: Word, id: i32, to: *mut u8, room: i32) -> u32 {
     if room > 0 {
         maybe(to, 0);
     }
-    send_item_a(window, id, wm::GETTEXT, room.max(0) as u64, to as i64) as u32
+    send_item_a(window, id, wm::GETTEXT, room.max(0) as Word, to as Long) as u32
 }
-pub extern "win64" fn get_item_text_w(window: u64, id: i32, to: *mut u16, room: i32) -> u32 {
+pub extern "win64" fn get_item_text_w(window: Word, id: i32, to: *mut u16, room: i32) -> u32 {
     if room > 0 {
         maybe(to, 0);
     }
-    send_item_w(window, id, wm::GETTEXT, room.max(0) as u64, to as i64) as u32
+    send_item_w(window, id, wm::GETTEXT, room.max(0) as Word, to as Long) as u32
 }
-pub extern "win64" fn set_item_int(window: u64, id: i32, value: u32, signed: u32) -> u32 {
+pub extern "win64" fn set_item_int(window: Word, id: i32, value: u32, signed: u32) -> u32 {
     let text = if signed != 0 { alloc::format!("{}", value as i32) } else { alloc::format!("{value}") };
     let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
     set_item_text_w(window, id, text.as_ptr())
 }
-pub extern "win64" fn get_item_int(window: u64, id: i32, fine: *mut u32, signed: u32) -> u32 {
+pub extern "win64" fn get_item_int(window: Word, id: i32, fine: *mut u32, signed: u32) -> u32 {
     let mut text = [0u16; 64];
     get_item_text_w(window, id, text.as_mut_ptr(), 64);
     let text = text::wide(text.as_ptr());
@@ -659,16 +660,16 @@ pub extern "win64" fn get_item_int(window: u64, id: i32, fine: *mut u32, signed:
     maybe(fine, value.is_some().into());
     value.unwrap_or(0)
 }
-pub extern "win64" fn check(window: u64, id: i32, to: u32) -> u32 {
+pub extern "win64" fn check(window: Word, id: i32, to: u32) -> u32 {
     send_item_w(window, id, 0xf1, to.into(), 0);
     1
 }
-pub extern "win64" fn is_checked(window: u64, id: i32) -> u32 {
+pub extern "win64" fn is_checked(window: Word, id: i32) -> u32 {
     send_item_w(window, id, 0xf0, 0, 0) as u32
 }
-pub extern "win64" fn check_radio(window: u64, first: i32, last: i32, which: i32) -> u32 {
+pub extern "win64" fn check_radio(window: Word, first: i32, last: i32, which: i32) -> u32 {
     (first..=last).map(|id| (id, item(window, id))).filter(|(_, c)| *c != 0 && code(*c) & 0x40 != 0).for_each(|(id, c)| {
-        send(c, 0xf1, u64::from(id == which), 0);
+        send(c, 0xf1, Word::from(id == which), 0);
     });
     1
 }
@@ -676,7 +677,7 @@ pub extern "win64" fn check_radio(window: u64, first: i32, last: i32, which: i32
 // The message box.
 
 /// A dialog of our own: the window, not seen yet, and whom it belongs to.
-pub fn frame(owner: u64, title: &str, size: Point, call: Call) -> (u64, u64) {
+pub fn frame(owner: Word, title: &str, size: Point, call: Call) -> (Word, Word) {
     let mut area = Place::new(0, 0, size.0, size.1);
     let frame = ws::POPUP | ws::CAPTION | ws::SYSMENU | ws::DLGFRAME;
     window::adjust_rect_ex(&mut area, frame, 0, 0);
@@ -695,29 +696,29 @@ pub fn frame(owner: u64, title: &str, size: Point, call: Call) -> (u64, u64) {
     });
     if window != 0 {
         window::with(window, |w| w.extra.resize(30, 0));
-        set_extra(window, 8, call as usize as u64);
+        set_extra(window, WORD, call as usize as Word);
         with(window, |d| (d.unit, d.wide) = ((7, 13), true));
     }
     (window, owner)
 }
-pub fn part(window: u64, class: &str, text: &[u16], style: u32, place: (i32, i32, i32, i32), id: u64) -> u64 {
+pub fn part(window: Word, class: &str, text: &[u16], style: u32, place: (i32, i32, i32, i32), id: Word) -> Word {
     let ex = if matches!(class, "Edit" | "SysListView32" | "ListBox") { ws::EX_CLIENTEDGE } else { 0 };
     let control = window::make(New { ex, class, text, style: style | ws::CHILD | ws::VISIBLE, place, parent: window, menu: id, instance: 0, with: 0 });
     send(control, wm::SETFONT, gdi::GUI_FONT, 0);
     control
 }
 /// Run one until `end`; `first` has the keys, `default` is what Return presses.
-pub fn run_frame((window, owner): (u64, u64), first: u64, default: u32) -> i64 {
+pub fn run_frame((window, owner): (Word, Word), first: Word, default: u32) -> Long {
     with(window, |d| (d.default, d.kept) = (default, first));
     run_window(window, owner)
 }
 /// Whether its procedure takes UTF-16; None for a window that is no dialog.
-pub fn is_wide(window: u64) -> Option<bool> {
+pub fn is_wide(window: Word) -> Option<bool> {
     with(window, |d| d.wide)
 }
 
 /// Shows a text, and answers which button: IDOK 1 to IDCONTINUE 11.
-pub fn message_box(owner: u64, words: &str, title: &str, kind: u32) -> i32 {
+pub fn message_box(owner: Word, words: &str, title: &str, kind: u32) -> i32 {
     static BUTTONS: [&[(&str, i32)]; 7] = [
         &[("OK", 1)],
         &[("OK", 1), ("Cancel", 2)],
@@ -746,7 +747,7 @@ pub fn message_box(owner: u64, words: &str, title: &str, kind: u32) -> i32 {
     if window == 0 {
         return 0;
     }
-    let part = |class: &str, text: &[u16], style: u32, place: (i32, i32, i32, i32), id: u64| part(window, class, text, style, place, id);
+    let part = |class: &str, text: &[u16], style: u32, place: (i32, i32, i32, i32), id: Word| part(window, class, text, style, place, id);
     if sign {
         let icon = part("Static", &[], 3, (14, 20, 32, 32), 20);
         send(icon, 0x170, user::standard_icon(match kind & 0x70 { 0x10 => 32513, 0x20 => 32514, 0x30 => 32515, _ => 32516 }), 0);
@@ -757,20 +758,20 @@ pub fn message_box(owner: u64, words: &str, title: &str, kind: u32) -> i32 {
     for (n, (text, id)) in buttons.iter().enumerate() {
         let first = n == default.min(buttons.len() - 1);
         let text: Vec<u16> = text.encode_utf16().collect();
-        let button = part("Button", &text, ws::TABSTOP | u32::from(first) | if n == 0 { ws::GROUP } else { 0 }, (x, 44 + tall + 9, 80, 26), *id as u64);
+        let button = part("Button", &text, ws::TABSTOP | u32::from(first) | if n == 0 { ws::GROUP } else { 0 }, (x, 44 + tall + 9, 80, 26), *id as Word);
         if first {
             with(window, |d| (d.default, d.kept) = (*id as u32, button));
         }
         x += 88;
     }
     // Esc does nothing where nothing can be cancelled; a single OK is that.
-    window::with(window, |w| w.data = i64::from(buttons.len() == 1) | i64::from(buttons.iter().any(|b| b.1 == 2)) << 1);
+    window::with(window, |w| w.data = Long::from(buttons.len() == 1) | Long::from(buttons.iter().any(|b| b.1 == 2)) << 1);
     let answer = run_window(window, owner) as i32;
     if answer == 0 { 1 } else { answer }
 }
-extern "win64" fn box_proc(window: u64, what: u32, w: u64, _l: i64) -> i64 {
+extern "win64" fn box_proc(window: Word, what: u32, w: Word, _l: Long) -> Long {
     if what == wm::COMMAND {
-        let id = w as i64 & 0xffff;
+        let id = w as Long & 0xffff;
         let can = window::with(window, |w| w.data).unwrap_or(0);
         if id != 2 || can & 2 != 0 {
             end(window, id);
@@ -781,21 +782,21 @@ extern "win64" fn box_proc(window: u64, what: u32, w: u64, _l: i64) -> i64 {
     }
     0
 }
-pub extern "win64" fn box_text_a(owner: u64, words: *const u8, title: *const u8, kind: u32) -> i32 {
+pub extern "win64" fn box_text_a(owner: Word, words: *const u8, title: *const u8, kind: u32) -> i32 {
     message_box(owner, &text::narrow(words), &text::maybe_narrow(title).unwrap_or("Error".into()), kind)
 }
-pub extern "win64" fn box_text_w(owner: u64, words: *const u16, title: *const u16, kind: u32) -> i32 {
+pub extern "win64" fn box_text_w(owner: Word, words: *const u16, title: *const u16, kind: u32) -> i32 {
     message_box(owner, &text::wide(words), &text::maybe_wide(title).unwrap_or("Error".into()), kind)
 }
-pub extern "win64" fn box_text_ex_a(owner: u64, words: *const u8, title: *const u8, kind: u32, _language: u16) -> i32 {
+pub extern "win64" fn box_text_ex_a(owner: Word, words: *const u8, title: *const u8, kind: u32, _language: u16) -> i32 {
     box_text_a(owner, words, title, kind)
 }
-pub extern "win64" fn box_text_ex_w(owner: u64, words: *const u16, title: *const u16, kind: u32, _language: u16) -> i32 {
+pub extern "win64" fn box_text_ex_w(owner: Word, words: *const u16, title: *const u16, kind: u32, _language: u16) -> i32 {
     box_text_w(owner, words, title, kind)
 }
 /// MSGBOXPARAMSW: size, owner, module, text, title, kind, …
-pub extern "win64" fn box_indirect(from: *const u64) -> i32 {
+pub extern "win64" fn box_indirect(from: *const Word) -> i32 {
     let word = |n: usize| get(from.wrapping_add(n));
-    let part = |at: u64, or: &str| if at == 0 { or.into() } else if at >> 16 == 0 { user::string(word(2), at as u32).map_or(String::new(), |s| String::from_utf16_lossy(&s)) } else { text::wide(at as *const u16) };
+    let part = |at: Word, or: &str| if at == 0 { or.into() } else if at >> 16 == 0 { user::string(word(2), at as u32).map_or(String::new(), |s| String::from_utf16_lossy(&s)) } else { text::wide(at as *const u16) };
     message_box(word(1), &part(word(3), ""), &part(word(4), "Error"), word(5) as u32)
 }

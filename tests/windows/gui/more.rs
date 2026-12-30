@@ -7,7 +7,8 @@ use core::ptr::{null, null_mut};
 
 use crate::*;
 
-#[link(name = "advapi32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "advapi32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "advapi32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn RegCreateKeyExW(key: usize, name: *const u16, zero: u32, class: usize, how: u32, rights: u32, security: usize, to: *mut usize, new: *mut u32) -> u32;
     fn RegSetValueExW(key: usize, name: *const u16, zero: u32, kind: u32, from: *const u8, size: u32) -> u32;
@@ -19,7 +20,8 @@ unsafe extern "system" {
     fn LookupPrivilegeValueW(system: *const u16, name: *const u16, to: *mut u64) -> i32;
     fn AdjustTokenPrivileges(token: usize, disable: i32, new: *const [u32; 4], room: u32, old: usize, needed: usize) -> i32;
 }
-#[link(name = "kernel32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "kernel32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn GetLastError() -> u32;
     fn DeleteFileW(name: *const u16) -> i32;
@@ -29,30 +31,35 @@ unsafe extern "system" {
     fn ReadProcessMemory(process: usize, from: usize, to: *mut c_void, bytes: usize, done: *mut usize) -> i32;
     fn WriteProcessMemory(process: usize, to: usize, from: *const c_void, bytes: usize, done: *mut usize) -> i32;
 }
-#[link(name = "shlwapi", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "shlwapi", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "shlwapi", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn PathCombineW(to: *mut u16, folder: *const u16, more: *const u16) -> *mut u16;
     fn PathFindExtensionW(path: *const u16) -> *const u16;
     fn PathMatchSpecW(path: *const u16, like: *const u16) -> i32;
 }
-#[link(name = "version", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "version", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "version", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn GetFileVersionInfoSizeW(path: *const u16, zero: *mut u32) -> u32;
     fn GetFileVersionInfoW(path: *const u16, zero: u32, room: u32, to: *mut u8) -> i32;
     fn VerQueryValueW(from: *const u8, path: *const u16, to: *mut *const u8, length: *mut u32) -> i32;
 }
-#[link(name = "ole32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "ole32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "ole32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn CreateStreamOnHGlobal(memory: usize, frees: i32, to: *mut *const *const [usize; 14]) -> u32;
 }
-#[link(name = "comctl32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "comctl32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "comctl32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn InitCommonControlsEx(which: *const [u32; 2]) -> i32;
     fn SetWindowSubclass(window: Window, call: Under, id: usize, with: usize) -> i32;
     fn RemoveWindowSubclass(window: Window, call: Under, id: usize) -> i32;
     fn DefSubclassProc(window: Window, what: u32, w: usize, l: isize) -> isize;
 }
-#[link(name = "comdlg32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "comdlg32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "comdlg32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn GetOpenFileNameW(with: *mut OpenFile) -> i32;
 }
@@ -326,7 +333,7 @@ pub fn choose(window: Window) {
     let (heading, mut path) = (wide("Choose one"), Path([0; 260]));
     let filter = wide("Programs\0*.exe\0All\0*.*\0");
     // FILEMUSTEXIST, EXPLORER
-    let mut with = OpenFile { size: 152, owner: window, filter: filter.at(), filter_n: 1, file: path.0.as_mut_ptr(), room: 260, heading: heading.at(), flags: 0x8_1000, ..unsafe { zeroed() } };
+    let mut with = OpenFile { size: if cfg!(target_arch = "x86") { 88 } else { 152 }, owner: window, filter: filter.at(), filter_n: 1, file: path.0.as_mut_ptr(), room: 260, heading: heading.at(), flags: 0x8_1000, ..unsafe { zeroed() } };
     let answer = unsafe { GetOpenFileNameW(&mut with) };
     let mut line = [0u8; 64];
     let length = path.0.iter().take_while(|&&c| c != 0).zip(&mut line).map(|(&c, to)| *to = c as u8).count();

@@ -93,8 +93,18 @@ fn count(n: u32) -> Option<usize> {
     Some(n as usize).filter(|&n| n <= MOST)
 }
 
-/// The tables `__CxxFrameHandler3` is given.
+/// The tables `__CxxFrameHandler3` is given in x86-64 programs.
 pub fn read(image: &[u8], at: u32) -> Option<Function> {
+    read_from(image, at, None)
+}
+/// The same in x86 programs, where they have addresses in the image at `base`.
+/// The state is on the stack there and no table says it; the pieces have the
+/// function's own frame.
+pub fn read_short(image: &[u8], at: u32, base: u32) -> Option<Function> {
+    read_from(image, at, Some(base))
+}
+fn read_from(image: &[u8], at: u32, short: Option<u32>) -> Option<Function> {
+    let place = |address: u32| if address == 0 { 0 } else { address.wrapping_sub(short.unwrap_or(0)) };
     let word = |n: usize| u32_at(image, at as usize + 4 * n);
     let magic = word(0)? & 0x1fff_ffff;
     if !(0x1993_0520..=0x1993_0522).contains(&magic) {
@@ -102,26 +112,27 @@ pub fn read(image: &[u8], at: u32) -> Option<Function> {
     }
     let row = |table: u32, n: usize, words: usize| move |k: usize| u32_at(image, table as usize + 4 * (n * words + k));
     let states = (0..count(word(1)?)?).map(|n| {
-        let part = row(word(2)?, n, 2);
-        let action = match part(1)? {
+        let part = row(place(word(2)?), n, 2);
+        let action = match place(part(1)?) {
             0 => Action::Nothing,
             at => Action::Piece(at),
         };
         Some(State { to: part(0)? as i32, action })
     });
     let tries = (0..count(word(3)?)?).map(|n| {
-        let part = row(word(4)?, n, 5);
+        let part = row(place(word(4)?), n, 5);
         let catches = (0..count(part(3)?)?).map(|n| {
-            let part = row(part(4)?, n, 5);
-            Some(Catch { how: part(0)?, kind: part(1)?, object: part(2)? as i32, at: part(3)?, frame: part(4)?, next: Vec::new() })
+            let part = row(place(part(4)?), n, if short.is_some() { 4 } else { 5 });
+            let frame = if short.is_some() { 0 } else { part(4)? };
+            Some(Catch { how: part(0)?, kind: place(part(1)?), object: part(2)? as i32, at: place(part(3)?), frame, next: Vec::new() })
         });
         Some(Try { low: part(0)? as i32, high: part(1)? as i32, catch_high: part(2)? as i32, catches: catches.collect::<Option<_>>()? })
     });
-    let places = (0..count(word(5)?)?).map(|n| {
+    let places = (0..if short.is_some() { 0 } else { count(word(5)?)? }).map(|n| {
         let part = row(word(6)?, n, 2);
         Some((part(0)?, part(1)? as i32))
     });
-    let flags = if magic >= 0x1993_0522 { word(9)? } else { 0 };
+    let flags = if magic >= 0x1993_0522 { word(if short.is_some() { 8 } else { 9 })? } else { 0 };
     let function = Function {
         states: states.collect::<Option<_>>()?,
         tries: tries.collect::<Option<_>>()?,
@@ -277,6 +288,11 @@ impl Function {
         })
     }
 
+    /// The same where every piece has the function's own frame.
+    pub fn open_short(&self, state: i32) -> impl Iterator<Item = usize> {
+        (0..self.tries.len()).filter(move |&n| self.tries[n].holds(state))
+    }
+
     /// The last state of this piece: leaving it leaves no more than this.
     pub fn floor(&self, state: i32) -> i32 {
         self.around(state).map_or(EMPTY, |n| self.tries[n].high)
@@ -316,23 +332,27 @@ pub const BY_REFERENCE: u32 = 2;
 pub const VIRTUAL: u32 = 4;
 
 /// What is thrown: how it may be used, its destructor, and as what it can be
-/// caught, the best first.
-pub fn thrown(image: &[u8], at: u32) -> Option<(u32, u32, Vec<Kind>)> {
+/// caught, the best first. In x86 programs `base` is the image's, whose
+/// addresses are there; in others it is 0.
+pub fn thrown(image: &[u8], at: u32, base: u32) -> Option<(u32, u32, Vec<Kind>)> {
     let word = |at: u32, n: usize| u32_at(image, at as usize + 4 * n);
-    let list = word(at, 3)?;
+    let place = |address: u32| if address == 0 { 0 } else { address.wrapping_sub(base) };
+    let list = place(word(at, 3)?);
     let kinds = (0..count(word(list, 0)?)?).map(|n| {
-        let at = word(list, 1 + n)?;
+        let at = place(word(list, 1 + n)?);
         let part = |n| word(at, n);
         Some(Kind {
-            what: part(0)?, kind: part(1)?, part: [part(2)? as i32, part(3)? as i32, part(4)? as i32], size: part(5)?, copy: part(6)?,
+            what: part(0)?, kind: place(part(1)?), part: [part(2)? as i32, part(3)? as i32, part(4)? as i32], size: part(5)?,
+            copy: place(part(6)?),
         })
     });
-    Some((word(at, 0)?, word(at, 1)?, kinds.collect::<Option<_>>()?))
+    Some((word(at, 0)?, place(word(at, 1)?), kinds.collect::<Option<_>>()?))
 }
 
 /// The name in a type's description: two of the same name are the same.
 pub fn name(image: &[u8], kind: u32) -> &[u8] {
-    let text = image.get((kind as usize).saturating_add(16)..).unwrap_or(&[]);
+    // Behind two addresses, of a program for the machine this is made for.
+    let text = image.get((kind as usize).saturating_add(2 * size_of::<usize>())..).unwrap_or(&[]);
     text.split(|&b| b == 0).next().unwrap_or(&[])
 }
 
@@ -422,6 +442,31 @@ mod tests {
         assert!(read(&many, at).is_none());
     }
 
+    #[test]
+    fn tables_of_x86_have_addresses_and_shorter_rows() {
+        const BASE: u32 = 0x40_0000;
+        let mut image = vec![0; 64];
+        let states = image.len() as u32;
+        image.extend(words(&[u32::MAX, 0, 0, BASE + 0x77, 0, 0]));
+        let catches = image.len() as u32;
+        image.extend(words(&[REFERENCE, BASE + 0x900, -24i32 as u32, BASE + 0x500, 0, 0, 0, BASE + 0x600]));
+        let tries = image.len() as u32;
+        image.extend(words(&[1, 1, 2, 2, BASE + catches, 0, 2, 2, 0, 0]));
+        let at = image.len() as u32;
+        image.extend(words(&[0x1993_0522, 3, BASE + states, 2, BASE + tries, 9, 0, 0, 1]));
+        let f = read_short(&image, at, BASE).unwrap();
+        assert_eq!([0, 1, 2].map(|n| f.states[n].action), [Action::Nothing, Action::Piece(0x77), Action::Nothing]);
+        assert_eq!(f.tries[0].catches, [
+            Catch { how: REFERENCE, kind: 0x900, object: -24, at: 0x500, frame: 0, next: vec![] },
+            Catch { how: 0, kind: 0, object: 0, at: 0x600, frame: 0, next: vec![] },
+        ]);
+        assert!(f.cxx_only && f.places.is_empty());
+        // The frame is the function's own: the outer block takes what the inner
+        // one's `catch` throws.
+        assert_eq!((f.open_short(1).collect::<Vec<_>>(), f.open_short(2).collect::<Vec<_>>()), (vec![0, 1], vec![1]));
+        for cut in 0..image.len() { assert!(read_short(&image[..cut], at, BASE).is_none()); }
+    }
+
     fn packed(mut n: u32) -> Vec<u8> {
         for (more, bits) in [(0u32, 7), (1, 14), (2, 21), (3, 28)] {
             if n < 1 << bits {
@@ -491,12 +536,12 @@ mod tests {
         image.extend(words(&[1, 48]));
         let at = image.len() as u32;
         image.extend(words(&[CONST, 0x600, 0, list]));
-        let (how, end, kinds) = thrown(&image, at).unwrap();
+        let (how, end, kinds) = thrown(&image, at, 0).unwrap();
         assert_eq!((how, end), (CONST, 0x600));
         assert_eq!(kinds, [Kind { what: BY_REFERENCE, kind: 16, part: [8, -1, 0], size: 24, copy: 0x700 }]);
         assert_eq!((name(&image, 16), name(&image, u32::MAX)), (&b".?AVfoo@@"[..], &b""[..]));
         let catch = |how| Catch { how, kind: 16, object: 0, at: 0, frame: 0, next: vec![] };
         assert_eq!([0, REFERENCE, CONST, CONST | REFERENCE].map(|how| takes(&catch(how), CONST, &kinds[0])), [false, false, false, true]);
-        assert!(thrown(&image, at + 8).is_none());
+        assert!(thrown(&image, at + 8, 0).is_none());
     }
 }

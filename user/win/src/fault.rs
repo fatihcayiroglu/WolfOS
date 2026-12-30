@@ -9,9 +9,11 @@
 use alloc::vec::Vec;
 use core::arch::global_asm;
 
+use crate::Word;
 use crate::global::Global;
 use crate::load;
-use crate::thread::{self, State, Trap};
+use crate::machine::{self, FLAGS, State, Trap};
+use crate::thread;
 use wolfos_winpe::unwind::{self, Function, Handler, Registers};
 
 pub const ACCESS_VIOLATION: u32 = 0xc000_0005;
@@ -35,29 +37,32 @@ pub const LEAVING: u32 = 0x66;
 pub struct Record {
     pub code: u32,
     pub flags: u32,
-    pub next: u64,
-    pub address: u64,
+    pub next: Word,
+    pub address: Word,
     pub count: u32,
     pub gap: u32,
-    pub information: [u64; 15],
+    pub information: [Word; 15],
+}
+impl Record {
+    pub const NONE: Self = Self { code: 0, flags: 0, next: 0, address: 0, count: 0, gap: 0, information: [0; 15] };
 }
 
 /// Windows' CONTEXT for x86-64.
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct Context {
-    home: [u64; 6],
+    home: [Word; 6],
     what: u32,
     mxcsr: u32,
     segments: [u16; 6],
     flags: u32,
-    debug: [u64; 6],
+    debug: [Word; 6],
     /// RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8 to R15.
-    general: [u64; 16],
-    pub rip: u64,
+    general: [Word; 16],
+    pub rip: Word,
     /// As FXSAVE writes it.
     float: [u8; 512],
-    vector: [u64; 58],
+    vector: [Word; 58],
 }
 const CONTEXT_BYTES: usize = core::mem::size_of::<Context>();
 const _: () = assert!(CONTEXT_BYTES == 1232 && core::mem::size_of::<Record>() == 152);
@@ -91,7 +96,7 @@ impl Context {
     }
 
     fn state(&self) -> State {
-        let mut state = State { r: [0; 15], rip: self.rip, flags: u64::from(self.flags), rsp: self.general[RSP] };
+        let mut state = State { r: [0; 15], rip: self.rip, flags: Word::from(self.flags), rsp: self.general[RSP] };
         for (n, &place) in PLACE.iter().enumerate().filter(|&(n, _)| n != RSP) {
             state.r[place] = self.general[n];
         }
@@ -99,7 +104,7 @@ impl Context {
     }
 
     /// The first two arguments of `win_throw`, and who called it.
-    pub fn thrown(&self) -> (u64, u64, u64) {
+    pub fn thrown(&self) -> (Word, Word, Word) {
         (self.general[1], self.general[2], self.rip)
     }
 
@@ -130,16 +135,16 @@ struct Pointers {
 /// What a handler is told besides the exception: DISPATCHER_CONTEXT.
 #[repr(C)]
 pub struct Dispatcher {
-    pub pc: u64,
-    base: u64,
+    pub pc: Word,
+    base: Word,
     /// Its entry in the image's table.
-    pub function: u64,
-    frame: u64,
-    target: u64,
+    pub function: Word,
+    frame: Word,
+    target: Word,
     context: *mut Context,
-    handler: u64,
-    pub data: u64,
-    history: u64,
+    handler: Word,
+    pub data: Word,
+    history: Word,
     scope: u32,
     gap: u32,
 }
@@ -154,8 +159,8 @@ struct Asked {
 struct Faults {
     asked: Vec<Asked>,
     /// `AddVectoredExceptionHandler`'s functions, in the order they are asked.
-    first: Vec<u64>,
-    last: u64,
+    first: Vec<Word>,
+    last: Word,
 }
 
 static FAULTS: Global<Faults> = Global::new(Faults { asked: Vec::new(), first: Vec::new(), last: 0 });
@@ -277,22 +282,27 @@ unsafe extern "C" {
     pub fn win_longjmp();
 }
 
+pub use crate::catch::handler as win_cxx_handler;
+
+/// A new thread's TEB: nobody is there to be asked yet, which here nothing says.
+pub fn first_frame(_teb: *mut u8) {}
+
 /// This thread's stack.
-struct Stack(u64, u64);
+struct Stack(Word, Word);
 impl Stack {
     fn mine() -> Self {
-        let teb = thread::teb().cast::<u64>();
+        let teb = thread::teb().cast::<Word>();
         // SAFETY: the TEB begins with where the stack ends and begins.
         unsafe { Self(teb.add(2).read(), teb.add(1).read()) }
     }
-    fn holds(&self, at: u64, bytes: u64) -> bool {
+    fn holds(&self, at: Word, bytes: Word) -> bool {
         at >= self.0 && at.checked_add(bytes).is_some_and(|end| end <= self.1)
     }
 }
 impl unwind::Memory for Stack {
-    fn word(&self, at: u64) -> Option<u64> {
+    fn word(&self, at: Word) -> Option<Word> {
         // SAFETY: on this thread's stack, which is mapped.
-        self.holds(at, 8).then(|| unsafe { (at as *const u64).read_unaligned() })
+        self.holds(at, 8).then(|| unsafe { (at as *const Word).read_unaligned() })
     }
 }
 
@@ -300,7 +310,7 @@ impl unwind::Memory for Stack {
 /// about, on the stack it has, below where it was.
 pub fn raise(trap: &Trap, vectors: *const u8) -> State {
     let state = &trap.state;
-    let (code, information): (u32, &[u64]) = match (trap.vector, trap.error) {
+    let (code, information): (u32, &[Word]) = match (trap.vector, trap.error) {
         (0, _) => (0xc000_0094, &[]),
         (1, _) => (0x8000_0004, &[]),
         // INT 3 and INT 0x29 are not this program's to call: the number is in
@@ -311,7 +321,7 @@ pub fn raise(trap: &Trap, vectors: *const u8) -> State {
         (14, error) => (ACCESS_VIOLATION, &[if error & 16 != 0 { 8 } else { error >> 1 & 1 }, trap.address]),
         (16 | 19, _) => (float_error(trap.vector, vectors), &[]),
         (17, _) => (0x8000_0002, &[]),
-        _ => (ACCESS_VIOLATION, &[0, u64::MAX]),
+        _ => (ACCESS_VIOLATION, &[0, Word::MAX]),
     };
     if load::own_code(state.rip) || code == FAST_FAIL {
         // What the program gave a function of ours was not its memory, or it
@@ -320,13 +330,13 @@ pub fn raise(trap: &Trap, vectors: *const u8) -> State {
         wolfos::exit(code as i32);
     }
     let stack = Stack::mine();
-    let room = (CONTEXT_BYTES + core::mem::size_of::<Record>()) as u64;
+    let room = (CONTEXT_BYTES + core::mem::size_of::<Record>()) as Word;
     let context = state.rsp.wrapping_sub(room) & !15;
     if !stack.holds(context.wrapping_sub(0x4000), 0x4000 + room) {
         println!("win: the program ended: its stack is full, at {:#x}", load::place(state.rip));
         wolfos::exit(STACK_OVERFLOW as i32);
     }
-    let record = context + CONTEXT_BYTES as u64;
+    let record = context + CONTEXT_BYTES as Word;
     let mut told = Record { code, flags: 0, next: 0, address: state.rip, count: information.len() as u32, gap: 0, information: [0; 15] };
     told.information[..information.len()].copy_from_slice(information);
     // SAFETY: free room on the thread's stack, as was just checked.
@@ -334,13 +344,13 @@ pub fn raise(trap: &Trap, vectors: *const u8) -> State {
         (context as *mut Context).write(Context::of(state, vectors));
         (record as *mut Record).write(told);
     }
-    let mut to = State { rip: dispatch as *const () as u64, flags: 0x202, rsp: context - 8, ..State::default() };
+    let mut to = State { rip: dispatch as *const () as Word, flags: FLAGS, rsp: context - 8, ..State::default() };
     // RDI and RSI.
     (to.r[9], to.r[10]) = (context, record);
     to
 }
 
-fn float_error(vector: u64, vectors: *const u8) -> u32 {
+fn float_error(vector: Word, vectors: *const u8) -> u32 {
     // SAFETY: the area begins as FXSAVE writes it.
     let (status, mxcsr) = unsafe { (u32::from(vectors.add(2).cast::<u16>().read()), vectors.add(24).cast::<u32>().read()) };
     let raised = if vector == 16 { status } else { mxcsr & !(mxcsr >> 7) };
@@ -365,7 +375,7 @@ extern "C" fn raised(context: *mut Context) -> ! {
         Record { code: code as u32, flags: flags as u32 & NONCONTINUABLE, next: 0, address, count, gap: 0, information: [0; 15] };
     for n in 0..count as usize {
         // SAFETY: the caller says that there are so many.
-        record.information[n] = unsafe { (arguments as *const u64).add(n).read_unaligned() };
+        record.information[n] = unsafe { (arguments as *const Word).add(n).read_unaligned() };
     }
     dispatch(context, &mut record)
 }
@@ -373,9 +383,9 @@ extern "C" fn raised(context: *mut Context) -> ! {
 /// One frame of the walk.
 struct Frame {
     up: Registers,
-    frame: u64,
-    base: u64,
-    function: u64,
+    frame: Word,
+    base: Word,
+    function: Word,
     handler: Option<Handler>,
 }
 
@@ -386,7 +396,7 @@ fn walk(context: &mut Context, stack: &Stack) -> Option<Frame> {
         let sp = context.general[RSP];
         let me = thread::id();
         let faults = FAULTS.get();
-        let asked = faults.asked.iter().rev().find(|a| a.thread == me && a.context as u64 > sp)?;
+        let asked = faults.asked.iter().rev().find(|a| a.thread == me && a.context as Word > sp)?;
         // SAFETY: it stays on the stack while its handlers are asked.
         *context = unsafe { *asked.context };
     }
@@ -403,10 +413,10 @@ fn walk(context: &mut Context, stack: &Stack) -> Option<Frame> {
     if step.caller.general[RSP] <= registers.general[RSP] {
         return None;
     }
-    Some(Frame { up: step.caller, frame: step.frame, base, function: base + function.at as u64, handler: step.handler })
+    Some(Frame { up: step.caller, frame: step.frame, base, function: base + function.at as Word, handler: step.handler })
 }
 
-type Asks = extern "win64" fn(*mut Record, u64, *mut Context, *mut Dispatcher) -> i32;
+type Asks = extern "win64" fn(*mut Record, Word, *mut Context, *mut Dispatcher) -> i32;
 
 /// Ask everyone the program has for this, from the innermost out.
 pub extern "C" fn dispatch(context: *mut Context, record: *mut Record) -> ! {
@@ -434,8 +444,8 @@ pub extern "C" fn dispatch(context: *mut Context, record: *mut Record) -> ! {
                 frame: frame.frame,
                 target: 0,
                 context: &mut here,
-                handler: frame.base + u64::from(handler.at),
-                data: frame.base + handler.data as u64,
+                handler: frame.base + Word::from(handler.at),
+                data: frame.base + handler.data as Word,
                 history: 0,
                 scope: 0,
                 gap: 0,
@@ -451,7 +461,7 @@ pub extern "C" fn dispatch(context: *mut Context, record: *mut Record) -> ! {
     }
     let last = FAULTS.get().last;
     // SAFETY: the program said that this is a function of this kind.
-    let answer = (last != 0).then(|| unsafe { core::mem::transmute::<u64, extern "win64" fn(*const Pointers) -> i32>(last) }(&pointers));
+    let answer = (last != 0).then(|| unsafe { core::mem::transmute::<Word, extern "win64" fn(*const Pointers) -> i32>(last) }(&pointers));
     if answer == Some(-1) {
         go_on(context);
     }
@@ -484,24 +494,24 @@ extern "C" fn jumped(context: *mut Context) -> ! {
     // SAFETY: on this stack, written by `win_longjmp`.
     let context = unsafe { *context };
     let [_, buffer, value, ..] = context.general;
-    let value = u64::from((value as u32).max(1));
-    let frame = crate::raw::get(buffer as *const u64);
+    let value = Word::from((value as u32).max(1));
+    let frame = crate::raw::get(buffer as *const Word);
     if frame == 0 {
         jump(context, buffer, value);
     }
     let mut record = Record { code: LONG_JUMP, flags: 0, next: 0, address: context.rip, count: 1, gap: 0, information: [0; 15] };
     record.information[0] = buffer;
-    let target = crate::raw::get((buffer + 0x50) as *const u64);
+    let target = crate::raw::get((buffer + 0x50) as *const Word);
     unwind_to(context, frame, target, &mut record, value)
 }
 
 /// Go on where `setjmp` returned, which now returns `value`.
-fn jump(mut context: Context, buffer: u64, value: u64) -> ! {
-    let word = |at: u64| crate::raw::get((buffer + at) as *const u64);
+fn jump(mut context: Context, buffer: Word, value: Word) -> ! {
+    let word = |at: Word| crate::raw::get((buffer + at) as *const Word);
     context.general[RAX] = value;
     // RBX, RSP, RBP, RSI, RDI and R12 to R15.
     for (n, register) in [3, 4, 5, 6, 7, 12, 13, 14, 15].into_iter().enumerate() {
-        context.general[register] = word(8 + 8 * n as u64);
+        context.general[register] = word(8 + 8 * n as Word);
     }
     context.rip = word(0x50);
     context.float[256..416].copy_from_slice(crate::raw::bytes((buffer + 0x60) as *const u8, 160));
@@ -509,7 +519,7 @@ fn jump(mut context: Context, buffer: u64, value: u64) -> ! {
 }
 
 /// Leave every frame up to `frame`, telling each, and go on at `target` there.
-pub fn unwind_to(mut at: Context, frame: u64, target: u64, record: *mut Record, value: u64) -> ! {
+pub fn unwind_to(mut at: Context, frame: Word, target: Word, record: *mut Record, value: Word) -> ! {
     let mut own = Record { code: UNWIND, flags: 0, next: 0, address: at.rip, count: 0, gap: 0, information: [0; 15] };
     let record = if record.is_null() { &raw mut own } else { record };
     // SAFETY: the program's record, or the one here.
@@ -533,8 +543,8 @@ pub fn unwind_to(mut at: Context, frame: u64, target: u64, record: *mut Record, 
                 frame: step.frame,
                 target,
                 context: &mut here,
-                handler: step.base + u64::from(handler.at),
-                data: step.base + handler.data as u64,
+                handler: step.base + Word::from(handler.at),
+                data: step.base + handler.data as Word,
                 history: 0,
                 scope: 0,
                 gap: 0,
@@ -553,7 +563,7 @@ pub fn unwind_to(mut at: Context, frame: u64, target: u64, record: *mut Record, 
             at.rip = if told.code == CONSOLIDATE && told.count != 0 {
                 // SAFETY: C++'s own convention: the first argument is the
                 // function that says where to go on.
-                let next: extern "win64" fn(*mut Record) -> u64 = unsafe { core::mem::transmute(told.information[0]) };
+                let next: extern "win64" fn(*mut Record) -> Word = unsafe { core::mem::transmute(told.information[0]) };
                 // It runs a `catch` on this stack: from there the walk goes
                 // on in the frame that has it.
                 FAULTS.get().asked.push(Asked { thread: thread::id(), context: &raw const at });
@@ -580,18 +590,18 @@ pub fn go_on(context: *const Context) -> ! {
     // SAFETY: a context of the program or of this file. The upper halves of the
     // vector registers are in no context: they stay as they are.
     let state = unsafe {
-        thread::win_keep(vectors.0.as_mut_ptr());
+        machine::keep(vectors.0.as_mut_ptr());
         vectors.0[..416].copy_from_slice(&(&raw const (*context).float).read()[..416]);
         vectors.0[512] |= 3;
         (*context).state()
     };
     let me = thread::id();
-    FAULTS.get().asked.retain(|a| a.thread != me || a.context as u64 >= state.rsp);
+    FAULTS.get().asked.retain(|a| a.thread != me || a.context as Word >= state.rsp);
     // SAFETY: what the program is to go on with.
-    unsafe { thread::win_go(&state, vectors.0.as_ptr()) }
+    unsafe { machine::go(&state, vectors.0.as_ptr()) }
 }
 
-pub extern "win64" fn restore(context: *const Context, _record: u64) {
+pub extern "win64" fn restore(context: *const Context, _record: Word) {
     go_on(context)
 }
 
@@ -606,7 +616,7 @@ struct Scope {
 }
 
 /// `__C_specific_handler`: `__try`, `__except` and `__finally`.
-pub extern "win64" fn c_handler(record: *mut Record, frame: u64, context: *mut Context, told: *mut Dispatcher) -> i32 {
+pub extern "win64" fn c_handler(record: *mut Record, frame: Word, context: *mut Context, told: *mut Dispatcher) -> i32 {
     // SAFETY: our own arguments (`dispatch`, `unwind_to`), and a table of the
     // image that is being asked.
     let (told, flags) = unsafe { (&mut *told, (*record).flags) };
@@ -624,7 +634,7 @@ pub extern "win64" fn c_handler(record: *mut Record, frame: u64, context: *mut C
                 1 => 1,
                 // SAFETY: the table's filter function.
                 at => unsafe {
-                    let filter: extern "win64" fn(*const Pointers, u64) -> i32 = core::mem::transmute(told.base + u64::from(at));
+                    let filter: extern "win64" fn(*const Pointers, Word) -> i32 = core::mem::transmute(told.base + Word::from(at));
                     filter(&pointers, frame)
                 },
             };
@@ -634,7 +644,7 @@ pub extern "win64" fn c_handler(record: *mut Record, frame: u64, context: *mut C
             if answer > 0 {
                 // SAFETY: as above.
                 let (at, code) = unsafe { (*context, (*record).code) };
-                unwind_to(at, frame, told.base + u64::from(s.to), record, u64::from(code));
+                unwind_to(at, frame, told.base + Word::from(s.to), record, Word::from(code));
             }
         }
         return 1;
@@ -651,7 +661,7 @@ pub extern "win64" fn c_handler(record: *mut Record, frame: u64, context: *mut C
         }
         if s.to == 0 {
             // SAFETY: the table's function for the end of the block.
-            let over: extern "win64" fn(u8, u64) = unsafe { core::mem::transmute(told.base + u64::from(s.handler)) };
+            let over: extern "win64" fn(u8, Word) = unsafe { core::mem::transmute(told.base + Word::from(s.handler)) };
             over(1, frame);
         }
     }
@@ -659,27 +669,27 @@ pub extern "win64" fn c_handler(record: *mut Record, frame: u64, context: *mut C
 }
 
 /// `RtlLookupFunctionEntry(pc, base, history)`.
-pub extern "win64" fn lookup(pc: u64, base: *mut u64, _history: u64) -> u64 {
+pub extern "win64" fn lookup(pc: Word, base: *mut Word, _history: Word) -> Word {
     let Some((at, image, table)) = load::image_at(pc) else { return 0 };
     if !base.is_null() {
         // SAFETY: the caller's.
         unsafe { base.write(at) };
     }
-    table.and_then(|table| unwind::find(image, table, (pc - at) as u32)).map_or(0, |f| at + f.at as u64)
+    table.and_then(|table| unwind::find(image, table, (pc - at) as u32)).map_or(0, |f| at + f.at as Word)
 }
 
 /// `RtlVirtualUnwind(kind, base, pc, function, context, data, frame, pointers)`.
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn virtual_unwind(
     kind: u32,
-    base: u64,
-    pc: u64,
+    base: Word,
+    pc: Word,
     function: *const [u32; 3],
     context: *mut Context,
-    data: *mut u64,
-    frame: *mut u64,
-    _pointers: u64,
-) -> u64 {
+    data: *mut Word,
+    frame: *mut Word,
+    _pointers: Word,
+) -> Word {
     let Some((at, image, _)) = load::image_at(pc).filter(|&(at, ..)| at == base) else { return 0 };
     // SAFETY: the caller's own, as Windows has them.
     unsafe {
@@ -692,42 +702,59 @@ pub extern "win64" fn virtual_unwind(
         frame.write(step.frame);
         match step.handler.filter(|h| u32::from(h.kind) & kind != 0) {
             Some(handler) => {
-                data.write(base + handler.data as u64);
-                base + u64::from(handler.at)
+                data.write(base + handler.data as Word);
+                base + Word::from(handler.at)
             }
             None => 0,
         }
     }
 }
 
-pub extern "win64" fn add_vectored(first: u32, handler: u64) -> u64 {
+pub extern "win64" fn add_vectored(first: u32, handler: Word) -> Word {
     let mut faults = FAULTS.get();
     let at = if first != 0 { 0 } else { faults.first.len() };
     faults.first.insert(at, handler);
     handler
 }
 
-pub extern "win64" fn remove_vectored(handler: u64) -> u32 {
+pub extern "win64" fn remove_vectored(handler: Word) -> u32 {
     let mut faults = FAULTS.get();
     let at = faults.first.iter().position(|&h| h == handler);
     at.map(|at| faults.first.remove(at)).is_some().into()
 }
 
 /// `SetUnhandledExceptionFilter`.
-pub extern "win64" fn set_last(handler: u64) -> u64 {
+pub extern "win64" fn set_last(handler: Word) -> Word {
     core::mem::replace(&mut FAULTS.get().last, handler)
 }
 
 /// `UnhandledExceptionFilter`: the program asks what we would do, which is to
 /// end it, after its own filter.
-pub extern "win64" fn unhandled(pointers: u64) -> i32 {
+pub extern "win64" fn unhandled(pointers: Word) -> i32 {
     let last = FAULTS.get().last;
     match last {
         0 => 1,
         // SAFETY: the program said that this is a function of this kind.
         last => unsafe {
-            let filter: extern "win64" fn(u64) -> i32 = core::mem::transmute(last);
+            let filter: extern "win64" fn(Word) -> i32 = core::mem::transmute(last);
             filter(pointers)
         },
     }
+}
+
+// `RtlRaiseException`: the record's code, flags and words are what
+// `RaiseException` takes.
+core::arch::global_asm!(
+    ".global win_raise_record",
+    "win_raise_record:",
+    "    mov rax, rcx",
+    "    mov ecx, [rax]",
+    "    mov edx, [rax + 4]",
+    "    mov r8d, [rax + 24]",
+    "    lea r9, [rax + 32]",
+    "    jmp {raise}",
+    raise = sym win_raise,
+);
+unsafe extern "C" {
+    pub fn win_raise_record();
 }

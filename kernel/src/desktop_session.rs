@@ -31,6 +31,8 @@ use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{AUTO, Viewport};
 use wolfos_model::process_calls;
 use wolfos_model::camera_service;
+use wolfos_model::clipboard;
+use wolfos_model::console_input;
 use wolfos_model::questions;
 use wolfos_model::power_policy;
 use wolfos_model::{font_service, random_service};
@@ -570,6 +572,27 @@ impl win_calls::Windows for DeskWindows<'_, '_> {
     fn image_destroy(&mut self, pid: u64, handle: u64) -> Result<(), win_calls::Refused> {
         self.0.image_destroy(pid, handle).map_err(refused)
     }
+    fn clip_set(&mut self, pid: u64, handle: u64, at: usize, part: &[u8]) -> Result<u64, win_calls::Refused> {
+        let (clip, window) = self.0.program_clip(pid, handle).map_err(refused)?;
+        clip.give(window, at, part).map(|given| given as u64).map_err(no_clip)
+    }
+    fn clip_get(&mut self, pid: u64, handle: u64, at: usize, to: &mut [u8]) -> Result<usize, win_calls::Refused> {
+        let (clip, window) = self.0.program_clip(pid, handle).map_err(refused)?;
+        let text = clip.take(window, at).map_err(no_clip)?;
+        let len = text.len().min(to.len());
+        to[..len].copy_from_slice(&text[..len]);
+        Ok(len)
+    }
+    fn clip_any(&mut self, pid: u64, handle: u64) -> Result<bool, win_calls::Refused> {
+        self.0.program_clip(pid, handle).map(|(clip, _)| !clip.is_empty()).map_err(refused)
+    }
+}
+
+fn no_clip(error: clipboard::No) -> win_calls::Refused {
+    match error {
+        clipboard::No::Denied => win_calls::Refused::Denied,
+        clipboard::No::Invalid => win_calls::Refused::Invalid,
+    }
 }
 
 fn refused(error: desk::ProgramError) -> win_calls::Refused {
@@ -848,6 +871,13 @@ impl Processes for KernelProcs<'_, '_> {
     #[cfg(protected_desktop)]
     fn bluetooth(&mut self, ask: BluetoothAsk, out: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> Result<(), &'static str> {
         bluetooth(ask, out)
+    }
+    #[cfg(protected_desktop)]
+    fn radio(&mut self) -> Option<wolfos_model::bluetooth_page::Now> {
+        use crate::usb_host::bluetooth::{ask_devices, passkey};
+        let mut now = ask_devices(|devices| wolfos_model::bluetooth_page::Now::of(devices))?;
+        (now.kept, now.passkey) = (crate::bond_keys::keeps(), passkey());
+        Some(now)
     }
     fn stop_device(&mut self, at: DevicePlace, reset: bool) -> Result<(), &'static str> {
         let at = match at {
@@ -1240,6 +1270,65 @@ mod sounding {
 #[cfg(protected_desktop)]
 pub(crate) use sounding::keep as keep_sounding;
 
+/// Whether `pid` runs in WolfTerminal: the program it waits for, or one that
+/// started.
+fn in_terminal(desk: &Desk<'_>, pid: u64) -> bool {
+    // SAFETY: boot CPU only; nothing changes them meanwhile.
+    let children = unsafe { &*(&raw const CHILDREN) };
+    desk.foreground().is_some_and(|root| children.descends(pid, root))
+}
+
+fn show_output(desk: &mut Desk<'_>, pid: u64, bytes: &[u8], dropped: bool) -> Result<(), desk::DeskError> {
+    if in_terminal(desk, pid) {
+        desk.console_output(bytes)?;
+        return if dropped { desk.process_output(b"", true) } else { Ok(()) };
+    }
+    desk.process_output(bytes, dropped)
+}
+
+/// Serve a call for WolfTerminal's keys or its screen (ADR-0551); true once
+/// answered.
+#[inline(never)]
+fn console_call(desk: &mut Desk<'_>, request: &user_app::Request, now: u64) -> bool {
+    let (pid, args) = (request.pid, request.args);
+    let mut answer = console_input::Answer::Now(console_input::EFAULT);
+    if request.number == console_input::SYS_TERM_WRITE {
+        let mut bytes = [0u8; console_input::MOST];
+        let value = match args {
+            [at, length, 0] if length <= bytes.len() as u64 => {
+                let bytes = &mut bytes[..length as usize];
+                // Nothing to show only asks where the cursor is.
+                if length == 0 || user_app::user_memory(pid, |memory| u64::from(memory.read(at, bytes))) == 1 {
+                    let mut done = Ok(());
+                    user_app::drain_output(pid, |before, dropped| done = show_output(desk, pid, before, dropped));
+                    if let Err(error) = done.and_then(|()| bytes.chunks(256).try_for_each(|part| show_output(desk, pid, part, false))) {
+                        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=terminal reason={error}\n"));
+                    }
+                    if in_terminal(desk, pid) {
+                        let (row, column) = desk.terminal().cursor();
+                        column as u64 | (row as u64) << 16
+                    } else {
+                        0
+                    }
+                } else {
+                    console_input::EFAULT
+                }
+            }
+            _ => console_input::EINVAL,
+        };
+        answer = console_input::Answer::Now(value);
+    } else {
+        let may = in_terminal(desk, pid);
+        user_app::user_memory(pid, |memory| {
+            answer = desk.console_call(may, request.number, args, (request.since, now), memory);
+            0
+        });
+    }
+    let console_input::Answer::Now(value) = answer else { return false };
+    let _ = user_app::answer(pid, value);
+    true
+}
+
 /// Show what processes wrote and how ended ones ended, and log the ends.
 /// True if anything changed on the desk.
 #[inline(never)]
@@ -1331,6 +1420,10 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
             let _ = user_app::answer(request.pid, value as u64);
             continue;
         }
+        if console_input::is_term_call(request.number) {
+            changed |= console_call(desk, &request, now) && request.number == console_input::SYS_TERM_WRITE;
+            continue;
+        }
         if request.number == random_service::SYS_RANDOM {
             let value = user_app::user_memory(request.pid, |memory| random_service::call(request.args, random, memory));
             let _ = user_app::answer(request.pid, value);
@@ -1352,7 +1445,7 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
                 0
             });
             if let win_calls::Answer::Now(value) = answer {
-                changed |= request.number != win_calls::SYS_WIN_EVENT;
+                changed |= !matches!(request.number, win_calls::SYS_WIN_EVENT | win_calls::SYS_CLIP_SET | win_calls::SYS_CLIP_GET);
                 let _ = user_app::answer(request.pid, value);
             }
             continue;
@@ -1372,11 +1465,11 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
         let mut primary = DeskFiles(desk);
         let mut store = app_files::mount::MountedStore::new(&mut primary, &boot, mounted);
         let mut memory = user_app::WaitingMemory(request.pid);
-        if !files.ready(request.pid, request.name.as_str(), request.number, request.args, &mut memory, &mut store) {
+        if !files.ready(request.pid, request.folder.as_str(), request.number, request.args, &mut memory, &mut store) {
             continue;
         }
         let value = files.call(
-            request.pid, request.name.as_str(), request.number, request.args, &mut memory, &mut store, scratch,
+            request.pid, request.folder.as_str(), request.number, request.args, &mut memory, &mut store, scratch,
         );
         if let Some(saved) = files.take_saved() {
             let (pid, path) = (saved.pid, saved.path());
@@ -1400,7 +1493,7 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
     user_app::drain(|event| {
         changed = true;
         let result = match event {
-            user_app::Drained::Output(bytes, dropped) => desk.process_output(bytes, dropped),
+            user_app::Drained::Output(pid, bytes, dropped) => show_output(desk, pid, bytes, dropped),
             user_app::Drained::Ended(p) => {
                 // SAFETY: the boot CPU alone serves calls; what the process left
                 // open is closed before its exit is reported.
@@ -1494,11 +1587,14 @@ static mut PROGRAM_WINDOWS: app_windows::AppWindows = app_windows::AppWindows::n
 static mut INPUT_METHOD: desk::Input = desk::Input::new();
 static mut INPUT_READER: Reader = Reader::new();
 static mut HELPER: desk::Helper = desk::Helper::new();
+static mut CONSOLE: console_input::Console = console_input::Console::new();
 static mut SPEAKER: RefCell<Speaker> = RefCell::new(Speaker::new());
 
 /// The windows with grids, built and opened in place: WolfTerminal's
 /// (ADR-0333), WolfSettings', WolfFiles' and WolfEditor's (ADR-0336).
 static mut TERMINAL_WINDOW: MaybeUninit<desk::Term> = MaybeUninit::uninit();
+/// The lines that left WolfTerminal's grid (ADR-0550).
+static mut TERMINAL_PAST: crate::terminal::Past = crate::terminal::Past::NONE;
 static mut SETTINGS_WINDOW: MaybeUninit<desk::SettingsWindow> = MaybeUninit::uninit();
 static mut FILES_WINDOW: MaybeUninit<desk::FilesWindow> = MaybeUninit::uninit();
 static mut EDITOR_WINDOW: MaybeUninit<desk::EditorWindow> = MaybeUninit::uninit();
@@ -1720,6 +1816,8 @@ fn bluetooth(ask: BluetoothAsk, out: &mut dyn FnMut(core::fmt::Arguments<'_>)) -
                 }
                 if devices.known().next().is_none() {
                     out(format_args!("no device is paired: bluetooth find"));
+                } else if !crate::bond_keys::keeps() {
+                    out(format_args!("known until the restart: with a passphrase, vault set, they are kept"));
                 }
                 if devices.is_looking() {
                     out(format_args!("looking for devices"));
@@ -1753,7 +1851,7 @@ fn hear_bluetooth(told: &mut dyn FnMut(&str)) {
             Notice::Gone(name) => Text::of(format_args!("{} went away", name.shown())),
             Notice::Failed(name, why) => Text::of(format_args!("{}: {why}", name.shown())),
             Notice::Looked(0) => Text::of(format_args!("No Bluetooth keyboard or mouse was found")),
-            Notice::Looked(count) => Text::of(format_args!("Bluetooth found {count}: see the bluetooth command")),
+            Notice::Looked(count) => Text::of(format_args!("Bluetooth found {count}: pair them in WolfMonitor")),
         };
         told(text.as_str());
     }
@@ -2212,6 +2310,10 @@ fn ran(
         }
         if name == "gpu" {
             log_gpu();
+        }
+        if name == "mem" {
+            let disk = desk.files_summary().map_or(0, |(_, _, free)| free * wolf_files::BLOCK as u64 / 1024);
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_MEMORY free_frames={} volume_free_kib={disk}\n", crate::pmm::statistics().free_frames()));
         }
         if desk.leaving() && matches!(name, "halt" | "poweroff" | "reboot") {
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_STAYS until=saved\n"));
@@ -2875,6 +2977,11 @@ struct Begun {
 fn come(files: &mut Files<'static>, person: usize) {
     let come = files.come(person);
     crate::file_keys::forget(files);
+    // Whose passphrase was just right goes on with their devices too.
+    #[cfg(protected_desktop)]
+    if !files.let_in {
+        crate::bond_keys::forget();
+    }
     let (now, of) = (files.people.now(), files.people.count());
     if of > 1 {
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_PERSON place={now} of={of}\n"));
@@ -2922,7 +3029,12 @@ fn session(
         // SAFETY: BSP only, once; the desk exclusively owns its cells.
         settings_window: desk::SettingsWindow::closed(unsafe { &mut *(&raw mut SETTINGS_WINDOW) }, Layout::Us),
         // SAFETY: boot CPU only, once; nothing else refers to these.
-        terminal_window: desk::Term::closed(unsafe { &mut *(&raw mut TERMINAL_WINDOW) }, Layout::TurkishQ),
+        terminal_window: {
+            let window = desk::Term::closed(unsafe { &mut *(&raw mut TERMINAL_WINDOW) }, Layout::TurkishQ);
+            // SAFETY: as above; the window before this one is gone.
+            window.keep_in(unsafe { &mut *(&raw mut TERMINAL_PAST) });
+            window
+        },
         // SAFETY: as for the windows above; `desktop` is done with it.
         wolf_files: unsafe { (*(&raw mut WOLF_FILES)).assume_init_mut() },
         files_window: desk::FilesWindow::closed(unsafe { &mut *(&raw mut FILES_WINDOW) }, Layout::Us),
@@ -2942,6 +3054,8 @@ fn session(
         // SAFETY: as for the windows above.
         helper: unsafe { anew(&raw mut HELPER, const { &desk::Helper::new() }) },
         speaker,
+        // SAFETY: as for the windows above.
+        console: unsafe { anew(&raw mut CONSOLE, const { &console_input::Console::new() }) },
         words,
     };
     let mut kernel = KernelProcs { services: services };

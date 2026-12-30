@@ -5,6 +5,7 @@ use core::cell::{Cell, RefCell};
 
 use super::device::{self, bind, important, set_important, table};
 use super::object::*;
+use crate::{Unread, WORD, Word};
 use crate::raw::{get, maybe, put};
 use crate::{gdi, message, process, text, thread, window};
 use wolfos_winpe::draw::{Picture, Place};
@@ -25,22 +26,22 @@ fn adapter(factory: &Object) -> &'static Object {
     Object::make(Kind::Adapter, Some(factory))
 }
 /// One interface of something new, which goes if it has no such.
-fn give_as(object: &Object, name: *const u128, to: *mut u64) -> u32 {
+fn give_as(object: &Object, name: *const u128, to: *mut Word) -> u32 {
     let held = Held::new(object);
     let answer = query_interface(held.given(), name, to);
     held.release();
     answer
 }
-pub extern "win64" fn create_factory(name: *const u128, to: *mut u64) -> u32 {
+pub extern "win64" fn create_factory(name: *const u128, to: *mut Word) -> u32 {
     if to.is_null() {
         return POINTER;
     }
     give_as(factory(), name, to)
 }
-pub extern "win64" fn create_factory_2(_flags: u32, name: *const u128, to: *mut u64) -> u32 {
+pub extern "win64" fn create_factory_2(_flags: u32, name: *const u128, to: *mut Word) -> u32 {
     create_factory(name, to)
 }
-pub extern "win64" fn no_debugging(_flags: u32, _name: *const u128, to: *mut u64) -> u32 {
+pub extern "win64" fn no_debugging(_flags: u32, _name: *const u128, to: *mut Word) -> u32 {
     maybe(to, 0);
     NO_INTERFACE
 }
@@ -48,8 +49,8 @@ pub extern "win64" fn no_debugging(_flags: u32, _name: *const u128, to: *mut u64
 /// D3D11CreateDeviceAndSwapChain, of which the other is a part.
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn create_device_and_chain(
-    adapter_: u64, kind: u32, software: u64, flags: u32, levels: *const u32, count: u32, version: u32, wanted: *const OldDesc, chain: *mut u64, to: *mut u64, level: *mut u32,
-    context: *mut u64,
+    adapter_: Word, kind: u32, software: Word, flags: u32, levels: *const u32, count: u32, version: u32, wanted: *const OldDesc, chain: *mut Word, to: *mut Word, level: *mut u32,
+    context: *mut Word,
 ) -> u32 {
     [chain, to, context].iter().for_each(|p| maybe(*p, 0));
     maybe(level, 0);
@@ -101,50 +102,50 @@ pub extern "win64" fn create_device_and_chain(
     OK
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn create_device(adapter: u64, kind: u32, software: u64, flags: u32, levels: *const u32, count: u32, version: u32, to: *mut u64, level: *mut u32, context: *mut u64) -> u32 {
+pub extern "win64" fn create_device(adapter: Word, kind: u32, software: Word, flags: u32, levels: *const u32, count: u32, version: u32, to: *mut Word, level: *mut u32, context: *mut Word) -> u32 {
     create_device_and_chain(adapter, kind, software, flags, levels, count, version, core::ptr::null(), core::ptr::null_mut(), to, level, context)
 }
 
 // IDXGIFactory6.
 
-fn one_adapter(this: u64, n: u32) -> Option<&'static Object> {
+fn one_adapter(this: Word, n: u32) -> Option<&'static Object> {
     (n == 0).then(|| adapter(of(this)))
 }
-extern "win64" fn enum_adapters(this: u64, n: u32, to: *mut u64) -> u32 {
+extern "win64" fn enum_adapters(this: Word, n: u32, to: *mut Word) -> u32 {
     maybe(to, 0);
     one_adapter(this, n).map_or(NOT_FOUND, |a| a.give(to))
 }
-extern "win64" fn associate(_this: u64, _window: u64, _flags: u32) -> u32 {
+extern "win64" fn associate(_this: Word, _window: Word, _flags: u32) -> u32 {
     OK
 }
-extern "win64" fn associated(_this: u64, to: *mut u64) -> u32 {
+extern "win64" fn associated(_this: Word, to: *mut Word) -> u32 {
     put(to, 0);
     OK
 }
-extern "win64" fn yes(_this: u64) -> u32 {
+extern "win64" fn yes(_this: Word) -> u32 {
     1
 }
-extern "win64" fn no(_this: u64) -> u32 {
+extern "win64" fn no(_this: Word) -> u32 {
     0
 }
-extern "win64" fn no_software(_this: u64, _library: u64, to: *mut u64) -> u32 {
+extern "win64" fn no_software(_this: Word, _library: Word, to: *mut Word) -> u32 {
     maybe(to, 0);
     UNSUPPORTED
 }
-extern "win64" fn adapter_by_luid(this: u64, luid: u64, name: *const u128, to: *mut u64) -> u32 {
+extern "win64" fn adapter_by_luid(this: Word, luid: u64, name: *const u128, to: *mut Word) -> u32 {
     if luid == LUID {
         return give_as(adapter(of(this)), name, to);
     }
     maybe(to, 0);
     NOT_FOUND
 }
-extern "win64" fn software_adapter(this: u64, name: *const u128, to: *mut u64) -> u32 {
+extern "win64" fn software_adapter(this: Word, name: *const u128, to: *mut Word) -> u32 {
     give_as(adapter(of(this)), name, to)
 }
-extern "win64" fn adapter_by_wish(this: u64, n: u32, _wish: u32, name: *const u128, to: *mut u64) -> u32 {
+extern "win64" fn adapter_by_wish(this: Word, n: u32, _wish: u32, name: *const u128, to: *mut Word) -> u32 {
     adapter_by_luid(this, if n == 0 { LUID } else { 0 }, name, to)
 }
-extern "win64" fn feature(_this: u64, what: u32, to: *mut u32, size: u32) -> u32 {
+extern "win64" fn feature(_this: Word, what: u32, to: *mut u32, size: u32) -> u32 {
     // DXGI_FEATURE_PRESENT_ALLOW_TEARING: no.
     if what != 0 || size != 4 {
         return INVALID;
@@ -152,24 +153,24 @@ extern "win64" fn feature(_this: u64, what: u32, to: *mut u32, size: u32) -> u32
     put(to, 0);
     OK
 }
-extern "win64" fn no_registration(_this: u64, _where: u64, _what: u64, _cookie: *mut u32) -> u32 {
+extern "win64" fn no_registration(_this: Word, _where: Word, _what: Word, _cookie: *mut u32) -> u32 {
     UNSUPPORTED
 }
-extern "win64" fn no_event(_this: u64, _event: u64, _cookie: *mut u32) -> u32 {
+extern "win64" fn no_event(_this: Word, _event: Word, _cookie: *mut u32) -> u32 {
     UNSUPPORTED
 }
-extern "win64" fn create_chain(this: u64, device: u64, wanted: *const OldDesc, to: *mut u64) -> u32 {
+extern "win64" fn create_chain(this: Word, device: Word, wanted: *const OldDesc, to: *mut Word) -> u32 {
     maybe(to, 0);
     let Some(device) = device_of(device) else { return INVALID_CALL };
     if wanted.is_null() { INVALID_CALL } else { new_chain(of(this), &device, Desc::old(get(wanted)), to) }
 }
-extern "win64" fn create_chain_for_window(this: u64, device: u64, window: u64, wanted: *const NewDesc, _full: *const u32, _output: u64, to: *mut u64) -> u32 {
+extern "win64" fn create_chain_for_window(this: Word, device: Word, window: Word, wanted: *const NewDesc, _full: *const u32, _output: Word, to: *mut Word) -> u32 {
     maybe(to, 0);
     let Some(device) = device_of(device) else { return INVALID_CALL };
     if wanted.is_null() { INVALID_CALL } else { new_chain(of(this), &device, Desc::new(get(wanted), window), to) }
 }
 /// Any interface of a device names it; what is none of ours is refused.
-fn device_of(object: u64) -> Option<Held> {
+fn device_of(object: Word) -> Option<Held> {
     maybe_of(object).filter(|o| matches!(o.kind, Kind::Device(_))).map(Held::new)
 }
 
@@ -178,56 +179,60 @@ fn device_of(object: u64) -> Option<Held> {
 /// The adapter's number in this session, which is all it is.
 const LUID: u64 = 0x5758;
 /// Memory it may use: what a program has.
-const MEMORY: u64 = 32 << 20;
+const MEMORY: Word = 32 << 20;
 
-/// The words of each description after its name.
-fn describe(to: *mut u8, long: bool) {
+/// The words of each description after its name; what is behind them.
+fn describe(to: *mut u8, long: bool) -> *mut u8 {
     room_for(to, 256);
     text::give_wide("WolfDX (software)", to.cast(), 128);
     // No maker, device or revision.
     put(to.wrapping_add(256).cast(), [0u32; 4]);
-    put(to.wrapping_add(272).cast(), [0u64, 0, MEMORY, LUID]);
+    put(to.wrapping_add(272).cast(), [0, 0, MEMORY]);
+    let next = to.wrapping_add(272 + 3 * WORD);
+    put(next.cast(), LUID);
     if long {
         // DXGI_ADAPTER_FLAG_SOFTWARE
-        put(to.wrapping_add(304).cast(), 2u32);
+        put(next.wrapping_add(8).cast(), 2u32);
     }
+    next.wrapping_add(12)
 }
 fn room_for(to: *mut u8, count: usize) {
     crate::raw::room(to, count).fill(0);
 }
-extern "win64" fn adapter_desc(_this: u64, to: *mut u8) -> u32 {
-    describe(to, false);
+extern "win64" fn adapter_desc(_this: Word, to: *mut u8) -> u32 {
+    let _ = describe(to, false);
     OK
 }
-extern "win64" fn adapter_desc_1(_this: u64, to: *mut u8) -> u32 {
-    describe(to, true);
-    // The rest of its last eight bytes.
-    put(to.wrapping_add(308).cast(), 0u32);
+extern "win64" fn adapter_desc_1(_this: Word, to: *mut u8) -> u32 {
+    let rest = describe(to, true);
+    if WORD == 8 {
+        // The rest of its last eight bytes.
+        put(rest.cast(), 0u32);
+    }
     OK
 }
-extern "win64" fn adapter_desc_2(_this: u64, to: *mut u8) -> u32 {
-    describe(to, true);
-    put(to.wrapping_add(308).cast(), [0u32; 2]);
+extern "win64" fn adapter_desc_2(_this: Word, to: *mut u8) -> u32 {
+    put(describe(to, true).cast(), [0u32; 2]);
     OK
 }
-extern "win64" fn enum_outputs(this: u64, n: u32, to: *mut u64) -> u32 {
+extern "win64" fn enum_outputs(this: Word, n: u32, to: *mut Word) -> u32 {
     maybe(to, 0);
     if n == 0 { Object::make(Kind::Output, Some(of(this))).give(to) } else { NOT_FOUND }
 }
-extern "win64" fn has_interface(_this: u64, _name: *const u128, version: *mut u64) -> u32 {
+extern "win64" fn has_interface(_this: Word, _name: *const u128, version: *mut u64) -> u32 {
     maybe(version, 0);
     // The one that is asked for is Direct3D 10's.
     UNSUPPORTED
 }
-extern "win64" fn memory_info(_this: u64, node: u32, group: u32, to: *mut [u64; 4]) -> u32 {
+extern "win64" fn memory_info(_this: Word, node: u32, group: u32, to: *mut [u64; 4]) -> u32 {
     if node != 0 || group > 1 {
         return INVALID;
     }
     // All of it is the program's own.
-    put(to, if group == 0 { [MEMORY, 0, 0, 0] } else { [0; 4] });
+    put(to, if group == 0 { [MEMORY.into(), 0, 0, 0] } else { [0; 4] });
     OK
 }
-extern "win64" fn reserve(_this: u64, _node: u32, _group: u32, _size: u64) -> u32 {
+extern "win64" fn reserve(_this: Word, _node: u32, _group: u32, _size: u64) -> u32 {
     OK
 }
 
@@ -239,7 +244,7 @@ fn mode(format: u32) -> Mode {
     let screen = message::screen();
     [screen.width() as u32, screen.height() as u32, RATE, 1, format, 1, 0]
 }
-extern "win64" fn output_desc(_this: u64, to: *mut u8) -> u32 {
+extern "win64" fn output_desc(_this: Word, to: *mut u8) -> u32 {
     room_for(to, 96);
     text::give_wide("\\\\.\\DISPLAY1", to.cast(), 32);
     put(to.wrapping_add(64).cast(), message::screen());
@@ -248,7 +253,7 @@ extern "win64" fn output_desc(_this: u64, to: *mut u8) -> u32 {
     put(to.wrapping_add(88).cast(), crate::user::MONITOR);
     OK
 }
-extern "win64" fn modes(_this: u64, format: u32, _flags: u32, count: *mut u32, to: *mut Mode) -> u32 {
+extern "win64" fn modes(_this: Word, format: u32, _flags: u32, count: *mut u32, to: *mut Mode) -> u32 {
     let there = u32::from(can_be_shown(format));
     if to.is_null() {
         put(count, there);
@@ -263,7 +268,7 @@ extern "win64" fn modes(_this: u64, format: u32, _flags: u32, count: *mut u32, t
     }
     OK
 }
-extern "win64" fn nearest_mode(_this: u64, from: *const Mode, to: *mut Mode, device: u64) -> u32 {
+extern "win64" fn nearest_mode(_this: Word, from: *const Mode, to: *mut Mode, device: Word) -> u32 {
     let format = get(from)[4];
     if format == 0 && device == 0 {
         return INVALID;
@@ -271,78 +276,78 @@ extern "win64" fn nearest_mode(_this: u64, from: *const Mode, to: *mut Mode, dev
     put(to, mode(if can_be_shown(format) { format } else { 28 }));
     OK
 }
-extern "win64" fn wait_for_screen(_this: u64) -> u32 {
+extern "win64" fn wait_for_screen(_this: Word) -> u32 {
     let next = frame() + 1;
     until_frame(next);
     OK
 }
-extern "win64" fn own_output(_this: u64, _device: u64, _alone: u32) -> u32 {
+extern "win64" fn own_output(_this: Word, _device: Word, _alone: u32) -> u32 {
     NOT_NOW
 }
-extern "win64" fn nothing(_this: u64) {}
+extern "win64" fn nothing<const N: usize>(_: Unread<N>) {}
 
 // IDXGIDevice1, IDXGIResource and IDXGISurface.
 
-extern "win64" fn device_adapter(this: u64, to: *mut u64) -> u32 {
+extern "win64" fn device_adapter(this: Word, to: *mut Word) -> u32 {
     of(this).parent().map_or(FAIL, |a| a.give(to))
 }
-extern "win64" fn residency(_this: u64, _list: *const u64, to: *mut u32, count: u32) -> u32 {
+extern "win64" fn residency(_this: Word, _list: *const Word, to: *mut u32, count: u32) -> u32 {
     // DXGI_RESIDENCY_FULLY_RESIDENT
     (0..count as usize).for_each(|n| put(to.wrapping_add(n), 1));
     OK
 }
-extern "win64" fn set_priority(_this: u64, how: i32) -> u32 {
+extern "win64" fn set_priority(_this: Word, how: i32) -> u32 {
     if (-7..=7).contains(&how) { OK } else { INVALID }
 }
-extern "win64" fn priority(_this: u64, to: *mut i32) -> u32 {
+extern "win64" fn priority(_this: Word, to: *mut i32) -> u32 {
     put(to, 0);
     OK
 }
-extern "win64" fn set_latency(this: u64, most: u32) -> u32 {
+extern "win64" fn set_latency(this: Word, most: u32) -> u32 {
     if most > 16 {
         return INVALID_CALL;
     }
     of(this).device().latency.set(if most == 0 { 3 } else { most });
     OK
 }
-extern "win64" fn latency(this: u64, to: *mut u32) -> u32 {
+extern "win64" fn latency(this: Word, to: *mut u32) -> u32 {
     put(to, of(this).device().latency.get());
     OK
 }
-extern "win64" fn no_sharing(_this: u64, to: *mut u64) -> u32 {
+extern "win64" fn no_sharing(_this: Word, to: *mut Word) -> u32 {
     maybe(to, 0);
     INVALID
 }
-extern "win64" fn usage(this: u64, to: *mut u32) -> u32 {
+extern "win64" fn usage(this: Word, to: *mut u32) -> u32 {
     let Some(r) = of(this).resource() else { return FAIL };
     // DXGI_USAGE_*, and that it is the picture of a swap chain.
     let all = [(bind::RESOURCE, 0x10), (bind::TARGET, 0x20), (bind::UNORDERED, 0x400)];
     put(to, all.iter().filter(|a| r.bind & a.0 != 0).fold(if r.shown { 0x40 } else { 0 }, |all, a| all | a.1));
     OK
 }
-extern "win64" fn set_important_as(this: u64, how: u32) -> u32 {
+extern "win64" fn set_important_as(this: Word, how: u32) -> u32 {
     set_important(this, how);
     OK
 }
-extern "win64" fn important_as(this: u64, to: *mut u32) -> u32 {
+extern "win64" fn important_as(this: Word, to: *mut u32) -> u32 {
     put(to, important(this));
     OK
 }
-extern "win64" fn surface_desc(this: u64, to: *mut [u32; 5]) -> u32 {
+extern "win64" fn surface_desc(this: Word, to: *mut [u32; 5]) -> u32 {
     let Some(r) = of(this).resource() else { return FAIL };
     put(to, [r.sides[0], r.sides[1], r.layout.format, 1, 0]);
     OK
 }
 /// DXGI_MAPPED_RECT
-extern "win64" fn surface_map(this: u64, to: *mut (u32, u64), flags: u32) -> u32 {
+extern "win64" fn surface_map(this: Word, to: *mut (u32, Word), flags: u32) -> u32 {
     let Some(r) = of(this).resource().filter(|r| r.cpu != 0) else { return INVALID_CALL };
     if flags & 1 != 0 && r.cpu & 0x2_0000 == 0 || flags & 2 != 0 && r.cpu & 0x1_0000 == 0 {
         return INVALID_CALL;
     }
-    put(to.cast(), [r.layout.levels[0].row as u64, r.memory().as_ptr() as u64]);
+    put(to.cast(), [r.layout.levels[0].row as Word, r.memory().as_ptr() as Word]);
     OK
 }
-extern "win64" fn fine(_this: u64) -> u32 {
+extern "win64" fn fine(_this: Word) -> u32 {
     OK
 }
 
@@ -356,7 +361,7 @@ pub struct OldDesc {
     samples: [u32; 2],
     usage: u32,
     count: u32,
-    window: u64,
+    window: Word,
     windowed: u32,
     effect: u32,
     flags: u32,
@@ -378,14 +383,14 @@ struct Desc {
     alpha: u32,
     flags: u32,
     rate: [u32; 2],
-    window: u64,
+    window: Word,
 }
 impl Desc {
     fn old(from: OldDesc) -> Self {
         let [width, height, rate, per, format, ..] = from.mode;
         Self { width, height, format, samples: from.samples, usage: from.usage, count: from.count, scaling: 0, effect: from.effect, alpha: 0, flags: from.flags, rate: [rate, per], window: from.window }
     }
-    fn new([width, height, format, _stereo, samples, quality, usage, count, scaling, effect, alpha, flags]: NewDesc, window: u64) -> Self {
+    fn new([width, height, format, _stereo, samples, quality, usage, count, scaling, effect, alpha, flags]: NewDesc, window: Word) -> Self {
         Self { width, height, format, samples: [samples, quality], usage, count, scaling, effect, alpha, flags, rate: [0, 0], window }
     }
 }
@@ -419,7 +424,7 @@ fn new_picture(device: &Object, desc: &mut Desc) -> Result<Held, u32> {
     let picture = device::picture(desc.format, desc.width, desc.height, binding(desc.usage))?;
     Ok(Held::new(Object::make(Kind::Resource(picture), Some(device))))
 }
-fn new_chain(factory: &Object, device: &Object, mut desc: Desc, to: *mut u64) -> u32 {
+fn new_chain(factory: &Object, device: &Object, mut desc: Desc, to: *mut Word) -> u32 {
     let flips = matches!(desc.effect, 3 | 4);
     let plain = matches!(desc.format, 10 | 24 | 28 | 87);
     let fine = window::is_window(desc.window) != 0 && desc.samples == [1, 0] && can_be_shown(desc.format) && matches!(desc.effect, 0 | 1 | 3 | 4) && desc.count <= 16 && desc.scaling <= 2 && (!flips || plain && desc.count >= 2);
@@ -437,7 +442,7 @@ fn new_chain(factory: &Object, device: &Object, mut desc: Desc, to: *mut u64) ->
         Err(code) => code,
     }
 }
-fn chain(this: u64) -> &'static Chain {
+fn chain(this: Word) -> &'static Chain {
     match &of(this).kind {
         Kind::Chain(chain) => chain,
         _ => panic!("not a swap chain"),
@@ -510,7 +515,7 @@ fn show(chain: &Chain) -> u32 {
     window::show();
     OK
 }
-extern "win64" fn present(this: u64, every: u32, flags: u32) -> u32 {
+extern "win64" fn present(this: Word, every: u32, flags: u32) -> u32 {
     let chain = chain(this);
     if every > 4 {
         return INVALID_CALL;
@@ -531,10 +536,10 @@ extern "win64" fn present(this: u64, every: u32, flags: u32) -> u32 {
     }
     answer
 }
-extern "win64" fn present_1(this: u64, every: u32, flags: u32, _parts: u64) -> u32 {
+extern "win64" fn present_1(this: Word, every: u32, flags: u32, _parts: Word) -> u32 {
     present(this, every, flags)
 }
-extern "win64" fn get_buffer(this: u64, n: u32, name: *const u128, to: *mut u64) -> u32 {
+extern "win64" fn get_buffer(this: Word, n: u32, name: *const u128, to: *mut Word) -> u32 {
     maybe(to, 0);
     // The others are only to be read, and nothing is kept in them.
     if n != 0 {
@@ -549,33 +554,33 @@ extern "win64" fn get_buffer(this: u64, n: u32, name: *const u128, to: *mut u64)
         None => NO_INTERFACE,
     }
 }
-extern "win64" fn set_full(_this: u64, full: u32, _output: u64) -> u32 {
+extern "win64" fn set_full(_this: Word, full: u32, _output: Word) -> u32 {
     // Windows stay windows: a program is told that it cannot have the screen
     // for itself now.
     if full != 0 { NOT_NOW } else { OK }
 }
-extern "win64" fn is_full(_this: u64, full: *mut u32, output: *mut u64) -> u32 {
+extern "win64" fn is_full(_this: Word, full: *mut u32, output: *mut Word) -> u32 {
     maybe(full, 0);
     maybe(output, 0);
     OK
 }
-extern "win64" fn chain_desc(this: u64, to: *mut OldDesc) -> u32 {
+extern "win64" fn chain_desc(this: Word, to: *mut OldDesc) -> u32 {
     let d = chain(this).desc.get();
     let mode = [d.width, d.height, d.rate[0], d.rate[1], d.format, 0, 0];
     put(to, OldDesc { mode, samples: d.samples, usage: d.usage, count: d.count, window: d.window, windowed: 1, effect: d.effect, flags: d.flags });
     OK
 }
-extern "win64" fn chain_desc_1(this: u64, to: *mut NewDesc) -> u32 {
+extern "win64" fn chain_desc_1(this: Word, to: *mut NewDesc) -> u32 {
     let d = chain(this).desc.get();
     put(to, [d.width, d.height, d.format, 0, d.samples[0], d.samples[1], d.usage, d.count, d.scaling, d.effect, d.alpha, d.flags]);
     OK
 }
-extern "win64" fn full_desc(this: u64, to: *mut [u32; 5]) -> u32 {
+extern "win64" fn full_desc(this: Word, to: *mut [u32; 5]) -> u32 {
     let d = chain(this).desc.get();
     put(to, [d.rate[0], d.rate[1], 0, 0, 1]);
     OK
 }
-extern "win64" fn resize(this: u64, count: u32, width: u32, height: u32, format: u32, flags: u32) -> u32 {
+extern "win64" fn resize(this: Word, count: u32, width: u32, height: u32, format: u32, flags: u32) -> u32 {
     let own = chain(this);
     // As long as anybody has the old one there can be no new one.
     if own.picture.borrow().in_use() || format != 0 && !can_be_shown(format) || count > 16 {
@@ -594,10 +599,10 @@ extern "win64" fn resize(this: u64, count: u32, width: u32, height: u32, format:
         Err(code) => code,
     }
 }
-extern "win64" fn resize_1(this: u64, count: u32, width: u32, height: u32, format: u32, flags: u32, _nodes: u64, _queues: u64) -> u32 {
+extern "win64" fn resize_1(this: Word, count: u32, width: u32, height: u32, format: u32, flags: u32, _nodes: Word, _queues: Word) -> u32 {
     resize(this, count, width, height, format, flags)
 }
-extern "win64" fn resize_window(this: u64, wanted: *const Mode) -> u32 {
+extern "win64" fn resize_window(this: Word, wanted: *const Mode) -> u32 {
     let [width, height, ..] = get(wanted);
     let window = chain(this).desc.get().window;
     let (outer, inner) = (window::place_of(window), window::client_size(window));
@@ -605,56 +610,56 @@ extern "win64" fn resize_window(this: u64, wanted: *const Mode) -> u32 {
     window::set_place(window, 0, 0, 0, width as i32 + outer.width() - inner.0, height as i32 + outer.height() - inner.1, 0x16);
     OK
 }
-extern "win64" fn chain_output(this: u64, to: *mut u64) -> u32 {
+extern "win64" fn chain_output(this: Word, to: *mut Word) -> u32 {
     maybe(to, 0);
     let Some(adapter) = of(this).parent().and_then(|d| d.parent()) else { return FAIL };
     Object::make(Kind::Output, Some(adapter)).give(to)
 }
 /// DXGI_FRAME_STATISTICS
-extern "win64" fn statistics(this: u64, to: *mut [u64; 4]) -> u32 {
+extern "win64" fn statistics(this: Word, to: *mut [u64; 4]) -> u32 {
     let chain = chain(this);
     let at = chain.at.get();
     let time = at * 100 / u64::from(RATE) * 100_000;
     put(to, [u64::from(chain.shown.get()) | at << 32, at & 0xffff_ffff, time, 0]);
     OK
 }
-extern "win64" fn output_statistics(_this: u64, _to: u64) -> u32 {
+extern "win64" fn output_statistics(_this: Word, _to: Word) -> u32 {
     // Only for those that have the screen for themselves.
     INVALID_CALL
 }
-extern "win64" fn count_shown(this: u64, to: *mut u32) -> u32 {
+extern "win64" fn count_shown(this: Word, to: *mut u32) -> u32 {
     put(to, chain(this).shown.get());
     OK
 }
-extern "win64" fn chain_window(this: u64, to: *mut u64) -> u32 {
+extern "win64" fn chain_window(this: Word, to: *mut Word) -> u32 {
     put(to, chain(this).desc.get().window);
     OK
 }
-extern "win64" fn no_core_window(_this: u64, _name: *const u128, to: *mut u64) -> u32 {
+extern "win64" fn no_core_window(_this: Word, _name: *const u128, to: *mut Word) -> u32 {
     maybe(to, 0);
     INVALID_CALL
 }
-extern "win64" fn no_output(_this: u64, to: *mut u64) -> u32 {
+extern "win64" fn no_output(_this: Word, to: *mut Word) -> u32 {
     maybe(to, 0);
     OK
 }
-extern "win64" fn set_back(this: u64, colour: *const [f32; 4]) -> u32 {
+extern "win64" fn set_back(this: Word, colour: *const [f32; 4]) -> u32 {
     chain(this).back.set(get(colour));
     OK
 }
-extern "win64" fn back(this: u64, colour: *mut [f32; 4]) -> u32 {
+extern "win64" fn back(this: Word, colour: *mut [f32; 4]) -> u32 {
     put(colour, chain(this).back.get());
     OK
 }
-extern "win64" fn set_turned(_this: u64, how: u32) -> u32 {
+extern "win64" fn set_turned(_this: Word, how: u32) -> u32 {
     // Not at all, or as it is said for that.
     if how <= 1 { OK } else { INVALID_CALL }
 }
-extern "win64" fn turned(_this: u64, to: *mut u32) -> u32 {
+extern "win64" fn turned(_this: Word, to: *mut u32) -> u32 {
     put(to, 1);
     OK
 }
-extern "win64" fn set_source(this: u64, width: u32, height: u32) -> u32 {
+extern "win64" fn set_source(this: Word, width: u32, height: u32) -> u32 {
     let chain = chain(this);
     let desc = chain.desc.get();
     if width == 0 || height == 0 || width > desc.width || height > desc.height {
@@ -663,54 +668,54 @@ extern "win64" fn set_source(this: u64, width: u32, height: u32) -> u32 {
     chain.source.set([width, height]);
     OK
 }
-extern "win64" fn source(this: u64, width: *mut u32, height: *mut u32) -> u32 {
+extern "win64" fn source(this: Word, width: *mut u32, height: *mut u32) -> u32 {
     let [w, h] = chain(this).source.get();
     put(width, w);
     put(height, h);
     OK
 }
-extern "win64" fn set_chain_latency(this: u64, most: u32) -> u32 {
+extern "win64" fn set_chain_latency(this: Word, most: u32) -> u32 {
     if !(1..=16).contains(&most) {
         return INVALID;
     }
     chain(this).latency.set(most);
     OK
 }
-extern "win64" fn chain_latency(this: u64, to: *mut u32) -> u32 {
+extern "win64" fn chain_latency(this: Word, to: *mut u32) -> u32 {
     put(to, chain(this).latency.get());
     OK
 }
 /// There is nothing to wait for with a handle: showing waits itself.
-extern "win64" fn no_handle(_this: u64) -> u64 {
+extern "win64" fn no_handle(_this: Word) -> Word {
     0
 }
-extern "win64" fn no_matrix(_this: u64, _matrix: u64) -> u32 {
+extern "win64" fn no_matrix(_this: Word, _matrix: Word) -> u32 {
     INVALID_CALL
 }
-extern "win64" fn colours(_this: u64, space: u32, to: *mut u32) -> u32 {
+extern "win64" fn colours(_this: Word, space: u32, to: *mut u32) -> u32 {
     // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709: that of every window.
     put(to, u32::from(space == 0));
     OK
 }
-extern "win64" fn set_colours(_this: u64, space: u32) -> u32 {
+extern "win64" fn set_colours(_this: Word, space: u32) -> u32 {
     if space == 0 { OK } else { INVALID }
 }
 
 pub static FACTORY: Table<30> = table![
     query_interface, add_ref, release, set_own, set_own_object, get_own, get_parent, enum_adapters, associate, associated, create_chain, no_software, enum_adapters,
-    yes, no, create_chain_for_window, not_there, not_there, no_registration, no_event, nothing, no_registration, no_event, nothing, not_there, no,
+    yes, no, create_chain_for_window, not_there::<6>, not_there::<3>, no_registration, no_event, nothing::<2>, no_registration, no_event, nothing::<2>, not_there::<5>, no,
     adapter_by_luid, software_adapter, feature, adapter_by_wish,
 ];
 pub static ADAPTER: Table<18> = table![
     query_interface, add_ref, release, set_own, set_own_object, get_own, get_parent, enum_outputs, adapter_desc, has_interface, adapter_desc_1, adapter_desc_2,
-    no_event, nothing, memory_info, reserve, no_event, nothing,
+    no_event, nothing::<2>, memory_info, reserve, no_event, nothing::<2>,
 ];
 pub static OUTPUT: Table<19> = table![
-    query_interface, add_ref, release, set_own, set_own_object, get_own, get_parent, output_desc, modes, nearest_mode, wait_for_screen, own_output, nothing,
-    not_there, not_there, not_there, not_there, not_there, output_statistics,
+    query_interface, add_ref, release, set_own, set_own_object, get_own, get_parent, output_desc, modes, nearest_mode, wait_for_screen, own_output, nothing::<1>,
+    not_there::<2>, not_there::<2>, not_there::<2>, not_there::<2>, not_there::<2>, output_statistics,
 ];
 pub static DEVICE: Table<14> = table![
-    query_interface, add_ref, release, set_own, set_own_object, get_own, get_parent, device_adapter, not_there, residency, set_priority, priority, set_latency, latency,
+    query_interface, add_ref, release, set_own, set_own_object, get_own, get_parent, device_adapter, not_there::<6>, residency, set_priority, priority, set_latency, latency,
 ];
 pub static RESOURCE: Table<12> = table![
     query_interface, add_ref, release, set_own, set_own_object, get_own, get_parent, get_device_as, no_sharing, usage, set_important_as, important_as,

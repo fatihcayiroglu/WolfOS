@@ -160,7 +160,8 @@ pub fn scan(input: &mut dyn Input, format: &[u8], wide_format: bool, long: usize
                 [b'h', ..] => (1, 2, Some(false)),
                 [b'l', b'l', ..] => (2, 8, Some(true)),
                 [b'l' | b'w', ..] => (1, long, Some(true)),
-                [b'z' | b't' | b'j' | b'L', ..] => (1, 8, None),
+                [b'z' | b't', ..] => (1, size_of::<usize>(), None),
+                [b'j' | b'L', ..] => (1, 8, None),
                 _ => break,
             };
             (bytes, wide) = (size, is);
@@ -215,7 +216,7 @@ pub fn scan(input: &mut dyn Input, format: &[u8], wide_format: bool, long: usize
                 if used == 0 {
                     return stored;
                 }
-                Found::Whole(if negative { value.wrapping_neg() } else { value }, if kind == b'p' { 8 } else { bytes })
+                Found::Whole(if negative { value.wrapping_neg() } else { value }, if kind == b'p' { size_of::<usize>() } else { bytes })
             }
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'a' | b'A' => {
                 let text = gather(width, &mut |text, byte| match byte {

@@ -40,7 +40,8 @@ struct Sound {
     call: Option<extern "C" fn(*mut c_void, *mut u8, i32)>,
     with: *mut c_void,
 }
-#[link(name = "kernel32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "kernel32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn CloseHandle(handle: Handle) -> i32;
     fn CreateFileA(name: *const c_char, access: u32, share: u32, safety: usize, how: u32, flags: u32, like: usize) -> Handle;
@@ -50,6 +51,8 @@ unsafe extern "system" {
 }
 #[link(name = "SDL2", kind = "raw-dylib")]
 unsafe extern "C" {
+    fn SDL_AudioInit(name: *const c_char) -> i32;
+    fn SDL_AudioQuit();
     fn SDL_CloseAudioDevice(device: u32);
     fn SDL_CreateRenderer(window: Handle, which: i32, flags: u32) -> Handle;
     fn SDL_CreateTexture(renderer: Handle, format: u32, access: i32, w: i32, h: i32) -> Handle;
@@ -197,7 +200,6 @@ extern "system" fn mainCRTStartup() -> ! {
         let mut version = [0; 3];
         SDL_GetVersion(&mut version);
         same("the published SDL", version, [2, 30, 11]);
-        // Without the kinds of sound WolfBridge has not.
         SDL_SetHint(c"SDL_RENDER_DRIVER".as_ptr(), c"direct3d11".as_ptr());
         // SDL_INIT_TIMER, AUDIO, VIDEO, EVENTS
         done("begins", SDL_Init(0x4031) == 0);
@@ -228,28 +230,36 @@ extern "system" fn mainCRTStartup() -> ! {
         same("what was drawn", got.map(|c| c & 0xff_ffff), SEEN.map(|s| s.1));
         SDL_RenderPresent(renderer);
 
-        // A tone of a quarter of a second, if there is anything that sounds.
-        let wanted = Sound { rate: 48000, format: 0x8010, channels: 2, silence: 0, samples: 1024, padding: 0, size: 0, call: None, with: null_mut() };
-        same("by winmm", CStr::from_ptr(SDL_GetCurrentAudioDriver()).to_bytes(), b"winmm");
-        let sounds = SDL_GetNumAudioDevices(0) > 0;
-        let device = SDL_OpenAudioDevice(null(), 0, &wanted, null_mut(), 0);
-        let _ = writeln!(Out, "sound: {sounds}");
-        check("as many as it says", (device != 0) == sounds);
-        if sounds {
-            let mut part = [0i16; 1200];
-            for n in 0..20 {
-                part.iter_mut().enumerate().for_each(|(at, sample)| *sample = wave((n * 600 + at as u32 / 2) * 660 % 48000));
-                SDL_QueueAudio(device, part.as_ptr(), 2400);
+        // A tone of a quarter of a second by each way to play, if there is
+        // anything that sounds. It begins with the first.
+        let wanted = Sound { rate: 48000, format: 0x8010, channels: 2, silence: 0, samples: 4096, padding: 0, size: 0, call: None, with: null_mut() };
+        same("by WASAPI", CStr::from_ptr(SDL_GetCurrentAudioDriver()).to_bytes(), b"wasapi");
+        for (way, hertz) in [(c"wasapi", 660), (c"directsound", 770), (c"winmm", 880)] {
+            SDL_AudioQuit();
+            done("another way to play", SDL_AudioInit(way.as_ptr()) == 0);
+            same("that is it", CStr::from_ptr(SDL_GetCurrentAudioDriver()), way);
+            let sounds = SDL_GetNumAudioDevices(0) > 0;
+            let device = SDL_OpenAudioDevice(null(), 0, &wanted, null_mut(), 0);
+            let _ = writeln!(Out, "sound: {sounds}");
+            check("as many as it says", (device != 0) == sounds);
+            if sounds {
+                let mut part = [0i16; 1200];
+                for n in 0..20 {
+                    part.iter_mut().enumerate().for_each(|(at, sample)| *sample = wave((n * 600 + at as u32 / 2) * hertz % 48000));
+                    SDL_QueueAudio(device, part.as_ptr(), 2400);
+                }
+                SDL_PauseAudioDevice(device, 0);
+                let mut left = 100;
+                while left > 0 && SDL_GetQueuedAudioSize(device) != 0 {
+                    SDL_Delay(20);
+                    left -= 1;
+                }
+                check("was played", left > 0);
+                // SDL's ring for DirectSound has eight parts of 85 ms, which are
+                // played on while it closes: until none has the tone any more.
+                SDL_Delay(1000);
+                SDL_CloseAudioDevice(device);
             }
-            SDL_PauseAudioDevice(device, 0);
-            let mut left = 100;
-            while left > 0 && SDL_GetQueuedAudioSize(device) != 0 {
-                SDL_Delay(20);
-                left -= 1;
-            }
-            check("was played", left > 0);
-            SDL_Delay(300);
-            SDL_CloseAudioDevice(device);
         }
         SDL_SetWindowTitle(window, c"Playing".as_ptr());
         let _ = writeln!(Out, "ready failed={}", FAILED.load(SeqCst));

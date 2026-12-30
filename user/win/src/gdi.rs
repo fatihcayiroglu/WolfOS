@@ -9,6 +9,7 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
 use core::mem;
 
+use crate::{Long, Unread, Word, either};
 use crate::font::{self, Look};
 use crate::global::Global;
 use crate::raw::{bytes, get, maybe, put, room};
@@ -64,6 +65,7 @@ pub struct Font {
     pub pitch: u8,
     pub face: [u16; 32],
 }
+as_large!(Font: 92, 92);
 /// Pixels in the program's own memory: a DIB section.
 struct Section {
     layout: Layout,
@@ -131,7 +133,7 @@ enum Target {
     Screen,
     Memory,
     /// The picture of this outermost window.
-    Window(u64),
+    Window(Word),
 }
 /// How a program's numbers become pixels.
 #[derive(Clone, Copy)]
@@ -145,16 +147,16 @@ struct Map {
 #[derive(Clone)]
 pub struct Dc {
     target: Target,
-    pub window: u64,
+    pub window: Word,
     /// Where its (0, 0) is in the picture, and what may be drawn on there.
     origin: Point,
     visible: Region,
     clip: Option<Region>,
-    pen: u64,
-    brush: u64,
-    font: u64,
-    bitmap: u64,
-    palette: u64,
+    pen: Word,
+    brush: Word,
+    font: Word,
+    bitmap: Word,
+    palette: Word,
     text: u32,
     back: u32,
     opaque: bool,
@@ -176,25 +178,25 @@ pub struct Surface {
     pub changed: Place,
 }
 struct Gdi {
-    last: u64,
-    objects: BTreeMap<u64, Object>,
-    surfaces: BTreeMap<u64, Surface>,
+    last: Word,
+    objects: BTreeMap<Word, Object>,
+    surfaces: BTreeMap<Word, Surface>,
 }
 static GDI: Global<Gdi> = Global::new(Gdi { last: FIRST, objects: BTreeMap::new(), surfaces: BTreeMap::new() });
-const FIRST: u64 = 0x2000_0000;
+const FIRST: Word = 0x2000_0000;
 /// Windows' own: `STOCK + n` for GetStockObject(n), and brushes of the
 /// system's colours, which can also be written as the colour's number and 1.
-const STOCK: u64 = 0x1f00_0000;
-const COLOURS: u64 = 0x1e00_0000;
+const STOCK: Word = 0x1f00_0000;
+const COLOURS: Word = 0x1e00_0000;
 
-const WHITE_BRUSH: u64 = STOCK;
-const BLACK_PEN: u64 = STOCK + 7;
-const SYSTEM_FONT: u64 = STOCK + 13;
-const STOCK_PALETTE: u64 = STOCK + 15;
-pub const GUI_FONT: u64 = STOCK + 17;
-const DC_BRUSH: u64 = STOCK + 18;
-const DC_PEN: u64 = STOCK + 19;
-const STOCK_BITMAP: u64 = STOCK + 21;
+const WHITE_BRUSH: Word = STOCK;
+const BLACK_PEN: Word = STOCK + 7;
+const SYSTEM_FONT: Word = STOCK + 13;
+const STOCK_PALETTE: Word = STOCK + 15;
+pub const GUI_FONT: Word = STOCK + 17;
+const DC_BRUSH: Word = STOCK + 18;
+const DC_PEN: Word = STOCK + 19;
+const STOCK_BITMAP: Word = STOCK + 21;
 
 /// GetSysColor, by COLOR_*.
 pub static SYSTEM: [u32; 31] = [
@@ -202,8 +204,8 @@ pub static SYSTEM: [u32; 31] = [
     0xffffff, 0xf0f0f0, 0xa0a0a0, 0x6d6d6d, 0x000000, 0x000000, 0xffffff, 0x696969, 0xe3e3e3, 0x000000, 0xe1ffff, 0xffffff, 0xcc6600, 0xead1b9,
     0xf2e4d7, 0xd77800, 0xf0f0f0,
 ];
-pub const fn system_brush(n: usize) -> u64 {
-    COLOURS + n as u64
+pub const fn system_brush(n: usize) -> Word {
+    COLOURS + n as Word
 }
 
 /// The one family there is.
@@ -213,7 +215,7 @@ fn face(name: &str) -> [u16; 32] {
     face[..31].iter_mut().zip(name.encode_utf16()).for_each(|(to, unit)| *to = unit);
     face
 }
-fn stock(handle: u64) -> Option<Object> {
+fn stock(handle: Word) -> Option<Object> {
     if let Some(colour) = handle.checked_sub(COLOURS).and_then(|n| SYSTEM.get(n as usize)) {
         return Some(Object::Brush(Fill::Solid(self::colour(*colour))));
     }
@@ -244,12 +246,12 @@ fn stock(handle: u64) -> Option<Object> {
 }
 
 impl Gdi {
-    fn add(&mut self, object: Object) -> u64 {
+    fn add(&mut self, object: Object) -> Word {
         self.last += 4;
         self.objects.insert(self.last, object);
         self.last
     }
-    fn dc(&mut self, dc: u64) -> Option<&mut Dc> {
+    fn dc(&mut self, dc: Word) -> Option<&mut Dc> {
         match self.objects.get_mut(&dc) {
             Some(Object::Dc(dc)) => Some(dc),
             _ => None,
@@ -268,7 +270,7 @@ impl Gdi {
         }
     }
     /// A brush by its handle, or by the number of a colour of the system's.
-    fn brush(&self, brush: u64, dc: &Dc) -> Fill {
+    fn brush(&self, brush: Word, dc: &Dc) -> Fill {
         let brush = if (1..=31).contains(&brush) { COLOURS + brush - 1 } else { brush };
         if brush == DC_BRUSH {
             return Fill::Solid(dc.dc_colours.0);
@@ -281,7 +283,7 @@ impl Gdi {
             },
         }
     }
-    fn font(&self, font: u64) -> Font {
+    fn font(&self, font: Word) -> Font {
         match self.objects.get(&font) {
             Some(Object::Font(font)) => *font,
             _ => match stock(font).or_else(|| stock(SYSTEM_FONT)) {
@@ -290,7 +292,7 @@ impl Gdi {
             },
         }
     }
-    fn region(&self, region: u64) -> Option<&Region> {
+    fn region(&self, region: Word) -> Option<&Region> {
         match self.objects.get(&region) {
             Some(Object::Region(region)) => Some(region),
             _ => None,
@@ -321,10 +323,10 @@ impl Gdi {
 
 /// Draw with a device context: what `draw` returns is where it drew at most,
 /// in its own pixels. False if it cannot be drawn on.
-fn paint(hdc: u64, draws: impl FnOnce(&mut Painter<'_>, &Dc) -> Place) -> bool {
+fn paint(hdc: Word, draws: impl FnOnce(&mut Painter<'_>, &Dc) -> Place) -> bool {
     paint_as(hdc, None, draws)
 }
-fn paint_as(hdc: u64, code: Option<u8>, draws: impl FnOnce(&mut Painter<'_>, &Dc) -> Place) -> bool {
+fn paint_as(hdc: Word, code: Option<u8>, draws: impl FnOnce(&mut Painter<'_>, &Dc) -> Place) -> bool {
     let mut gdi = GDI.get();
     let gdi = &mut *gdi;
     let Some(dc) = gdi.dc(hdc).map(|dc| Dc { saved: Vec::new(), ..dc.clone() }) else { return false };
@@ -435,7 +437,7 @@ impl Dc {
 
 /// The picture of an outermost window, of a new size; what fits of the old
 /// one stays.
-pub fn set_surface(window: u64, width: i32, height: i32) -> bool {
+pub fn set_surface(window: Word, width: i32, height: i32) -> bool {
     let Some(mut picture) = Picture::new(width.max(1), height.max(1)) else { return false };
     let mut gdi = GDI.get();
     if let Some(old) = gdi.surfaces.get(&window) {
@@ -450,20 +452,20 @@ pub fn set_surface(window: u64, width: i32, height: i32) -> bool {
     gdi.surfaces.insert(window, Surface { picture, changed });
     true
 }
-pub fn drop_surface(window: u64) {
+pub fn drop_surface(window: Word) {
     GDI.get().surfaces.remove(&window);
 }
-pub fn with_surface<R>(window: u64, f: impl FnOnce(&mut Surface) -> R) -> Option<R> {
+pub fn with_surface<R>(window: Word, f: impl FnOnce(&mut Surface) -> R) -> Option<R> {
     GDI.get().surfaces.get_mut(&window).map(f)
 }
 /// Where a window's device context draws: the picture it is in, its (0, 0)
 /// there, and what is seen of it.
 pub struct Where {
-    pub surface: u64,
+    pub surface: Word,
     pub origin: Point,
     pub visible: Region,
 }
-pub fn window_dc(window: u64, to: Option<Where>) -> u64 {
+pub fn window_dc(window: Word, to: Option<Where>) -> Word {
     let mut dc = Dc::new(Target::Screen);
     dc.window = window;
     let hdc = GDI.get().add(Object::Dc(Box::new(dc)));
@@ -471,14 +473,14 @@ pub fn window_dc(window: u64, to: Option<Where>) -> u64 {
     hdc
 }
 /// A part of a picture over a place in pixels, whatever the program's units are.
-pub fn paint_picture(hdc: u64, to: Place, from: &Picture, part: Place) -> bool {
+pub fn paint_picture(hdc: Word, to: Place, from: &Picture, part: Place) -> bool {
     paint_as(hdc, Some(COPY_SOURCE), |p, dc| {
         p.picture(to.moved(dc.origin.0, dc.origin.1), from, part, &Brush::None, &|colour, _| Some(colour));
         to
     })
 }
 /// The same device context after its window moved, or for painting.
-pub fn place_dc(hdc: u64, to: Option<Where>) {
+pub fn place_dc(hdc: Word, to: Option<Where>) {
     if let Some(dc) = GDI.get().dc(hdc) {
         dc.target = Target::Screen;
         if let Some(to) = to {
@@ -487,10 +489,10 @@ pub fn place_dc(hdc: u64, to: Option<Where>) {
         }
     }
 }
-pub fn dc_window(hdc: u64) -> Option<u64> {
+pub fn dc_window(hdc: Word) -> Option<Word> {
     GDI.get().dc(hdc).map(|dc| dc.window)
 }
-pub fn end_dc(hdc: u64) -> bool {
+pub fn end_dc(hdc: Word) -> bool {
     let mut gdi = GDI.get();
     if gdi.dc(hdc).is_none() {
         return false;
@@ -500,7 +502,7 @@ pub fn end_dc(hdc: u64) -> bool {
 }
 /// Move what a window shows; what is seen of it for that is `within`. Returns
 /// the area whose pixels did not come along.
-pub fn scroll(surface: u64, within: &Region, from: Place, by: Point) -> Region {
+pub fn scroll(surface: Word, within: &Region, from: Place, by: Point) -> Region {
     let mut gdi = GDI.get();
     let Some(surface) = gdi.surfaces.get_mut(&surface) else { return Region::none() };
     let to = from.moved(by.0, by.1);
@@ -524,10 +526,10 @@ pub fn scroll(surface: u64, within: &Region, from: Place, by: Point) -> Region {
     surface.changed = surface.changed.around(&good.bounds());
     within.within(&from.around(&to)).less(&good)
 }
-pub fn region_copy(region: u64) -> Option<Region> {
+pub fn region_copy(region: Word) -> Option<Region> {
     GDI.get().region(region).cloned()
 }
-pub fn set_region(region: u64, to: Region) -> bool {
+pub fn set_region(region: Word, to: Region) -> bool {
     match GDI.get().objects.get_mut(&region) {
         Some(Object::Region(region)) => {
             *region = to;
@@ -536,11 +538,11 @@ pub fn set_region(region: u64, to: Region) -> bool {
         _ => false,
     }
 }
-pub fn new_region(region: Region) -> u64 {
+pub fn new_region(region: Region) -> Word {
     GDI.get().add(Object::Region(region))
 }
 /// A picture for icons and the like: a copy of the bitmap's pixels.
-pub fn bitmap_copy(bitmap: u64) -> Option<(Picture, bool)> {
+pub fn bitmap_copy(bitmap: Word) -> Option<(Picture, bool)> {
     let gdi = GDI.get();
     let Some(Object::Bitmap(bitmap)) = gdi.objects.get(&bitmap) else { return None };
     let (width, height) = bitmap.size();
@@ -548,12 +550,12 @@ pub fn bitmap_copy(bitmap: u64) -> Option<(Picture, bool)> {
     (0..height).for_each(|y| (0..width).for_each(|x| picture.set(x, y, bitmap.get(x, y))));
     Some((picture, bitmap.mono))
 }
-pub fn new_bitmap(picture: Picture, mono: bool) -> u64 {
+pub fn new_bitmap(picture: Picture, mono: bool) -> Word {
     GDI.get().add(Object::Bitmap(Bitmap { mono, bits: Bits::Ours(picture) }))
 }
 /// A picture whose highest byte says how much of each pixel is seen, over a
 /// place in the device context's units.
-pub fn draw_sign(hdc: u64, to: Place, picture: &Picture, inverts: &[bool]) -> bool {
+pub fn draw_sign(hdc: Word, to: Place, picture: &Picture, inverts: &[bool]) -> bool {
     paint_as(hdc, Some(COPY_SOURCE), |p, dc| {
         let place = dc.place(to.left, to.top, to.right, to.bottom);
         // Numbered, so that what is inverted is known at any size.
@@ -573,43 +575,43 @@ pub fn draw_sign(hdc: u64, to: Place, picture: &Picture, inverts: &[bool]) -> bo
 
 // Objects.
 
-pub extern "win64" fn stock_object(n: i32) -> u64 {
-    if stock(STOCK + n as u32 as u64).is_some() { STOCK + n as u64 } else { 0 }
+pub extern "win64" fn stock_object(n: i32) -> Word {
+    if stock(STOCK + n as u32 as Word).is_some() { STOCK + n as Word } else { 0 }
 }
-pub extern "win64" fn create_pen(style: u32, width: i32, colour: u32) -> u64 {
+pub extern "win64" fn create_pen(style: u32, width: i32, colour: u32) -> Word {
     GDI.get().add(Object::Pen(Pen { style: style & 0xf, width: width.abs(), colour: self::colour(colour) }))
 }
-pub extern "win64" fn create_pen_indirect(from: *const u32) -> u64 {
+pub extern "win64" fn create_pen_indirect(from: *const u32) -> Word {
     create_pen(get(from), get(from.wrapping_add(1)) as i32, get(from.wrapping_add(3)))
 }
 /// Its brush is only asked for its colour.
-pub extern "win64" fn ext_create_pen(style: u32, width: u32, brush: *const u32, _count: u32, _dashes: *const u32) -> u64 {
+pub extern "win64" fn ext_create_pen(style: u32, width: u32, brush: *const u32, _count: u32, _dashes: *const u32) -> Word {
     let style = if style & 0xf == 8 { 2 } else { style };
     create_pen(style, width as i32, get(brush.wrapping_add(1)))
 }
-fn add_brush(fill: Fill) -> u64 {
+fn add_brush(fill: Fill) -> Word {
     GDI.get().add(Object::Brush(fill))
 }
-pub extern "win64" fn solid_brush(colour: u32) -> u64 {
+pub extern "win64" fn solid_brush(colour: u32) -> Word {
     add_brush(Fill::Solid(self::colour(colour)))
 }
-pub extern "win64" fn hatch_brush(style: u32, colour: u32) -> u64 {
+pub extern "win64" fn hatch_brush(style: u32, colour: u32) -> Word {
     if style > 5 { 0 } else { add_brush(Fill::Hatch(style, self::colour(colour))) }
 }
-pub extern "win64" fn pattern_brush(bitmap: u64) -> u64 {
+pub extern "win64" fn pattern_brush(bitmap: Word) -> Word {
     match bitmap_copy(bitmap) {
         Some((picture, mono)) => add_brush(Fill::Pattern(picture, mono)),
         None => 0,
     }
 }
-pub extern "win64" fn dib_brush(from: *const u8, usage: u32) -> u64 {
+pub extern "win64" fn dib_brush(from: *const u8, usage: u32) -> Word {
     match packed_dib(from, usage) {
         Some((layout, bits)) => layout.picture(bytes(bits, layout.bytes())).map_or(0, |p| add_brush(Fill::Pattern(p, false))),
         None => 0,
     }
 }
-pub extern "win64" fn brush_indirect(from: *const u32) -> u64 {
-    let hatch = get(from.wrapping_add(2).cast::<u64>());
+pub extern "win64" fn brush_indirect(from: *const u32) -> Word {
+    let hatch = get(from.wrapping_add(2).cast::<Word>());
     match get(from) {
         0 => solid_brush(get(from.wrapping_add(1))),
         1 => add_brush(Fill::None),
@@ -619,10 +621,10 @@ pub extern "win64" fn brush_indirect(from: *const u32) -> u64 {
         _ => 0,
     }
 }
-pub fn new_font(font: Font) -> u64 {
+pub fn new_font(font: Font) -> Word {
     GDI.get().add(Object::Font(font))
 }
-pub extern "win64" fn font_indirect_w(from: *const Font) -> u64 {
+pub extern "win64" fn font_indirect_w(from: *const Font) -> Word {
     new_font(get(from))
 }
 pub fn read_font_a(from: *const u8) -> Font {
@@ -632,14 +634,14 @@ pub fn read_font_a(from: *const u8) -> Font {
     font.face = face(&alloc::string::String::from_utf8_lossy(bytes(from.wrapping_add(28), crate::raw::length(from.wrapping_add(28), 32))));
     font
 }
-pub extern "win64" fn font_indirect_a(from: *const u8) -> u64 {
+pub extern "win64" fn font_indirect_a(from: *const u8) -> Word {
     new_font(read_font_a(from))
 }
 #[allow(clippy::too_many_arguments)]
 fn create_font(
     height: i32, width: i32, escapement: i32, orientation: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, out: u32,
     clip: u32, quality: u32, pitch: u32, name: &str,
-) -> u64 {
+) -> Word {
     new_font(Font {
         height,
         width,
@@ -658,18 +660,18 @@ fn create_font(
 pub extern "win64" fn create_font_a(
     height: i32, width: i32, escapement: i32, orientation: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, out: u32,
     clip: u32, quality: u32, pitch: u32, name: *const u8,
-) -> u64 {
+) -> Word {
     create_font(height, width, escapement, orientation, weight, italic, underline, strike, charset, out, clip, quality, pitch, &text::narrow(name))
 }
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn create_font_w(
     height: i32, width: i32, escapement: i32, orientation: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, out: u32,
     clip: u32, quality: u32, pitch: u32, name: *const u16,
-) -> u64 {
+) -> Word {
     create_font(height, width, escapement, orientation, weight, italic, underline, strike, charset, out, clip, quality, pitch, &text::wide(name))
 }
 
-pub extern "win64" fn delete_object(object: u64) -> u32 {
+pub extern "win64" fn delete_object(object: Word) -> u32 {
     let mut gdi = GDI.get();
     let selected = gdi.objects.values().any(|o| matches!(o, Object::Dc(dc) if dc.bitmap == object));
     match gdi.objects.get(&object) {
@@ -681,14 +683,14 @@ pub extern "win64" fn delete_object(object: u64) -> u32 {
             if let Some(Object::Bitmap(Bitmap { bits: Bits::Program(section), .. })) = gone
                 && section.ours
             {
-                memory::give(section.at as u64);
+                memory::give(section.at as Word);
             }
             1
         }
     }
 }
 /// OBJ_*
-pub extern "win64" fn object_type(object: u64) -> u32 {
+pub extern "win64" fn object_type(object: Word) -> u32 {
     let kind = |object: &Object| match object {
         Object::Pen(_) => 1,
         Object::Brush(_) => 2,
@@ -700,7 +702,7 @@ pub extern "win64" fn object_type(object: u64) -> u32 {
     };
     GDI.get().objects.get(&object).map(kind).or_else(|| stock(object).map(|o| kind(&o))).unwrap_or(0)
 }
-pub extern "win64" fn select_object(hdc: u64, object: u64) -> u64 {
+pub extern "win64" fn select_object(hdc: Word, object: Word) -> Word {
     let kind = object_type(object);
     let mut gdi = GDI.get();
     if kind == 8 {
@@ -721,7 +723,7 @@ pub extern "win64" fn select_object(hdc: u64, object: u64) -> u64 {
     };
     mem::replace(place, object)
 }
-pub extern "win64" fn current_object(hdc: u64, kind: u32) -> u64 {
+pub extern "win64" fn current_object(hdc: Word, kind: u32) -> Word {
     let mut gdi = GDI.get();
     let Some(dc) = gdi.dc(hdc) else { return 0 };
     match kind {
@@ -733,7 +735,7 @@ pub extern "win64" fn current_object(hdc: u64, kind: u32) -> u64 {
         _ => 0,
     }
 }
-fn object_bytes(object: u64, narrow: bool) -> Option<Vec<u8>> {
+fn object_bytes(object: Word, narrow: bool) -> Option<Vec<u8>> {
     let mut gdi = GDI.get();
     let own = stock(object);
     let object = gdi.objects.get_mut(&object).or(None);
@@ -767,15 +769,19 @@ fn object_bytes(object: u64, narrow: bool) -> Option<Vec<u8>> {
             let (bits, stride, at) = match &bitmap.bits {
                 Bits::Ours(_) if bitmap.mono => (1, (width as u32).div_ceil(16) * 2, 0),
                 Bits::Ours(_) => (32, width as u32 * 4, 0),
-                Bits::Program(s) => (s.layout.bits, s.layout.stride as u32, s.at as u64),
+                Bits::Program(s) => (s.layout.bits, s.layout.stride as u32, s.at as Word),
             };
-            [0, width as u32, height as u32, stride, 1 | bits << 16, 0, at as u32, (at >> 32) as u32].into_iter().for_each(&mut word);
+            [0, width as u32, height as u32, stride, 1 | bits << 16].into_iter().for_each(&mut word);
+            // The address is where one belongs.
+            let (gap, at) = (either(4, 0), at.to_le_bytes());
+            (0..gap).step_by(4).for_each(|_| word(0));
+            at.chunks_exact(4).for_each(|part| word(u32::from_le_bytes([part[0], part[1], part[2], part[3]])));
             if let Bits::Program(s) = &bitmap.bits {
                 let masks = if s.layout.bits == 16 || s.layout.bits == 32 { s.layout.masks } else { [0; 3] };
                 let plain = matches!(masks, [0xff_0000, 0xff00, 0xff] | [0x7c00, 0x3e0, 0x1f] | [0, 0, 0]);
                 let tall = if s.layout.bottom_up { height } else { -height };
                 let head = [40, width as u32, tall as u32, 1 | bits << 16, if plain { 0 } else { 3 }, s.layout.bytes() as u32, 0, 0, 0, 0];
-                head.into_iter().chain(masks).chain([0; 4]).for_each(word);
+                head.into_iter().chain(masks).chain([0; either(5, 2)]).for_each(word);
             }
         }
         Object::Palette(colours) => to.extend((colours.len() as u16).to_le_bytes()),
@@ -783,26 +789,26 @@ fn object_bytes(object: u64, narrow: bool) -> Option<Vec<u8>> {
     }
     Some(to)
 }
-fn get_object(object: u64, size: i32, to: *mut u8, narrow: bool) -> i32 {
+fn get_object(object: Word, size: i32, to: *mut u8, narrow: bool) -> i32 {
     let Some(all) = object_bytes(object, narrow) else { return 0 };
     if to.is_null() {
         return all.len() as i32;
     }
     // Of a DIB section either all or the bitmap in it.
-    let count = if all.len() == 104 && size < 104 { 32 } else { all.len() }.min(size.max(0) as usize);
+    let count = if all.len() == either(104, 84) && size < either(104, 84) as i32 { either(32, 24) } else { all.len() }.min(size.max(0) as usize);
     room(to, count).copy_from_slice(&all[..count]);
     count as i32
 }
-pub extern "win64" fn get_object_a(object: u64, size: i32, to: *mut u8) -> i32 {
+pub extern "win64" fn get_object_a(object: Word, size: i32, to: *mut u8) -> i32 {
     get_object(object, size, to, true)
 }
-pub extern "win64" fn get_object_w(object: u64, size: i32, to: *mut u8) -> i32 {
+pub extern "win64" fn get_object_w(object: Word, size: i32, to: *mut u8) -> i32 {
     get_object(object, size, to, false)
 }
 
 // Device contexts.
 
-pub extern "win64" fn compatible_dc(hdc: u64) -> u64 {
+pub extern "win64" fn compatible_dc(hdc: Word) -> Word {
     let mut gdi = GDI.get();
     if hdc != 0 && gdi.dc(hdc).is_none() {
         return 0;
@@ -810,26 +816,26 @@ pub extern "win64" fn compatible_dc(hdc: u64) -> u64 {
     gdi.add(Object::Dc(Box::new(Dc::new(Target::Memory))))
 }
 /// Only of the screen: WolfOS lets no program print.
-fn create_dc(driver: &str) -> u64 {
+fn create_dc(driver: &str) -> Word {
     if driver.eq_ignore_ascii_case("display") { window_dc(0, None) } else { 0 }
 }
-pub extern "win64" fn create_dc_a(driver: *const u8, _device: u64, _port: u64, _mode: u64) -> u64 {
+pub extern "win64" fn create_dc_a(driver: *const u8, _device: Word, _port: Word, _mode: Word) -> Word {
     create_dc(&text::narrow(driver))
 }
-pub extern "win64" fn create_dc_w(driver: *const u16, _device: u64, _port: u64, _mode: u64) -> u64 {
+pub extern "win64" fn create_dc_w(driver: *const u16, _device: Word, _port: Word, _mode: Word) -> Word {
     create_dc(&text::wide(driver))
 }
-pub extern "win64" fn delete_dc(hdc: u64) -> u32 {
+pub extern "win64" fn delete_dc(hdc: Word) -> u32 {
     end_dc(hdc).into()
 }
-pub extern "win64" fn save_dc(hdc: u64) -> i32 {
+pub extern "win64" fn save_dc(hdc: Word) -> i32 {
     let mut gdi = GDI.get();
     let Some(dc) = gdi.dc(hdc) else { return 0 };
     let copy = Dc { saved: Vec::new(), ..dc.clone() };
     dc.saved.push(copy);
     dc.saved.len() as i32
 }
-pub extern "win64" fn restore_dc(hdc: u64, to: i32) -> u32 {
+pub extern "win64" fn restore_dc(hdc: Word, to: i32) -> u32 {
     let mut gdi = GDI.get();
     let Some(dc) = gdi.dc(hdc) else { return 0 };
     let n = if to < 0 { dc.saved.len() as i32 + to } else { to - 1 };
@@ -840,7 +846,7 @@ pub extern "win64" fn restore_dc(hdc: u64, to: i32) -> u32 {
     *dc = Dc { saved, target: dc.target, origin: dc.origin, visible: mem::take(&mut dc.visible), ..kept };
     1
 }
-pub extern "win64" fn device_caps(hdc: u64, what: i32) -> i32 {
+pub extern "win64" fn device_caps(hdc: Word, what: i32) -> i32 {
     if GDI.get().dc(hdc).is_none() {
         return 0;
     }
@@ -872,7 +878,7 @@ pub extern "win64" fn device_caps(hdc: u64, what: i32) -> i32 {
 }
 
 /// Read or change one thing of a device context.
-fn change<R>(hdc: u64, wrong: R, f: impl FnOnce(&mut Dc) -> R) -> R {
+fn change<R>(hdc: Word, wrong: R, f: impl FnOnce(&mut Dc) -> R) -> R {
     match GDI.get().dc(hdc) {
         Some(dc) => f(dc),
         None => wrong,
@@ -880,12 +886,12 @@ fn change<R>(hdc: u64, wrong: R, f: impl FnOnce(&mut Dc) -> R) -> R {
 }
 macro_rules! setting {
     ($set:ident, $get:ident, $field:ident, $kind:ty, $valid:expr) => {
-        pub extern "win64" fn $set(hdc: u64, to: $kind) -> $kind {
+        pub extern "win64" fn $set(hdc: Word, to: $kind) -> $kind {
             let valid: fn($kind) -> bool = $valid;
             if !valid(to) { return 0 }
             change(hdc, 0, |dc| mem::replace(&mut dc.$field, to))
         }
-        pub extern "win64" fn $get(hdc: u64) -> $kind {
+        pub extern "win64" fn $get(hdc: Word) -> $kind {
             change(hdc, 0, |dc| dc.$field)
         }
     };
@@ -895,46 +901,46 @@ setting!(set_text_align, get_text_align, align, u32, |_| true);
 setting!(set_stretch_mode, get_stretch_mode, stretch, u32, |v| (1..=4).contains(&v));
 setting!(set_extra, get_extra, extra, i32, |_| true);
 const NO_COLOUR: u32 = u32::MAX;
-pub extern "win64" fn set_text_colour(hdc: u64, to: u32) -> u32 {
+pub extern "win64" fn set_text_colour(hdc: Word, to: u32) -> u32 {
     change(hdc, NO_COLOUR, |dc| colour(mem::replace(&mut dc.text, colour(to))))
 }
-pub extern "win64" fn get_text_colour(hdc: u64) -> u32 {
+pub extern "win64" fn get_text_colour(hdc: Word) -> u32 {
     change(hdc, NO_COLOUR, |dc| colour(dc.text))
 }
-pub extern "win64" fn set_back_colour(hdc: u64, to: u32) -> u32 {
+pub extern "win64" fn set_back_colour(hdc: Word, to: u32) -> u32 {
     change(hdc, NO_COLOUR, |dc| colour(mem::replace(&mut dc.back, colour(to))))
 }
-pub extern "win64" fn get_back_colour(hdc: u64) -> u32 {
+pub extern "win64" fn get_back_colour(hdc: Word) -> u32 {
     change(hdc, NO_COLOUR, |dc| colour(dc.back))
 }
-pub extern "win64" fn set_dc_brush(hdc: u64, to: u32) -> u32 {
+pub extern "win64" fn set_dc_brush(hdc: Word, to: u32) -> u32 {
     change(hdc, NO_COLOUR, |dc| colour(mem::replace(&mut dc.dc_colours.0, colour(to))))
 }
-pub extern "win64" fn set_dc_pen(hdc: u64, to: u32) -> u32 {
+pub extern "win64" fn set_dc_pen(hdc: Word, to: u32) -> u32 {
     change(hdc, NO_COLOUR, |dc| colour(mem::replace(&mut dc.dc_colours.1, colour(to))))
 }
-pub extern "win64" fn set_back_mode(hdc: u64, to: u32) -> u32 {
+pub extern "win64" fn set_back_mode(hdc: Word, to: u32) -> u32 {
     if !(1..=2).contains(&to) {
         return 0;
     }
     change(hdc, 0, |dc| 1 + u32::from(mem::replace(&mut dc.opaque, to == 2)))
 }
-pub extern "win64" fn get_back_mode(hdc: u64) -> u32 {
+pub extern "win64" fn get_back_mode(hdc: Word) -> u32 {
     change(hdc, 0, |dc| 1 + u32::from(dc.opaque))
 }
-pub extern "win64" fn set_fill_mode(hdc: u64, to: u32) -> u32 {
+pub extern "win64" fn set_fill_mode(hdc: Word, to: u32) -> u32 {
     if !(1..=2).contains(&to) {
         return 0;
     }
     change(hdc, 0, |dc| 1 + u32::from(mem::replace(&mut dc.winding, to == 2)))
 }
-pub extern "win64" fn get_fill_mode(hdc: u64) -> u32 {
+pub extern "win64" fn get_fill_mode(hdc: Word) -> u32 {
     change(hdc, 0, |dc| 1 + u32::from(dc.winding))
 }
-pub extern "win64" fn nearest_colour(hdc: u64, colour: u32) -> u32 {
+pub extern "win64" fn nearest_colour(hdc: Word, colour: u32) -> u32 {
     change(hdc, NO_COLOUR, |_| colour & 0xff_ffff)
 }
-pub extern "win64" fn set_justification(hdc: u64, extra: i32, breaks: i32) -> u32 {
+pub extern "win64" fn set_justification(hdc: Word, extra: i32, breaks: i32) -> u32 {
     change(hdc, 0, |dc| {
         dc.spread = (dc.map.size((extra, 0)).0, breaks);
         1
@@ -943,7 +949,7 @@ pub extern "win64" fn set_justification(hdc: u64, extra: i32, breaks: i32) -> u3
 
 // How numbers become pixels.
 
-pub extern "win64" fn set_map_mode(hdc: u64, mode: u32) -> u32 {
+pub extern "win64" fn set_map_mode(hdc: Word, mode: u32) -> u32 {
     // Ten thousandths of an inch, or thousandths of a millimetre, per pixel.
     let inch = |per: i32| ((per, per), (96, -96));
     let (window, view) = match mode {
@@ -965,24 +971,24 @@ pub extern "win64" fn set_map_mode(hdc: u64, mode: u32) -> u32 {
         mem::replace(&mut dc.map.mode, mode)
     })
 }
-pub extern "win64" fn get_map_mode(hdc: u64) -> u32 {
+pub extern "win64" fn get_map_mode(hdc: Word) -> u32 {
     change(hdc, 0, |dc| dc.map.mode)
 }
 macro_rules! origin {
     ($set:ident, $get:ident, $move:ident, $field:ident) => {
-        pub extern "win64" fn $set(hdc: u64, x: i32, y: i32, old: *mut Point) -> u32 {
+        pub extern "win64" fn $set(hdc: Word, x: i32, y: i32, old: *mut Point) -> u32 {
             change(hdc, 0, |dc| {
                 maybe(old, mem::replace(&mut dc.map.$field, (x, y)));
                 1
             })
         }
-        pub extern "win64" fn $get(hdc: u64, to: *mut Point) -> u32 {
+        pub extern "win64" fn $get(hdc: Word, to: *mut Point) -> u32 {
             change(hdc, 0, |dc| {
                 put(to, dc.map.$field);
                 1
             })
         }
-        pub extern "win64" fn $move(hdc: u64, x: i32, y: i32, old: *mut Point) -> u32 {
+        pub extern "win64" fn $move(hdc: Word, x: i32, y: i32, old: *mut Point) -> u32 {
             change(hdc, 0, |dc| {
                 let was = dc.map.$field;
                 maybe(old, was);
@@ -994,7 +1000,7 @@ macro_rules! origin {
 }
 origin!(set_window_origin, get_window_origin, move_window_origin, window);
 origin!(set_view_origin, get_view_origin, move_view_origin, view);
-fn set_size(hdc: u64, x: i32, y: i32, old: *mut Point, which: fn(&mut Map) -> &mut Point) -> u32 {
+fn set_size(hdc: Word, x: i32, y: i32, old: *mut Point, which: fn(&mut Map) -> &mut Point) -> u32 {
     change(hdc, 0, |dc| {
         maybe(old, *which(&mut dc.map));
         // The other modes have sizes of their own.
@@ -1015,25 +1021,25 @@ fn set_size(hdc: u64, x: i32, y: i32, old: *mut Point, which: fn(&mut Map) -> &m
         1
     })
 }
-pub extern "win64" fn set_window_size(hdc: u64, x: i32, y: i32, old: *mut Point) -> u32 {
+pub extern "win64" fn set_window_size(hdc: Word, x: i32, y: i32, old: *mut Point) -> u32 {
     set_size(hdc, x, y, old, |map| &mut map.window_size)
 }
-pub extern "win64" fn set_view_size(hdc: u64, x: i32, y: i32, old: *mut Point) -> u32 {
+pub extern "win64" fn set_view_size(hdc: Word, x: i32, y: i32, old: *mut Point) -> u32 {
     set_size(hdc, x, y, old, |map| &mut map.view_size)
 }
-pub extern "win64" fn get_window_size(hdc: u64, to: *mut Point) -> u32 {
+pub extern "win64" fn get_window_size(hdc: Word, to: *mut Point) -> u32 {
     change(hdc, 0, |dc| {
         put(to, dc.map.window_size);
         1
     })
 }
-pub extern "win64" fn get_view_size(hdc: u64, to: *mut Point) -> u32 {
+pub extern "win64" fn get_view_size(hdc: Word, to: *mut Point) -> u32 {
     change(hdc, 0, |dc| {
         put(to, dc.map.view_size);
         1
     })
 }
-fn each_point(hdc: u64, points: *mut Point, count: i32, f: fn(&Map, Point) -> Point) -> u32 {
+fn each_point(hdc: Word, points: *mut Point, count: i32, f: fn(&Map, Point) -> Point) -> u32 {
     change(hdc, 0, |dc| {
         for at in (0..count.max(0) as usize).map(|n| points.wrapping_add(n)) {
             put(at, f(&dc.map, get(at)));
@@ -1041,31 +1047,31 @@ fn each_point(hdc: u64, points: *mut Point, count: i32, f: fn(&Map, Point) -> Po
         1
     })
 }
-pub extern "win64" fn to_pixels(hdc: u64, points: *mut Point, count: i32) -> u32 {
+pub extern "win64" fn to_pixels(hdc: Word, points: *mut Point, count: i32) -> u32 {
     each_point(hdc, points, count, Map::point)
 }
-pub extern "win64" fn from_pixels(hdc: u64, points: *mut Point, count: i32) -> u32 {
+pub extern "win64" fn from_pixels(hdc: Word, points: *mut Point, count: i32) -> u32 {
     each_point(hdc, points, count, Map::back)
 }
-pub extern "win64" fn set_brush_origin(hdc: u64, x: i32, y: i32, old: *mut Point) -> u32 {
+pub extern "win64" fn set_brush_origin(hdc: Word, x: i32, y: i32, old: *mut Point) -> u32 {
     change(hdc, 0, |dc| {
         maybe(old, mem::replace(&mut dc.brush_at, (x, y)));
         1
     })
 }
-pub extern "win64" fn get_brush_origin(hdc: u64, to: *mut Point) -> u32 {
+pub extern "win64" fn get_brush_origin(hdc: Word, to: *mut Point) -> u32 {
     change(hdc, 0, |dc| {
         put(to, dc.brush_at);
         1
     })
 }
-pub extern "win64" fn move_to(hdc: u64, x: i32, y: i32, old: *mut Point) -> u32 {
+pub extern "win64" fn move_to(hdc: Word, x: i32, y: i32, old: *mut Point) -> u32 {
     change(hdc, 0, |dc| {
         maybe(old, mem::replace(&mut dc.at, (x, y)));
         1
     })
 }
-pub extern "win64" fn get_position(hdc: u64, to: *mut Point) -> u32 {
+pub extern "win64" fn get_position(hdc: Word, to: *mut Point) -> u32 {
     change(hdc, 0, |dc| {
         put(to, dc.at);
         1
@@ -1083,24 +1089,24 @@ fn shape_of(region: &Region) -> u32 {
         _ => 3,
     }
 }
-pub extern "win64" fn rect_region(left: i32, top: i32, right: i32, bottom: i32) -> u64 {
+pub extern "win64" fn rect_region(left: i32, top: i32, right: i32, bottom: i32) -> Word {
     new_region(Region::of(Place::new(left, top, right, bottom).ordered()))
 }
-pub extern "win64" fn rect_region_indirect(place: *const Place) -> u64 {
+pub extern "win64" fn rect_region_indirect(place: *const Place) -> Word {
     new_region(Region::of(get(place).ordered()))
 }
-pub extern "win64" fn round_region(left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> u64 {
+pub extern "win64" fn round_region(left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> Word {
     let place = Place::new(left, top, right, bottom).ordered();
     new_region(Region::from_rows(|rows| draw::round_place(place, width, height, rows)))
 }
-pub extern "win64" fn ellipse_region(left: i32, top: i32, right: i32, bottom: i32) -> u64 {
+pub extern "win64" fn ellipse_region(left: i32, top: i32, right: i32, bottom: i32) -> Word {
     new_region(Region::from_rows(|rows| draw::ellipse(Place::new(left, top, right, bottom).ordered(), rows)))
 }
-pub extern "win64" fn ellipse_region_indirect(place: *const Place) -> u64 {
+pub extern "win64" fn ellipse_region_indirect(place: *const Place) -> Word {
     let p = get(place);
     ellipse_region(p.left, p.top, p.right, p.bottom)
 }
-pub extern "win64" fn polygon_region(points: *const Point, count: i32, mode: u32) -> u64 {
+pub extern "win64" fn polygon_region(points: *const Point, count: i32, mode: u32) -> Word {
     let line = (0..count.max(0) as usize).map(|n| get(points.wrapping_add(n))).collect();
     new_region(Region::from_rows(|rows| draw::polygons(&[line], mode == 2, rows)))
 }
@@ -1114,7 +1120,7 @@ fn combine(a: &Region, b: &Region, how: u32) -> Option<Region> {
         _ => return None,
     })
 }
-pub extern "win64" fn combine_region(to: u64, a: u64, b: u64, how: u32) -> u32 {
+pub extern "win64" fn combine_region(to: Word, a: Word, b: Word, how: u32) -> u32 {
     let (Some(a), b) = (region_copy(a), region_copy(b)) else { return 0 };
     if b.is_none() && how != 5 {
         return 0;
@@ -1123,34 +1129,34 @@ pub extern "win64" fn combine_region(to: u64, a: u64, b: u64, how: u32) -> u32 {
     let shape = shape_of(&new);
     if set_region(to, new) { shape } else { 0 }
 }
-pub extern "win64" fn equal_regions(a: u64, b: u64) -> u32 {
+pub extern "win64" fn equal_regions(a: Word, b: Word) -> u32 {
     match (region_copy(a), region_copy(b)) {
         (Some(a), Some(b)) => a.same(&b).into(),
         _ => 0,
     }
 }
-pub extern "win64" fn move_region(region: u64, x: i32, y: i32) -> u32 {
+pub extern "win64" fn move_region(region: Word, x: i32, y: i32) -> u32 {
     let Some(new) = region_copy(region).map(|r| r.moved(x, y)) else { return 0 };
     let shape = shape_of(&new);
     set_region(region, new);
     shape
 }
-pub extern "win64" fn point_in_region(region: u64, x: i32, y: i32) -> u32 {
+pub extern "win64" fn point_in_region(region: Word, x: i32, y: i32) -> u32 {
     region_copy(region).is_some_and(|r| r.holds(x, y)).into()
 }
-pub extern "win64" fn rect_in_region(region: u64, place: *const Place) -> u32 {
+pub extern "win64" fn rect_in_region(region: Word, place: *const Place) -> u32 {
     region_copy(region).is_some_and(|r| !r.within(&get(place)).is_empty()).into()
 }
-pub extern "win64" fn region_box(region: u64, to: *mut Place) -> u32 {
+pub extern "win64" fn region_box(region: Word, to: *mut Place) -> u32 {
     let Some(region) = region_copy(region) else { return 0 };
     put(to, region.bounds());
     shape_of(&region)
 }
-pub extern "win64" fn set_rect_region(region: u64, left: i32, top: i32, right: i32, bottom: i32) -> u32 {
+pub extern "win64" fn set_rect_region(region: Word, left: i32, top: i32, right: i32, bottom: i32) -> u32 {
     set_region(region, Region::of(Place::new(left, top, right, bottom).ordered())).into()
 }
 /// RGNDATA: its head of 32 bytes, then the places.
-pub extern "win64" fn region_data(region: u64, size: u32, to: *mut u32) -> u32 {
+pub extern "win64" fn region_data(region: Word, size: u32, to: *mut u32) -> u32 {
     let Some(region) = region_copy(region) else { return 0 };
     let bytes = 32 + 16 * region.places.len() as u32;
     if to.is_null() {
@@ -1164,7 +1170,7 @@ pub extern "win64" fn region_data(region: u64, size: u32, to: *mut u32) -> u32 {
     region.places.iter().enumerate().for_each(|(n, p)| put(to.wrapping_add(8).cast::<Place>().wrapping_add(n), *p));
     bytes
 }
-pub extern "win64" fn region_from_data(transform: *const u8, _count: u32, from: *const u32) -> u64 {
+pub extern "win64" fn region_from_data(transform: *const u8, _count: u32, from: *const u32) -> Word {
     if !transform.is_null() || get(from) < 32 {
         return 0;
     }
@@ -1172,10 +1178,10 @@ pub extern "win64" fn region_from_data(transform: *const u8, _count: u32, from: 
     let region = (0..get(from.wrapping_add(2)) as usize).fold(Region::none(), |r, n| r.with(&Region::of(get(first.wrapping_add(n)))));
     new_region(region)
 }
-pub extern "win64" fn select_clip(hdc: u64, region: u64) -> u32 {
+pub extern "win64" fn select_clip(hdc: Word, region: Word) -> u32 {
     ext_select_clip(hdc, region, 5)
 }
-pub extern "win64" fn ext_select_clip(hdc: u64, region: u64, how: u32) -> u32 {
+pub extern "win64" fn ext_select_clip(hdc: Word, region: Word, how: u32) -> u32 {
     let region = if region == 0 { None } else { Some(region_copy(region).unwrap_or_default()) };
     let mut gdi = GDI.get();
     let Some(dc) = gdi.dc(hdc) else { return 0 };
@@ -1188,7 +1194,7 @@ pub extern "win64" fn ext_select_clip(hdc: u64, region: u64, how: u32) -> u32 {
     let dc = dc.clone();
     shape_of(&gdi.free(&dc))
 }
-fn clip_place(hdc: u64, place: Place, how: u32) -> u32 {
+fn clip_place(hdc: Word, place: Place, how: u32) -> u32 {
     let mut gdi = GDI.get();
     let Some(dc) = gdi.dc(hdc) else { return 0 };
     let ((left, top), (right, bottom)) = (dc.map.point((place.left, place.top)), dc.map.point((place.right, place.bottom)));
@@ -1197,19 +1203,19 @@ fn clip_place(hdc: u64, place: Place, how: u32) -> u32 {
     let dc = dc.clone();
     shape_of(&gdi.free(&dc))
 }
-pub extern "win64" fn clip_to(hdc: u64, left: i32, top: i32, right: i32, bottom: i32) -> u32 {
+pub extern "win64" fn clip_to(hdc: Word, left: i32, top: i32, right: i32, bottom: i32) -> u32 {
     clip_place(hdc, Place::new(left, top, right, bottom), 1)
 }
-pub extern "win64" fn clip_out(hdc: u64, left: i32, top: i32, right: i32, bottom: i32) -> u32 {
+pub extern "win64" fn clip_out(hdc: Word, left: i32, top: i32, right: i32, bottom: i32) -> u32 {
     clip_place(hdc, Place::new(left, top, right, bottom), 4)
 }
-pub extern "win64" fn move_clip(hdc: u64, x: i32, y: i32) -> u32 {
+pub extern "win64" fn move_clip(hdc: Word, x: i32, y: i32) -> u32 {
     change(hdc, 0, |dc| {
         dc.clip = dc.clip.take().map(|c| c.moved(x, y));
         dc.clip.as_ref().map_or(SIMPLE, shape_of)
     })
 }
-fn free_part(hdc: u64) -> Option<(Region, Map)> {
+fn free_part(hdc: Word) -> Option<(Region, Map)> {
     let mut gdi = GDI.get();
     let dc = gdi.dc(hdc)?.clone();
     if dc.target == Target::Screen {
@@ -1217,27 +1223,27 @@ fn free_part(hdc: u64) -> Option<(Region, Map)> {
     }
     Some((gdi.free(&dc).moved(-dc.origin.0, -dc.origin.1), dc.map))
 }
-pub extern "win64" fn clip_box(hdc: u64, to: *mut Place) -> u32 {
+pub extern "win64" fn clip_box(hdc: Word, to: *mut Place) -> u32 {
     let Some((free, map)) = free_part(hdc) else { return 0 };
     let b = free.bounds();
     let ((left, top), (right, bottom)) = (map.back((b.left, b.top)), map.back((b.right, b.bottom)));
     put(to, Place { left, top, right, bottom });
     shape_of(&free)
 }
-pub extern "win64" fn get_clip(hdc: u64, region: u64) -> i32 {
+pub extern "win64" fn get_clip(hdc: Word, region: Word) -> i32 {
     match change(hdc, None, |dc| Some(dc.clip.clone())) {
         None => -1,
         Some(None) => 0,
         Some(Some(clip)) => if set_region(region, clip) { 1 } else { -1 },
     }
 }
-pub extern "win64" fn point_visible(hdc: u64, x: i32, y: i32) -> u32 {
+pub extern "win64" fn point_visible(hdc: Word, x: i32, y: i32) -> u32 {
     free_part(hdc).is_some_and(|(free, map)| {
         let (x, y) = map.point((x, y));
         free.holds(x, y)
     }).into()
 }
-pub extern "win64" fn rect_visible(hdc: u64, place: *const Place) -> u32 {
+pub extern "win64" fn rect_visible(hdc: Word, place: *const Place) -> u32 {
     let p = get(place);
     free_part(hdc).is_some_and(|(free, map)| {
         let ((left, top), (right, bottom)) = (map.point((p.left, p.top)), map.point((p.right, p.bottom)));
@@ -1360,7 +1366,7 @@ fn stroke(p: &mut Painter<'_>, dc: &Dc, pen: Pen, points: &[Point], closed: bool
     });
     dc.drawn(around(points, 1))
 }
-fn tools(hdc: u64) -> Option<(Pen, Fill)> {
+fn tools(hdc: Word) -> Option<(Pen, Fill)> {
     let mut gdi = GDI.get();
     let dc = gdi.dc(hdc)?.clone();
     Some((gdi.pen(&dc), gdi.brush(dc.brush, &dc)))
@@ -1369,28 +1375,28 @@ fn program_points(points: *const Point, count: usize) -> Vec<Point> {
     (0..count).map(|n| get(points.wrapping_add(n))).collect()
 }
 
-fn lines(hdc: u64, points: &[Point], closed: bool) -> u32 {
+fn lines(hdc: Word, points: &[Point], closed: bool) -> u32 {
     let Some((pen, _)) = tools(hdc) else { return 0 };
     paint(hdc, |p, dc| {
         let points: Vec<Point> = points.iter().map(|&at| dc.pixel(at)).collect();
         stroke(p, dc, pen, &points, closed)
     }).into()
 }
-pub extern "win64" fn line_to(hdc: u64, x: i32, y: i32) -> u32 {
+pub extern "win64" fn line_to(hdc: Word, x: i32, y: i32) -> u32 {
     let from = change(hdc, (0, 0), |dc| mem::replace(&mut dc.at, (x, y)));
     lines(hdc, &[from, (x, y)], false)
 }
-pub extern "win64" fn polyline(hdc: u64, points: *const Point, count: i32) -> u32 {
+pub extern "win64" fn polyline(hdc: Word, points: *const Point, count: i32) -> u32 {
     lines(hdc, &program_points(points, count.max(0) as usize), false)
 }
-pub extern "win64" fn polyline_to(hdc: u64, points: *const Point, count: u32) -> u32 {
+pub extern "win64" fn polyline_to(hdc: Word, points: *const Point, count: u32) -> u32 {
     let mut all = vec![change(hdc, (0, 0), |dc| dc.at)];
     all.extend(program_points(points, count as usize));
     let last = all[all.len() - 1];
     change(hdc, (), |dc| dc.at = last);
     lines(hdc, &all, false)
 }
-pub extern "win64" fn poly_polyline(hdc: u64, points: *const Point, counts: *const u32, count: u32) -> u32 {
+pub extern "win64" fn poly_polyline(hdc: Word, points: *const Point, counts: *const u32, count: u32) -> u32 {
     let mut at = 0;
     (0..count as usize).all(|n| {
         let many = get(counts.wrapping_add(n)) as usize;
@@ -1406,20 +1412,20 @@ fn curves(first: Point, rest: &[Point]) -> Vec<Point> {
     }
     all
 }
-pub extern "win64" fn poly_bezier(hdc: u64, points: *const Point, count: u32) -> u32 {
+pub extern "win64" fn poly_bezier(hdc: Word, points: *const Point, count: u32) -> u32 {
     let all = program_points(points, count as usize);
     if all.len() < 4 || all.len() % 3 != 1 {
         return 0;
     }
     lines(hdc, &curves(all[0], &all[1..]), false)
 }
-pub extern "win64" fn poly_bezier_to(hdc: u64, points: *const Point, count: u32) -> u32 {
+pub extern "win64" fn poly_bezier_to(hdc: Word, points: *const Point, count: u32) -> u32 {
     let all = program_points(points, count as usize);
     let Some(&last) = all.last().filter(|_| all.len().is_multiple_of(3)) else { return 0 };
     let first = change(hdc, (0, 0), |dc| mem::replace(&mut dc.at, last));
     lines(hdc, &curves(first, &all), false)
 }
-fn polygons(hdc: u64, all: &[Vec<Point>]) -> u32 {
+fn polygons(hdc: Word, all: &[Vec<Point>]) -> u32 {
     let Some((pen, fill)) = tools(hdc) else { return 0 };
     paint(hdc, |p, dc| {
         let all: Vec<Vec<Point>> = all.iter().map(|line| line.iter().map(|&at| dc.pixel(at)).collect()).collect();
@@ -1430,10 +1436,10 @@ fn polygons(hdc: u64, all: &[Vec<Point>]) -> u32 {
         })
     }).into()
 }
-pub extern "win64" fn polygon(hdc: u64, points: *const Point, count: i32) -> u32 {
+pub extern "win64" fn polygon(hdc: Word, points: *const Point, count: i32) -> u32 {
     if count < 2 { 0 } else { polygons(hdc, &[program_points(points, count as usize)]) }
 }
-pub extern "win64" fn poly_polygon(hdc: u64, points: *const Point, counts: *const i32, count: i32) -> u32 {
+pub extern "win64" fn poly_polygon(hdc: Word, points: *const Point, counts: *const i32, count: i32) -> u32 {
     let mut at = 0;
     let all: Vec<Vec<Point>> = (0..count.max(0) as usize).map(|n| {
         let many = get(counts.wrapping_add(n)).max(0) as usize;
@@ -1444,7 +1450,7 @@ pub extern "win64" fn poly_polygon(hdc: u64, points: *const Point, counts: *cons
 }
 
 /// A closed shape: its outline with the pen, what is in that with the brush.
-fn outlined(hdc: u64, place: [i32; 4], shape: impl Fn(Place, &mut dyn FnMut(i32, i32, i32))) -> u32 {
+fn outlined(hdc: Word, place: [i32; 4], shape: impl Fn(Place, &mut dyn FnMut(i32, i32, i32))) -> u32 {
     let Some((pen, fill)) = tools(hdc) else { return 0 };
     paint(hdc, |p, dc| {
         let place = dc.place(place[0], place[1], place[2], place[3]).ordered();
@@ -1488,13 +1494,13 @@ fn outlined(hdc: u64, place: [i32; 4], shape: impl Fn(Place, &mut dyn FnMut(i32,
         dc.drawn(outer)
     }).into()
 }
-pub extern "win64" fn rectangle(hdc: u64, left: i32, top: i32, right: i32, bottom: i32) -> u32 {
+pub extern "win64" fn rectangle(hdc: Word, left: i32, top: i32, right: i32, bottom: i32) -> u32 {
     outlined(hdc, [left, top, right, bottom], |place, rows| place_rows(place)(rows))
 }
-pub extern "win64" fn ellipse(hdc: u64, left: i32, top: i32, right: i32, bottom: i32) -> u32 {
+pub extern "win64" fn ellipse(hdc: Word, left: i32, top: i32, right: i32, bottom: i32) -> u32 {
     outlined(hdc, [left, top, right, bottom], |place, rows| draw::ellipse(place, rows))
 }
-pub extern "win64" fn round_rect(hdc: u64, left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> u32 {
+pub extern "win64" fn round_rect(hdc: Word, left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> u32 {
     let (width, height) = change(hdc, (0, 0), |dc| dc.map.size((width, height)));
     outlined(hdc, [left, top, right, bottom], |place, rows| draw::round_place(place, width.abs(), height.abs(), rows))
 }
@@ -1521,11 +1527,11 @@ fn arc_points(left: i32, top: i32, right: i32, bottom: i32, from: Point, to: Poi
     (points.collect(), (whole(middle.0), whole(middle.1)))
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn arc(hdc: u64, l: i32, t: i32, r: i32, b: i32, x1: i32, y1: i32, x2: i32, y2: i32) -> u32 {
+pub extern "win64" fn arc(hdc: Word, l: i32, t: i32, r: i32, b: i32, x1: i32, y1: i32, x2: i32, y2: i32) -> u32 {
     lines(hdc, &arc_points(l, t, r, b, (x1, y1), (x2, y2)).0, false)
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn arc_to(hdc: u64, l: i32, t: i32, r: i32, b: i32, x1: i32, y1: i32, x2: i32, y2: i32) -> u32 {
+pub extern "win64" fn arc_to(hdc: Word, l: i32, t: i32, r: i32, b: i32, x1: i32, y1: i32, x2: i32, y2: i32) -> u32 {
     let mut points = vec![change(hdc, (0, 0), |dc| dc.at)];
     points.extend(arc_points(l, t, r, b, (x1, y1), (x2, y2)).0);
     let last = points[points.len() - 1];
@@ -1533,18 +1539,18 @@ pub extern "win64" fn arc_to(hdc: u64, l: i32, t: i32, r: i32, b: i32, x1: i32, 
     lines(hdc, &points, false)
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn chord(hdc: u64, l: i32, t: i32, r: i32, b: i32, x1: i32, y1: i32, x2: i32, y2: i32) -> u32 {
+pub extern "win64" fn chord(hdc: Word, l: i32, t: i32, r: i32, b: i32, x1: i32, y1: i32, x2: i32, y2: i32) -> u32 {
     polygons(hdc, &[arc_points(l, t, r, b, (x1, y1), (x2, y2)).0])
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn pie(hdc: u64, l: i32, t: i32, r: i32, b: i32, x1: i32, y1: i32, x2: i32, y2: i32) -> u32 {
+pub extern "win64" fn pie(hdc: Word, l: i32, t: i32, r: i32, b: i32, x1: i32, y1: i32, x2: i32, y2: i32) -> u32 {
     let (mut points, middle) = arc_points(l, t, r, b, (x1, y1), (x2, y2));
     points.push(middle);
     polygons(hdc, &[points])
 }
 
 /// Fill a place, in the program's units, with a brush whatever is selected.
-pub fn fill(hdc: u64, place: Place, brush: u64) -> bool {
+pub fn fill(hdc: Word, place: Place, brush: Word) -> bool {
     let Some(fill) = change(hdc, None, |dc| Some(dc.clone())).map(|dc| GDI.get().brush(brush, &dc)) else { return false };
     paint_as(hdc, Some(COPY_PATTERN), |p, dc| {
         let place = dc.place(place.left, place.top, place.right, place.bottom).ordered().common(&p.clip.bounds());
@@ -1552,7 +1558,7 @@ pub fn fill(hdc: u64, place: Place, brush: u64) -> bool {
         dc.drawn(place)
     })
 }
-pub fn fill_colour(hdc: u64, place: Place, colour: u32) -> bool {
+pub fn fill_colour(hdc: Word, place: Place, colour: u32) -> bool {
     paint_as(hdc, Some(COPY_PATTERN), |p, dc| {
         let place = dc.place(place.left, place.top, place.right, place.bottom).ordered();
         p.fill(place, &Brush::Solid(colour));
@@ -1560,7 +1566,7 @@ pub fn fill_colour(hdc: u64, place: Place, colour: u32) -> bool {
     })
 }
 /// Every second pixel around a place turned over: where the keyboard is.
-pub fn dotted_frame(hdc: u64, place: Place) -> bool {
+pub fn dotted_frame(hdc: Word, place: Place) -> bool {
     paint_as(hdc, Some(draw::mode(7)), |p, dc| {
         let place = dc.place(place.left, place.top, place.right, place.bottom);
         let ink = Brush::Solid(0xff_ffff);
@@ -1574,7 +1580,7 @@ pub fn dotted_frame(hdc: u64, place: Place) -> bool {
         dc.drawn(place)
     })
 }
-fn region_painted(hdc: u64, region: &Region, brush: Option<u64>, code: Option<u8>) -> u32 {
+fn region_painted(hdc: Word, region: &Region, brush: Option<Word>, code: Option<u8>) -> u32 {
     let Some(copy) = change(hdc, None, |dc| Some(dc.clone())) else { return 0 };
     let fill = GDI.get().brush(brush.unwrap_or(copy.brush), &copy);
     paint_as(hdc, code, |p, dc| {
@@ -1585,22 +1591,22 @@ fn region_painted(hdc: u64, region: &Region, brush: Option<u64>, code: Option<u8
         Place::ALL
     }).into()
 }
-pub extern "win64" fn fill_region(hdc: u64, region: u64, brush: u64) -> u32 {
+pub extern "win64" fn fill_region(hdc: Word, region: Word, brush: Word) -> u32 {
     region_copy(region).map_or(0, |r| region_painted(hdc, &r, Some(brush), Some(COPY_PATTERN)))
 }
-pub extern "win64" fn paint_region(hdc: u64, region: u64) -> u32 {
+pub extern "win64" fn paint_region(hdc: Word, region: Word) -> u32 {
     region_copy(region).map_or(0, |r| region_painted(hdc, &r, None, None))
 }
-pub extern "win64" fn invert_region(hdc: u64, region: u64) -> u32 {
+pub extern "win64" fn invert_region(hdc: Word, region: Word) -> u32 {
     region_copy(region).map_or(0, |r| region_painted(hdc, &r, None, Some(draw::mode(6))))
 }
-pub extern "win64" fn frame_region(hdc: u64, region: u64, brush: u64, width: i32, height: i32) -> u32 {
+pub extern "win64" fn frame_region(hdc: Word, region: Word, brush: Word, width: i32, height: i32) -> u32 {
     let Some(region) = region_copy(region) else { return 0 };
     // What stays inside when it is moved every way.
     let inner = [(width, 0), (-width, 0), (0, height), (0, -height)].iter().fold(region.clone(), |inner, by| inner.common(&region.moved(by.0, by.1)));
     region_painted(hdc, &region.less(&inner), Some(brush), Some(COPY_PATTERN))
 }
-pub extern "win64" fn get_pixel(hdc: u64, x: i32, y: i32) -> u32 {
+pub extern "win64" fn get_pixel(hdc: Word, x: i32, y: i32) -> u32 {
     let mut found = NO_COLOUR;
     paint(hdc, |p, dc| {
         let (x, y) = dc.pixel((x, y));
@@ -1611,7 +1617,7 @@ pub extern "win64" fn get_pixel(hdc: u64, x: i32, y: i32) -> u32 {
     });
     found
 }
-pub extern "win64" fn set_pixel(hdc: u64, x: i32, y: i32, to: u32) -> u32 {
+pub extern "win64" fn set_pixel(hdc: Word, x: i32, y: i32, to: u32) -> u32 {
     let mut done = NO_COLOUR;
     paint_as(hdc, Some(COPY_PATTERN), |p, dc| {
         let (x, y) = dc.pixel((x, y));
@@ -1623,11 +1629,11 @@ pub extern "win64" fn set_pixel(hdc: u64, x: i32, y: i32, to: u32) -> u32 {
     });
     done
 }
-pub extern "win64" fn set_pixel_v(hdc: u64, x: i32, y: i32, to: u32) -> u32 {
+pub extern "win64" fn set_pixel_v(hdc: Word, x: i32, y: i32, to: u32) -> u32 {
     (set_pixel(hdc, x, y, to) != NO_COLOUR).into()
 }
 /// Kind 0: up to the edge of this colour; 1: as far as this colour goes.
-pub extern "win64" fn ext_flood_fill(hdc: u64, x: i32, y: i32, limit: u32, kind: u32) -> u32 {
+pub extern "win64" fn ext_flood_fill(hdc: Word, x: i32, y: i32, limit: u32, kind: u32) -> u32 {
     let Some((_, fill)) = tools(hdc) else { return 0 };
     let limit = colour(limit) & 0xff_ffff;
     let mut any = false;
@@ -1657,13 +1663,13 @@ pub extern "win64" fn ext_flood_fill(hdc: u64, x: i32, y: i32, limit: u32, kind:
     });
     any.into()
 }
-pub extern "win64" fn flood_fill(hdc: u64, x: i32, y: i32, limit: u32) -> u32 {
+pub extern "win64" fn flood_fill(hdc: Word, x: i32, y: i32, limit: u32) -> u32 {
     ext_flood_fill(hdc, x, y, limit, 0)
 }
 
 // Pictures.
 
-pub extern "win64" fn compatible_bitmap(hdc: u64, width: i32, height: i32) -> u64 {
+pub extern "win64" fn compatible_bitmap(hdc: Word, width: i32, height: i32) -> Word {
     let mono = {
         let mut gdi = GDI.get();
         let Some(dc) = gdi.dc(hdc) else { return 0 };
@@ -1675,7 +1681,7 @@ pub extern "win64" fn compatible_bitmap(hdc: u64, width: i32, height: i32) -> u6
     };
     if width <= 0 || height <= 0 { 0 } else { Picture::new(width, height).map_or(0, |p| new_bitmap(p, mono)) }
 }
-pub extern "win64" fn create_bitmap(width: i32, height: i32, planes: u32, bits: u32, from: *const u8) -> u64 {
+pub extern "win64" fn create_bitmap(width: i32, height: i32, planes: u32, bits: u32, from: *const u8) -> Word {
     let bits = planes * bits;
     if width <= 0 || height <= 0 || !matches!(bits, 1 | 4 | 8 | 16 | 24 | 32) {
         return 0;
@@ -1713,11 +1719,11 @@ fn fill_from(picture: &mut Picture, bits: u32, from: *const u8) {
         *picture = read;
     }
 }
-pub extern "win64" fn bitmap_indirect(from: *const u32) -> u64 {
+pub extern "win64" fn bitmap_indirect(from: *const u32) -> Word {
     let form = get(from.wrapping_add(4));
-    create_bitmap(get(from.wrapping_add(1)) as i32, get(from.wrapping_add(2)) as i32, form & 0xffff, form >> 16, get(from.wrapping_add(6).cast()))
+    create_bitmap(get(from.wrapping_add(1)) as i32, get(from.wrapping_add(2)) as i32, form & 0xffff, form >> 16, get(from.wrapping_add(either(6, 5)).cast()))
 }
-pub extern "win64" fn get_bitmap_bits(bitmap: u64, count: i32, to: *mut u8) -> i32 {
+pub extern "win64" fn get_bitmap_bits(bitmap: Word, count: i32, to: *mut u8) -> i32 {
     let Some((picture, mono)) = bitmap_copy(bitmap) else { return 0 };
     let layout = own_layout(picture.width, picture.height, if mono { 1 } else { 32 });
     let mut all = vec![0; layout.bytes()];
@@ -1729,7 +1735,7 @@ pub extern "win64" fn get_bitmap_bits(bitmap: u64, count: i32, to: *mut u8) -> i
     room(to, count).copy_from_slice(&all[..count]);
     count as i32
 }
-pub extern "win64" fn set_bitmap_bits(bitmap: u64, count: u32, from: *const u8) -> i32 {
+pub extern "win64" fn set_bitmap_bits(bitmap: Word, count: u32, from: *const u8) -> i32 {
     let mut gdi = GDI.get();
     let Some(Object::Bitmap(Bitmap { mono, bits: Bits::Ours(picture) })) = gdi.objects.get_mut(&bitmap) else { return 0 };
     let layout = own_layout(picture.width, picture.height, if *mono { 1 } else { 32 });
@@ -1775,18 +1781,18 @@ fn dib_picture(info: *const u8, bits: *const u8, usage: u32) -> Option<Picture> 
     let count = if layout.packed { get(info.wrapping_add(20).cast::<u32>()) as usize } else { layout.bytes() };
     layout.picture(bytes(bits, count))
 }
-pub extern "win64" fn create_dib_section(_hdc: u64, info: *const u8, usage: u32, to: *mut u64, mapping: u64, offset: u32) -> u64 {
+pub extern "win64" fn create_dib_section(_hdc: Word, info: *const u8, usage: u32, to: *mut Word, mapping: Word, offset: u32) -> Word {
     maybe(to, 0);
     let Some(layout) = dib_layout(info, usage).filter(|l| !l.packed) else { return 0 };
-    let at = if mapping != 0 { crate::io::map_view(mapping, 2, 0, 0, 0) + u64::from(offset) } else { memory::take(layout.bytes(), 8) };
-    if at == u64::from(offset) && mapping != 0 || at == 0 {
+    let at = if mapping != 0 { crate::io::map_view(mapping, 2, 0, 0, 0) + Word::from(offset) } else { memory::take(layout.bytes(), 8) };
+    if at == Word::from(offset) && mapping != 0 || at == 0 {
         return 0;
     }
     maybe(to, at);
     GDI.get().add(Object::Bitmap(Bitmap { mono: false, bits: Bits::Program(Section { layout, at: at as *mut u8, ours: mapping == 0 }) }))
 }
 /// A bitmap whose pixels the program can reach, with these in it.
-pub fn section_of(layout: Layout, pixels: &[u8]) -> Option<u64> {
+pub fn section_of(layout: Layout, pixels: &[u8]) -> Option<Word> {
     let count = layout.bytes();
     let from = pixels.get(..count).filter(|_| !layout.packed)?;
     let at = memory::take(count, 8);
@@ -1796,17 +1802,17 @@ pub fn section_of(layout: Layout, pixels: &[u8]) -> Option<u64> {
     room(at as *mut u8, count).copy_from_slice(from);
     Some(GDI.get().add(Object::Bitmap(Bitmap { mono: false, bits: Bits::Program(Section { layout, at: at as *mut u8, ours: true }) })))
 }
-pub fn section_from(picture: &Picture) -> Option<u64> {
+pub fn section_from(picture: &Picture) -> Option<Word> {
     let layout = own_layout(picture.width, picture.height, 32);
     let mut all = vec![0; layout.bytes()];
     write_rows(picture, &layout, &mut all, 0);
     section_of(layout, &all)
 }
 /// What a font is like, or the usual one for what is none.
-pub fn font_of(font: u64) -> Font {
+pub fn font_of(font: Word) -> Font {
     GDI.get().font(font)
 }
-pub extern "win64" fn create_dib_bitmap(_hdc: u64, head: *const u8, flags: u32, bits: *const u8, info: *const u8, usage: u32) -> u64 {
+pub extern "win64" fn create_dib_bitmap(_hdc: Word, head: *const u8, flags: u32, bits: *const u8, info: *const u8, usage: u32) -> Word {
     // CBM_INIT
     if flags & 4 != 0 && !bits.is_null() && !info.is_null() {
         return dib_picture(info, bits, usage).map_or(0, |p| new_bitmap(p, false));
@@ -1814,7 +1820,7 @@ pub extern "win64" fn create_dib_bitmap(_hdc: u64, head: *const u8, flags: u32, 
     let Some(layout) = dib_layout(head, 0) else { return 0 };
     Picture::new(layout.width, layout.height).map_or(0, |p| new_bitmap(p, false))
 }
-pub extern "win64" fn get_dib_bits(_hdc: u64, bitmap: u64, first: u32, count: u32, to: *mut u8, info: *mut u32, usage: u32) -> i32 {
+pub extern "win64" fn get_dib_bits(_hdc: Word, bitmap: Word, first: u32, count: u32, to: *mut u8, info: *mut u32, usage: u32) -> i32 {
     let Some((picture, mono)) = bitmap_copy(bitmap) else { return 0 };
     let core = get(info) == 12;
     let bits = if core { get(info.wrapping_byte_add(10).cast::<u16>()) } else { get(info.wrapping_byte_add(14).cast::<u16>()) };
@@ -1844,7 +1850,7 @@ pub extern "win64" fn get_dib_bits(_hdc: u64, bitmap: u64, first: u32, count: u3
     write_rows(&picture, &layout, room(to, layout.bytes()), first as i32);
     count
 }
-pub extern "win64" fn set_dib_bits(_hdc: u64, bitmap: u64, first: u32, count: u32, from: *const u8, info: *const u8, usage: u32) -> i32 {
+pub extern "win64" fn set_dib_bits(_hdc: Word, bitmap: Word, first: u32, count: u32, from: *const u8, info: *const u8, usage: u32) -> i32 {
     let Some(mut layout) = dib_layout(info, usage) else { return 0 };
     let whole = layout.height;
     if !layout.packed {
@@ -1865,7 +1871,7 @@ pub extern "win64" fn set_dib_bits(_hdc: u64, bitmap: u64, first: u32, count: u3
     }
     given.height
 }
-fn colour_table(hdc: u64, f: impl FnOnce(&mut Vec<u32>) -> u32) -> u32 {
+fn colour_table(hdc: Word, f: impl FnOnce(&mut Vec<u32>) -> u32) -> u32 {
     let mut gdi = GDI.get();
     let Some(bitmap) = gdi.dc(hdc).map(|dc| dc.bitmap) else { return 0 };
     match gdi.objects.get_mut(&bitmap) {
@@ -1873,19 +1879,19 @@ fn colour_table(hdc: u64, f: impl FnOnce(&mut Vec<u32>) -> u32) -> u32 {
         _ => 0,
     }
 }
-pub extern "win64" fn set_dib_colours(hdc: u64, first: u32, count: u32, from: *const u32) -> u32 {
+pub extern "win64" fn set_dib_colours(hdc: Word, first: u32, count: u32, from: *const u32) -> u32 {
     colour_table(hdc, |table| {
         let places = table.iter_mut().skip(first as usize).take(count as usize);
         places.enumerate().map(|(n, to)| *to = get(from.wrapping_add(n)) & 0xff_ffff).count() as u32
     })
 }
-pub extern "win64" fn get_dib_colours(hdc: u64, first: u32, count: u32, to: *mut u32) -> u32 {
+pub extern "win64" fn get_dib_colours(hdc: Word, first: u32, count: u32, to: *mut u32) -> u32 {
     colour_table(hdc, |table| table.iter().skip(first as usize).take(count as usize).enumerate().map(|(n, &c)| put(to.wrapping_add(n), c)).count() as u32)
 }
 
 /// What a device context shows at a place of its own units, with its colours;
 /// also whether it is black and white. What is outside is black.
-fn grab(hdc: u64, x: i32, y: i32, width: i32, height: i32) -> Option<(Picture, bool, Place)> {
+fn grab(hdc: Word, x: i32, y: i32, width: i32, height: i32) -> Option<(Picture, bool, Place)> {
     let mut gdi = GDI.get();
     let dc = gdi.dc(hdc)?.clone();
     let place = dc.place(x, y, x.wrapping_add(width), y.wrapping_add(height));
@@ -1910,12 +1916,12 @@ fn grab(hdc: u64, x: i32, y: i32, width: i32, height: i32) -> Option<(Picture, b
     }
     Some((picture, mono, place.moved(-all.left, -all.top)))
 }
-fn is_mono(gdi: &mut Gdi, hdc: u64) -> bool {
+fn is_mono(gdi: &mut Gdi, hdc: Word) -> bool {
     let bitmap = gdi.dc(hdc).map_or(0, |dc| dc.bitmap);
     matches!(gdi.objects.get(&bitmap), Some(Object::Bitmap(bitmap)) if bitmap.mono)
 }
 #[allow(clippy::too_many_arguments)]
-fn blit(hdc: u64, to: [i32; 4], source: u64, from: [i32; 4], rop: u32, see: Option<u32>) -> u32 {
+fn blit(hdc: Word, to: [i32; 4], source: Word, from: [i32; 4], rop: u32, see: Option<u32>) -> u32 {
     let code = (rop >> 16) as u8;
     let Some((_, fill)) = tools(hdc) else { return 0 };
     if !draw::needs_source(code) {
@@ -1943,22 +1949,22 @@ fn blit(hdc: u64, to: [i32; 4], source: u64, from: [i32; 4], rop: u32, see: Opti
     }).into()
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn bit_blt(hdc: u64, x: i32, y: i32, width: i32, height: i32, source: u64, sx: i32, sy: i32, rop: u32) -> u32 {
+pub extern "win64" fn bit_blt(hdc: Word, x: i32, y: i32, width: i32, height: i32, source: Word, sx: i32, sy: i32, rop: u32) -> u32 {
     blit(hdc, [x, y, width, height], source, [sx, sy, width, height], rop, None)
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn stretch_blt(hdc: u64, x: i32, y: i32, w: i32, h: i32, source: u64, sx: i32, sy: i32, sw: i32, sh: i32, rop: u32) -> u32 {
+pub extern "win64" fn stretch_blt(hdc: Word, x: i32, y: i32, w: i32, h: i32, source: Word, sx: i32, sy: i32, sw: i32, sh: i32, rop: u32) -> u32 {
     blit(hdc, [x, y, w, h], source, [sx, sy, sw, sh], rop, None)
 }
-pub extern "win64" fn pat_blt(hdc: u64, x: i32, y: i32, width: i32, height: i32, rop: u32) -> u32 {
+pub extern "win64" fn pat_blt(hdc: Word, x: i32, y: i32, width: i32, height: i32, rop: u32) -> u32 {
     if draw::needs_source((rop >> 16) as u8) { 0 } else { blit(hdc, [x, y, width, height], 0, [0; 4], rop, None) }
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn transparent_blt(hdc: u64, x: i32, y: i32, w: i32, h: i32, source: u64, sx: i32, sy: i32, sw: i32, sh: i32, see: u32) -> u32 {
+pub extern "win64" fn transparent_blt(hdc: Word, x: i32, y: i32, w: i32, h: i32, source: Word, sx: i32, sy: i32, sw: i32, sh: i32, see: u32) -> u32 {
     blit(hdc, [x, y, w, h], source, [sx, sy, sw, sh], 0xcc_0020, Some(colour(see) & 0xff_ffff))
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn alpha_blend(hdc: u64, x: i32, y: i32, w: i32, h: i32, source: u64, sx: i32, sy: i32, sw: i32, sh: i32, how: u32) -> u32 {
+pub extern "win64" fn alpha_blend(hdc: Word, x: i32, y: i32, w: i32, h: i32, source: Word, sx: i32, sy: i32, sw: i32, sh: i32, how: u32) -> u32 {
     let Some((picture, _, part)) = grab(source, sx, sy, sw, sh) else { return 0 };
     let (all, own) = (how >> 16 & 0xff, how >> 24 & 1 != 0);
     paint_as(hdc, Some(COPY_SOURCE), |p, dc| {
@@ -1976,7 +1982,7 @@ pub extern "win64" fn alpha_blend(hdc: u64, x: i32, y: i32, w: i32, h: i32, sour
     }).into()
 }
 /// Triangles and rectangles whose colours go over into each other.
-pub extern "win64" fn gradient_fill(hdc: u64, points: *const u32, count: u32, mesh: *const u32, parts: u32, mode: u32) -> u32 {
+pub extern "win64" fn gradient_fill(hdc: Word, points: *const u32, count: u32, mesh: *const u32, parts: u32, mode: u32) -> u32 {
     // TRIVERTEX: x, y, and red, green, blue, alpha of 16 bits.
     let corner = |n: u32| {
         let at = points.wrapping_add(n as usize * 4);
@@ -2026,7 +2032,7 @@ pub extern "win64" fn gradient_fill(hdc: u64, points: *const u32, count: u32, me
 }
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn stretch_dib(
-    hdc: u64, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, bits: *const u8, info: *const u8, usage: u32, rop: u32,
+    hdc: Word, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, bits: *const u8, info: *const u8, usage: u32, rop: u32,
 ) -> i32 {
     let (Some(layout), Some(picture)) = (dib_layout(info, usage), dib_picture(info, bits, usage)) else { return 0 };
     let Some((_, fill)) = tools(hdc) else { return 0 };
@@ -2041,7 +2047,7 @@ pub extern "win64" fn stretch_dib(
 }
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn set_dib_to_device(
-    hdc: u64, x: i32, y: i32, w: u32, h: u32, sx: i32, sy: i32, first: u32, count: u32, bits: *const u8, info: *const u8, usage: u32,
+    hdc: Word, x: i32, y: i32, w: u32, h: u32, sx: i32, sy: i32, first: u32, count: u32, bits: *const u8, info: *const u8, usage: u32,
 ) -> i32 {
     let Some(mut layout) = dib_layout(info, usage) else { return 0 };
     let whole = layout.height;
@@ -2066,18 +2072,18 @@ pub extern "win64" fn set_dib_to_device(
 
 // Palettes: every colour can be shown, so they only keep what they are told.
 
-pub extern "win64" fn create_palette(from: *const u16) -> u64 {
+pub extern "win64" fn create_palette(from: *const u16) -> Word {
     let count = get(from.wrapping_add(1)) as usize;
     let colours = (0..count).map(|n| get(from.wrapping_add(2).cast::<u32>().wrapping_add(n)) & 0xff_ffff).collect();
     GDI.get().add(Object::Palette(colours))
 }
-pub extern "win64" fn select_palette(hdc: u64, palette: u64, _back: u32) -> u64 {
+pub extern "win64" fn select_palette(hdc: Word, palette: Word, _back: u32) -> Word {
     if object_type(palette) != 5 { 0 } else { change(hdc, 0, |dc| mem::replace(&mut dc.palette, palette)) }
 }
-pub extern "win64" fn realize_palette(hdc: u64) -> u32 {
+pub extern "win64" fn realize_palette(hdc: Word) -> u32 {
     change(hdc, u32::MAX, |_| 0)
 }
-pub extern "win64" fn palette_entries(palette: u64, first: u32, count: u32, to: *mut u32) -> u32 {
+pub extern "win64" fn palette_entries(palette: Word, first: u32, count: u32, to: *mut u32) -> u32 {
     let own = stock(palette);
     let gdi = GDI.get();
     let Some(Object::Palette(colours)) = gdi.objects.get(&palette).or(own.as_ref()) else { return 0 };
@@ -2092,7 +2098,7 @@ pub extern "win64" fn palette_entries(palette: u64, first: u32, count: u32, to: 
 pub fn characters(from: &[u16]) -> impl Iterator<Item = (char, usize)> + '_ {
     char::decode_utf16(from.iter().copied()).map(|c| c.unwrap_or('\u{fffd}')).map(|c| (c, c.len_utf16()))
 }
-fn dc_look(hdc: u64) -> Option<(Dc, Font, Look)> {
+fn dc_look(hdc: Word) -> Option<(Dc, Font, Look)> {
     let mut gdi = GDI.get();
     let dc = Dc { saved: Vec::new(), ..gdi.dc(hdc)?.clone() };
     let font = gdi.font(dc.font);
@@ -2114,13 +2120,13 @@ fn steps(dc: &Dc, look: Look, from: &[u16]) -> Vec<i32> {
     all
 }
 /// A text's width and height in the program's units.
-pub fn extent(hdc: u64, from: &[u16]) -> Point {
+pub fn extent(hdc: Word, from: &[u16]) -> Point {
     let Some((dc, _, look)) = dc_look(hdc) else { return (0, 0) };
     let (up, down) = font::height(look);
     dc.map.back_size((steps(&dc, look, from).iter().sum(), up + down))
 }
 /// ExtTextOut: 2 fills the place, 4 stays in it.
-fn write(hdc: u64, x: i32, y: i32, options: u32, place: Option<Place>, from: &[u16], distances: Option<Vec<i32>>) -> bool {
+fn write(hdc: Word, x: i32, y: i32, options: u32, place: Option<Place>, from: &[u16], distances: Option<Vec<i32>>) -> bool {
     let Some((dc, font, look)) = dc_look(hdc) else { return false };
     let (up, down) = font::height(look);
     let steps = distances.map_or_else(|| steps(&dc, look, from), |d| d.iter().map(|&d| dc.map.size((d, 0)).0).collect());
@@ -2180,7 +2186,7 @@ fn write(hdc: u64, x: i32, y: i32, options: u32, place: Option<Place>, from: &[u
     }
     done
 }
-pub fn write_text(hdc: u64, x: i32, y: i32, from: &[u16]) -> bool {
+pub fn write_text(hdc: Word, x: i32, y: i32, from: &[u16]) -> bool {
     write(hdc, x, y, 0, None, from, None)
 }
 /// The program's text of so many units, or up to its zero.
@@ -2197,14 +2203,14 @@ pub fn units_of_a(at: *const u8, count: i32) -> Vec<u16> {
     let all = if count < 0 { text::bytes(at) } else { bytes(at, count as usize).to_vec() };
     alloc::string::String::from_utf8_lossy(&all).encode_utf16().collect()
 }
-pub extern "win64" fn text_out_a(hdc: u64, x: i32, y: i32, from: *const u8, count: i32) -> u32 {
+pub extern "win64" fn text_out_a(hdc: Word, x: i32, y: i32, from: *const u8, count: i32) -> u32 {
     write_text(hdc, x, y, &units_of_a(from, count)).into()
 }
-pub extern "win64" fn text_out_w(hdc: u64, x: i32, y: i32, from: *const u16, count: i32) -> u32 {
+pub extern "win64" fn text_out_w(hdc: Word, x: i32, y: i32, from: *const u16, count: i32) -> u32 {
     write_text(hdc, x, y, &units_of(from, count)).into()
 }
 #[allow(clippy::too_many_arguments)]
-fn ext_text(hdc: u64, x: i32, y: i32, options: u32, place: *const Place, from: &[u16], given: usize, distances: *const i32) -> u32 {
+fn ext_text(hdc: Word, x: i32, y: i32, options: u32, place: *const Place, from: &[u16], given: usize, distances: *const i32) -> u32 {
     // ETO_GLYPH_INDEX: numbers of a font this has not.
     if options & 0x10 != 0 && !from.is_empty() {
         return 0;
@@ -2215,22 +2221,22 @@ fn ext_text(hdc: u64, x: i32, y: i32, options: u32, place: *const Place, from: &
     write(hdc, x, y, options, (!place.is_null()).then(|| get(place)), from, distances).into()
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn ext_text_out_a(hdc: u64, x: i32, y: i32, options: u32, place: *const Place, from: *const u8, count: u32, distances: *const i32) -> u32 {
+pub extern "win64" fn ext_text_out_a(hdc: Word, x: i32, y: i32, options: u32, place: *const Place, from: *const u8, count: u32, distances: *const i32) -> u32 {
     ext_text(hdc, x, y, options, place, &units_of_a(from, count as i32), count as usize, distances)
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn ext_text_out_w(hdc: u64, x: i32, y: i32, options: u32, place: *const Place, from: *const u16, count: u32, distances: *const i32) -> u32 {
+pub extern "win64" fn ext_text_out_w(hdc: Word, x: i32, y: i32, options: u32, place: *const Place, from: *const u16, count: u32, distances: *const i32) -> u32 {
     ext_text(hdc, x, y, options, place, &units_of(from, count as i32), count as usize, distances)
 }
-pub extern "win64" fn text_extent_a(hdc: u64, from: *const u8, count: i32, to: *mut Point) -> u32 {
+pub extern "win64" fn text_extent_a(hdc: Word, from: *const u8, count: i32, to: *mut Point) -> u32 {
     put(to, extent(hdc, &units_of_a(from, count)));
     change(hdc, 0, |_| 1)
 }
-pub extern "win64" fn text_extent_w(hdc: u64, from: *const u16, count: i32, to: *mut Point) -> u32 {
+pub extern "win64" fn text_extent_w(hdc: Word, from: *const u16, count: i32, to: *mut Point) -> u32 {
     put(to, extent(hdc, &units_of(from, count)));
     change(hdc, 0, |_| 1)
 }
-fn extent_ex(hdc: u64, from: &[u16], most: i32, fits: *mut i32, sums: *mut i32, to: *mut Point) -> u32 {
+fn extent_ex(hdc: Word, from: &[u16], most: i32, fits: *mut i32, sums: *mut i32, to: *mut Point) -> u32 {
     let Some((dc, _, look)) = dc_look(hdc) else { return 0 };
     let mut sum = 0;
     let mut count = 0;
@@ -2247,14 +2253,14 @@ fn extent_ex(hdc: u64, from: &[u16], most: i32, fits: *mut i32, sums: *mut i32, 
     put(to, extent(hdc, from));
     1
 }
-pub extern "win64" fn text_extent_ex_a(hdc: u64, from: *const u8, count: i32, most: i32, fits: *mut i32, sums: *mut i32, to: *mut Point) -> u32 {
+pub extern "win64" fn text_extent_ex_a(hdc: Word, from: *const u8, count: i32, most: i32, fits: *mut i32, sums: *mut i32, to: *mut Point) -> u32 {
     extent_ex(hdc, &units_of_a(from, count), most, fits, sums, to)
 }
-pub extern "win64" fn text_extent_ex_w(hdc: u64, from: *const u16, count: i32, most: i32, fits: *mut i32, sums: *mut i32, to: *mut Point) -> u32 {
+pub extern "win64" fn text_extent_ex_w(hdc: Word, from: *const u16, count: i32, most: i32, fits: *mut i32, sums: *mut i32, to: *mut Point) -> u32 {
     extent_ex(hdc, &units_of(from, count), most, fits, sums, to)
 }
 /// Height, ascent, descent, leading, average and widest width.
-pub fn metrics(hdc: u64) -> Option<([i32; 11], Font)> {
+pub fn metrics(hdc: Word) -> Option<([i32; 11], Font)> {
     let (dc, font, look) = dc_look(hdc)?;
     let (up, down) = font::height(look);
     let (average, widest) = font::widths(look);
@@ -2263,14 +2269,14 @@ pub fn metrics(hdc: u64) -> Option<([i32; 11], Font)> {
     let weight = if look.bold { 700 } else { 400 };
     Some(([tall(up + down), tall(up), tall(down), tall(up + down - i32::from(look.em)), 0, wide(average), wide(widest), weight, 0, 96, 96], Font { pitch: if look.fixed { 0x30 } else { 0x27 }, ..font }))
 }
-pub extern "win64" fn text_metrics_a(hdc: u64, to: *mut i32) -> u32 {
+pub extern "win64" fn text_metrics_a(hdc: Word, to: *mut i32) -> u32 {
     let Some((words, font)) = metrics(hdc) else { return 0 };
     words.iter().enumerate().for_each(|(n, &v)| put(to.wrapping_add(n), v));
     let rest = [0x20, 0xff, b'?', b' ', font.italic, font.underline, font.strike, font.pitch, charset(&font)];
     room(to.wrapping_add(11).cast(), 9).copy_from_slice(&rest);
     1
 }
-pub extern "win64" fn text_metrics_w(hdc: u64, to: *mut i32) -> u32 {
+pub extern "win64" fn text_metrics_w(hdc: Word, to: *mut i32) -> u32 {
     let Some((words, font)) = metrics(hdc) else { return 0 };
     words.iter().enumerate().for_each(|(n, &v)| put(to.wrapping_add(n), v));
     [0x20u16, 0xfffc, 0x3f, 0x20].iter().enumerate().for_each(|(n, &v)| put(to.wrapping_add(11).cast::<u16>().wrapping_add(n), v));
@@ -2280,10 +2286,10 @@ pub extern "win64" fn text_metrics_w(hdc: u64, to: *mut i32) -> u32 {
 fn charset(font: &Font) -> u8 {
     if font.charset == 1 { 0 } else { font.charset }
 }
-pub extern "win64" fn text_charset(hdc: u64) -> u32 {
+pub extern "win64" fn text_charset(hdc: Word) -> u32 {
     dc_look(hdc).map_or(u32::MAX, |(_, font, _)| charset(&font).into())
 }
-pub extern "win64" fn char_widths_w(hdc: u64, first: u32, last: u32, to: *mut i32) -> u32 {
+pub extern "win64" fn char_widths_w(hdc: Word, first: u32, last: u32, to: *mut i32) -> u32 {
     let Some((dc, _, look)) = dc_look(hdc) else { return 0 };
     for ch in first..=last {
         let wide = font::advance(look, char::from_u32(ch).unwrap_or('\u{fffd}'));
@@ -2291,7 +2297,7 @@ pub extern "win64" fn char_widths_w(hdc: u64, first: u32, last: u32, to: *mut i3
     }
     1
 }
-pub extern "win64" fn abc_widths_w(hdc: u64, first: u32, last: u32, to: *mut [i32; 3]) -> u32 {
+pub extern "win64" fn abc_widths_w(hdc: Word, first: u32, last: u32, to: *mut [i32; 3]) -> u32 {
     let Some((dc, _, look)) = dc_look(hdc) else { return 0 };
     for ch in first..=last {
         let ch = char::from_u32(ch).unwrap_or('\u{fffd}');
@@ -2302,18 +2308,18 @@ pub extern "win64" fn abc_widths_w(hdc: u64, first: u32, last: u32, to: *mut [i3
     }
     1
 }
-pub extern "win64" fn text_face_a(hdc: u64, count: i32, to: *mut u8) -> i32 {
+pub extern "win64" fn text_face_a(hdc: Word, count: i32, to: *mut u8) -> i32 {
     let Some((_, font, _)) = dc_look(hdc) else { return 0 };
     let name = text::wide(font.face.as_ptr());
     if to.is_null() { name.len() as i32 + 1 } else { text::give_narrow(&name, to, count.max(0) as usize).min(count as u32) as i32 }
 }
-pub extern "win64" fn text_face_w(hdc: u64, count: i32, to: *mut u16) -> i32 {
+pub extern "win64" fn text_face_w(hdc: Word, count: i32, to: *mut u16) -> i32 {
     let Some((_, font, _)) = dc_look(hdc) else { return 0 };
     let name = text::wide(font.face.as_ptr());
     if to.is_null() { name.encode_utf16().count() as i32 + 1 } else { text::give_wide(&name, to, count.max(0) as usize).min(count as u32) as i32 }
 }
 /// The one family there is, by its own name.
-pub extern "win64" fn enum_fonts_w(hdc: u64, from: *const Font, call: u64, with: i64, _flags: u32) -> i32 {
+pub extern "win64" fn enum_fonts_w(hdc: Word, from: *const Font, call: Word, with: Long, _flags: u32) -> i32 {
     let wanted = if from.is_null() { alloc::string::String::new() } else { text::wide(get(from).face.as_ptr()) };
     const NAME: &str = FAMILY;
     if !wanted.is_empty() && !wanted.eq_ignore_ascii_case(NAME) {
@@ -2333,26 +2339,26 @@ pub extern "win64" fn enum_fonts_w(hdc: u64, from: *const Font, call: u64, with:
     delete_dc(screen);
     delete_object(handle);
     // SAFETY: the program said that this is a function of this kind.
-    let call: extern "win64" fn(*const u16, *const i32, u32, i64) -> i32 = unsafe { mem::transmute(call) };
+    let call: extern "win64" fn(*const u16, *const i32, u32, Long) -> i32 = unsafe { mem::transmute(call) };
     call(font.as_ptr(), metrics.as_ptr(), 4, with)
 }
-pub extern "win64" fn enum_families_w(hdc: u64, name: *const u16, call: u64, with: i64) -> i32 {
+pub extern "win64" fn enum_families_w(hdc: Word, name: *const u16, call: Word, with: Long) -> i32 {
     let font = Font { face: face(&text::wide(name)), ..Font::default() };
     enum_fonts_w(hdc, &font, call, with, 0)
 }
 
-pub extern "win64" fn enum_old_w(hdc: u64, name: *const u16, call: u64, with: i64) -> i32 {
+pub extern "win64" fn enum_old_w(hdc: Word, name: *const u16, call: Word, with: Long) -> i32 {
     enum_families_w(hdc, name, call, with)
 }
 /// CHARSETINFO by a script, a code page or a font's bits.
-pub extern "win64" fn charset_info(from: u64, to: *mut u32, by: u32) -> u32 {
+pub extern "win64" fn charset_info(from: Word, to: *mut u32, by: u32) -> u32 {
     const KNOWN: [(u32, u32, u32); 14] = [
         (0, 1252, 0), (238, 1250, 1), (204, 1251, 2), (161, 1253, 3), (162, 1254, 4), (177, 1255, 5), (178, 1256, 6),
         (186, 1257, 7), (163, 1258, 8), (222, 874, 16), (128, 932, 17), (134, 936, 18), (129, 949, 19), (136, 950, 20),
     ];
     let found = KNOWN.iter().find(|&&(script, page, bit)| match by {
-        1 => u64::from(script) == from,
-        2 => u64::from(page) == from,
+        1 => Word::from(script) == from,
+        2 => Word::from(page) == from,
         // TCI_SRCFONTSIG: the code pages are after the four words of Unicode.
         3 => get((from as *const u32).wrapping_add(4)) & 1 << bit != 0,
         _ => false,
@@ -2367,7 +2373,7 @@ pub extern "win64" fn charset_info(from: u64, to: *mut u32, by: u32) -> u32 {
     1
 }
 /// Printing: WolfOS has no printer for programs. SP_ERROR.
-pub extern "win64" fn no_printer() -> i32 {
+pub extern "win64" fn no_printer<const N: usize>(_: Unread<N>) -> i32 {
     crate::thread::set_error(crate::files::error::NOT_SUPPORTED);
     -1
 }
@@ -2380,6 +2386,6 @@ pub extern "win64" fn flush() -> u32 {
 pub extern "win64" fn no_batch(_count: u32) -> u32 {
     1
 }
-pub extern "win64" fn system_palette(_hdc: u64, first: u32, count: u32, to: *mut u32) -> u32 {
+pub extern "win64" fn system_palette(_hdc: Word, first: u32, count: u32, to: *mut u32) -> u32 {
     palette_entries(STOCK_PALETTE, first, count, to)
 }

@@ -428,6 +428,11 @@ impl Stack {
         }
     }
 
+    #[cfg(protected_desktop)]
+    pub fn mac(&self) -> Mac {
+        self.mac
+    }
+
     /// How many random numbers `give_random` takes now. They must be new and
     /// unpredictable: they make the ports, the sequence numbers, the queries'
     /// ids and the addresses (RFC 6056, RFC 9293 3.4.1, RFC 5452, RFC 8981).

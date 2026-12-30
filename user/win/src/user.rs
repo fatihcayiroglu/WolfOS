@@ -4,6 +4,7 @@
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::mem;
 
+use crate::{Long, Word};
 use crate::files::error::{INVALID_PARAMETER, NOT_SUPPORTED};
 use crate::gdi::{self, Font};
 use crate::global::Global;
@@ -47,7 +48,7 @@ const TABS: u32 = 0x40;
 const MEASURE: u32 = 0x400;
 
 /// A line's width, with its tabs.
-fn wide(dc: u64, line: &[u16], tab: i32) -> i32 {
+fn wide(dc: Word, line: &[u16], tab: i32) -> i32 {
     if tab == 0 {
         return gdi::extent(dc, line).0;
     }
@@ -61,7 +62,7 @@ fn wide(dc: u64, line: &[u16], tab: i32) -> i32 {
     x
 }
 /// Where the lines of a text end, by its own ends and by a width.
-fn lines(dc: u64, text: &[u16], room: Option<i32>, tab: i32, single: bool) -> Vec<(usize, usize)> {
+fn lines(dc: Word, text: &[u16], room: Option<i32>, tab: i32, single: bool) -> Vec<(usize, usize)> {
     if single {
         return [(0, text.len())].into();
     }
@@ -106,7 +107,7 @@ fn lines(dc: u64, text: &[u16], room: Option<i32>, tab: i32, single: bool) -> Ve
     }
 }
 /// Shorter, with three dots: before what is behind the last `\`, or at the end.
-fn shortened(dc: u64, line: &[u16], room: i32, path: bool) -> Vec<u16> {
+fn shortened(dc: Word, line: &[u16], room: i32, path: bool) -> Vec<u16> {
     let fits = |text: &[u16]| gdi::extent(dc, text).0 <= room;
     let tail = if path { line.iter().rposition(|&u| u == b'\\'.into() || u == b'/'.into()).unwrap_or(line.len()) } else { line.len() };
     let (mut low, mut high) = (0, tail);
@@ -118,11 +119,11 @@ fn shortened(dc: u64, line: &[u16], room: i32, path: bool) -> Vec<u16> {
     with(low)
 }
 /// DrawText. Answers the height; with DT_CALCRECT the place becomes the size.
-pub fn draw_text(dc: u64, from: &[u16], place: &mut Place, format: u32) -> i32 {
+pub fn draw_text(dc: Word, from: &[u16], place: &mut Place, format: u32) -> i32 {
     draw_text_as(dc, from, place, format, None)
 }
 /// `more`: tab length, margins left and right.
-fn draw_text_as(dc: u64, from: &[u16], place: &mut Place, format: u32, more: Option<[i32; 3]>) -> i32 {
+fn draw_text_as(dc: Word, from: &[u16], place: &mut Place, format: u32, more: Option<[i32; 3]>) -> i32 {
     let [length, left, right] = more.unwrap_or([0; 3]);
     let single = format & SINGLE != 0;
     let (text, mark) = if format & 0x800 != 0 { (from.to_vec(), None) } else { without_marks(from) };
@@ -198,19 +199,19 @@ fn draw_text_as(dc: u64, from: &[u16], place: &mut Place, format: u32, more: Opt
     }
     start - place.top + height
 }
-pub extern "win64" fn draw_text_a(dc: u64, from: *const u8, count: i32, place: *mut Place, format: u32) -> i32 {
+pub extern "win64" fn draw_text_a(dc: Word, from: *const u8, count: i32, place: *mut Place, format: u32) -> i32 {
     draw_text_call(dc, &gdi::units_of_a(from, count), place, format, core::ptr::null())
 }
-pub extern "win64" fn draw_text_w(dc: u64, from: *const u16, count: i32, place: *mut Place, format: u32) -> i32 {
+pub extern "win64" fn draw_text_w(dc: Word, from: *const u16, count: i32, place: *mut Place, format: u32) -> i32 {
     draw_text_call(dc, &gdi::units_of(from, count), place, format, core::ptr::null())
 }
-pub extern "win64" fn draw_text_ex_a(dc: u64, from: *mut u8, count: i32, place: *mut Place, format: u32, more: *const i32) -> i32 {
+pub extern "win64" fn draw_text_ex_a(dc: Word, from: *mut u8, count: i32, place: *mut Place, format: u32, more: *const i32) -> i32 {
     draw_text_call(dc, &gdi::units_of_a(from, count), place, format, more)
 }
-pub extern "win64" fn draw_text_ex_w(dc: u64, from: *mut u16, count: i32, place: *mut Place, format: u32, more: *const i32) -> i32 {
+pub extern "win64" fn draw_text_ex_w(dc: Word, from: *mut u16, count: i32, place: *mut Place, format: u32, more: *const i32) -> i32 {
     draw_text_call(dc, &gdi::units_of(from, count), place, format, more)
 }
-fn draw_text_call(dc: u64, from: &[u16], at: *mut Place, format: u32, more: *const i32) -> i32 {
+fn draw_text_call(dc: Word, from: &[u16], at: *mut Place, format: u32, more: *const i32) -> i32 {
     let mut place = get(at);
     let more = (!more.is_null()).then(|| [1, 2, 3].map(|n| get(more.wrapping_add(n))));
     let height = draw_text_as(dc, from, &mut place, format, more);
@@ -220,12 +221,12 @@ fn draw_text_call(dc: u64, from: &[u16], at: *mut Place, format: u32, more: *con
     height
 }
 /// A line with tabs at the given places, or every eight letters.
-pub fn tabbed(dc: u64, x: i32, y: i32, from: &[u16], tabs: &[i32], origin: i32) -> i32 {
+pub fn tabbed(dc: Word, x: i32, y: i32, from: &[u16], tabs: &[i32], origin: i32) -> i32 {
     tabs_over(dc, x, from, tabs, origin, |x, part| {
         gdi::write_text(dc, x, y, part);
     })
 }
-fn tabs_over(dc: u64, x: i32, from: &[u16], tabs: &[i32], origin: i32, mut each: impl FnMut(i32, &[u16])) -> i32 {
+fn tabs_over(dc: Word, x: i32, from: &[u16], tabs: &[i32], origin: i32, mut each: impl FnMut(i32, &[u16])) -> i32 {
     let usual = match tabs {
         [one] => *one,
         _ => gdi::metrics(dc).map_or(8, |m| m.0[5] * 8),
@@ -241,7 +242,7 @@ fn tabs_over(dc: u64, x: i32, from: &[u16], tabs: &[i32], origin: i32, mut each:
     }
     at - x
 }
-fn tabbed_call(dc: u64, at: Option<Point>, from: &[u16], count: i32, tabs: *const i32, origin: i32) -> u32 {
+fn tabbed_call(dc: Word, at: Option<Point>, from: &[u16], count: i32, tabs: *const i32, origin: i32) -> u32 {
     let tabs: Vec<i32> = (0..count.max(0) as usize).map(|n| get(tabs.wrapping_add(n))).collect();
     let wide = match at {
         Some((x, y)) => tabbed(dc, x, y, from, &tabs, origin),
@@ -249,29 +250,29 @@ fn tabbed_call(dc: u64, at: Option<Point>, from: &[u16], count: i32, tabs: *cons
     };
     wide as u32 & 0xffff | (gdi::extent(dc, from).1 as u32) << 16
 }
-pub extern "win64" fn tabbed_out_a(dc: u64, x: i32, y: i32, from: *const u8, count: i32, stops: i32, tabs: *const i32, origin: i32) -> u32 {
+pub extern "win64" fn tabbed_out_a(dc: Word, x: i32, y: i32, from: *const u8, count: i32, stops: i32, tabs: *const i32, origin: i32) -> u32 {
     tabbed_call(dc, Some((x, y)), &gdi::units_of_a(from, count), stops, tabs, origin)
 }
-pub extern "win64" fn tabbed_out_w(dc: u64, x: i32, y: i32, from: *const u16, count: i32, stops: i32, tabs: *const i32, origin: i32) -> u32 {
+pub extern "win64" fn tabbed_out_w(dc: Word, x: i32, y: i32, from: *const u16, count: i32, stops: i32, tabs: *const i32, origin: i32) -> u32 {
     tabbed_call(dc, Some((x, y)), &gdi::units_of(from, count), stops, tabs, origin)
 }
-pub extern "win64" fn tabbed_extent_a(dc: u64, from: *const u8, count: i32, stops: i32, tabs: *const i32) -> u32 {
+pub extern "win64" fn tabbed_extent_a(dc: Word, from: *const u8, count: i32, stops: i32, tabs: *const i32) -> u32 {
     tabbed_call(dc, None, &gdi::units_of_a(from, count), stops, tabs, 0)
 }
-pub extern "win64" fn tabbed_extent_w(dc: u64, from: *const u16, count: i32, stops: i32, tabs: *const i32) -> u32 {
+pub extern "win64" fn tabbed_extent_w(dc: Word, from: *const u16, count: i32, stops: i32, tabs: *const i32) -> u32 {
     tabbed_call(dc, None, &gdi::units_of(from, count), stops, tabs, 0)
 }
 
 // Frames.
 
 /// A brush, or a system colour's number and one.
-fn brush_of(brush: u64) -> u64 {
+fn brush_of(brush: Word) -> Word {
     if (1..=31).contains(&brush) { gdi::system_brush(brush as usize - 1) } else { brush }
 }
-pub extern "win64" fn fill_rect(dc: u64, place: *const Place, brush: u64) -> i32 {
+pub extern "win64" fn fill_rect(dc: Word, place: *const Place, brush: Word) -> i32 {
     gdi::fill(dc, get(place), brush_of(brush)).into()
 }
-pub fn frame_rect(dc: u64, p: &Place, brush: u64) -> bool {
+pub fn frame_rect(dc: Word, p: &Place, brush: Word) -> bool {
     [
         Place { bottom: p.top + 1, ..*p },
         Place { top: p.bottom - 1, ..*p },
@@ -279,20 +280,20 @@ pub fn frame_rect(dc: u64, p: &Place, brush: u64) -> bool {
         Place { left: p.right - 1, ..*p },
     ].into_iter().all(|side| gdi::fill(dc, side, brush))
 }
-pub extern "win64" fn frame_rect_call(dc: u64, place: *const Place, brush: u64) -> i32 {
+pub extern "win64" fn frame_rect_call(dc: Word, place: *const Place, brush: Word) -> i32 {
     frame_rect(dc, &get(place), brush_of(brush)).into()
 }
-pub extern "win64" fn invert_rect(dc: u64, place: *const Place) -> u32 {
+pub extern "win64" fn invert_rect(dc: Word, place: *const Place) -> u32 {
     let p = get(place);
     // DSTINVERT
     gdi::pat_blt(dc, p.left, p.top, p.width(), p.height(), 0x55_0009)
 }
-pub extern "win64" fn focus_rect(dc: u64, place: *const Place) -> u32 {
+pub extern "win64" fn focus_rect(dc: Word, place: *const Place) -> u32 {
     gdi::dotted_frame(dc, get(place)).into()
 }
 /// DrawEdge. `edge`: BDR_* outside 1 raised, 2 sunken, inside 4, 8; `flags`:
 /// BF_* left 1, top 2, right 4, bottom 8, middle 0x800, adjust 0x2000, flat.
-pub fn draw_edge(dc: u64, place: &mut Place, edge: u32, flags: u32) -> bool {
+pub fn draw_edge(dc: Word, place: &mut Place, edge: u32, flags: u32) -> bool {
     let side = |at: &mut Place, light: usize, dark: usize| {
         let p = *at;
         let parts = [
@@ -336,14 +337,14 @@ pub fn draw_edge(dc: u64, place: &mut Place, edge: u32, flags: u32) -> bool {
     }
     true
 }
-pub extern "win64" fn draw_edge_call(dc: u64, at: *mut Place, edge: u32, flags: u32) -> u32 {
+pub extern "win64" fn draw_edge_call(dc: Word, at: *mut Place, edge: u32, flags: u32) -> u32 {
     let mut place = get(at);
     let done = draw_edge(dc, &mut place, edge, flags);
     put(at, place);
     done.into()
 }
 /// DrawFrameControl: captions 1, menus 2, scroll bars 3, buttons 4.
-pub extern "win64" fn frame_control(dc: u64, at: *mut Place, kind: u32, state: u32) -> u32 {
+pub extern "win64" fn frame_control(dc: Word, at: *mut Place, kind: u32, state: u32) -> u32 {
     let place = get(at);
     let (gray, pushed) = (state & 0x100 != 0, state & 0x200 != 0);
     let ink = if gray { 0xa0a0a0 } else { 0x202020 };
@@ -494,7 +495,7 @@ pub extern "win64" fn system_metrics_dpi(which: i32, _dpi: u32) -> i32 {
 pub extern "win64" fn system_colour(which: i32) -> u32 {
     usize::try_from(which).ok().and_then(|n| gdi::SYSTEM.get(n)).copied().unwrap_or(0)
 }
-pub extern "win64" fn system_brush(which: i32) -> u64 {
+pub extern "win64" fn system_brush(which: i32) -> Word {
     if (0..31).contains(&which) { gdi::system_brush(which as usize) } else { 0 }
 }
 fn gui_font() -> Font {
@@ -566,7 +567,7 @@ fn parameters(what: u32, _given: u32, to: *mut u8, wide_text: bool) -> u32 {
         // HIGHCONTRAST: off, no scheme.
         0x42 => {
             put(to.wrapping_add(4).cast(), 0u32);
-            put(to.wrapping_add(8).cast(), 0u64);
+            put(to.wrapping_add(8).cast(), 0 as Word);
             1
         }
         _ => {
@@ -582,7 +583,7 @@ pub extern "win64" fn parameters_w(what: u32, given: u32, to: *mut u8, _how: u32
     parameters(what, given, to, true)
 }
 /// WolfOS scales windows itself: a program always sees 96 dots an inch.
-pub extern "win64" fn dpi_of(_window: u64) -> u32 {
+pub extern "win64" fn dpi_of(_window: Word) -> u32 {
     96
 }
 pub extern "win64" fn dpi() -> u32 {
@@ -591,7 +592,7 @@ pub extern "win64" fn dpi() -> u32 {
 pub extern "win64" fn dpi_aware() -> u32 {
     1
 }
-pub extern "win64" fn set_dpi_aware(_how: u64) -> u32 {
+pub extern "win64" fn set_dpi_aware(_how: Word) -> u32 {
     1
 }
 pub extern "win64" fn adjust_rect_dpi(place: *mut Place, style: u32, menu: u32, ex: u32, _dpi: u32) -> u32 {
@@ -600,17 +601,17 @@ pub extern "win64" fn adjust_rect_dpi(place: *mut Place, style: u32, menu: u32, 
 
 // The one monitor.
 
-pub const MONITOR: u64 = 0x1_0001;
-pub extern "win64" fn monitor_of_window(_window: u64, _flags: u32) -> u64 {
+pub const MONITOR: Word = 0x1_0001;
+pub extern "win64" fn monitor_of_window(_window: Word, _flags: u32) -> Word {
     MONITOR
 }
-pub extern "win64" fn monitor_of_point(at: u64, flags: u32) -> u64 {
+pub extern "win64" fn monitor_of_point(at: u64, flags: u32) -> Word {
     if flags != 0 || message::screen().holds(at as i32, (at >> 32) as i32) { MONITOR } else { 0 }
 }
-pub extern "win64" fn monitor_of_rect(place: *const Place, flags: u32) -> u64 {
+pub extern "win64" fn monitor_of_rect(place: *const Place, flags: u32) -> Word {
     if flags != 0 || !message::screen().common(&get(place)).is_empty() { MONITOR } else { 0 }
 }
-fn monitor(handle: u64, to: *mut u8) -> Option<usize> {
+fn monitor(handle: Word, to: *mut u8) -> Option<usize> {
     if handle != MONITOR {
         set_error(1461);
         return None;
@@ -622,7 +623,7 @@ fn monitor(handle: u64, to: *mut u8) -> Option<usize> {
     put(to.wrapping_add(36).cast(), 1u32);
     Some(size as usize)
 }
-pub extern "win64" fn monitor_a(handle: u64, to: *mut u8) -> u32 {
+pub extern "win64" fn monitor_a(handle: Word, to: *mut u8) -> u32 {
     monitor(handle, to).map_or(0, |size| {
         if size > 40 {
             text::give_narrow("\\\\.\\DISPLAY1", to.wrapping_add(40), 32);
@@ -630,7 +631,7 @@ pub extern "win64" fn monitor_a(handle: u64, to: *mut u8) -> u32 {
         1
     })
 }
-pub extern "win64" fn monitor_w(handle: u64, to: *mut u8) -> u32 {
+pub extern "win64" fn monitor_w(handle: Word, to: *mut u8) -> u32 {
     monitor(handle, to).map_or(0, |size| {
         if size > 40 {
             text::give_wide("\\\\.\\DISPLAY1", to.wrapping_add(40).cast(), 32);
@@ -638,13 +639,13 @@ pub extern "win64" fn monitor_w(handle: u64, to: *mut u8) -> u32 {
         1
     })
 }
-pub extern "win64" fn enum_monitors(dc: u64, clip: *const Place, call: u64, with: i64) -> u32 {
+pub extern "win64" fn enum_monitors(dc: Word, clip: *const Place, call: Word, with: Long) -> u32 {
     let place = if clip.is_null() { message::screen() } else { message::screen().common(&get(clip)) };
     if place.is_empty() {
         return 1;
     }
     // SAFETY: the program said that this is a function of this kind.
-    let call: extern "win64" fn(u64, u64, *const Place, i64) -> u32 = unsafe { mem::transmute(call) };
+    let call: extern "win64" fn(Word, Word, *const Place, Long) -> u32 = unsafe { mem::transmute(call) };
     call(MONITOR, dc, &raw const place, with)
 }
 /// DEVMODEW's numbers for the one mode there is.
@@ -660,41 +661,49 @@ fn display_mode(mode: u32, to: *mut u8, texts: usize) -> u32 {
     [32, gdi::SCREEN.0 as u32, gdi::SCREEN.1 as u32, 0, 60].iter().enumerate().for_each(|(n, v)| put(to.wrapping_add(at + 4 * n).cast(), *v));
     1
 }
-pub extern "win64" fn display_mode_a(_device: u64, mode: u32, to: *mut u8) -> u32 {
+pub extern "win64" fn display_mode_a(_device: Word, mode: u32, to: *mut u8) -> u32 {
     display_mode(mode, to, 32)
 }
-pub extern "win64" fn display_mode_w(_device: u64, mode: u32, to: *mut u8) -> u32 {
+pub extern "win64" fn display_mode_w(_device: Word, mode: u32, to: *mut u8) -> u32 {
     display_mode(mode, to, 64)
 }
 
-// The clipboard, which the programs of one `win` share.
+// The clipboard, which the programs of one `win` share. Its text is the
+// desktop's, too (ADR-0553): that gets what is copied here, and what is there
+// comes once the person presses Ctrl+V or Shift+Insert.
 
 struct Clipboard {
     /// Windows' memory by format; 0 where it is given when it is asked for.
-    data: BTreeMap<u32, u64>,
+    data: BTreeMap<u32, Word>,
     open: bool,
-    owner: u64,
-    opener: u64,
+    owner: Word,
+    opener: Word,
     count: u32,
-    viewers: Vec<u64>,
+    viewers: Vec<Word>,
     /// The first of a chain that the windows in it keep themselves.
-    chain: u64,
+    chain: Word,
     /// Texts made from the other kind.
-    made: Vec<u64>,
+    made: Vec<Word>,
+    /// What the desktop has, as far as is known here.
+    shared: String,
+    /// `count` when it was given that.
+    told: u32,
 }
-static CLIPBOARD: Global<Clipboard> = Global::new(Clipboard { data: BTreeMap::new(), open: false, owner: 0, opener: 0, count: 0, viewers: Vec::new(), chain: 0, made: Vec::new() });
+static CLIPBOARD: Global<Clipboard> = Global::new(Clipboard { data: BTreeMap::new(), open: false, owner: 0, opener: 0, count: 0, viewers: Vec::new(), chain: 0, made: Vec::new(), shared: String::new(), told: 0 });
 const TEXT: u32 = 1;
 const OEM_TEXT: u32 = 7;
 const WIDE_TEXT: u32 = 13;
+/// The longest text the desktop takes.
+const MOST_SHARED: usize = 32 * 1024;
 
-fn memory_of(bytes_: &[u8]) -> u64 {
+fn memory_of(bytes_: &[u8]) -> Word {
     let at = memory::take(bytes_.len(), 0);
     if at != 0 {
         crate::raw::room(at as *mut u8, bytes_.len()).copy_from_slice(bytes_);
     }
     at
 }
-pub extern "win64" fn open_clipboard(window: u64) -> u32 {
+pub extern "win64" fn open_clipboard(window: Word) -> u32 {
     let mut c = CLIPBOARD.get();
     if c.open && c.opener != window {
         set_error(crate::files::error::ACCESS_DENIED);
@@ -712,6 +721,7 @@ pub extern "win64" fn close_clipboard() -> u32 {
         set_error(1418);
         return 0;
     }
+    tell_desktop();
     // WM_CLIPBOARDUPDATE
     viewers.into_iter().for_each(|w| {
         message::post(w, 0x31d, 0, 0);
@@ -722,13 +732,54 @@ pub extern "win64" fn close_clipboard() -> u32 {
     }
     1
 }
+/// The desktop gets a text that was copied here, and nothing in place of what
+/// is no text or too long.
+fn tell_desktop() {
+    let (new, at) = {
+        let mut c = CLIPBOARD.get();
+        let new = c.told != c.count;
+        c.told = c.count;
+        (new, c.data.get(&WIDE_TEXT).or_else(|| c.data.get(&TEXT)).copied().unwrap_or(0))
+    };
+    let window = window::shown_in(message::active());
+    if !new || window == 0 {
+        return;
+    }
+    let mut text = String::new();
+    if at != 0 {
+        let wide = CLIPBOARD.get().data.contains_key(&WIDE_TEXT);
+        text = if wide { text::wide(at as *const u16) } else { text::narrow(at as *const u8) }.replace("\r\n", "\n");
+    }
+    if text.len() > MOST_SHARED {
+        text.clear();
+    }
+    if window::copy(window, &text) {
+        CLIPBOARD.get().shared = text;
+    }
+}
+/// The person pastes in the desktop's window `window`: what they copied in
+/// another program takes the place of what is here.
+pub fn ask_desktop(window: Word) {
+    let Some(text) = window::paste(window) else { return };
+    let text = String::from_utf8_lossy(&text).into_owned();
+    if text.is_empty() || CLIPBOARD.get().shared == text || open_clipboard(0) == 0 {
+        return;
+    }
+    empty_clipboard();
+    set_clipboard(WIDE_TEXT, memory_of(&text.replace('\n', "\r\n").encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>()));
+    {
+        let mut c = CLIPBOARD.get();
+        (c.shared, c.told) = (text, c.count);
+    }
+    close_clipboard();
+}
 /// The old way to hear of it: each window passes it on to the one before.
-pub extern "win64" fn set_viewer(window: u64) -> u64 {
+pub extern "win64" fn set_viewer(window: Word) -> Word {
     let before = mem::replace(&mut CLIPBOARD.get().chain, window);
     message::post(window, 0x308, 0, 0);
     before
 }
-pub extern "win64" fn leave_chain(window: u64, next: u64) -> u32 {
+pub extern "win64" fn leave_chain(window: Word, next: Word) -> u32 {
     let first = CLIPBOARD.get().chain;
     if first == window {
         CLIPBOARD.get().chain = next;
@@ -736,15 +787,15 @@ pub extern "win64" fn leave_chain(window: u64, next: u64) -> u32 {
     }
     // WM_CHANGECBCHAIN
     if first != 0 {
-        send(first, 0x30d, window, next as i64);
+        send(first, 0x30d, window, next as Long);
     }
     0
 }
 /// Readers for the blind that hook into programs: there are none; WolfOS asks
 /// the windows itself.
-pub extern "win64" fn notify_event(_event: u32, _window: u64, _object: i32, _child: i32) {}
+pub extern "win64" fn notify_event(_event: u32, _window: Word, _object: i32, _child: i32) {}
 /// Moving frames, which WolfOS does not draw.
-pub extern "win64" fn animated_rects(_window: u64, _kind: i32, _from: *const Place, _to: *const Place) -> u32 {
+pub extern "win64" fn animated_rects(_window: Word, _kind: i32, _from: *const Place, _to: *const Place) -> u32 {
     set_error(crate::files::error::NOT_SUPPORTED);
     0
 }
@@ -759,7 +810,7 @@ pub extern "win64" fn empty_clipboard() -> u32 {
         send(owner, 0x307, 0, 0);
     }
     let mut c = CLIPBOARD.get();
-    let old: Vec<u64> = mem::take(&mut c.data).into_iter().filter(|&(kind, at)| is_memory(kind) && at != 0).map(|(_, at)| at).chain(mem::take(&mut c.made)).collect();
+    let old: Vec<Word> = mem::take(&mut c.data).into_iter().filter(|&(kind, at)| is_memory(kind) && at != 0).map(|(_, at)| at).chain(mem::take(&mut c.made)).collect();
     c.owner = c.opener;
     c.count += 1;
     drop(c);
@@ -770,7 +821,7 @@ pub extern "win64" fn empty_clipboard() -> u32 {
 fn is_memory(kind: u32) -> bool {
     !matches!(kind, 2 | 3 | 9 | 14 | 0x80..=0x8e)
 }
-pub extern "win64" fn set_clipboard(kind: u32, data: u64) -> u64 {
+pub extern "win64" fn set_clipboard(kind: u32, data: Word) -> Word {
     let mut c = CLIPBOARD.get();
     if !c.open {
         set_error(1418);
@@ -794,7 +845,7 @@ fn as_other(c: &Clipboard, kind: u32) -> Option<u32> {
         _ => None,
     })
 }
-pub extern "win64" fn get_clipboard(kind: u32) -> u64 {
+pub extern "win64" fn get_clipboard(kind: u32) -> Word {
     let (found, owner) = {
         let c = CLIPBOARD.get();
         if !c.open {
@@ -829,20 +880,20 @@ pub extern "win64" fn count_formats() -> i32 {
 pub extern "win64" fn next_format(after: u32) -> u32 {
     CLIPBOARD.get().data.range(after + 1..).next().map_or(0, |(k, _)| *k)
 }
-pub extern "win64" fn clipboard_owner() -> u64 {
+pub extern "win64" fn clipboard_owner() -> Word {
     CLIPBOARD.get().owner
 }
 pub extern "win64" fn clipboard_count() -> u32 {
     CLIPBOARD.get().count
 }
-pub extern "win64" fn add_listener(window: u64) -> u32 {
+pub extern "win64" fn add_listener(window: Word) -> u32 {
     let mut c = CLIPBOARD.get();
     if !c.viewers.contains(&window) {
         c.viewers.push(window);
     }
     1
 }
-pub extern "win64" fn remove_listener(window: u64) -> u32 {
+pub extern "win64" fn remove_listener(window: Word) -> u32 {
     CLIPBOARD.get().viewers.retain(|&w| w != window);
     1
 }
@@ -875,7 +926,7 @@ fn cased(c: char, upper: bool) -> char {
     if upper { only(&mut c.to_uppercase()) } else { only(&mut c.to_lowercase()) }.unwrap_or(c)
 }
 /// CharUpper and CharLower: one letter in place of an address, or a text.
-fn change_w(at: u64, count: Option<usize>, upper: bool) -> u64 {
+fn change_w(at: Word, count: Option<usize>, upper: bool) -> Word {
     let one = |unit: u16| char::from_u32(unit.into()).and_then(|c| u16::try_from(u32::from(cased(c, upper))).ok()).unwrap_or(unit);
     if at >> 16 == 0 {
         return one(at as u16).into();
@@ -886,10 +937,10 @@ fn change_w(at: u64, count: Option<usize>, upper: bool) -> u64 {
     at
 }
 /// In UTF-8 only letters that stay as long can change where they are.
-fn change_a(at: u64, count: Option<usize>, upper: bool) -> u64 {
+fn change_a(at: Word, count: Option<usize>, upper: bool) -> Word {
     if at >> 16 == 0 {
         let byte = at as u8;
-        return u64::from(if upper { byte.to_ascii_uppercase() } else { byte.to_ascii_lowercase() });
+        return Word::from(if upper { byte.to_ascii_uppercase() } else { byte.to_ascii_lowercase() });
     }
     let old = match count {
         Some(count) => bytes(at as *const u8, count).to_vec(),
@@ -902,31 +953,31 @@ fn change_a(at: u64, count: Option<usize>, upper: bool) -> u64 {
     new.iter().enumerate().for_each(|(n, b)| put((at as *mut u8).wrapping_add(n), *b));
     at
 }
-pub extern "win64" fn upper_a(at: u64) -> u64 {
+pub extern "win64" fn upper_a(at: Word) -> Word {
     change_a(at, None, true)
 }
-pub extern "win64" fn upper_w(at: u64) -> u64 {
+pub extern "win64" fn upper_w(at: Word) -> Word {
     change_w(at, None, true)
 }
-pub extern "win64" fn lower_a(at: u64) -> u64 {
+pub extern "win64" fn lower_a(at: Word) -> Word {
     change_a(at, None, false)
 }
-pub extern "win64" fn lower_w(at: u64) -> u64 {
+pub extern "win64" fn lower_w(at: Word) -> Word {
     change_w(at, None, false)
 }
-pub extern "win64" fn upper_buffer_a(at: u64, count: u32) -> u32 {
+pub extern "win64" fn upper_buffer_a(at: Word, count: u32) -> u32 {
     change_a(at, Some(count as usize), true);
     count
 }
-pub extern "win64" fn upper_buffer_w(at: u64, count: u32) -> u32 {
+pub extern "win64" fn upper_buffer_w(at: Word, count: u32) -> u32 {
     change_w(at, Some(count as usize), true);
     count
 }
-pub extern "win64" fn lower_buffer_a(at: u64, count: u32) -> u32 {
+pub extern "win64" fn lower_buffer_a(at: Word, count: u32) -> u32 {
     change_a(at, Some(count as usize), false);
     count
 }
-pub extern "win64" fn lower_buffer_w(at: u64, count: u32) -> u32 {
+pub extern "win64" fn lower_buffer_w(at: Word, count: u32) -> u32 {
     change_w(at, Some(count as usize), false);
     count
 }
@@ -1030,7 +1081,7 @@ pub extern "win64" fn map_key(code: u32, how: u32) -> u32 {
         _ => 0,
     }
 }
-pub extern "win64" fn map_key_ex(code: u32, how: u32, _layout: u64) -> u32 {
+pub extern "win64" fn map_key_ex(code: u32, how: u32, _layout: Word) -> u32 {
     map_key(code, how)
 }
 fn key_name(l: i32) -> String {
@@ -1097,7 +1148,7 @@ pub extern "win64" fn to_letters(key: u32, _scan: u32, state: *const u8, to: *mu
     text[..count].iter().enumerate().for_each(|(n, u)| put(to.wrapping_add(n), *u));
     count as i32
 }
-pub extern "win64" fn to_letters_ex(key: u32, scan: u32, state: *const u8, to: *mut u16, room: i32, flags: u32, _layout: u64) -> i32 {
+pub extern "win64" fn to_letters_ex(key: u32, scan: u32, state: *const u8, to: *mut u16, room: i32, flags: u32, _layout: Word) -> i32 {
     to_letters(key, scan, state, to, room, flags)
 }
 /// VkKeyScan: the key a letter is on, and 1 in the high byte with shift.
@@ -1116,7 +1167,7 @@ pub extern "win64" fn key_for(unit: u16) -> i16 {
 pub extern "win64" fn key_for_a(byte: u8) -> i16 {
     key_for(byte.into())
 }
-pub extern "win64" fn layout(_thread: u32) -> u64 {
+pub extern "win64" fn layout(_thread: u32) -> Word {
     0x409_0409
 }
 /// 4, an enhanced keyboard; no subtype; twelve function keys.
@@ -1156,10 +1207,10 @@ pub extern "win64" fn get_clip_cursor(to: *mut Place) -> u32 {
     1
 }
 /// FlashWindow answers whether the title was that of an active window.
-pub extern "win64" fn flash_window(window: u64, _on: u32) -> u32 {
+pub extern "win64" fn flash_window(window: Word, _on: u32) -> u32 {
     (message::active() == window).into()
 }
-pub extern "win64" fn register_hot_key(_window: u64, _id: i32, _with: u32, _key: u32) -> u32 {
+pub extern "win64" fn register_hot_key(_window: Word, _id: i32, _with: u32, _key: u32) -> u32 {
     set_error(NOT_SUPPORTED);
     0
 }

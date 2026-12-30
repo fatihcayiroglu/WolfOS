@@ -5,6 +5,7 @@ use alloc::{collections::VecDeque, rc::Rc, string::String, vec, vec::Vec};
 use core::cell::Cell;
 use core::mem;
 
+use crate::{Long, Word};
 use crate::files::error::*;
 use crate::gdi;
 use crate::global::Global;
@@ -19,20 +20,21 @@ use wolfos_winpe::draw::{Place, Point};
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Message {
-    pub window: u64,
+    pub window: Word,
     pub what: u32,
-    pub w: u64,
-    pub l: i64,
+    pub w: Word,
+    pub l: Long,
     pub time: u32,
     pub at: Point,
 }
+as_large!(Message: 28, 48);
 
 struct Sent {
     message: Message,
     wide: bool,
     /// The one who waits for it; 0 for nobody.
     from: u32,
-    answer: Cell<Option<i64>>,
+    answer: Cell<Option<Long>>,
 }
 #[derive(Default)]
 struct Queue {
@@ -50,36 +52,36 @@ struct Queue {
     last: (Point, u32),
 }
 struct Timer {
-    window: u64,
-    id: u64,
-    every: u64,
+    window: Word,
+    id: Word,
+    every: Word,
     due: u64,
-    call: u64,
+    call: Word,
 }
 struct Hook {
-    handle: u64,
+    handle: Word,
     kind: i32,
-    call: u64,
+    call: Word,
     /// 0 for all.
     thread: u32,
 }
 struct Input {
     queues: Vec<Queue>,
     /// What the desktop told and no thread has looked at yet.
-    waiting: VecDeque<(u64, u32, Event)>,
-    active: u64,
-    focus: u64,
-    capture: u64,
+    waiting: VecDeque<(Word, u32, Event)>,
+    active: Word,
+    focus: Word,
+    capture: Word,
     pointer: Point,
     /// As of the last message, and as of now.
     keys: [u8; 256],
     keys_now: [u8; 256],
-    click: (u64, u32, u64, Point),
+    click: (Word, u32, u64, Point),
     /// The window that wants to know when the pointer leaves it.
-    leaves: u64,
+    leaves: Word,
     menu_key: bool,
     hooks: Vec<Hook>,
-    last: u64,
+    last: Word,
     /// The procedures that take the other kind of text, by their handles.
     procs: Vec<Proc>,
     /// The bytes of a character that is not whole yet.
@@ -148,16 +150,16 @@ fn time() -> u32 {
 
 // Calling procedures.
 
-const HANDLES: u64 = 0xffff_0000;
+const HANDLES: Word = 0xffff_0000;
 /// What a program gives as a procedure: its address, or a handle it got.
-pub fn proc_of(at: u64, wide: bool) -> Proc {
+pub fn proc_of(at: Word, wide: bool) -> Proc {
     match at.checked_sub(HANDLES).and_then(|n| INPUT.get().procs.get(n as usize).copied()) {
         Some(proc) => proc,
         None => Proc { at, wide },
     }
 }
 /// How a program sees a procedure: the other kind only by a handle.
-pub fn proc_for(proc: Proc, wide: bool) -> u64 {
+pub fn proc_for(proc: Proc, wide: bool) -> Word {
     if proc.wide == wide {
         return proc.at;
     }
@@ -166,7 +168,7 @@ pub fn proc_for(proc: Proc, wide: bool) -> u64 {
         input.procs.push(proc);
         input.procs.len() - 1
     });
-    HANDLES + n as u64
+    HANDLES + n as Word
 }
 
 #[derive(PartialEq)]
@@ -183,7 +185,7 @@ enum Texts {
     Create,
     Character,
 }
-fn texts(window: u64, what: u32, w: u64) -> Texts {
+fn texts(window: Word, what: u32, w: Word) -> Texts {
     let strings = |sort: u32, own: u32, has: u32| {
         let style = window::style(window);
         let _ = sort;
@@ -207,7 +209,7 @@ fn texts(window: u64, what: u32, w: u64) -> Texts {
         _ => Texts::None,
     }
 }
-fn raw(proc: Proc, window: u64, what: u32, w: u64, l: i64) -> i64 {
+fn raw(proc: Proc, window: Word, what: u32, w: Word, l: Long) -> Long {
     // SAFETY: the program said that this is a function of this kind, or it is
     // one of ours.
     let call: Call = unsafe { mem::transmute(proc.at) };
@@ -215,7 +217,7 @@ fn raw(proc: Proc, window: u64, what: u32, w: u64, l: i64) -> i64 {
 }
 /// Call a procedure with a message whose texts are UTF-16 (`wide`) or bytes;
 /// they are turned into what the procedure takes, and back.
-pub fn call_as(proc: Proc, wide: bool, window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub fn call_as(proc: Proc, wide: bool, window: Word, what: u32, w: Word, l: Long) -> Long {
     if proc.at == 0 {
         return 0;
     }
@@ -230,18 +232,18 @@ pub fn call_as(proc: Proc, wide: bool, window: u64, what: u32, w: u64, l: i64) -
         return raw(proc, window, what, w, l);
     }
     // More than any text of a control's: units of three bytes.
-    let ask = |length: u32, text: u32, w: u64| -> Vec<u8> {
+    let ask = |length: u32, text: u32, w: Word| -> Vec<u8> {
         let units = raw(proc, window, length, w, 0).max(0) as usize + 1;
         if wide {
             let mut bytes = vec![0u8; units];
-            let given = if text == wm::GETTEXT { units as u64 } else { w };
-            let count = raw(proc, window, text, given, bytes.as_mut_ptr() as i64);
+            let given = if text == wm::GETTEXT { units as Word } else { w };
+            let count = raw(proc, window, text, given, bytes.as_mut_ptr() as Long);
             bytes.truncate(count.max(0) as usize);
             bytes
         } else {
             let mut all = vec![0u16; units];
-            let given = if text == wm::GETTEXT { units as u64 } else { w };
-            let count = raw(proc, window, text, given, all.as_mut_ptr() as i64);
+            let given = if text == wm::GETTEXT { units as Word } else { w };
+            let count = raw(proc, window, text, given, all.as_mut_ptr() as Long);
             all.truncate(count.max(0) as usize);
             String::from_utf16_lossy(&all).into_bytes()
         }
@@ -251,10 +253,10 @@ pub fn call_as(proc: Proc, wide: bool, window: u64, what: u32, w: u64, l: i64) -
         Texts::In => {
             if wide {
                 let text: Vec<u8> = text::wide(l as *const u16).bytes().chain([0]).collect();
-                raw(proc, window, what, w, text.as_ptr() as i64)
+                raw(proc, window, what, w, text.as_ptr() as Long)
             } else {
                 let text: Vec<u16> = units(&text::bytes(l as *const u8)).into_iter().chain([0]).collect();
-                raw(proc, window, what, w, text.as_ptr() as i64)
+                raw(proc, window, what, w, text.as_ptr() as Long)
             }
         }
         Texts::Create => {
@@ -267,13 +269,13 @@ pub fn call_as(proc: Proc, wide: bool, window: u64, what: u32, w: u64, l: i64) -
                 }
                 if wide {
                     bytes[n] = text::wide(from as *const u16).bytes().chain([0]).collect();
-                    *to = bytes[n].as_ptr() as u64;
+                    *to = bytes[n].as_ptr() as Word;
                 } else {
                     wides[n] = units(&text::bytes(from as *const u8)).into_iter().chain([0]).collect();
-                    *to = wides[n].as_ptr() as u64;
+                    *to = wides[n].as_ptr() as Word;
                 }
             }
-            raw(proc, window, what, w, &raw const create as i64)
+            raw(proc, window, what, w, &raw const create as Long)
         }
         Texts::Out | Texts::OutWhole => {
             let all = if what == wm::GETTEXT {
@@ -285,11 +287,11 @@ pub fn call_as(proc: Proc, wide: bool, window: u64, what: u32, w: u64, l: i64) -
                 ask(what + 1, what, w)
             };
             let room = if kind == Texts::Out { w as usize } else { usize::MAX };
-            if wide { give_text(&units(&all), l as *mut u16, room) as i64 } else { give_text(&all, l as *mut u8, room) as i64 }
+            if wide { give_text(&units(&all), l as *mut u16, room) as Long } else { give_text(&all, l as *mut u8, room) as Long }
         }
         Texts::Length => {
             let all = ask(what, wm::GETTEXT, 0);
-            if wide { units(&all).len() as i64 } else { all.len() as i64 }
+            if wide { units(&all).len() as Long } else { all.len() as Long }
         }
         Texts::WholeLength => {
             let length = raw(proc, window, what, w, 0);
@@ -297,31 +299,31 @@ pub fn call_as(proc: Proc, wide: bool, window: u64, what: u32, w: u64, l: i64) -
                 return length;
             }
             let all = ask(what, what - 1, w);
-            if wide { units(&all).len() as i64 } else { all.len() as i64 }
+            if wide { units(&all).len() as Long } else { all.len() as Long }
         }
         Texts::Line => {
             // The room is in its first number.
             let room = usize::from(get(l as *const u16));
             let mut own = vec![0u16; room * 2 + 2];
             own[0] = (room * if wide { 3 } else { 1 }).min(own.len() * 2 / if wide { 1 } else { 2 }) as u16;
-            let count = raw(proc, window, what, w, own.as_mut_ptr() as i64).max(0) as usize;
+            let count = raw(proc, window, what, w, own.as_mut_ptr() as Long).max(0) as usize;
             if wide {
                 let all = units(&crate::raw::bytes(own.as_ptr().cast(), count));
                 let count = all.len().min(room);
                 all[..count].iter().enumerate().for_each(|(n, &u)| put((l as *mut u16).wrapping_add(n), u));
-                count as i64
+                count as Long
             } else {
                 let all = String::from_utf16_lossy(&own[..count]).into_bytes();
                 let count = all.len().min(room);
                 all[..count].iter().enumerate().for_each(|(n, &b)| put((l as *mut u8).wrapping_add(n), b));
-                count as i64
+                count as Long
             }
         }
         Texts::None | Texts::Character => raw(proc, window, what, w, l),
     }
 }
 /// A character beyond ASCII: one unit is several bytes.
-fn character(proc: Proc, wide: bool, window: u64, what: u32, w: u64, l: i64) -> i64 {
+fn character(proc: Proc, wide: bool, window: Word, what: u32, w: Word, l: Long) -> Long {
     if wide {
         let bytes = String::from_utf16_lossy(&[w as u16]).into_bytes();
         return bytes.into_iter().fold(0, |_, byte| raw(proc, window, what, byte.into(), l));
@@ -346,16 +348,16 @@ pub fn give_text<T: Copy + Default>(from: &[T], to: *mut T, room: usize) -> usiz
     crate::raw::give(to, &from[..count]);
     count
 }
-pub extern "win64" fn call_proc_a(proc: u64, window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn call_proc_a(proc: Word, window: Word, what: u32, w: Word, l: Long) -> Long {
     call_as(proc_of(proc, false), false, window, what, w, l)
 }
-pub extern "win64" fn call_proc_w(proc: u64, window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn call_proc_w(proc: Word, window: Word, what: u32, w: Word, l: Long) -> Long {
     call_as(proc_of(proc, true), true, window, what, w, l)
 }
 
 // Sending and posting.
 
-fn send_as(window: u64, what: u32, w: u64, l: i64, wide: bool) -> i64 {
+fn send_as(window: Word, what: u32, w: Word, l: Long, wide: bool) -> Long {
     let Some((proc, owner)) = window::with(window, |w| (w.proc, w.thread)) else {
         set_error(1400);
         return 0;
@@ -367,7 +369,7 @@ fn send_as(window: u64, what: u32, w: u64, l: i64, wide: bool) -> i64 {
     send_over(owner, Message { window, what, w, l, ..Message::default() }, wide, me, FOREVER).unwrap_or(0)
 }
 /// To a window of another thread, which answers when it asks for messages.
-fn send_over(to: u32, message: Message, wide: bool, from: u32, until: u64) -> Option<i64> {
+fn send_over(to: u32, message: Message, wide: bool, from: u32, until: u64) -> Option<Long> {
     let sent = Rc::new(Sent { message, wide, from, answer: Cell::new(None) });
     queue(to, |q| q.sent.push_back(sent.clone()));
     thread::changed();
@@ -398,29 +400,29 @@ fn answer_sent() {
         thread::changed();
     }
 }
-pub fn send(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub fn send(window: Word, what: u32, w: Word, l: Long) -> Long {
     send_as(window, what, w, l, true)
 }
-pub fn send_a(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub fn send_a(window: Word, what: u32, w: Word, l: Long) -> Long {
     send_as(window, what, w, l, false)
 }
-const EVERYBODY: u64 = 0xffff;
-fn everybody() -> Vec<u64> {
+const EVERYBODY: Word = 0xffff;
+fn everybody() -> Vec<Word> {
     window::all().top.clone()
 }
-pub extern "win64" fn send_message_a(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn send_message_a(window: Word, what: u32, w: Word, l: Long) -> Long {
     if window == EVERYBODY {
         return everybody().into_iter().fold(1, |_, window| send_a(window, what, w, l).max(1).min(1));
     }
     send_a(window, what, w, l)
 }
-pub extern "win64" fn send_message_w(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn send_message_w(window: Word, what: u32, w: Word, l: Long) -> Long {
     if window == EVERYBODY {
         return everybody().into_iter().fold(1, |_, window| send(window, what, w, l).max(1).min(1));
     }
     send(window, what, w, l)
 }
-fn send_timeout(window: u64, what: u32, w: u64, l: i64, wide: bool, milliseconds: u32, to: *mut i64) -> i64 {
+fn send_timeout(window: Word, what: u32, w: Word, l: Long, wide: bool, milliseconds: u32, to: *mut Long) -> Long {
     let me = thread::id();
     let Some(owner) = window::with(window, |w| w.thread) else {
         set_error(1400);
@@ -443,13 +445,13 @@ fn send_timeout(window: u64, what: u32, w: u64, l: i64, wide: bool, milliseconds
         }
     }
 }
-pub extern "win64" fn send_timeout_a(window: u64, what: u32, w: u64, l: i64, _flags: u32, milliseconds: u32, to: *mut i64) -> i64 {
+pub extern "win64" fn send_timeout_a(window: Word, what: u32, w: Word, l: Long, _flags: u32, milliseconds: u32, to: *mut Long) -> Long {
     send_timeout(window, what, w, l, false, milliseconds, to)
 }
-pub extern "win64" fn send_timeout_w(window: u64, what: u32, w: u64, l: i64, _flags: u32, milliseconds: u32, to: *mut i64) -> i64 {
+pub extern "win64" fn send_timeout_w(window: Word, what: u32, w: Word, l: Long, _flags: u32, milliseconds: u32, to: *mut Long) -> Long {
     send_timeout(window, what, w, l, true, milliseconds, to)
 }
-pub extern "win64" fn send_notify_w(window: u64, what: u32, w: u64, l: i64) -> u32 {
+pub extern "win64" fn send_notify_w(window: Word, what: u32, w: Word, l: Long) -> u32 {
     let Some(owner) = window::with(window, |w| w.thread) else {
         set_error(1400);
         return 0;
@@ -461,7 +463,7 @@ pub extern "win64" fn send_notify_w(window: u64, what: u32, w: u64, l: i64) -> u
     }
     1
 }
-pub extern "win64" fn reply(answer: i64) -> u32 {
+pub extern "win64" fn reply(answer: Long) -> u32 {
     let sent = queue(thread::id(), |q| q.answering.last().cloned());
     let Some(sent) = sent else { return 0 };
     sent.answer.set(Some(answer));
@@ -471,7 +473,7 @@ pub extern "win64" fn reply(answer: i64) -> u32 {
 pub extern "win64" fn in_send() -> u32 {
     queue(thread::id(), |q| q.answering.last().is_some_and(|s| s.from != 0)).into()
 }
-pub fn post(window: u64, what: u32, w: u64, l: i64) -> bool {
+pub fn post(window: Word, what: u32, w: Word, l: Long) -> bool {
     let thread = if window == 0 { Some(thread::id()) } else { window::with(window, |w| w.thread) };
     let Some(thread) = thread else {
         set_error(1400);
@@ -482,13 +484,13 @@ pub fn post(window: u64, what: u32, w: u64, l: i64) -> bool {
     thread::changed();
     true
 }
-pub extern "win64" fn post_message(window: u64, what: u32, w: u64, l: i64) -> u32 {
+pub extern "win64" fn post_message(window: Word, what: u32, w: Word, l: Long) -> u32 {
     if window == EVERYBODY {
         return everybody().into_iter().all(|window| post(window, what, w, l)).into();
     }
     post(window, what, w, l).into()
 }
-pub extern "win64" fn post_thread(thread: u32, what: u32, w: u64, l: i64) -> u32 {
+pub extern "win64" fn post_thread(thread: u32, what: u32, w: Word, l: Long) -> u32 {
     if thread::ended(thread) {
         // ERROR_INVALID_THREAD_ID
         set_error(1444);
@@ -505,19 +507,19 @@ pub extern "win64" fn post_quit(code: u32) {
 // Hooks.
 
 /// Tell the newest hook of a kind; what it says, if there is one.
-pub fn hook(kind: i32, code: i32, w: u64, l: i64) -> Option<i64> {
+pub fn hook(kind: i32, code: i32, w: Word, l: Long) -> Option<Long> {
     let me = thread::id();
     let call = INPUT.get().hooks.iter().rev().find(|h| h.kind == kind && (h.thread == 0 || h.thread == me)).map(|h| h.call)?;
     Some(call_hook(call, code, w, l))
 }
-fn call_hook(call: u64, code: i32, w: u64, l: i64) -> i64 {
+fn call_hook(call: Word, code: i32, w: Word, l: Long) -> Long {
     // SAFETY: the program said that this is a function of this kind.
-    let call: extern "win64" fn(i32, u64, i64) -> i64 = unsafe { mem::transmute(call) };
+    let call: extern "win64" fn(i32, Word, Long) -> Long = unsafe { mem::transmute(call) };
     call(code, w, l)
 }
 /// Only the kinds that are told here: dialogs and menus, keys, messages taken
 /// out, windows, the pointer; and only for this program.
-pub extern "win64" fn set_hook(kind: i32, call: u64, _module: u64, thread: u32) -> u64 {
+pub extern "win64" fn set_hook(kind: i32, call: Word, _module: Word, thread: u32) -> Word {
     if !matches!(kind, -1 | 2 | 3 | 5 | 7) {
         set_error(INVALID_PARAMETER);
         return 0;
@@ -528,13 +530,13 @@ pub extern "win64" fn set_hook(kind: i32, call: u64, _module: u64, thread: u32) 
     input.hooks.push(Hook { handle, kind, call, thread });
     handle
 }
-pub extern "win64" fn end_hook(handle: u64) -> u32 {
+pub extern "win64" fn end_hook(handle: Word) -> u32 {
     let mut input = INPUT.get();
     let before = input.hooks.len();
     input.hooks.retain(|h| h.handle != handle);
     (input.hooks.len() != before).into()
 }
-pub extern "win64" fn next_hook(handle: u64, code: i32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn next_hook(handle: Word, code: i32, w: Word, l: Long) -> Long {
     let me = thread::id();
     let call = {
         let input = INPUT.get();
@@ -547,17 +549,17 @@ pub extern "win64" fn next_hook(handle: u64, code: i32, w: u64, l: i64) -> i64 {
 
 // Who has the keys and the pointer.
 
-pub fn active() -> u64 {
+pub fn active() -> Word {
     INPUT.get().active
 }
-pub fn focused() -> u64 {
+pub fn focused() -> Word {
     INPUT.get().focus
 }
-pub fn captured() -> u64 {
+pub fn captured() -> Word {
     INPUT.get().capture
 }
 /// How: 1, or 2 for a click; 0 as `window` 0 when the program loses it.
-pub fn activate(window: u64, how: u64) {
+pub fn activate(window: Word, how: Word) {
     let old = active();
     if old == window || window != 0 && window::style(window) & (ws::DISABLED | ws::CHILD) != 0 {
         return;
@@ -573,10 +575,10 @@ pub fn activate(window: u64, how: u64) {
     INPUT.get().active = window;
     if window::is_window(old) != 0 {
         send(old, wm::NCACTIVATE, 0, 0);
-        send(old, wm::ACTIVATE, 0, window as i64);
+        send(old, wm::ACTIVATE, 0, window as Long);
     }
     if (old == 0) != (window == 0) {
-        send(if window == 0 { old } else { window }, wm::ACTIVATEAPP, u64::from(window != 0), 0);
+        send(if window == 0 { old } else { window }, wm::ACTIVATEAPP, Word::from(window != 0), 0);
     }
     if window == 0 {
         set_focus_to(0);
@@ -587,14 +589,14 @@ pub fn activate(window: u64, how: u64) {
     }
     window::set_place(window, 0, 0, 0, 0, 0, window::NOMOVE | window::NOSIZE | window::NOACTIVATE);
     send(window, wm::NCACTIVATE, 1, 0);
-    send(window, wm::ACTIVATE, how, old as i64);
+    send(window, wm::ACTIVATE, how, old as Long);
     // One that does nothing of its own on it still gets the keys.
     let inside = focused();
     if active() == window && window::all().outermost(inside) != window {
         focus(window);
     }
 }
-fn set_focus_to(window: u64) -> u64 {
+fn set_focus_to(window: Word) -> Word {
     let old = mem::replace(&mut INPUT.get().focus, window);
     if old == window {
         return old;
@@ -607,13 +609,13 @@ fn set_focus_to(window: u64) -> u64 {
     }
     old
 }
-pub fn focus(window: u64) -> u64 {
+pub fn focus(window: Word) -> Word {
     if window != 0 {
         if window::is_enabled(window) == 0 {
             return 0;
         }
         // HCBT_SETFOCUS
-        if hook(5, 9, window, focused() as i64).unwrap_or(0) != 0 {
+        if hook(5, 9, window, focused() as Long).unwrap_or(0) != 0 {
             return 0;
         }
         let top = window::all().outermost(window);
@@ -626,41 +628,41 @@ pub fn focus(window: u64) -> u64 {
     }
     set_focus_to(window)
 }
-pub extern "win64" fn set_focus(window: u64) -> u64 {
+pub extern "win64" fn set_focus(window: Word) -> Word {
     if window != 0 && window::is_window(window) == 0 {
         set_error(1400);
         return 0;
     }
     focus(window)
 }
-pub extern "win64" fn get_focus() -> u64 {
+pub extern "win64" fn get_focus() -> Word {
     focused()
 }
-pub extern "win64" fn get_active() -> u64 {
+pub extern "win64" fn get_active() -> Word {
     active()
 }
-pub extern "win64" fn set_active(window: u64) -> u64 {
+pub extern "win64" fn set_active(window: Word) -> Word {
     let old = active();
     activate(window::all().outermost(window), 1);
     old
 }
-pub extern "win64" fn set_foreground(window: u64) -> u32 {
+pub extern "win64" fn set_foreground(window: Word) -> u32 {
     set_active(window);
     (active() == window).into()
 }
-pub extern "win64" fn bring_to_top(window: u64) -> u32 {
+pub extern "win64" fn bring_to_top(window: Word) -> u32 {
     if window::style(window) & ws::CHILD == 0 {
         activate(window, 1);
     }
     window::set_place(window, 0, 0, 0, 0, 0, window::NOMOVE | window::NOSIZE | window::NOACTIVATE).into()
 }
-pub extern "win64" fn get_capture() -> u64 {
+pub extern "win64" fn get_capture() -> Word {
     captured()
 }
-pub extern "win64" fn set_capture(window: u64) -> u64 {
+pub extern "win64" fn set_capture(window: Word) -> Word {
     let old = mem::replace(&mut INPUT.get().capture, window);
     if old != 0 && old != window {
-        send(old, wm::CAPTURECHANGED, 0, window as i64);
+        send(old, wm::CAPTURECHANGED, 0, window as Long);
     }
     old
 }
@@ -669,8 +671,8 @@ pub extern "win64" fn release_capture() -> u32 {
     1
 }
 /// A window that is not seen or not enabled any more has neither.
-pub fn hidden(window: u64) {
-    let inside = |w: u64| w != 0 && (w == window || window::is_child(window, w) != 0);
+pub fn hidden(window: Word) {
+    let inside = |w: Word| w != 0 && (w == window || window::is_child(window, w) != 0);
     if inside(captured()) {
         release_capture();
     }
@@ -679,7 +681,7 @@ pub fn hidden(window: u64) {
         // Its owner is next, or else what is on top.
         let next = {
             let windows = window::all();
-            let fine = |w: &u64| *w != window && windows.all.get(w).is_some_and(|w| w.seen() && w.style & ws::DISABLED == 0);
+            let fine = |w: &Word| *w != window && windows.all.get(w).is_some_and(|w| w.seen() && w.style & ws::DISABLED == 0);
             let owner = windows.all.get(&window).map_or(0, |w| w.owner);
             Some(owner).filter(fine).or_else(|| windows.top.iter().copied().find(fine)).unwrap_or(0)
         };
@@ -694,7 +696,7 @@ pub fn hidden(window: u64) {
         set_focus_to(if window::is_window(parent) != 0 { parent } else { 0 });
     }
 }
-pub fn disabled(window: u64) {
+pub fn disabled(window: Word) {
     send(window, wm::CANCELMODE, 0, 0);
     if captured() == window {
         release_capture();
@@ -704,7 +706,7 @@ pub fn disabled(window: u64) {
     }
 }
 /// A window is being destroyed.
-pub fn leave(window: u64) {
+pub fn leave(window: Word) {
     if captured() == window {
         INPUT.get().capture = 0;
     }
@@ -712,7 +714,7 @@ pub fn leave(window: u64) {
         INPUT.get().focus = 0;
     }
 }
-pub fn forget(window: u64) {
+pub fn forget(window: Word) {
     leave(window);
     let mut input = INPUT.get();
     if input.active == window {
@@ -827,7 +829,7 @@ fn down(key: u16) -> bool {
     INPUT.get().keys[usize::from(key)] & 0x80 != 0
 }
 /// MK_*
-fn held() -> u64 {
+fn held() -> Word {
     let keys = INPUT.get().keys;
     [(vk::LBUTTON, 1), (vk::RBUTTON, 2), (vk::SHIFT, 4), (vk::CONTROL, 8), (vk::MBUTTON, 0x10)].iter().filter(|(k, _)| keys[usize::from(*k)] & 0x80 != 0).map(|(_, b)| b).sum()
 }
@@ -862,7 +864,7 @@ fn translate() -> bool {
             let over = window::at_point(top, at, true);
             let turned = (-i32::from(event.wheel()) * 120).clamp(-32760, 32760);
             if over != 0 {
-                put_message(over, wm::MOUSEWHEEL, held() | u64::from(turned as u16) << 16, pair(at.0, at.1));
+                put_message(over, wm::MOUSEWHEEL, held() | Word::from(turned as u16) << 16, pair(at.0, at.1));
             }
         }
         wolfos::EV_CLOSE => {
@@ -892,15 +894,16 @@ fn translate() -> bool {
     }
     true
 }
-fn put_message(window: u64, what: u32, w: u64, l: i64) {
+fn put_message(window: Word, what: u32, w: Word, l: Long) {
     let at = INPUT.get().pointer;
     queue(thread::id(), |q| q.posted.push_back(Message { window, what, w, l, time: time(), at }));
 }
-fn key(top: u64, event: Event) {
+fn key(top: Word, event: Event) {
     let (key, scan) = virtual_key(&event);
     if key == 0 {
         return;
     }
+    let pastes;
     let (before, alt) = {
         let mut input = INPUT.get();
         let before = input.keys[usize::from(key)] & 0x80 != 0;
@@ -910,8 +913,13 @@ fn key(top: u64, event: Event) {
             set_key(&mut input.keys, key, event.down);
         }
         let control = input.keys[usize::from(vk::CONTROL)] & 0x80 != 0;
+        let shift = input.keys[usize::from(vk::SHIFT)] & 0x80 != 0;
+        pastes = event.down && (control && key == u16::from(b'V') || shift && key == vk::INSERT);
         (before, alt && (!control || matches!(key, 0xa4 | 0xa5)))
     };
+    if pastes {
+        crate::user::ask_desktop(top);
+    }
     let target = focused();
     // Without a window for the keys they are the active one's, as commands.
     let (target, system) = if target != 0 { (target, alt) } else { (active(), true) };
@@ -919,8 +927,8 @@ fn key(top: u64, event: Event) {
     if window::is_enabled(target) == 0 {
         return;
     }
-    let l = 1 | i64::from(scan & 0xff) << 16 | i64::from(scan >> 8) << 24 | i64::from(alt) << 29 | i64::from(before) << 30 | i64::from(!event.down) << 31;
-    let l = i64::from(l as i32);
+    let l = 1 | Long::from(scan & 0xff) << 16 | Long::from(scan >> 8) << 24 | Long::from(alt) << 29 | Long::from(before) << 30 | Long::from(!event.down) << 31;
+    let l = Long::from(l as i32);
     let shown = match key {
         0xa0 | 0xa1 => vk::SHIFT,
         0xa2 | 0xa3 => vk::CONTROL,
@@ -949,8 +957,9 @@ fn key(top: u64, event: Event) {
 fn writes(key: u16, event: &Event) -> Vec<u16> {
     let (control, alt) = (down(vk::CONTROL), down(vk::MENU));
     let text = core::str::from_utf8(&event.text[..usize::from(event.text_len).min(4)]).unwrap_or("");
-    // With Alt it comes as terminals want it.
-    let text = text.strip_prefix('\u{1b}').unwrap_or(text);
+    // It comes as terminals want it: a letter with Alt after an escape, and
+    // the keys that write nothing, such as Shift+Home, as a sequence.
+    let text = text.strip_prefix('\u{1b}').filter(|rest| rest.chars().count() == 1).unwrap_or(text);
     match key {
         vk::BACK => return vec![if control { 0x7f } else { 8 }],
         vk::TAB if !control => return vec![9],
@@ -963,7 +972,7 @@ fn writes(key: u16, event: &Event) -> Vec<u16> {
     if text.chars().any(char::is_control) { Vec::new() } else { text.encode_utf16().collect() }
 }
 /// The window a point of the screen is given to, and what of it is there.
-fn target(top: u64, at: Point) -> (u64, i64) {
+fn target(top: Word, at: Point) -> (Word, Long) {
     let mut window = window::at_point(top, at, true);
     loop {
         if window == 0 || window::style(window) & ws::DISABLED != 0 {
@@ -977,7 +986,7 @@ fn target(top: u64, at: Point) -> (u64, i64) {
         window = window::with(window, |w| w.parent).unwrap_or(0);
     }
 }
-fn pointer(top: u64, at: Point, what: u32, w: u64) {
+fn pointer(top: Word, at: Point, what: u32, w: Word) {
     let captured = captured();
     if captured != 0 {
         let inside = window::screen_to_client(captured, at);
@@ -995,20 +1004,20 @@ fn pointer(top: u64, at: Point, what: u32, w: u64) {
     }
     // MOUSEHOOKSTRUCT
     #[repr(C)]
-    struct Told(Point, u64, u32, u64);
+    struct Told(Point, Word, u32, Word);
     let told = Told(at, window, hit as u32, 0);
-    if hook(7, 0, what.into(), &raw const told as i64).unwrap_or(0) != 0 {
+    if hook(7, 0, what.into(), &raw const told as Long).unwrap_or(0) != 0 {
         return;
     }
-    send(window, wm::SETCURSOR, window, hit & 0xffff | i64::from(what) << 16);
+    send(window, wm::SETCURSOR, window, hit & 0xffff | (what as Long) << 16);
     if hit == 1 {
         let inside = window::screen_to_client(window, at);
         put_message(window, what, w, pair(inside.0, inside.1));
     } else {
-        put_message(window, what - wm::MOUSEMOVE + wm::NCMOUSEMOVE, hit as u64, pair(at.0, at.1));
+        put_message(window, what - wm::MOUSEMOVE + wm::NCMOUSEMOVE, hit as Word, pair(at.0, at.1));
     }
 }
-fn button(top: u64, at: Point, event: Event) {
+fn button(top: Word, at: Point, event: Event) {
     let n = u32::from(event.code).min(2);
     let mut what = wm::LBUTTONDOWN + n * 3 + u32::from(!event.down);
     if event.down && captured() == 0 {
@@ -1018,7 +1027,7 @@ fn button(top: u64, at: Point, event: Event) {
         }
         let outer = window::all().outermost(window);
         // MA_NOACTIVATE 3, and those that also keep the click: 2 and 4.
-        let wants = send(window, wm::MOUSEACTIVATE, outer, hit & 0xffff | i64::from(what) << 16);
+        let wants = send(window, wm::MOUSEACTIVATE, outer, hit & 0xffff | (what as Long) << 16);
         if wants == 1 || wants == 2 {
             activate(outer, 2);
         }
@@ -1050,16 +1059,16 @@ fn button(top: u64, at: Point, event: Event) {
 
 // Taking messages out.
 
-fn wanted(m: &Message, window: u64, first: u32, last: u32) -> bool {
+fn wanted(m: &Message, window: Word, first: u32, last: u32) -> bool {
     let window_fits = match window {
         0 => true,
         // Only those for no window.
-        u64::MAX => m.window == 0,
+        Word::MAX => m.window == 0,
         w => m.window == w || window::is_child(w, m.window) != 0,
     };
     window_fits && (first == 0 && last == 0 || (first..=last).contains(&m.what))
 }
-fn take(window: u64, first: u32, last: u32, remove: bool) -> Option<Message> {
+fn take(window: Word, first: u32, last: u32, remove: bool) -> Option<Message> {
     let me = thread::id();
     answer_sent();
     let fits = |what: u32| first == 0 && last == 0 || (first..=last).contains(&what);
@@ -1081,7 +1090,7 @@ fn take(window: u64, first: u32, last: u32, remove: bool) -> Option<Message> {
         answer_sent();
     }
     if fits(wm::PAINT) {
-        while let Some(window) = window::to_paint(me, if window == u64::MAX { 0 } else { window }) {
+        while let Some(window) = window::to_paint(me, if window == Word::MAX { 0 } else { window }) {
             if window::paint_frame(window) {
                 return Some(Message { window, what: wm::PAINT, time: time(), ..Message::default() });
             }
@@ -1092,9 +1101,9 @@ fn take(window: u64, first: u32, last: u32, remove: bool) -> Option<Message> {
         return queue(me, |q| {
             let timer = q.timers.iter_mut().filter(|t| t.due <= now && (window == 0 || t.window == window)).min_by_key(|t| t.due)?;
             if remove {
-                timer.due = now + timer.every;
+                timer.due = now + u64::from(timer.every);
             }
-            Some(Message { window: timer.window, what: wm::TIMER, w: timer.id, l: timer.call as i64, time: time(), ..Message::default() })
+            Some(Message { window: timer.window, what: wm::TIMER, w: timer.id, l: timer.call as Long, time: time(), ..Message::default() })
         });
     }
     None
@@ -1103,11 +1112,11 @@ fn taken(m: &mut Message, remove: bool) {
     if m.at == (0, 0) {
         m.at = INPUT.get().pointer;
     }
-    hook(3, 0, u64::from(remove), &raw mut *m as i64);
+    hook(3, 0, Word::from(remove), &raw mut *m as Long);
     queue(thread::id(), |q| q.last = (m.at, m.time));
 }
 /// The next message, however long that takes.
-pub fn next_message(window: u64, first: u32, last: u32) -> Message {
+pub fn next_message(window: Word, first: u32, last: u32) -> Message {
     let me = thread::id();
     loop {
         let due = queue(me, |q| q.timers.iter().map(|t| t.due).min()).unwrap_or(FOREVER);
@@ -1116,8 +1125,8 @@ pub fn next_message(window: u64, first: u32, last: u32) -> Message {
         }
     }
 }
-fn get_message(to: *mut Message, window: u64, first: u32, last: u32, wide: bool) -> i32 {
-    if window != 0 && window != u64::MAX && window::is_window(window) == 0 {
+fn get_message(to: *mut Message, window: Word, first: u32, last: u32, wide: bool) -> i32 {
+    if window != 0 && window != Word::MAX && window::is_window(window) == 0 {
         set_error(1400);
         return -1;
     }
@@ -1129,7 +1138,7 @@ fn get_message(to: *mut Message, window: u64, first: u32, last: u32, wide: bool)
 }
 /// Someone who takes bytes gets a character beyond ASCII one by one.
 fn as_bytes(m: &mut Message, wide: bool) {
-    const BYTE: u64 = 1 << 32;
+    const BYTE: Word = 1 << 31;
     if m.w & BYTE != 0 && matches!(m.what, wm::CHAR | wm::SYSCHAR) {
         m.w &= 0xff;
         return;
@@ -1142,17 +1151,17 @@ fn as_bytes(m: &mut Message, wide: bool) {
     let rest = *m;
     queue(thread::id(), |q| {
         for &byte in bytes[1..].iter().rev() {
-            q.posted.push_front(Message { w: u64::from(byte) | BYTE, ..rest });
+            q.posted.push_front(Message { w: Word::from(byte) | BYTE, ..rest });
         }
     });
 }
-pub extern "win64" fn get_message_a(to: *mut Message, window: u64, first: u32, last: u32) -> i32 {
+pub extern "win64" fn get_message_a(to: *mut Message, window: Word, first: u32, last: u32) -> i32 {
     get_message(to, window, first, last, false)
 }
-pub extern "win64" fn get_message_w(to: *mut Message, window: u64, first: u32, last: u32) -> i32 {
+pub extern "win64" fn get_message_w(to: *mut Message, window: Word, first: u32, last: u32) -> i32 {
     get_message(to, window, first, last, true)
 }
-fn peek(to: *mut Message, window: u64, first: u32, last: u32, flags: u32, wide: bool) -> u32 {
+fn peek(to: *mut Message, window: Word, first: u32, last: u32, flags: u32, wide: bool) -> u32 {
     let remove = flags & 1 != 0;
     crate::process::pump();
     let Some(mut m) = take(window, first, last, remove) else {
@@ -1167,10 +1176,10 @@ fn peek(to: *mut Message, window: u64, first: u32, last: u32, flags: u32, wide: 
     put(to, m);
     1
 }
-pub extern "win64" fn peek_message_a(to: *mut Message, window: u64, first: u32, last: u32, flags: u32) -> u32 {
+pub extern "win64" fn peek_message_a(to: *mut Message, window: Word, first: u32, last: u32, flags: u32) -> u32 {
     peek(to, window, first, last, flags, false)
 }
-pub extern "win64" fn peek_message_w(to: *mut Message, window: u64, first: u32, last: u32, flags: u32) -> u32 {
+pub extern "win64" fn peek_message_w(to: *mut Message, window: Word, first: u32, last: u32, flags: u32) -> u32 {
     peek(to, window, first, last, flags, true)
 }
 pub extern "win64" fn wait_message() -> u32 {
@@ -1196,7 +1205,7 @@ pub extern "win64" fn input_state() -> u32 {
     INPUT.get().waiting.iter().any(|(_, thread, e)| *thread == me && matches!(e.kind, wolfos::EV_KEY | wolfos::EV_BUTTON)).into()
 }
 /// Wait for one of the handles, or for a message.
-pub extern "win64" fn wait_with_messages(count: u32, handles: *const u64, all: u32, milliseconds: u32, _wake: u32) -> u32 {
+pub extern "win64" fn wait_with_messages(count: u32, handles: *const Word, all: u32, milliseconds: u32, _wake: u32) -> u32 {
     let list: Vec<_> = (0..count as usize).filter_map(|n| crate::object::get(get(handles.wrapping_add(n)))).collect();
     if list.len() != count as usize {
         set_error(INVALID_HANDLE);
@@ -1227,7 +1236,7 @@ pub extern "win64" fn wait_with_messages(count: u32, handles: *const u64, all: u
         }
     }
 }
-pub extern "win64" fn wait_with_messages_ex(count: u32, handles: *const u64, milliseconds: u32, wake: u32, flags: u32) -> u32 {
+pub extern "win64" fn wait_with_messages_ex(count: u32, handles: *const Word, milliseconds: u32, wake: u32, flags: u32) -> u32 {
     wait_with_messages(count, handles, flags & 1, milliseconds, wake)
 }
 /// What a key wrote, if it was the last one.
@@ -1250,10 +1259,10 @@ pub extern "win64" fn translate_message(m: *const Message) -> u32 {
     });
     1
 }
-fn dispatch(m: &Message, wide: bool) -> i64 {
+fn dispatch(m: &Message, wide: bool) -> Long {
     if m.what == wm::TIMER && m.l != 0 {
         // SAFETY: the program said that this is a function of this kind.
-        let call: extern "win64" fn(u64, u32, u64, u32) = unsafe { mem::transmute(m.l) };
+        let call: extern "win64" fn(Word, u32, Word, u32) = unsafe { mem::transmute(m.l) };
         call(m.window, m.what, m.w, time());
         return 0;
     }
@@ -1271,10 +1280,10 @@ fn dispatch(m: &Message, wide: bool) -> i64 {
     }
     answer
 }
-pub extern "win64" fn dispatch_a(m: *const Message) -> i64 {
+pub extern "win64" fn dispatch_a(m: *const Message) -> Long {
     dispatch(&get(m), false)
 }
-pub extern "win64" fn dispatch_w(m: *const Message) -> i64 {
+pub extern "win64" fn dispatch_w(m: *const Message) -> Long {
     dispatch(&get(m), true)
 }
 pub fn dispatch_own(m: &Message) {
@@ -1310,7 +1319,7 @@ pub fn modal(mut each: impl FnMut(&Message) -> bool) {
     }
 }
 /// The person moves a window that is drawn in another by its title.
-pub fn drag(window: u64, from: Point) {
+pub fn drag(window: Word, from: Point) {
     let place = window::place_of(window);
     set_capture(window);
     modal(|m| {
@@ -1349,12 +1358,22 @@ pub extern "win64" fn keyboard_state(to: *mut u8) -> u32 {
     1
 }
 /// TRACKMOUSEEVENT: 2 leave, 0x80000000 not any more, 0x40000000 ask.
-pub extern "win64" fn track_mouse(at: *mut u32) -> u32 {
-    let (flags, window) = (get(at.wrapping_add(1)), get(at.wrapping_add(2).cast::<u64>()));
+/// TRACKMOUSEEVENT
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Track {
+    pub size: u32,
+    pub flags: u32,
+    pub window: Word,
+    pub time: u32,
+}
+as_large!(Track: 16, 24);
+pub extern "win64" fn track_mouse(at: *mut Track) -> u32 {
+    let track = get(at);
+    let (flags, window) = (track.flags, track.window);
     let mut input = INPUT.get();
     if flags & 0x4000_0000 != 0 {
-        put(at.wrapping_add(1), if input.leaves != 0 { 2 } else { 0 });
-        put(at.wrapping_add(2).cast(), input.leaves);
+        put(at, Track { flags: if input.leaves != 0 { 2 } else { 0 }, window: input.leaves, ..track });
         return 1;
     }
     // Hovering is not watched here.
@@ -1375,13 +1394,13 @@ pub extern "win64" fn track_mouse(at: *mut u32) -> u32 {
 
 // Timers.
 
-pub extern "win64" fn set_timer(window: u64, id: u64, milliseconds: u32, call: u64) -> u64 {
+pub extern "win64" fn set_timer(window: Word, id: Word, milliseconds: u32, call: Word) -> Word {
     let owner = if window == 0 { thread::id() } else { window::with(window, |w| w.thread).unwrap_or(0) };
     if owner == 0 {
         set_error(1400);
         return 0;
     }
-    let every = u64::from(milliseconds.clamp(10, i32::MAX as u32)).div_ceil(10);
+    let every = Word::from(milliseconds.clamp(10, i32::MAX as u32)).div_ceil(10);
     let id = queue(owner, |q| {
         let known = q.timers.iter().position(|t| t.window == window && t.id == id);
         // Without a window it gets a number of its own.
@@ -1389,13 +1408,13 @@ pub extern "win64" fn set_timer(window: u64, id: u64, milliseconds: u32, call: u
         if let Some(n) = known {
             q.timers.remove(n);
         }
-        q.timers.push(Timer { window, id, every, due: wolfos::ticks() + every, call });
+        q.timers.push(Timer { window, id, every, due: wolfos::ticks() + u64::from(every), call });
         id
     });
     thread::changed();
     if window == 0 { id } else { id.max(1) }
 }
-pub extern "win64" fn kill_timer(window: u64, id: u64) -> u32 {
+pub extern "win64" fn kill_timer(window: Word, id: Word) -> u32 {
     let owner = if window == 0 { thread::id() } else { window::with(window, |w| w.thread).unwrap_or(0) };
     queue(owner, |q| {
         let before = q.timers.len();

@@ -10,6 +10,9 @@ everybody starts, with an xHCI controller behind VT-d and
    it lets go when it goes out of reach; back, it needs no passkey. The
    adapter is pulled out and put back in, and both come back by themselves.
 3. One that is forgotten is let go and not called again.
+4. With a passphrase they are kept over a restart (ADR-0549): no key is on the
+   disk to be read, nothing is called before the passphrase, and then both come
+   back by themselves. A changed file is not used.
 
 This proves nothing about physical devices or radio."""
 from pathlib import Path
@@ -20,11 +23,14 @@ import sys
 import tempfile
 import time
 
-from protected_desktop_smoke import UNIT_DEVICE, Desktop, require
+from protected_desktop_smoke import DISK_BYTES, UNIT_DEVICE, Desktop, nvme, require
+from qemu_desktop_hibernate_smoke import command as line_of, say
 from qemu_desktop_session_smoke import ppm, ready, taskbar_point
 from qemu_desktop_usb_smoke import CONTROLLER, check
 from usbredir_bluetooth_input_device import CONNECT, Radio
+from wolffs_image import Volume
 
+PHRASE = "a grey wolf at 3"
 LETTERS = {**{chr(ord("a") + n): 4 + n for n in range(26)}, " ": 0x2C, "\r": 0x28}
 DIGITS = "0123456789"
 CELL = 6, 10
@@ -82,27 +88,30 @@ class Reader:
         return found
 
 
-def session(desktop: Desktop, radio: Radio, root: Path) -> str:
-    keyboard, mouse = radio.inputs
+class Person:
+    """Who sits before the desktop, with a keyboard and a mouse of their own."""
 
-    def after(act, *lines):
-        start = len(desktop.output)
+    def __init__(self, desktop: Desktop, radio: Radio):
+        self.desktop, self.radio = desktop, radio
+
+    def after(self, act, *lines):
+        start = len(self.desktop.output)
         act()
         for line in lines:
-            desktop.wait(line, start)
+            self.desktop.wait(line, start)
             # All of that line: the serial port may be in the middle of it.
-            desktop.wait("\n", desktop.output.find(line.encode(), start))
-        return desktop.output[start:].decode(errors="replace")
+            self.desktop.wait("\n", self.desktop.output.find(line.encode(), start))
+        return self.desktop.output[start:].decode(errors="replace")
 
-    def ask(words):
-        desktop.enter(words, "WOLFOS_DESKTOP_COMMAND name=bluetooth\r\n")
+    def ask(self, words):
+        self.desktop.enter(words, "WOLFOS_DESKTOP_COMMAND name=bluetooth\r\n")
 
-    def types(line):
+    def types(self, line):
         for letter in line:
-            radio.keys(LETTERS[letter])
-            radio.keys()
+            self.radio.keys(LETTERS[letter])
+            self.radio.keys()
 
-    def passkey():
+    def passkey(self, reader):
         """What the status bar says to type: its letters are the terminal's."""
         for _ in range(20):
             time.sleep(0.5)
@@ -111,6 +120,15 @@ def session(desktop: Desktop, radio: Radio, root: Path) -> str:
                     raise ValueError(f"{len(shown)} passkeys are shown")
                 return int(shown.pop())
         raise TimeoutError("no passkey was shown")
+
+
+def session(desktop: Desktop, radio: Radio, root: Path) -> str:
+    keyboard, mouse = radio.inputs
+    person = Person(desktop, radio)
+    after, ask, types = person.after, person.ask, person.types
+
+    def passkey():
+        return person.passkey(reader)
 
     desktop.wait("kind=Bluetooth\r\n")
     desktop.enter("layout us", "WOLFOS_DESKTOP_SETTINGS_SAVED ")
@@ -172,26 +190,130 @@ def session(desktop: Desktop, radio: Radio, root: Path) -> str:
     time.sleep(3)
     if keyboard.host is not None or any(opcode == CONNECT for opcode, _ in radio.commands[-1][calls:]):
         raise ValueError("a keyboard that was forgotten was called again")
+    # Once more without a command: WolfMonitor's last page looks, and the row
+    # below the mouse, which is still known, is the keyboard.
+    click(taskbar_point(r, 1), "WOLFOS_DESKTOP_FOCUS window=3\r\n")
+    desktop.qmp.keys("left")
+    after(lambda: desktop.qmp.keys("ret"), "WOLFOS_BLUETOOTH_LOOKED found=")
+    for key in ("down", "down", "ret"):
+        time.sleep(0.5)
+        desktop.qmp.keys(key)
+    again = passkey()
+    after(lambda: radio.type_passkey(again), "keys=1 pointer=0 proven=1 name=Wolf Keys\r\n")
+    if (keyboard.pairings, mouse.pairings) != (2, 1):
+        raise ValueError(f"from the page the keyboard paired {keyboard.pairings} and the mouse {mouse.pairings} times")
+    print("PASS: WolfMonitor's page found the keyboard and paired it again", flush=True)
+    click(taskbar_point(r, 0), "WOLFOS_DESKTOP_FOCUS window=2\r\n")
     output = desktop.halt()
     # The passkeys are the screen's alone.
-    if any(f"{value:06}" in output for value in (wrong, right)):
+    if any(f"{value:06}" in output for value in (wrong, right, again)):
         raise ValueError("a passkey is on the serial port")
     print("PASS: the forgotten keyboard was let go for good", flush=True)
     return output
 
 
-def proof(iso: Path) -> None:
-    with tempfile.TemporaryDirectory(prefix="wolfos-radio-") as tmp, socket.socket(socket.AF_UNIX) as listener:
+def paired(desktop: Desktop, radio: Radio, root: Path) -> str:
+    """Two devices, known until the restart; then a passphrase."""
+    person = Person(desktop, radio)
+    desktop.wait("kind=Bluetooth\r\n")
+    desktop.enter("layout us", "WOLFOS_DESKTOP_SETTINGS_SAVED ")
+    reader = Reader(desktop, root)
+    for device in radio.inputs:
+        radio.bring(device)
+    person.after(lambda: person.ask("bluetooth find"), "WOLFOS_BLUETOOTH_LOOKED found=2 inputs=2\r\n")
+    person.ask("bluetooth pair 1")
+    passkey = person.passkey(reader)
+    person.after(lambda: radio.type_passkey(passkey), "name=Wolf Keys\r\n")
+    person.after(lambda: person.ask("bluetooth pair 2"), "name=Wolf Mouse\r\n")
+    if "WOLFOS_BLUETOOTH_KEPT" in desktop.text():
+        raise ValueError("devices were kept without a passphrase")
+    desktop.enter("vault set", "WOLFOS_DESKTOP_COMMAND name=vault\r\n")
+    line_of(desktop.qmp, PHRASE)
+    time.sleep(0.5)
+    say(desktop, PHRASE, "set", "kept")
+    desktop.wait("WOLFOS_BLUETOOTH_KEPT saved=2 done=1\r\n")
+    return desktop.halt()
+
+
+def locked(desktop: Desktop, radio: Radio) -> Person:
+    """The next start, before the passphrase."""
+    desktop.wait("kind=Bluetooth\r\n")
+    for device in radio.inputs:
+        radio.bring(device)
+    time.sleep(4)
+    if any(device.host is not None for device in radio.inputs) or "WOLFOS_BLUETOOTH_KEPT" in desktop.text():
+        raise ValueError("a device was called before the passphrase")
+    return Person(desktop, radio)
+
+
+def back(desktop: Desktop, radio: Radio, _: Path) -> str:
+    person = locked(desktop, radio)
+    person.after(lambda: say(desktop, PHRASE, "unlock", "open"), "WOLFOS_BLUETOOTH_KEPT opened=2\r\n")
+    for name in ("Keys", "Mouse"):
+        desktop.wait(f"name=Wolf {name}\r\n")
+    person.after(lambda: person.types("about\r"), "WOLFOS_DESKTOP_COMMAND name=about\r\n")
+    if [device.pairings for device in radio.inputs] != [0, 0]:
+        raise ValueError("a device was paired again")
+    person.after(lambda: person.ask("bluetooth forget 2"), "WOLFOS_BLUETOOTH_KEPT saved=1 done=1\r\n")
+    return desktop.halt()
+
+
+def changed(desktop: Desktop, radio: Radio, _: Path) -> str:
+    person = locked(desktop, radio)
+    person.after(lambda: say(desktop, PHRASE, "unlock", "open"), "WOLFOS_BLUETOOTH_KEPT_ERROR reason=file_damaged\r\n")
+    time.sleep(3)
+    if any(device.host is not None for device in radio.inputs):
+        raise ValueError("a device from a changed file was called")
+    return desktop.halt()
+
+
+def kept(iso: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="wolfos-radio-") as tmp:
         root = Path(tmp)
-        channel = root / "usb.sock"
+        disk = root / "disk.img"
+        disk.write_bytes(bytes(DISK_BYTES))
+        volume = Volume(disk, root)
+        volume.format()
+        bonds = [{}, {}]
+        for part in (paired, back, changed):
+            bonds = run(iso, root, part, 1, 0, nvme(disk), bonds)
+            image = disk.read_bytes()
+            if any(form in image for held in bonds for key in held.values() for form in (key, key[::-1])):
+                raise ValueError("a key is on the disk to be read")
+            if part is paired:
+                print("PASS: with a passphrase both were kept, and no key is on the disk to be read", flush=True)
+            elif part is back:
+                print("PASS: after a restart nothing was called before the passphrase, and then both came back without pairing", flush=True)
+                name = "vault-" + settings_salt(volume) + ".blu"
+                data = bytearray(volume.get(name))
+                data[40] ^= 1
+                volume.put(name, bytes(data))
+        print("PASS: a changed file was not used", flush=True)
+
+
+def settings_salt(volume: Volume) -> str:
+    """The salt's first four bytes, as the passphrase's files are named."""
+    record = re.search(rb"([0-9a-f]{108})", volume.get("settings.conf"))
+    if not record:
+        raise ValueError("settings.conf has no passphrase")
+    return record[1][12:20].decode()
+
+
+def run(iso: Path, root: Path, part, plugged: int, unplugged: int, devices=(), bonds=None) -> list[dict]:
+    """One start of the machine; what the devices know at its end."""
+    channel = root / "usb.sock"
+    channel.unlink(missing_ok=True)
+    with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(channel))
         listener.listen(1)
         radio = Radio(listener)
+        for device, held in zip(radio.inputs, bonds or ()):
+            device.bonds.update(held)
         radio.start()
-        desktop = Desktop(iso, root, [*UNIT_DEVICE, *CONTROLLER, "-chardev", f"socket,id=channel,path={channel}",
+        desktop = Desktop(iso, root, [*UNIT_DEVICE, *CONTROLLER, *devices, "-chardev", f"socket,id=channel,path={channel}",
                                       "-device", "usb-redir,chardev=channel,bus=usb.0,port=1,id=radio"])
         try:
-            output = session(desktop, radio, root)
+            output = part(desktop, radio, root)
         except BaseException:
             print(desktop.text()[-6000:], file=sys.stderr)
             print(f"the controller: {radio.failure!r}", file=sys.stderr)
@@ -200,7 +322,14 @@ def proof(iso: Path) -> None:
             desktop.stop()
         if radio.failure:
             raise ValueError(f"the controller refused the guest: {radio.failure!r}")
-        require(check(output, ("xhci",), ["Bluetooth"] * 2, 1, 0))
+        require(check(output, ("xhci", "nvme") if devices else ("xhci",), ["Bluetooth"] * plugged, unplugged, 0))
+        return [device.bonds for device in radio.inputs]
+
+
+def proof(iso: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="wolfos-radio-") as tmp:
+        run(iso, Path(tmp), session, 2, 1)
+    kept(iso)
 
 
 def main() -> int:
