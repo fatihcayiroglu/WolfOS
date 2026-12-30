@@ -115,6 +115,7 @@ pub mod sys {
     pub const WIN_SIZE: u64 = 94;
     pub const CLIP_SET: u64 = 101;
     pub const CLIP_GET: u64 = 102;
+    pub const MEM_LIMIT: u64 = 103;
     pub const FONTS: u64 = 95;
     pub const ASK: u64 = 96;
     pub const AUDIO_STATUS: u64 = 63;
@@ -169,6 +170,8 @@ pub fn ticks() -> u64 { call(sys::TICKS, 0, 0, 0) as u64 }
 /// Seconds since 1970 in UTC (ADR-0433); an errno without a clock. To
 /// measure how long something took, use `ticks`.
 pub fn time() -> Result<u64, u64> { check(call(sys::TIME, 0, 0, 0)) }
+/// The same in hundredths of a second, which begin with the ticks.
+pub fn exact_time() -> Result<u64, u64> { check(call(sys::TIME, 2, 0, 0)) }
 /// The same as clocks where the user is show it.
 pub fn local_time() -> Result<u64, u64> { check(call(sys::TIME, 1, 0, 0)) }
 
@@ -732,6 +735,10 @@ pub fn each_entry(path: &str, mut each: impl FnMut(&str, bool)) -> Result<usize,
     }
 }
 
+/// How many bytes the program may have mapped at once (ADR-0561): the machine's
+/// memory decides, and it does not change while the program runs.
+pub fn most_memory() -> u64 { call(sys::MEM_LIMIT, 0, 0, 0).max(0) as u64 * 4096 }
+
 /// Pages from MEM_MAP: never executable, freed when the program ends.
 #[cfg(not(target_arch = "x86"))]
 pub fn map(pages: u64, writable: bool) -> Result<*mut u8, u64> {
@@ -853,6 +860,8 @@ pub struct Event {
     pub code: u16,
     pub x: i16,
     pub y: i16,
+    /// Of keys and the focus: the modifiers held, a bit for each as USB has them,
+    /// from the left Ctrl on.
     pub buttons: u8,
     pub text: [u8; 4],
     pub text_len: u8,

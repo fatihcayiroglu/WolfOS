@@ -117,13 +117,13 @@ impl Desk for Screen {
             let event = window.event(0).ok()??;
             let at = (event.x.into(), event.y.into());
             return Some(match event.kind {
-                wolfos::EV_KEY => Event::Key { key: event.code, down: event.down, text: event.text, length: event.text_len },
+                wolfos::EV_KEY => Event::Key { key: event.code, down: event.down, text: event.text, length: event.text_len, held: event.buttons },
                 wolfos::EV_POINTER => Event::Pointer(at.0, at.1),
                 wolfos::EV_BUTTON => Event::Button { button: event.code, down: event.down, at },
                 wolfos::EV_WHEEL => Event::Wheel { steps: event.wheel().into(), at },
                 wolfos::EV_CLOSE => Event::Close,
                 wolfos::EV_RESIZE => Event::Size(at.0, at.1),
-                wolfos::EV_FOCUS => Event::Focus(event.down),
+                wolfos::EV_FOCUS => Event::Focus(event.down, event.buttons),
                 // How the desktop looks is not told yet.
                 _ => continue,
             });

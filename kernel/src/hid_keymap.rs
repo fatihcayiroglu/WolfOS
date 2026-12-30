@@ -473,6 +473,12 @@ impl Keymap {
         self.held & (1 << (usage - LEFT_CTRL)) != 0
     }
 
+    /// The modifiers held, as USB has them: a bit for each, from the left Ctrl on.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn held(&self) -> u8 {
+        self.held
+    }
+
     fn altgr(&self) -> bool {
         let has_altgr = match self.layout {
             Layout::TurkishQ => true,

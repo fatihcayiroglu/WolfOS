@@ -47,7 +47,7 @@
 .equ SYS_KILL, 76          # (child) -> 0
 
 # The time of day (ADR-0433).
-.equ SYS_TIME, 73          # (0 UTC, 1 local) -> seconds since 1970
+.equ SYS_TIME, 73          # (0 UTC, 1 local) -> seconds since 1970; 2: hundredths, UTC
 
 # Random numbers fit for keys (ADR-0462).
 .equ SYS_RANDOM, 82        # (buffer, length 1..256) -> length, or -ENODEV
@@ -64,6 +64,7 @@
 # there. At most 4096 bytes at once; -EACCES if they did not.
 .equ SYS_CLIP_SET, 101     # (window, text, at << 32 | length) -> how much is there
 .equ SYS_CLIP_GET, 102     # (window, buffer, at << 32 | room) -> length, 0 at the end
+.equ SYS_MEM_LIMIT, 103    # (0, 0, 0) -> pages this program may have mapped at once
                            # (window, 0, 0) -> 1 if there is a text
 .equ SYS_FONTS, 95         # (offset, buffer, length) -> length; (0, 0, 0) -> the size
 

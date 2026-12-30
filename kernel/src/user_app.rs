@@ -217,8 +217,11 @@ pub const FRAMES: usize = BOUNDED_TABLE_FRAMES + MAX_LEAVES;
 const MIN_TABLES: usize = 4;
 const ENTRIES: usize = 512;
 const PAGE: u64 = 4096;
-/// Free frames MEM_MAP leaves to the kernel (4 MiB).
-const KERNEL_RESERVE: usize = 1024;
+/// Free frames MEM_MAP leaves to the kernel and to programs that start: 4 MiB,
+/// or a sixteenth of the machine's memory.
+const fn kernel_reserve(frames: usize) -> usize {
+    if frames / 16 > 1024 { frames / 16 } else { 1024 }
+}
 const PRESENT: u64 = 1;
 const WRITE: u64 = 2;
 const USER: u64 = 4;
@@ -785,7 +788,11 @@ pub fn set_wall(unix: u64) {
 
 /// Seconds since 1970 in UTC, if the machine has a clock.
 pub fn wall() -> Option<u64> {
-    Wall::with(WALL.load(Ordering::Relaxed)).now(ticks())
+    wall_hundredths().map(|now| now / Wall::HZ)
+}
+/// The same in hundredths of a second.
+fn wall_hundredths() -> Option<u64> {
+    Wall::with(WALL.load(Ordering::Relaxed)).hundredths(ticks())
 }
 
 /// The time zone programs are told local time in.
@@ -924,6 +931,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
     };
     let (user_cs, user_ss, rsp0) = interrupts::ring3_cpu_state();
     let rip = tx.recipe().entry();
+    let quota = user_heap::quota(pmm::statistics().total_frames);
     let contract = user_ring_entry::validate_interruptible(Ring3Entry {
         rip,
         user_rsp: start.rsp,
@@ -982,8 +990,8 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
         root: frames[0],
         tables: table_count,
         // The window hangs from the image's own page directory.
-        heap: user_heap::Heap::new(frames[2], rip),
-        low: user_heap::Low::new(frames[0]),
+        heap: user_heap::Heap::new(frames[2], rip, quota),
+        low: user_heap::Low::new(frames[0], quota),
         loader: is_loader(name.as_str(), image),
         frame: UserSyscallFrame {
             registers: SavedGprs { rdi: start.argc, rsi: start.argv, ..SavedGprs::default() },
@@ -2422,7 +2430,7 @@ fn shared_call(pid: u64, number: u64, args: [u64; 3]) -> Option<u64> {
 
 /// Serve `pid`'s waiting heap call (ADR-0350): MEM_MAP(count, prot),
 /// MEM_UNMAP(addr, count) or MEM_PROTECT(addr, count, prot), or a shared
-/// memory call (ADR-0357). The process is not running, so the change is
+/// memory call (ADR-0357); MEM_LIMIT changes nothing. The process is not running, so the change is
 /// seen from its next slice on: that CR3 load drops its translations.
 /// None: the call waits, to be served again later.
 pub fn memory_call(pid: u64, number: u64, args: [u64; 3]) -> Option<u64> {
@@ -2456,12 +2464,13 @@ fn heap_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
         // Both windows' pages count against one limit.
         proc.low.heap().count_beside(proc.heap.mapped());
         proc.heap.count_beside(proc.low.heap().mapped());
+        let memory = pmm::statistics();
         let is_low = proc.loader && a != 0 && user_heap::Low::holds(a);
         let result = match number {
             // The kernel keeps some memory for itself: a program that maps
             // all it can doesn't stop the next one from starting.
             user_heap::SYS_MEM_MAP
-                if pmm::statistics().free_frames() < (a.min(user_heap::MAX_MAP as u64) as usize) + KERNEL_RESERVE =>
+                if memory.free_frames() < (a.min(user_heap::MAX_MAP as u64) as usize) + kernel_reserve(memory.total_frames) =>
             {
                 Err(user_heap::Fail::NoMemory)
             }
@@ -2471,6 +2480,7 @@ fn heap_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
             user_heap::SYS_MEM_PROTECT if is_low => proc.low.heap().protect(frames, a, b, c, true).map(|()| 0),
             user_heap::SYS_MEM_UNMAP if c == 0 => proc.heap.unmap(frames, a, b).map(|()| 0),
             user_heap::SYS_MEM_PROTECT => proc.heap.protect(frames, a, b, c, proc.loader).map(|()| 0),
+            user_heap::SYS_MEM_LIMIT if args == [0; 3] => Ok(proc.heap.quota() as u64),
             _ => Err(user_heap::Fail::Invalid),
         };
         proc.info.frames = proc.info.leased + proc.heap.held() + proc.low.held();
@@ -2492,7 +2502,7 @@ impl UserPages<'_> {
         if record.is_none() && !self.frames[..self.tables].contains(&frame) && !self.low.is_table(frame) {
             return None;
         }
-        self.heap_frame.set(record.map_or(0, |(record, index)| page::<[u64; ENTRIES]>(self.hhdm, record)[index]));
+        self.heap_frame.set(record.map_or(0, |(record, index)| user_heap::recorded(page::<[u64; ENTRIES]>(self.hhdm, record)[index])));
         // SAFETY: an entry inside one of the process's own page tables,
         // mapped by the HHDM; it waits on a call, so nothing changes them.
         Some(unsafe { core::ptr::read_volatile((self.hhdm + physical) as *const u64) })
@@ -2778,6 +2788,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | win_calls::SYS_WIN_ACCESS
         | win_calls::SYS_CLIP_SET..=win_calls::SYS_CLIP_GET
         | user_heap::SYS_MEM_MAP..=user_heap::SYS_MEM_PROTECT
+        | user_heap::SYS_MEM_LIMIT
         | shared_memory::SYS_SHM_CREATE..=shared_memory::SYS_SHM_DETACH
         | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE
         | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE
@@ -2858,10 +2869,11 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
             return None;
         }
         SYS_TIME => {
-            registers.rax = match (arg0, arg1, wall()) {
-                (0, 0, Some(now)) => now,
-                (1, 0, Some(now)) => civil_time::local(now, ZONE.load(Ordering::Relaxed) as i16),
-                (0 | 1, 0, None) => ENODEV,
+            registers.rax = match (arg0, arg1, wall_hundredths()) {
+                (0, 0, Some(now)) => now / Wall::HZ,
+                (1, 0, Some(now)) => civil_time::local(now / Wall::HZ, ZONE.load(Ordering::Relaxed) as i16),
+                (2, 0, Some(now)) => now,
+                (0..=2, 0, None) => ENODEV,
                 _ => user_syscall_abi::EINVAL,
             };
             return None;

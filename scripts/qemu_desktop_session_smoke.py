@@ -227,14 +227,15 @@ PAINT_COMMANDS = (
     ("k", "i", "l", "l", "spc", "1", "0", "ret"),
 )
 # `run heap` (ADR-0350, ADR-0438): MAP, MAP, PROTECT, OPEN, two READs, two
-# UNMAPs, three MAPs, PROTECT, READ, CLOSE, a PUTC per byte of "heap ok\n",
-# EXIT. It leaves 1025 pages mapped; with their three tables and each one's
-# record, 4115 frames go back.
+# UNMAPs, two MAPs, MEM_LIMIT, a MAP of 16 MiB until none fits (a quarter of 512
+# MiB, ADR-0561: five more and the one refused), PROTECT, READ, CLOSE, a PUTC per
+# byte of "heap ok\n", EXIT. It leaves six times 16 MiB and a page mapped; with
+# their 49 tables and each one's record, 24675 frames go back.
 HEAP_COMMAND = ("r", "u", "n", "spc", "h", "e", "a", "p", "ret")
-HEAP_RUN = ("heap", 11, 0, 14 + len("heap ok\n") + 1)
+HEAP_RUN = ("heap", 11, 0, 20 + len("heap ok\n") + 1)
 C_AND_RUST = ("14", "15", "16", "17", "18", "19", "20", "21")
 MEMORY = re.compile(r"WOLFOS_DESKTOP_MEMORY free_frames=(\d+) volume_free_kib=(\d+)")
-HEAP_FREED = "WOLFOS_APP_HEAP_FREED pid=11 frames=4115"
+HEAP_FREED = "WOLFOS_APP_HEAP_FREED pid=11 frames=24675"
 # `run pingd &` and `run ping` (ADR-0351). pingd: CREATE, a RECEIVE that
 # waits, SEND, CLOSE, EXIT, plus a RECEIVE for each wait that ran out.
 # ping: CREATE, a LOOKUP (and a SLEEP and LOOKUP more while pingd has no
@@ -566,7 +567,7 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
     ping_exit = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_EXIT name=ping ")]
     if [rows[i] for i in closed] != [PORTS_CLOSED] or closed[0] > ping_exit[0]:
         raise ValueError(f"expected ping's one port closed for it, before its exit, got {[rows[i] for i in closed]}")
-    # Heap frames go back before the exit they belong to: heap's 4115, the
+    # Heap frames go back before the exit they belong to: heap's 24675, the
     # stack every C and Rust program maps (16 pages, a table and its
     # record) and any pages their runtimes mapped.
     exit_at = {m.group(2): i for i, m in ((i, APP_EXIT.fullmatch(row)) for i, row in enumerate(rows)) if m}
@@ -577,8 +578,8 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
             if not match or match.group(1) in freed or i > exit_at.get(match.group(1), -1) or int(match.group(2)) < 1:
                 raise ValueError(f"heap frames freed out of place: {row}")
             freed[match.group(1)] = int(match.group(2))
-    if freed.get("11") != 4115 or freed.get("18") != 18 or freed.get("19") != 18:
-        raise ValueError(f"expected heap's 4115 frames and board's and peek's stacks freed, got {freed}")
+    if freed.get("11") != 24675 or freed.get("18") != 18 or freed.get("19") != 18:
+        raise ValueError(f"expected heap's 24675 frames and board's and peek's stacks freed, got {freed}")
     if set(freed) != {"11", *C_AND_RUST} or min(freed.values()) < 18:
         raise ValueError(f"expected frames back from heap and every C and Rust program, got {freed}")
     shared = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_SHARED_FREED ")]
@@ -610,7 +611,7 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
             f"spin killed after {exits[3].group(5)} ticks, hello ran again from WolfFS, "
             f"reader read docs/readme.txt and its argument notes/today.txt through file calls, "
             f"note saved data/note/note.txt in its own folder, {windows}, "
-            f"heap mapped, protected and unmapped pages and its last 4115 frames went back, "
+            f"heap mapped, protected and unmapped pages and its last 24675 frames went back, "
             f"ping found pingd's port by name and got its pong, cinfo and ls ran in C, rinfo in Rust, "
             f"plot ran from WolfFS with {leased['17']} frames, every leased frame freed, "
             f"peek (Rust) read board's (C) shared page read-only, was refused write access, and the page went back, "

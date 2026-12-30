@@ -1,0 +1,17 @@
+[package]
+name = "wolfos-cocoa"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "Windows of programs for macOS without the machine: shapes, paths, painting, layout, lines and keys (ADR-0560)"
+
+[lib]
+doctest = false
+
+[dependencies]
+libm = "0.2.16"
+wolfos-model = { path = "../../model" }
+
+[dev-dependencies]
+wolfos-linuxabi = { path = "../linuxabi" }

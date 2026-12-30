@@ -1,0 +1,503 @@
+//! `NSDictionary`, `NSMapTable`, `NSUserDefaults` and `CFDictionary`: what belongs
+//! to what.
+
+use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use core::{
+    cell::{Cell, RefCell},
+    ptr::null_mut,
+};
+
+use super::{alike, list, number, one_for_all, raise, text};
+use crate::{
+    block,
+    objc::{self, Id, Own, Sel, does, keeping, keeps, kept, sel, send},
+    raw::{get, put},
+};
+
+/// What is done with a key or a value.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum How {
+    /// An object, which this needs.
+    #[default]
+    Object,
+    /// An object that others need.
+    Foreign,
+    /// An address, or a number.
+    Plain,
+}
+#[derive(Default)]
+struct Table {
+    /// By what its key's `hash` says, those with the same one after the other.
+    all: RefCell<BTreeMap<usize, Vec<(Id, Id)>>>,
+    count: Cell<usize>,
+    changed: Cell<usize>,
+    keys: Cell<How>,
+    values: Cell<How>,
+    /// Whether keys are copied, as a dictionary's are.
+    copies: Cell<bool>,
+}
+keeps!(Table);
+impl Table {
+    fn hash(&self, key: Id) -> usize {
+        if self.keys.get() == How::Object { send!(key, "hash"; usize) } else { key as usize }
+    }
+    fn same(&self, a: Id, b: Id) -> bool {
+        a == b || self.keys.get() == How::Object && alike(a, b)
+    }
+    fn find(&self, key: Id) -> Option<Id> {
+        if key.is_null() && self.keys.get() == How::Object {
+            return None;
+        }
+        let near = self.all.borrow().get(&self.hash(key)).cloned()?;
+        near.into_iter().find(|one| self.same(one.0, key)).map(|one| one.1)
+    }
+    fn take(&self, key: Id) {
+        let hash = self.hash(key);
+        let near = self.all.borrow().get(&hash).cloned().unwrap_or_default();
+        let Some(at) = near.iter().position(|one| self.same(one.0, key)) else { return };
+        let old = {
+            let mut all = self.all.borrow_mut();
+            let Some(near) = all.get_mut(&hash) else { return };
+            let old = near.remove(at);
+            if near.is_empty() {
+                all.remove(&hash);
+            }
+            old
+        };
+        self.count.set(self.count.get() - 1);
+        self.touch();
+        self.let_go(old);
+    }
+    fn let_go(&self, (key, value): (Id, Id)) {
+        if self.keys.get() == How::Object {
+            objc::release(key);
+        }
+        if self.values.get() == How::Object {
+            objc::release(value);
+        }
+    }
+    fn put(&self, key: Id, value: Id) {
+        if self.values.get() == How::Object {
+            objc::retain(value);
+        }
+        let hash = self.hash(key);
+        let near = self.all.borrow().get(&hash).cloned().unwrap_or_default();
+        let known = near.iter().position(|one| self.same(one.0, key));
+        if let Some(at) = known {
+            let old = self.all.borrow_mut().get_mut(&hash).map(|near| core::mem::replace(&mut near[at].1, value));
+            if let (How::Object, Some(old)) = (self.values.get(), old) {
+                objc::release(old);
+            }
+            return;
+        }
+        let key = match (self.keys.get(), self.copies.get()) {
+            (How::Object, true) => send!(key, "copy"),
+            (How::Object, false) => objc::retain(key),
+            _ => key,
+        };
+        self.all.borrow_mut().entry(hash).or_default().push((key, value));
+        self.count.set(self.count.get() + 1);
+        self.touch();
+    }
+    fn touch(&self) {
+        self.changed.set(self.changed.get() + 1);
+    }
+    fn pairs(&self) -> Vec<(Id, Id)> {
+        self.all.borrow().values().flatten().copied().collect()
+    }
+    fn clear(&self) {
+        let all = self.all.take();
+        self.count.set(0);
+        self.touch();
+        for pair in all.into_values().flatten() {
+            self.let_go(pair);
+        }
+    }
+}
+impl Drop for Table {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+pub const CLASSES: &[Own] = &[
+    Own { name: "NSDictionary", parent: "NSObject", keeps: keeping::<Table>(), does: does! {
+        "count" count; "objectForKey:" value; "objectForKeyedSubscript:" value; "valueForKey:" value_for; "allKeys" keys; "allValues" values; "keyEnumerator" walk_keys; "objectEnumerator" walk_values;
+        "initWithObjects:forKeys:count:" init_items; "initWithObjects:forKeys:" init_lists; "initWithDictionary:" init_table; "initWithObjectsAndKeys:" init_these;
+        "isEqual:" is_equal; "isEqualToDictionary:" is_equal; "hash" count; "copyWithZone:" copy; "mutableCopyWithZone:" mutable_copy; "description" description;
+        "countByEnumeratingWithState:objects:count:" go_through; "enumerateKeysAndObjectsUsingBlock:" each; "allKeysForObject:" keys_of; "keysSortedByValueUsingSelector:" keys_sorted;
+    }, class_does: does! {
+        "dictionary" new; "dictionaryWithObject:forKey:" new_one; "dictionaryWithObjects:forKeys:count:" new_items; "dictionaryWithObjects:forKeys:" new_lists;
+        "dictionaryWithDictionary:" new_table; "dictionaryWithObjectsAndKeys:" new_these;
+    } },
+    Own { name: "NSMutableDictionary", parent: "NSDictionary", keeps: None, does: does! {
+        "initWithCapacity:" start; "setObject:forKey:" set; "setObject:forKeyedSubscript:" set; "setValue:forKey:" set; "removeObjectForKey:" remove; "removeAllObjects" clear;
+        "addEntriesFromDictionary:" add_all; "removeObjectsForKeys:" remove_these; "setDictionary:" set_all;
+    }, class_does: does! { "dictionaryWithCapacity:" new; } },
+    Own { name: "NSMapTable", parent: "NSObject", keeps: keeping::<Table>(), does: does! {
+        "initWithKeyOptions:valueOptions:capacity:" map_init; "count" count; "objectForKey:" value; "setObject:forKey:" map_set; "removeObjectForKey:" remove; "removeAllObjects" clear;
+        "keyEnumerator" walk_keys; "objectEnumerator" walk_values; "countByEnumeratingWithState:objects:count:" go_through;
+    }, class_does: does! {
+        "strongToStrongObjectsMapTable" map_strong; "weakToStrongObjectsMapTable" map_weak_keys; "strongToWeakObjectsMapTable" map_weak_values; "weakToWeakObjectsMapTable" map_weak;
+        "mapTableWithKeyOptions:valueOptions:" map_new;
+    } },
+    Own { name: "NSUserDefaults", parent: "NSObject", keeps: keeping::<Table>(), does: does! {
+        "objectForKey:" value; "stringForKey:" value; "arrayForKey:" value; "dictionaryForKey:" value; "dataForKey:" value; "setObject:forKey:" set; "removeObjectForKey:" remove; "integerForKey:" whole;
+        "boolForKey:" truth; "doubleForKey:" real; "floatForKey:" short_real; "setInteger:forKey:" set_whole; "setBool:forKey:" set_truth; "setDouble:forKey:" set_real; "setFloat:forKey:" set_short_real;
+        "registerDefaults:" register; "synchronize" kept_nowhere;
+    }, class_does: does! { "standardUserDefaults" defaults; } },
+];
+
+/// Of a new dictionary: its keys are copies.
+fn start_it(object: Id) -> &'static Table {
+    let table = kept::<Table>(object);
+    table.copies.set(true);
+    table
+}
+extern "C" fn start(object: Id, _: Sel, _: usize) -> Id {
+    start_it(object);
+    object
+}
+pub fn pairs(object: Id) -> Vec<(Id, Id)> {
+    if object.is_null() { Vec::new() } else { kept::<Table>(object).pairs() }
+}
+fn fill(object: Id, all: impl IntoIterator<Item = (Id, Id)>) -> Id {
+    let table = start_it(object);
+    for (key, value) in all {
+        if key.is_null() || value.is_null() {
+            raise("NSInvalidArgumentException", &format!("*** -[{} initWithObjects:forKeys:count:]: attempt to insert nil object", objc::class_name(objc::class_of(object))));
+        }
+        table.put(key, value);
+    }
+    object
+}
+/// Of keys and values.
+pub fn make(all: &[(Id, Id)]) -> Id {
+    objc::autorelease(fill(objc::create(objc::class("NSDictionary"), 0), all.iter().copied()))
+}
+pub fn get_value(object: Id, key: &str) -> Id {
+    if object.is_null() { object } else { send!(object, "objectForKey:", text::make(key)) }
+}
+fn new_with(class: Id, all: impl IntoIterator<Item = (Id, Id)>) -> Id {
+    objc::autorelease(fill(send!(class, "alloc"), all))
+}
+fn at(values: *const Id, keys: *const Id, count: usize) -> impl Iterator<Item = (Id, Id)> {
+    (0..count).map(move |n| (get(keys.wrapping_add(n)), get(values.wrapping_add(n))))
+}
+extern "C" fn new(class: Id, _: Sel) -> Id {
+    new_with(class, [])
+}
+extern "C" fn new_one(class: Id, _: Sel, value: Id, key: Id) -> Id {
+    new_with(class, [(key, value)])
+}
+extern "C" fn new_items(class: Id, _: Sel, values: *const Id, keys: *const Id, count: usize) -> Id {
+    new_with(class, at(values, keys, count))
+}
+extern "C" fn new_lists(class: Id, _: Sel, values: Id, keys: Id) -> Id {
+    new_with(class, list::items(keys).into_iter().zip(list::items(values)))
+}
+extern "C" fn new_table(class: Id, _: Sel, other: Id) -> Id {
+    new_with(class, pairs(other))
+}
+extern "C" fn init_items(object: Id, _: Sel, values: *const Id, keys: *const Id, count: usize) -> Id {
+    fill(object, at(values, keys, count))
+}
+extern "C" fn init_lists(object: Id, _: Sel, values: Id, keys: Id) -> Id {
+    fill(object, list::items(keys).into_iter().zip(list::items(values)))
+}
+extern "C" fn init_table(object: Id, _: Sel, other: Id) -> Id {
+    fill(object, pairs(other))
+}
+text::with_words! {
+    new_these new_these_words 3 "rcx";
+    init_these init_these_words 3 "rcx";
+}
+fn in_twos(all: Vec<Id>) -> Vec<(Id, Id)> {
+    all.chunks_exact(2).map(|two| (two[1], two[0])).collect()
+}
+extern "C" fn new_these_words(class: Id, _: Sel, first: Id, words: *mut crate::stdio::Rest) -> Id {
+    new_with(class, in_twos(list::words_until_null(first, words)))
+}
+extern "C" fn init_these_words(object: Id, _: Sel, first: Id, words: *mut crate::stdio::Rest) -> Id {
+    fill(object, in_twos(list::words_until_null(first, words)))
+}
+
+extern "C" fn count(object: Id, _: Sel) -> usize {
+    kept::<Table>(object).count.get()
+}
+extern "C" fn value(object: Id, _: Sel, key: Id) -> Id {
+    kept::<Table>(object).find(key).unwrap_or(null_mut())
+}
+extern "C" fn value_for(object: Id, name: Sel, key: Id) -> Id {
+    if text::shown(key).starts_with('@') { super::value_for(object, name, text::make(&text::shown(key)[1..])) } else { send!(object, "objectForKey:", key) }
+}
+fn all_keys(object: Id) -> Vec<Id> {
+    pairs(object).into_iter().map(|pair| pair.0).collect()
+}
+fn all_values(object: Id) -> Vec<Id> {
+    pairs(object).into_iter().map(|pair| pair.1).collect()
+}
+extern "C" fn keys(object: Id, _: Sel) -> Id {
+    list::make(&all_keys(object))
+}
+extern "C" fn values(object: Id, _: Sel) -> Id {
+    list::make(&all_values(object))
+}
+extern "C" fn walk_keys(object: Id, _: Sel) -> Id {
+    list::new_walk(all_keys(object))
+}
+extern "C" fn walk_values(object: Id, _: Sel) -> Id {
+    list::new_walk(all_values(object))
+}
+extern "C" fn keys_of(object: Id, _: Sel, value: Id) -> Id {
+    let all: Vec<Id> = pairs(object).into_iter().filter(|pair| alike(pair.1, value)).map(|pair| pair.0).collect();
+    list::make(&all)
+}
+extern "C" fn keys_sorted(object: Id, name: Sel, how: Sel) -> Id {
+    let mut all = pairs(object);
+    all.sort_by(|a, b| (super::perform(a.1, name, how, b.1, null_mut()) as isize as i32).cmp(&0));
+    let all: Vec<Id> = all.into_iter().map(|pair| pair.0).collect();
+    list::make(&all)
+}
+extern "C" fn is_equal(object: Id, name: Sel, other: Id) -> bool {
+    objc::is_kind(other, objc::class("NSDictionary")) && count(object, name) == count(other, name) && pairs(object).into_iter().all(|(key, one)| alike(one, value(other, name, key)))
+}
+extern "C" fn copy(object: Id, _: Sel, _: usize) -> Id {
+    objc::retain(make(&pairs(object)))
+}
+extern "C" fn mutable_copy(object: Id, _: Sel, _: usize) -> Id {
+    fill(objc::create(objc::class("NSMutableDictionary"), 0), pairs(object))
+}
+extern "C" fn description(object: Id, _: Sel) -> Id {
+    let mut all: Vec<String> = pairs(object).into_iter().map(|(key, value)| format!("    {} = {};\n", list::shown_inside(key), list::shown_inside(value))).collect();
+    all.sort();
+    text::make(&format!("{{\n{}}}", all.concat()))
+}
+extern "C" fn go_through(object: Id, _: Sel, state: *mut u8, room: *mut Id, most: usize) -> usize {
+    list::go_on(state, room, most, &all_keys(object), kept::<Table>(object).changed.as_ptr())
+}
+extern "C" fn each(object: Id, _: Sel, what: Id) {
+    let mut stop = false;
+    for (key, value) in pairs(object) {
+        block::call_three(what, key as usize, value as usize, &raw mut stop as usize);
+        if stop {
+            break;
+        }
+    }
+}
+
+extern "C" fn set(object: Id, name: Sel, value: Id, key: Id) {
+    if value.is_null() && name != sel!("setObject:forKey:") {
+        return remove(object, name, key);
+    }
+    if key.is_null() || value.is_null() {
+        raise("NSInvalidArgumentException", &format!("*** -[{} {}]: {} cannot be nil", objc::class_name(objc::class_of(object)), objc::shown(name), if key.is_null() { "key" } else { "object" }));
+    }
+    start_it(object).put(key, value);
+}
+extern "C" fn remove(object: Id, _: Sel, key: Id) {
+    kept::<Table>(object).take(key);
+}
+extern "C" fn clear(object: Id, _: Sel) {
+    kept::<Table>(object).clear();
+}
+extern "C" fn add_all(object: Id, _: Sel, other: Id) {
+    fill(object, pairs(other));
+}
+extern "C" fn set_all(object: Id, name: Sel, other: Id) {
+    let all = objc::retain(make(&pairs(other)));
+    clear(object, name);
+    fill(object, pairs(all));
+    objc::release(all);
+}
+extern "C" fn remove_these(object: Id, name: Sel, keys: Id) {
+    for key in list::items(keys) {
+        remove(object, name, key);
+    }
+}
+
+// Tables that say how they hold what is in them.
+
+fn how(options: usize) -> How {
+    match options & 0x705 {
+        0 | 0x200 => How::Object,
+        // Nobody is told here when a foreign object is gone; its place stays.
+        5 => How::Foreign,
+        _ => How::Plain,
+    }
+}
+extern "C" fn map_init(object: Id, _: Sel, keys: usize, values: usize, _: usize) -> Id {
+    let table = kept::<Table>(object);
+    table.keys.set(how(keys));
+    table.values.set(how(values));
+    object
+}
+extern "C" fn map_new(class: Id, name: Sel, keys: usize, values: usize) -> Id {
+    objc::autorelease(map_init(send!(class, "alloc"), name, keys, values, 0))
+}
+extern "C" fn map_strong(class: Id, name: Sel) -> Id {
+    map_new(class, name, 0, 0)
+}
+extern "C" fn map_weak_keys(class: Id, name: Sel) -> Id {
+    map_new(class, name, 5, 0)
+}
+extern "C" fn map_weak_values(class: Id, name: Sel) -> Id {
+    map_new(class, name, 0, 5)
+}
+extern "C" fn map_weak(class: Id, name: Sel) -> Id {
+    map_new(class, name, 5, 5)
+}
+extern "C" fn map_set(object: Id, _: Sel, value: Id, key: Id) {
+    kept::<Table>(object).put(key, value);
+}
+extern "C" fn map_get(object: Id, key: Id) -> Id {
+    kept::<Table>(object).find(key).unwrap_or(null_mut())
+}
+extern "C" fn map_insert(object: Id, key: Id, value: Id) {
+    kept::<Table>(object).put(key, value);
+}
+extern "C" fn map_remove(object: Id, key: Id) {
+    kept::<Table>(object).take(key);
+}
+extern "C" fn map_reset(object: Id) {
+    kept::<Table>(object).clear();
+}
+extern "C" fn map_count(object: Id) -> usize {
+    kept::<Table>(object).count.get()
+}
+/// What goes through one: a list of all there was, how far, and nothing.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Enumerator {
+    all: usize,
+    at: usize,
+    count: usize,
+}
+extern "C" fn map_go(object: Id) -> Enumerator {
+    let all: Vec<Id> = pairs(object).into_iter().flat_map(|(key, value)| [key, value]).collect();
+    let bytes: Vec<u8> = all.iter().flat_map(|&one| (one as usize).to_le_bytes()).collect();
+    Enumerator { all: objc::retain(list::data(bytes)) as usize, at: 0, count: all.len() }
+}
+extern "C" fn map_next(walk: *mut Enumerator, key: *mut Id, value: *mut Id) -> bool {
+    let Enumerator { all, at, count } = get(walk);
+    if at >= count {
+        return false;
+    }
+    let word = |n: usize| get(list::pointer(all as Id).cast::<Id>().wrapping_add(n));
+    crate::raw::maybe(key, word(at));
+    crate::raw::maybe(value, word(at + 1));
+    put(walk, Enumerator { all, at: at + 2, count });
+    true
+}
+extern "C" fn map_end(walk: *mut Enumerator) {
+    let all = get(walk).all;
+    objc::release(all as Id);
+    put(walk, Enumerator { all: 0, at: 0, count: 0 });
+}
+
+// What the person chose, as long as the program runs.
+
+extern "C" fn defaults(_: Id, _: Sel) -> Id {
+    one_for_all!("NSUserDefaults")
+}
+extern "C" fn whole(object: Id, name: Sel, key: Id) -> i64 {
+    let found = value(object, name, key);
+    if found.is_null() { 0 } else { send!(found, "longLongValue"; i64) }
+}
+extern "C" fn truth(object: Id, name: Sel, key: Id) -> bool {
+    let found = value(object, name, key);
+    !found.is_null() && send!(found, "boolValue"; bool)
+}
+extern "C" fn real(object: Id, name: Sel, key: Id) -> f64 {
+    let found = value(object, name, key);
+    if found.is_null() { 0. } else { send!(found, "doubleValue"; f64) }
+}
+extern "C" fn short_real(object: Id, name: Sel, key: Id) -> f32 {
+    real(object, name, key) as f32
+}
+extern "C" fn set_whole(object: Id, name: Sel, value: i64, key: Id) {
+    set(object, name, number::whole(value), key);
+}
+extern "C" fn set_truth(object: Id, name: Sel, value: bool, key: Id) {
+    set(object, name, number::truth(value), key);
+}
+extern "C" fn set_real(object: Id, name: Sel, value: f64, key: Id) {
+    set(object, name, number::real(value), key);
+}
+extern "C" fn set_short_real(object: Id, name: Sel, value: f32, key: Id) {
+    set(object, name, number::real(value.into()), key);
+}
+extern "C" fn register(object: Id, name: Sel, table: Id) {
+    for (key, one) in pairs(table) {
+        if value(object, name, key).is_null() {
+            set(object, name, one, key);
+        }
+    }
+}
+/// Nothing is written to the disk, and that is said.
+extern "C" fn kept_nowhere(_: Id, _: Sel) -> bool {
+    false
+}
+
+// Core Foundation.
+
+static OF_OBJECTS: [usize; 6] = [0; 6];
+extern "C" fn cf_new(_: Id, _: isize, keys: *const usize, values: *const usize) -> Id {
+    let new = objc::create(objc::class("NSMutableDictionary"), 0);
+    let table = kept::<Table>(new);
+    let how = |at: *const usize| if at.is_null() { How::Plain } else { How::Object };
+    table.keys.set(how(keys));
+    table.values.set(how(values));
+    new
+}
+extern "C" fn cf_make(all: Id, keys: *const Id, values: *const Id, count: isize, for_keys: *const usize, for_values: *const usize) -> Id {
+    let new = cf_new(all, count, for_keys, for_values);
+    for (key, value) in at(values, keys, count.max(0) as usize) {
+        kept::<Table>(new).put(key, value);
+    }
+    new
+}
+extern "C" fn cf_add(object: Id, key: Id, value: Id) {
+    let table = kept::<Table>(object);
+    if table.find(key).is_none() {
+        table.put(key, value);
+    }
+}
+extern "C" fn cf_has(object: Id, key: Id) -> bool {
+    kept::<Table>(object).find(key).is_some()
+}
+extern "C" fn cf_find(object: Id, key: Id, to: *mut Id) -> bool {
+    let found = kept::<Table>(object).find(key);
+    if let Some(found) = found {
+        crate::raw::maybe(to, found);
+    }
+    found.is_some()
+}
+extern "C" fn cf_copy(_: Id, object: Id) -> Id {
+    copy(object, core::ptr::null(), 0)
+}
+extern "C" fn cf_mutable_copy(_: Id, _: isize, object: Id) -> Id {
+    mutable_copy(object, core::ptr::null(), 0)
+}
+
+pub fn find_name(name: &str) -> Option<*const ()> {
+    Some(match name {
+        "_kCFTypeDictionaryKeyCallBacks" | "_kCFCopyStringDictionaryKeyCallBacks" | "_kCFTypeDictionaryValueCallBacks" => OF_OBJECTS.as_ptr().cast(),
+        "_CFDictionaryCreate" => cf_make as *const (),
+        "_CFDictionaryCreateMutable" => cf_new as *const (),
+        "_CFDictionaryCreateCopy" => cf_copy as *const (),
+        "_CFDictionaryCreateMutableCopy" => cf_mutable_copy as *const (),
+        "_CFDictionaryAddValue" => cf_add as *const (),
+        "_CFDictionarySetValue" | "_NSMapInsert" => map_insert as *const (),
+        "_CFDictionaryGetValue" | "_NSMapGet" => map_get as *const (),
+        "_CFDictionaryGetValueIfPresent" => cf_find as *const (),
+        "_CFDictionaryContainsKey" => cf_has as *const (),
+        "_CFDictionaryRemoveValue" | "_NSMapRemove" => map_remove as *const (),
+        "_CFDictionaryRemoveAllValues" | "_NSResetMapTable" => map_reset as *const (),
+        "_CFDictionaryGetCount" | "_NSCountMapTable" => map_count as *const (),
+        "_NSEnumerateMapTable" => map_go as *const (),
+        "_NSNextMapEnumeratorPair" => map_next as *const (),
+        "_NSEndMapTableEnumeration" => map_end as *const (),
+        _ => return None,
+    })
+}

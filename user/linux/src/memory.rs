@@ -66,7 +66,7 @@ impl Pages for Machine {
 /// The addresses programs are given: the low window WolfOS has for the programs
 /// that load others. This one itself is far above it.
 pub const FROM: u64 = 4 << 20;
-pub const TO: u64 = FROM + (64 << 20);
+pub const TO: u64 = FROM + (512 << 20);
 
 /// Plain numbers and records of them: any bytes are one.
 pub trait Plain: Copy {}

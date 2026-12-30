@@ -92,19 +92,17 @@ fn slot(key: u16) -> Option<usize> {
 }
 
 impl Keys {
-    /// A key goes down or up, and `text` was written with it: whether the map
-    /// is another now, and whether what is held is.
-    pub fn press(&mut self, key: u16, down: bool, text: &str) -> (bool, bool) {
+    /// These are held, USB's bit for each.
+    pub fn hold(&mut self, bits: u8) {
+        const BITS: [u32; 8] = [held::CONTROL, held::SHIFT, held::ALT, held::LOGO, held::CONTROL, held::SHIFT, held::THIRD, held::LOGO];
+        self.down = BITS.iter().enumerate().filter(|(n, _)| bits & 1 << n != 0).fold(0, |all, (_, bit)| all | bit);
+    }
+
+    /// A key goes down or up, those of `bits` are held now, and `text` was written
+    /// with it: whether the map is another now, and whether what is held is.
+    pub fn press(&mut self, key: u16, down: bool, bits: u8, text: &str) -> (bool, bool) {
         let before = (self.down, self.on);
-        let bit = match key {
-            0xe0 | 0xe4 => held::CONTROL,
-            0xe1 | 0xe5 => held::SHIFT,
-            0xe2 => held::ALT,
-            0xe3 | 0xe7 => held::LOGO,
-            0xe6 => held::THIRD,
-            _ => 0,
-        };
-        self.down = if down { self.down | bit } else { self.down & !bit };
+        self.hold(bits);
         let mut new = false;
         if down {
             match key {
@@ -192,6 +190,13 @@ impl Keys {
 mod tests {
     use super::*;
 
+    /// As the desktop tells it, with the keys that are held.
+    fn press(keys: &mut Keys, key: u16, down: bool, text: &str) -> (bool, bool) {
+        let held: u8 = [held::CONTROL, held::SHIFT, held::ALT, held::LOGO, 0, 0, held::THIRD, 0].iter().enumerate().filter(|(_, bit)| keys.down & **bit != 0).map(|(n, _)| 1 << n).sum();
+        let bit = if key >= 0xe0 { 1 << (key - 0xe0) } else { 0 };
+        keys.press(key, down, if down { held | bit } else { held & !bit }, text)
+    }
+
     #[test]
     fn keys_have_linuxs_numbers() {
         // A, 1, Enter, Space, F12, Left, Keypad 0, the one beside Shift, Menu.
@@ -205,19 +210,19 @@ mod tests {
     #[test]
     fn the_map_learns_what_is_written() {
         let mut keys = Keys::default();
-        assert_eq!(keys.press(4, true, "a"), (false, false));
-        assert_eq!(keys.press(4, false, ""), (false, false));
+        assert_eq!(press(&mut keys, 4, true, "a"), (false, false));
+        assert_eq!(press(&mut keys, 4, false, ""), (false, false));
         // A Turkish keyboard's key for the dotless letter, and its capital.
-        assert_eq!(keys.press(0x0c, true, "ı"), (true, false));
-        assert_eq!(keys.press(0xe1, true, ""), (false, true));
-        assert_eq!(keys.press(0x0c, true, "I"), (false, false));
-        assert_eq!(keys.press(0xe1, false, ""), (false, true));
-        assert_eq!(keys.press(0x34, true, "i"), (true, false));
+        assert_eq!(press(&mut keys, 0x0c, true, "ı"), (true, false));
+        assert_eq!(press(&mut keys, 0xe1, true, ""), (false, true));
+        assert_eq!(press(&mut keys, 0x0c, true, "I"), (false, false));
+        assert_eq!(press(&mut keys, 0xe1, false, ""), (false, true));
+        assert_eq!(press(&mut keys, 0x34, true, "i"), (true, false));
         // With the third one.
-        keys.press(0xe6, true, "");
-        assert_eq!(keys.press(0x14, true, "@"), (true, false));
-        assert_eq!(keys.press(0x14, true, "@"), (false, false));
-        keys.press(0xe6, false, "");
+        press(&mut keys, 0xe6, true, "");
+        assert_eq!(press(&mut keys, 0x14, true, "@"), (true, false));
+        assert_eq!(press(&mut keys, 0x14, true, "@"), (false, false));
+        press(&mut keys, 0xe6, false, "");
         let map = keys.map();
         assert!(map.contains("key <K31> { type = \"WOLF_LETTER\", [ U0131, U0049, NoSymbol, NoSymbol ] };"), "{map}");
         assert!(map.contains("key <K24> { type = \"WOLF_LETTER\", [ U0071, U0051, U0040, NoSymbol ] };"), "{map}");
@@ -228,28 +233,28 @@ mod tests {
     fn caps_lock_shows_in_what_is_written() {
         let mut keys = Keys::default();
         // It was on before the window had the keyboard.
-        assert_eq!(keys.press(4, true, "A"), (false, true));
+        assert_eq!(press(&mut keys, 4, true, "A"), (false, true));
         assert_eq!(keys.on & held::CAPS, held::CAPS);
-        keys.press(0xe1, true, "");
-        assert_eq!(keys.press(4, true, "a"), (false, false));
-        keys.press(0xe1, false, "");
-        assert_eq!(keys.press(0x1e, true, "1"), (false, false));
-        assert_eq!(keys.press(0x39, true, ""), (false, true));
-        assert_eq!(keys.press(5, true, "b"), (false, false));
+        press(&mut keys, 0xe1, true, "");
+        assert_eq!(press(&mut keys, 4, true, "a"), (false, false));
+        press(&mut keys, 0xe1, false, "");
+        assert_eq!(press(&mut keys, 0x1e, true, "1"), (false, false));
+        assert_eq!(press(&mut keys, 0x39, true, ""), (false, true));
+        assert_eq!(press(&mut keys, 5, true, "b"), (false, false));
         // Ctrl writes nothing, which says nothing about the key.
-        keys.press(0xe0, true, "");
-        assert_eq!(keys.press(5, true, ""), (false, false));
-        assert_eq!(keys.press(5, true, "\u{2}"), (false, false));
+        press(&mut keys, 0xe0, true, "");
+        assert_eq!(press(&mut keys, 5, true, ""), (false, false));
+        assert_eq!(press(&mut keys, 5, true, "\u{2}"), (false, false));
     }
 
     #[test]
     fn a_key_that_waits_for_the_next_writes_nothing() {
         let mut keys = Keys::default();
-        assert_eq!(keys.press(0x2f, true, ""), (true, false));
-        assert_eq!(keys.press(8, true, "ê"), (true, false));
-        assert_eq!(keys.press(8, true, "e"), (true, false));
+        assert_eq!(press(&mut keys, 0x2f, true, ""), (true, false));
+        assert_eq!(press(&mut keys, 8, true, "ê"), (true, false));
+        assert_eq!(press(&mut keys, 8, true, "e"), (true, false));
         // The block of numbers says whether Num Lock is on.
-        assert_eq!(keys.press(0x59, true, ""), (false, true));
-        assert_eq!(keys.press(0x59, true, "1"), (false, true));
+        assert_eq!(press(&mut keys, 0x59, true, ""), (false, true));
+        assert_eq!(press(&mut keys, 0x59, true, "1"), (false, true));
     }
 }

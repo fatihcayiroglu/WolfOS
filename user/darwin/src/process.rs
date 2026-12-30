@@ -42,6 +42,11 @@ pub fn around() -> Words {
 pub fn environ() -> *const () {
     (&raw const AROUND).cast()
 }
+/// The words the program was started with.
+pub fn all_words() -> impl Iterator<Item = &'static [u8]> {
+    let words = WORDS.load(Relaxed);
+    (0..raw::get(COUNT.as_ptr()).max(0) as usize).map(move |n| raw::text(raw::get(words.wrapping_add(n))))
+}
 pub extern "C" fn words_count() -> *const i32 {
     COUNT.as_ptr()
 }

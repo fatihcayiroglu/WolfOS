@@ -17,11 +17,15 @@
 //! | 2-3 | HID usage | button | | | | |
 //! | 4-5 | | x i16 | | width | | percent |
 //! | 6-7 | | y i16 | | height | | |
-//! | 8 | | buttons held | | | | |
+//! | 8 | modifiers held | buttons held | | | modifiers held | |
 //! | 9 | text length | | | | | |
 //! | 10-13 | UTF-8 text | | | | | |
 //! | 14 | events dropped so far, at most 255 (every kind) | | | | | |
 //! | 15 | events still waiting after this one, at most 255 (every kind) | | | | | |
+//!
+//! The modifiers held are USB's: bit 0 is the left Ctrl, then Shift, Alt and
+//! the GUI key, and the same four on the right. They are those after the event,
+//! also of keys that were pressed in another window.
 //!
 //! WHEEL (8, ADR-0468) has the pointer's place and the buttons held as
 //! POINTER has them, and in bytes 2-3 how many steps the wheel was turned,
@@ -47,8 +51,8 @@ pub const MIN_H: u32 = 48;
 /// Longest window title.
 pub const TITLE_BYTES: usize = 32;
 /// Input waiting per window; older events stay, newer ones are dropped
-/// once it is full.
-pub const QUEUE: usize = 32;
+/// once it is full: a program that is busy loses no word typed meanwhile.
+pub const QUEUE: usize = 64;
 pub const EVENT_BYTES: usize = 16;
 /// Where the desktop puts the dropped and waiting counts in a record.
 pub const DROPPED: usize = 14;
@@ -71,11 +75,12 @@ pub struct Event {
 }
 
 impl Event {
-    pub fn key(usage: u16, down: bool, text: &[u8]) -> Self {
+    pub fn key(usage: u16, down: bool, held: u8, text: &[u8]) -> Self {
         let mut bytes = [0u8; EVENT_BYTES];
         bytes[0] = KEY;
         bytes[1] = u8::from(down);
         bytes[2..4].copy_from_slice(&usage.to_le_bytes());
+        bytes[8] = held;
         let len = text.len().min(4);
         bytes[9] = len as u8;
         bytes[10..10 + len].copy_from_slice(&text[..len]);
@@ -145,10 +150,11 @@ impl Event {
         event
     }
 
-    pub fn focus(focused: bool) -> Self {
+    pub fn focus(focused: bool, held: u8) -> Self {
         let mut bytes = [0u8; EVENT_BYTES];
         bytes[0] = FOCUS;
         bytes[1] = u8::from(focused);
+        bytes[8] = held;
         Self { bytes }
     }
 }
@@ -392,7 +398,7 @@ mod tests {
     fn events_queue_in_order_and_overflow_drops_the_newest() {
         let mut windows = AppWindows::new();
         let (slot, _) = windows.create(1, 100, 100, b"q").unwrap();
-        assert!(windows.push(slot, Event::key(0x04, true, b"a")));
+        assert!(windows.push(slot, Event::key(0x04, true, 0, b"a")));
         assert!(windows.push(slot, Event::button(-5, 70_000, 1, true, 1)));
         let key = windows.pop(slot).unwrap();
         assert_eq!(&key.bytes[..4], &[KEY, 1, 0x04, 0]);
@@ -408,7 +414,8 @@ mod tests {
         assert!(!windows.push(slot, Event::close()));
         assert_eq!((windows.waiting(slot), windows.dropped(slot)), (QUEUE, 1));
         assert_eq!(windows.pop(slot).unwrap(), Event::resize(0, 1));
-        assert_eq!(Event::focus(true).bytes[..2], [FOCUS, 1]);
+        assert_eq!(Event::focus(true, 0).bytes[..2], [FOCUS, 1]);
+        assert_eq!((Event::focus(true, 1).bytes[8], Event::key(0x10, true, 0x41, b"").bytes[8]), (1, 0x41));
         // A destroyed window takes nothing.
         windows.destroy(slot);
         assert!(!windows.push(slot, Event::close()));

@@ -365,7 +365,7 @@ fn surfaces_do_not_lie_in_themselves() {
 fn a_menu_lies_over_its_window_and_goes_with_the_keyboard() {
     let mut program = Program::new();
     program.window(100, (200, 100), RED);
-    program.person(1, Event::Focus(true));
+    program.person(1, Event::Focus(true, 0));
     program.turn();
     program.hear();
     program.say(COMPOSITOR, 0, |m| m.number(120));
@@ -392,11 +392,11 @@ fn a_menu_lies_over_its_window_and_goes_with_the_keyboard() {
     program.turn();
     assert_eq!(Program::numbers(&program.hear(), POINTER, 0)[0][1..], [120, 10 * 256, 5 * 256]);
     // Another window has the person's attention.
-    program.person(1, Event::Focus(false));
+    program.person(1, Event::Focus(false, 0));
     program.turn();
     let told = program.hear();
     assert_eq!(Program::numbers(&told, 123, 1).len(), 1);
-    program.person(1, Event::Focus(true));
+    program.person(1, Event::Focus(true, 0));
     program.person(1, Event::Pointer(130, 35));
     program.turn();
     program.hear();
@@ -411,16 +411,19 @@ fn a_menu_lies_over_its_window_and_goes_with_the_keyboard() {
 }
 
 fn key(key: u16, down: bool, text: &str) -> Event {
+    key_with(key, down, 0, text)
+}
+fn key_with(key: u16, down: bool, held: u8, text: &str) -> Event {
     let mut bytes = [0; 4];
     bytes[..text.len()].copy_from_slice(text.as_bytes());
-    Event::Key { key, down, text: bytes, length: text.len() as u8 }
+    Event::Key { key, down, text: bytes, length: text.len() as u8, held }
 }
 
 #[test]
 fn keys_and_buttons_are_told() {
     let mut program = Program::new();
     program.window(100, (200, 100), RED);
-    program.person(1, Event::Focus(true));
+    program.person(1, Event::Focus(true, 0));
     program.person(1, key(4, true, "a"));
     // Held: the program repeats it itself.
     program.person(1, key(4, true, "a"));
@@ -460,11 +463,35 @@ fn keys_and_buttons_are_told() {
     program.is_fine();
 }
 
+/// A key is pressed while the window that had the keyboard goes: Ctrl was told
+/// to that one, and is held all the same.
+#[test]
+fn what_is_held_goes_with_the_keyboard() {
+    let mut program = Program::new();
+    program.window(100, (200, 100), RED);
+    program.person(1, Event::Focus(true, 0));
+    program.person(1, key_with(0xe0, true, 1, ""));
+    program.turn();
+    program.person(1, Event::Focus(false, 1));
+    program.turn();
+    program.hear();
+    program.files.clear();
+    program.person(1, key_with(0x10, true, 1, ""));
+    program.turn();
+    let told = program.hear();
+    // It has the keyboard again, with Ctrl; M still writes an M.
+    assert_eq!(told.iter().filter(|t| t.0 == KEYBOARD).map(|t| t.1).collect::<Vec<u16>>(), [1, 4, 3]);
+    assert_eq!(Program::numbers(&told, KEYBOARD, 4)[0][1], keys::held::CONTROL);
+    program.person(1, key_with(0xe0, false, 0, ""));
+    program.turn();
+    program.is_fine();
+}
+
 #[test]
 fn a_text_goes_to_the_clipboard_and_comes_from_it() {
     let mut program = Program::new();
     program.window(100, (200, 100), RED);
-    program.person(1, Event::Focus(true));
+    program.person(1, Event::Focus(true, 0));
     program.turn();
     program.hear();
     program.files.clear();
@@ -483,8 +510,8 @@ fn a_text_goes_to_the_clipboard_and_comes_from_it() {
     assert_eq!(program.screen.borrow().clipboard, "Kurt ulur");
 
     program.screen.borrow_mut().clipboard = "from elsewhere".into();
-    program.person(1, key(0xe0, true, ""));
-    program.person(1, key(0x19, true, ""));
+    program.person(1, key_with(0xe0, true, 1, ""));
+    program.person(1, key_with(0x19, true, 1, ""));
     program.turn();
     let told = program.hear();
     let offer = Program::numbers(&told, DEVICE, 5)[0][0];
@@ -594,7 +621,7 @@ fn any_requests_are_survived() {
                     2 => Event::Button { button: any(9) as u16, down: any(2) == 0, at },
                     3 => Event::Wheel { steps: at.0, at },
                     4 => Event::Size(at.0, at.1),
-                    5 => Event::Focus(any(2) == 0),
+                    5 => Event::Focus(any(2) == 0, any(256) as u8),
                     _ => Event::Close,
                 });
             }

@@ -12,7 +12,7 @@ use core::{
 };
 
 use crate::{
-    memory, process,
+    memory, objc, process,
     raw::{self, get, put, text},
     say, thread,
     unwind::{self, Caller, Context, Thrown, from_caller},
@@ -73,6 +73,12 @@ const fn kind(n: usize) -> *const usize {
 fn kind_of(t: *const Type) -> usize {
     let by = (get(t).kind as usize).wrapping_sub(kind(0) as usize);
     if by.is_multiple_of(size_of_val(&KINDS[0])) { by / size_of_val(&KINDS[0]) } else { usize::MAX }
+}
+impl Type {
+    /// A class that nothing is said of but its name.
+    pub const fn class(name: &'static core::ffi::CStr) -> Self {
+        Self { kind: kind(PLAIN), name: name.as_ptr().cast(), more: null(), pointee: null() }
+    }
 }
 impl Clone for Type {
     fn clone(&self) -> Self {
@@ -154,6 +160,7 @@ classes! {
     13 "St14overflow_error" 7 "";
     14 "St15underflow_error" 7 "";
     15 "NSt3__117bad_function_callE" 0 "std::bad_function_call";
+    16 "NSt3__112system_errorE" 7 "";
 }
 
 // Those that are thrown here, by their numbers.
@@ -169,8 +176,9 @@ pub const OUT_OF_RANGE: usize = 9;
 pub const INVALID: usize = 10;
 const UNDERFLOW: usize = 14;
 pub const BAD_FUNCTION: usize = 15;
+const SYSTEM: usize = 16;
 
-/// One of them. `text` is there only from `LOGIC` to `UNDERFLOW`; before it is how
+/// One of them. `text` is there only for those `has_text` knows; before it is how
 /// many share it.
 #[repr(C)]
 pub struct Said {
@@ -178,7 +186,7 @@ pub struct Said {
     text: *const u8,
 }
 fn has_text(class: usize) -> bool {
-    (LOGIC..=UNDERFLOW).contains(&class)
+    (LOGIC..=UNDERFLOW).contains(&class) || class == SYSTEM
 }
 fn table(class: usize) -> *const *const () {
     (&raw const TABLES[class]).cast::<*const ()>().wrapping_add(2)
@@ -254,7 +262,15 @@ extern "C" fn nothing(_: *mut u8) {}
 
 /// Throw one of them from where the program called.
 pub fn throw_own(class: usize, says: &str, caller: *const Caller) -> ! {
-    let at: *mut Said = allocate(size_of::<Said>()).cast();
+    throw_said(allocate(size_of::<Said>()).cast(), class, says, caller)
+}
+/// `std::system_error`, which has its number behind.
+pub fn throw_code(code: crate::cxxthread::Code, says: &str, caller: *const Caller) -> ! {
+    let at: *mut Said = allocate(size_of::<Said>() + size_of_val(&code)).cast();
+    put(at.wrapping_add(1).cast(), code);
+    throw_said(at, SYSTEM, says, caller)
+}
+fn throw_said(at: *mut Said, class: usize, says: &str, caller: *const Caller) -> ! {
     put(at, Said { table: table(class), text: if has_text(class) { keep(says.as_bytes()) } else { null() } });
     extern "C" fn end(at: *mut u8) {
         finish(at.cast());
@@ -281,7 +297,7 @@ extern "C" fn ended(_: i32, thrown: *mut Thrown) {
     drop_one(at(of(thrown)).thing);
 }
 
-extern "C" fn allocate(size: usize) -> *mut u8 {
+pub extern "C" fn allocate(size: usize) -> *mut u8 {
     let Some(place) = memory::aligned(16, size_of::<Header>() + size) else { stop_program(null_mut()) };
     raw::room(place, size_of::<Header>() + size).fill(0);
     let thing = place.wrapping_add(size_of::<Header>());
@@ -321,7 +337,7 @@ from_caller! {
     bad_typeid_ rdi bad_typeid_from;
     bad_length rdi bad_length_from;
 }
-extern "C" fn throw_from(thing: *mut u8, kind: *const Type, end: Option<End>, caller: *const Caller) -> ! {
+pub extern "C" fn throw_from(thing: *mut u8, kind: *const Type, end: Option<End>, caller: *const Caller) -> ! {
     let one = at(header(thing));
     one.refs.store(1, Relaxed);
     (one.kind, one.end) = (kind, end);
@@ -355,7 +371,7 @@ pub extern "C" fn rethrow_from(caller: *const Caller) -> ! {
     stop_program(way)
 }
 
-extern "C" fn begin_catch(way: *mut Thrown) -> *mut u8 {
+pub extern "C" fn begin_catch(way: *mut Thrown) -> *mut u8 {
     let caught = &thread::me().caught;
     let one = of(way);
     if !is_ours(way) {
@@ -376,7 +392,7 @@ extern "C" fn begin_catch(way: *mut Thrown) -> *mut u8 {
     waiting.set(waiting.get().saturating_sub(1));
     h.adjusted
 }
-extern "C" fn end_catch() {
+pub extern "C" fn end_catch() {
     let caught = &thread::me().caught;
     let one: *mut Header = caught.get().cast();
     if one.is_null() {
@@ -484,6 +500,8 @@ fn stop_program(way: *mut Thrown) -> ! {
     }
     if way.is_null() || !is_ours(way) {
         say("the program gave up");
+    } else if objc::is_taken(at(of(way)).kind) {
+        objc::nobody_takes(get(at(of(way)).thing.cast()));
     } else {
         let one = at(of(way));
         let name = String::from_utf8_lossy(text(get(one.kind).name));
@@ -556,6 +574,9 @@ fn is_class(t: *const Type) -> bool {
 /// Whether one who asks for `wanted` takes a thing of `thrown`, and what they
 /// get: where that part of it is, or the pointer it is.
 fn takes(wanted: *const Type, thrown: *const Type, thing: *const u8) -> Option<*const u8> {
+    if objc::is_taken(wanted) || objc::is_taken(thrown) {
+        return (objc::is_taken(wanted) && objc::is_taken(thrown) && objc::takes(wanted, get(thing.cast()))).then_some(thing);
+    }
     if kind_of(wanted) == POINTER {
         let to_none = text(get(thrown).name) == b"Dn";
         if to_none {

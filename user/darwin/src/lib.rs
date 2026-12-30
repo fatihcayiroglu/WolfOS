@@ -9,21 +9,31 @@
 
 extern crate alloc;
 
+mod block;
+mod classes;
 mod cxx;
 mod cxxlib;
+mod cxxcount;
+mod cxxthread;
+mod dispatch;
+mod draw;
 mod file;
 mod folder;
+mod found;
+mod kit;
 mod load;
 mod lookup;
 mod lock;
 mod math;
 mod memory;
 mod names;
+mod objc;
 mod options;
 mod person;
 mod process;
 mod queue;
 mod raw;
+
 mod signal;
 mod socket;
 mod spawn;

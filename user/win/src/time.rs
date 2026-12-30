@@ -14,20 +14,9 @@ pub fn to_unix(time: u64) -> u64 {
     (time / 10_000_000).saturating_sub(TO_1970)
 }
 
-/// The time now. WolfOS says it in seconds; in between, ticks are counted.
+/// The time now; from 1970 on without a clock.
 pub fn file_time() -> u64 {
-    static START: crate::global::Global<Option<(u64, u64)>> = crate::global::Global::new(None);
-    let ticks = wolfos::ticks();
-    let now = wolfos::time().unwrap_or(0) * 100;
-    let mut start = START.get();
-    let (from, at) = *start.get_or_insert((now, ticks));
-    let mut counted = from + (ticks - at);
-    // The clock was set, or runs otherwise: never more than a second apart.
-    if counted < now || counted >= now + 200 {
-        *start = Some((now, ticks));
-        counted = now;
-    }
-    TO_1970 * 10_000_000 + counted * 100_000
+    TO_1970 * 10_000_000 + wolfos::exact_time().unwrap_or(0) * 100_000
 }
 
 pub extern "win64" fn system_time_as_file_time(to: *mut u64) {

@@ -1,13 +1,15 @@
 //! The way back through a program's functions when something is thrown: first
 //! up to one that takes it, then again, and each on the way cleans up.
 //!
-//! It goes through the program's functions only. What this library calls back
-//! into the program for, `qsort` for one, nothing can be thrown out of.
+//! It goes through the program's functions and through this library's own, which
+//! have nobody who would take it and clean nothing up: what is thrown out of
+//! what this library called, a button's action for one, leaves behind what the
+//! library had made until then.
 
 use core::{arch::naked_asm, ptr::null};
 
 use crate::{load::PROGRAM, raw};
-use wolfos_macho::unwind::{self, Function, RBP, RBX, RIP, RSP, Registers};
+use wolfos_macho::unwind::{self, Function, RBP, RBX, RIP, RSP, Registers, Tables};
 
 const FOREIGN: i32 = 1;
 const FATAL: i32 = 3;
@@ -99,14 +101,19 @@ from_caller! {
     backtrace rdx backtrace_from;
 }
 
-/// The function `r` goes on in, if the program says anything of it.
+/// Whose tables tell of the function at an address.
+fn tables(at: u64) -> &'static Tables {
+    let program = PROGRAM.get();
+    if (program.base as u64..program.end as u64).contains(&at) { &program.tables } else { &program.own_tables }
+}
+/// The function `r` goes on in, if anything is known of it.
 fn context(r: Registers) -> Option<Context> {
-    let tables = &PROGRAM.get().tables;
-    let function = unwind::find(&Own, tables, r[RIP].checked_sub(1)?)?;
+    let at = r[RIP].checked_sub(1)?;
+    let function = unwind::find(&Own, tables(at), at)?;
     Some(Context { r, function })
 }
 fn up(context: &Context) -> Option<Context> {
-    let r = unwind::step(&Own, &PROGRAM.get().tables, &context.function, &context.r)?;
+    let r = unwind::step(&Own, tables(context.at()), &context.function, &context.r)?;
     // The stack only grows the other way.
     if r[RSP] > context.r[RSP] { self::context(r) } else { None }
 }

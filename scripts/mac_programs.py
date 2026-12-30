@@ -5,10 +5,12 @@
 `check`, `into`, `crash`, `net`, `sh` and, in C++, `throws` are built here from
 tests/mac by clang and LLVM's linker, with a header of our own: there is nothing of Apple's in
 them. `check` and `throws` are there twice, with what is to be put right when they
-start said in the older way and in the newer. `kit` is in Rust, with Rust's own
+start said in the older way and in the newer. `objects`, in Objective-C with a
+header of our own too, keeps count of who holds what itself, `counted` is the same
+with the compiler doing it. `windows` has a window. `kit` is in Rust, with Rust's own
 library for macOS. ripgrep, fd, jq and Ninja are the files their projects
 published for macOS, taken only if every byte is as it was when they were first
-looked at.
+looked at. So are two of libui's examples, which have windows.
 They only ever run inside WolfOS.
 """
 from __future__ import annotations
@@ -36,6 +38,10 @@ PUBLISHED = [
     ("ninja", "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip",
      "89a287444b5b3e98f88a945afa50ce937b8ffd1dcc59c555ad9b1baf855298c9", "ninja"),
 ]
+# Those with windows: libui's own examples, with libui in them.
+LIBUI = ("https://github.com/andlabs/libui/releases/download/alpha4.1/examples-alpha4.1-darwin-amd64-static.tgz",
+         "3461d0bb560b89f9b88d3b0cbce2bd443f3fc36f9d1bdc1e465ad0395b175a3e")
+WINDOWS = ["controlgallery", "histogram"]
 
 
 def tool(name: str) -> str:
@@ -46,10 +52,10 @@ def tool(name: str) -> str:
     raise ValueError(f"{name} is not on this machine")
 
 
-def build(out: Path, name: str, source: str, system: str, *words: str) -> None:
+def build(out: Path, name: str, source: str, system: str, *words: str, kind: list[str] = []) -> None:
     thing = out / f"{name}.o"
-    own = ["-std=c++17", "-nostdinc++"] if source.endswith(".cc") else []
-    subprocess.run([tool("clang"), "-target", f"x86_64-apple-macos{system}", *own, "-O1", "-Wall", "-Wextra", "-Werror", "-nostdinc", "-fno-builtin",
+    own = {".cc": ["-std=c++17", "-nostdinc++"], ".m": ["-fobjc-exceptions", "-fobjc-weak", "-fblocks"]}.get(Path(source).suffix, [])
+    subprocess.run([tool("clang"), "-target", f"x86_64-apple-macos{system}", *own, *kind, "-O1", "-Wall", "-Wextra", "-Werror", "-nostdinc", "-fno-builtin",
                     "-c", str(SOURCE / source), "-o", str(thing)], check=True)
     subprocess.run([tool("ld64.lld"), "-arch", "x86_64", "-platform_version", "macos", system, system, "-undefined", "dynamic_lookup", *words,
                     "-o", str(out / name), str(thing), str(SOURCE / "libSystem.tbd")], check=True)
@@ -82,7 +88,14 @@ def main() -> int:
         build(out, "chained", "check.c", "11.0", "-fixup_chains")
         build(out, "throws", "throws.cc", "10.15")
         build(out, "threw", "throws.cc", "11.0", "-fixup_chains")
+        build(out, "objects", "objects.m", "10.15")
+        build(out, "counted", "objects.m", "11.0", "-fixup_chains", kind=["-fobjc-arc", "-fobjc-arc-exceptions", "-Wno-arc-performSelector-leaks"])
+        build(out, "windows", "windows.m", "10.15")
         build_kit(out)
+        url, sha256 = LIBUI
+        examples = checked(fetch(url), sha256, None)
+        for name in WINDOWS:
+            (out / name).write_bytes(inside(examples, f"./{name}"))
         for name, url, sha256, part in PUBLISHED:
             (out / name).write_bytes(inside(checked(fetch(url), sha256, None), part))
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as error:

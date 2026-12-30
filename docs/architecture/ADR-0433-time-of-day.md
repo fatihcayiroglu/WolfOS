@@ -13,7 +13,9 @@
   kept in `settings.conf`; the status bar shows hours and minutes there, and
   `date` the whole of it.
 - Programs ask with system call 73, `TIME`: seconds since 1970 in UTC (0) or in
-  the user's zone (1), `-ENODEV` without a clock. The SDK turns them into a date
+  the user's zone (1), `-ENODEV` without a clock. With 2 it is hundredths of a
+  second in UTC, which begin with the ticks: programs that show finer time than
+  seconds need not find out where in the second they are (ADR-0560). The SDK turns them into a date
   (`wolf_date_at`, `Date::at`). `run today` prints one.
 - `disk check` reads every file of the volume against its checksum
   (`Volume::verify`, ADR-0207, used until now only by boot proofs) and names the

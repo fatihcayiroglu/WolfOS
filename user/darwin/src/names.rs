@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-use crate::{cxx, cxxlib, file, folder, load, lookup, math, memory, options, person, process, queue, signal, socket, spawn, stdio, stream, string, system, terminal, thread, time, unwind};
+use crate::{block, cxx, cxxcount, cxxlib, cxxthread, dispatch, file, folder, found, load, lookup, math, memory, objc, options, person, process, queue, signal, socket, spawn, stdio, stream, string, system, terminal, thread, time, unwind};
 
 /// Something at an address of this program.
 struct Place(*const ());
@@ -72,8 +72,7 @@ names! {
         cfgetispeed cfgetospeed cfmakeraw cfsetispeed cfsetospeed cfsetspeed tcdrain tcflush tcgetattr tcgetpgrp tcgetsid tcsetattr tcsetpgrp
         ttyname ttyname_r]
     [thread
-        _tlv_atexit _tlv_bootstrap dispatch_once_f dispatch_release dispatch_retain dispatch_semaphore_create dispatch_semaphore_signal
-        dispatch_semaphore_wait dispatch_time os_unfair_lock_lock os_unfair_lock_trylock os_unfair_lock_unlock pthread_attr_destroy
+        _tlv_atexit _tlv_bootstrap dispatch_once_f dispatch_time os_unfair_lock_lock os_unfair_lock_trylock os_unfair_lock_unlock pthread_attr_destroy
         pthread_attr_getdetachstate pthread_attr_getstacksize pthread_attr_init pthread_attr_setdetachstate pthread_attr_setstacksize
         pthread_cond_broadcast pthread_cond_destroy pthread_cond_init pthread_cond_signal pthread_cond_timedwait
         pthread_cond_timedwait_relative_np pthread_cond_wait pthread_condattr_destroy pthread_condattr_init pthread_create pthread_detach
@@ -189,12 +188,6 @@ names! {
     "_posix_spawn_file_actions_adddup2" spawn::add_dup2;
     "_posix_spawn_file_actions_addopen" spawn::add_open;
     "_posix_spawn_file_actions_addchdir_np" spawn::add_chdir;
-    "_CFRelease" time::release;
-    "_CFTimeZoneCopySystem" time::zone_of_system;
-    "_CFTimeZoneGetName" time::zone_name;
-    "_CFStringGetLength" time::string_length;
-    "_CFStringGetCStringPtr" time::string_pointer;
-    "_CFStringGetBytes" time::string_bytes;
     "__Unwind_RaiseException" unwind::raise;
     "__Unwind_Resume_or_Rethrow" unwind::raise;
     "__Unwind_DeleteException" unwind::delete;
@@ -243,9 +236,14 @@ fn thing(name: &str) -> Option<*const ()> {
     })
 }
 
+/// What Objective-C needs, and what is written in it.
+fn modern(name: &str) -> Option<*const ()> {
+    objc::find_name(name).or_else(|| block::find_name(name)).or_else(|| dispatch::find_name(name)).or_else(|| found::find_name(name))
+}
+
 /// Where it is; None for what is not there.
 pub fn find(name: &str) -> Option<*const ()> {
-    let known = |name: &str| NAMES.iter().find(|n| n.0 == name).map(|n| n.1.0).or_else(|| thing(name)).or_else(|| cxx::find(name)).or_else(|| cxxlib::find(name)).or_else(|| stream::find(name));
+    let known = |name: &str| NAMES.iter().find(|n| n.0 == name).map(|n| n.1.0).or_else(|| thing(name)).or_else(|| cxx::find(name)).or_else(|| cxxlib::find(name)).or_else(|| cxxthread::find(name)).or_else(|| cxxcount::find(name)).or_else(|| stream::find(name)).or_else(|| modern(name));
     // What is behind `$` says which of its kinds is meant. Here is only the
     // newest, but for those whose older records are others: these have it in
     // their name above.

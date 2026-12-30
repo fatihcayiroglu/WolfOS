@@ -109,6 +109,10 @@ fn add(at: *mut Text, count: usize, caller: *const Caller, fill: impl FnOnce(&mu
     at
 }
 
+/// A new text, where none was before.
+pub fn make(at: *mut Text, bytes: &[u8], caller: *const Caller) {
+    begin(at, bytes, caller);
+}
 extern "C" fn init(at: *mut Text, from: *const u8, count: usize, caller: *const Caller) {
     begin(at, raw::bytes(from, count), caller);
 }
@@ -444,12 +448,13 @@ from_caller! {
     t_no_function rdi no_function;
 }
 
-struct Name(&'static str, *const ());
+pub struct Name(pub &'static str, pub *const ());
 // SAFETY: it is only an address.
 unsafe impl Sync for Name {}
 macro_rules! table {
-    ($($name:literal $what:path;)*) => { &[$(Name($name, $what as *const ()),)*] };
+    ($($name:literal $what:path;)*) => { &[$($crate::cxxlib::Name($name, $what as *const ()),)*] };
 }
+pub(crate) use table;
 /// Names of `std::string`'s functions, without what they all have before.
 static TEXTS: &[Name] = table! {
     "C1ERKS5_" t_copy;
