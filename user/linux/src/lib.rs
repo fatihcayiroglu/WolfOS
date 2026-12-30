@@ -18,6 +18,7 @@ use alloc::{string::String, vec::Vec};
 use wolfos::Args;
 
 mod calls;
+mod family;
 mod files;
 mod folder;
 mod global;
@@ -25,6 +26,7 @@ mod linux;
 mod load;
 mod memory;
 mod open;
+mod process;
 mod signals;
 mod thread;
 mod time;
@@ -37,6 +39,18 @@ const SURROUNDINGS: [&str; 7] = ["PATH=/bin:/usr/bin", "HOME=/home", "PWD=/", "U
 
 fn main(args: Args) -> i32 {
     let mut words: Vec<String> = (1..args.len()).filter_map(|n| args.get(n)).map(String::from).collect();
+    // Started by one of the same kind, as a copy of it.
+    if let [first, region, at] = &words[..]
+        && first == "--copy"
+    {
+        let copied = match (region.parse(), at.parse()) {
+            (Ok(region), Ok(at)) => Linux::copied(region, at),
+            _ => return 2,
+        };
+        let Ok(linux) = copied else { return 1 };
+        *LINUX.get() = Some(linux);
+        trap::begin(true)
+    }
     let missing = words.first().is_some_and(|w| w == "--missing");
     if missing {
         words.remove(0);
@@ -63,7 +77,7 @@ fn main(args: Args) -> i32 {
         return 126;
     }
     *LINUX.get() = Some(linux);
-    trap::begin()
+    trap::begin(false)
 }
 
 entry!(main);

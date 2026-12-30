@@ -35,6 +35,8 @@ pub struct Action {
 }
 
 pub mod flag {
+    /// Nobody asks how children ended.
+    pub const NOCLDWAIT: u64 = 2;
     pub const SIGINFO: u64 = 4;
     pub const RESTORER: u64 = 0x0400_0000;
     pub const ONSTACK: u64 = 0x0800_0000;

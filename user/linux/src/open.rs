@@ -4,15 +4,18 @@ use alloc::{collections::VecDeque, rc::Rc, string::String, vec, vec::Vec};
 use core::cell::{Cell, RefCell};
 
 use crate::{
+    family,
     files::{self, Body, How, What},
     folder::Folder,
     linux::{Answer, Linux, Stop},
+    process::{Out, Way},
     thread::Wait,
 };
 use wolfos_linuxabi::{
     PAGE,
     errno::*,
-    path::{self, Device},
+    family::{Board, Moved},
+    path::{self, Device, Place},
     record::{self, About},
     signal::{self, Why},
 };
@@ -37,6 +40,75 @@ pub struct Pipe {
     /// How many have each end open.
     readers: Cell<usize>,
     writers: Cell<usize>,
+    /// Which one of the family's it is, once other processes have it too: then
+    /// the bytes are there.
+    shared: Cell<Option<usize>>,
+}
+
+impl Pipe {
+    fn board(&self) -> Option<(Board<'static>, usize)> {
+        self.shared.get().and_then(|n| Some((family::board()?, n)))
+    }
+    /// How many bytes are in it, and whether somebody reads and writes.
+    fn state(&self) -> (usize, bool, bool) {
+        match self.board() {
+            Some((board, n)) => board.pipe_state(n),
+            None => (self.bytes.borrow().len(), self.readers.get() != 0, self.writers.get() != 0),
+        }
+    }
+    /// Have others have it too.
+    fn share(&self, board: &Board<'_>) -> Result<(), u64> {
+        if self.shared.get().is_none() {
+            let mut bytes = self.bytes.borrow_mut();
+            let n = board.pipe(bytes.make_contiguous(), self.readers.get() != 0, self.writers.get() != 0).ok_or(EAGAIN)?;
+            bytes.clear();
+            self.shared.set(Some(n));
+        }
+        Ok(())
+    }
+    /// How much it holds at most.
+    fn room(&self) -> usize {
+        if self.shared.get().is_some() { wolfos_linuxabi::family::PIPE } else { PIPE }
+    }
+    fn read(&self, to: &mut [u8]) -> Moved {
+        if let Some((board, n)) = self.board() {
+            return board.read_pipe(n, to);
+        }
+        let mut bytes = self.bytes.borrow_mut();
+        if bytes.is_empty() {
+            return if self.writers.get() == 0 { Moved::Alone } else { Moved::Later };
+        }
+        let count = bytes.len().min(to.len());
+        to.iter_mut().zip(bytes.drain(..count)).for_each(|(to, b)| *to = b);
+        Moved::Bytes(count)
+    }
+    fn write(&self, from: &[u8]) -> Moved {
+        if let Some((board, n)) = self.board() {
+            return board.write_pipe(n, from);
+        }
+        if self.readers.get() == 0 {
+            return Moved::Alone;
+        }
+        let mut bytes = self.bytes.borrow_mut();
+        let room = PIPE - bytes.len();
+        if room < from.len().min(WHOLE) {
+            return Moved::Later;
+        }
+        let count = room.min(from.len());
+        bytes.extend(&from[..count]);
+        Moved::Bytes(count)
+    }
+    /// One end of it is closed; the last one here is told to the others.
+    fn less(&self, reads: bool) {
+        let count = if reads { &self.readers } else { &self.writers };
+        count.set(count.get() - 1);
+        if count.get() == 0
+            && let Some((board, n)) = self.board()
+        {
+            board.leave_pipe(n, reads, !reads);
+            family::tell();
+        }
+    }
 }
 const PIPE: usize = 64 * 1024;
 /// Writes up to this size are never mixed with others.
@@ -58,14 +130,19 @@ pub struct Open {
     pub full: String,
     pub flags: Cell<u64>,
     at: Cell<u64>,
+    /// Which of the family's places it is at, once other processes have it too.
+    place: Cell<Option<usize>>,
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
         match &self.kind {
-            Kind::Reads(pipe) => pipe.readers.set(pipe.readers.get() - 1),
-            Kind::Writes(pipe) => pipe.writers.set(pipe.writers.get() - 1),
+            Kind::Reads(pipe) => pipe.less(true),
+            Kind::Writes(pipe) => pipe.less(false),
             _ => {}
+        }
+        if let (Some(place), Some(board)) = (self.place.get(), family::board()) {
+            board.leave_place(place);
         }
     }
 }
@@ -77,7 +154,19 @@ impl Open {
             Kind::Writes(pipe) => pipe.writers.set(pipe.writers.get() + 1),
             _ => {}
         }
-        Rc::new(Self { kind, full: full.into(), flags: Cell::new(flags), at: Cell::new(0) })
+        Rc::new(Self { kind, full: full.into(), flags: Cell::new(flags), at: Cell::new(0), place: Cell::new(None) })
+    }
+    fn at(&self) -> u64 {
+        match (self.place.get(), family::board()) {
+            (Some(place), Some(board)) => board.at(place),
+            _ => self.at.get(),
+        }
+    }
+    fn set_at(&self, at: u64) {
+        match (self.place.get(), family::board()) {
+            (Some(place), Some(board)) => board.set_at(place, at),
+            _ => self.at.set(at),
+        }
     }
     fn reads(&self) -> bool {
         self.flags.get() & (3 | flag::PATH) != flag::WRONLY && self.flags.get() & flag::PATH == 0
@@ -92,9 +181,13 @@ impl Open {
         const ERR: u16 = 8;
         const HUP: u16 = 16;
         match &self.kind {
-            Kind::Reads(pipe) => (if pipe.bytes.borrow().is_empty() { 0 } else { IN }) | if pipe.writers.get() == 0 { HUP } else { 0 },
-            Kind::Writes(pipe) if pipe.readers.get() == 0 => OUT | ERR,
-            Kind::Writes(pipe) => if pipe.bytes.borrow().len() + WHOLE <= PIPE { OUT } else { 0 },
+            Kind::Reads(pipe) => match pipe.state() {
+                (held, _, writes) => (if held == 0 { 0 } else { IN }) | if writes { 0 } else { HUP },
+            },
+            Kind::Writes(pipe) => match pipe.state() {
+                (_, false, _) => OUT | ERR,
+                (held, ..) => if held + WHOLE <= pipe.room() { OUT } else { 0 },
+            },
             Kind::Count(count, _) => if count.get() != 0 { IN | OUT } else { OUT },
             // Nobody types into a program here: reading finds the end at once.
             _ => IN | OUT,
@@ -136,6 +229,115 @@ impl Table {
         }
         self.0[at] = entry;
     }
+    /// Everything is closed.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// What is open, each once.
+    fn opens(&self) -> Vec<Rc<Open>> {
+        let mut all: Vec<Rc<Open>> = Vec::new();
+        for entry in self.0.iter().flatten() {
+            if !all.iter().any(|open| Rc::ptr_eq(open, &entry.open)) {
+                all.push(entry.open.clone());
+            }
+        }
+        all
+    }
+    pub fn bodies(&self) -> impl Iterator<Item = Rc<Body>> {
+        self.opens().into_iter().filter_map(|open| if let Kind::File(body) = &open.kind { Some(body.clone()) } else { None })
+    }
+    /// Have all of it so that another process can have it too.
+    pub fn share(&self, board: &Board<'_>) -> Result<(), u64> {
+        for open in self.opens() {
+            match &open.kind {
+                Kind::Reads(pipe) | Kind::Writes(pipe) => pipe.share(board)?,
+                Kind::File(_) if open.place.get().is_none() => open.place.set(Some(board.place(open.at.get()).ok_or(EAGAIN)?)),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    /// Member `to` has it too from now on.
+    pub fn lend(&self, board: &Board<'_>, to: usize) {
+        for open in self.opens() {
+            if let Kind::Reads(pipe) | Kind::Writes(pipe) = &open.kind
+                && let Some(n) = pipe.shared.get()
+            {
+                board.lend_pipe(n, to, matches!(open.kind, Kind::Reads(_)), matches!(open.kind, Kind::Writes(_)));
+            }
+            if let Some(place) = open.place.get() {
+                board.lend_place(place, to);
+            }
+        }
+    }
+    /// The same table for a process that is a copy; `which` tells the files.
+    pub fn show(&self, out: &mut Out<'_>, which: impl Fn(&Rc<Body>) -> u64) -> Result<(), u64> {
+        let opens = self.opens();
+        out.number(opens.len() as u64)?;
+        for open in &opens {
+            let (kind, a, b) = match &open.kind {
+                Kind::Device(_) => (0, 0, 0),
+                Kind::File(body) => (1, which(body), open.place.get().unwrap_or(0) as u64),
+                Kind::Folder(_) => (2, 0, 0),
+                Kind::Reads(pipe) => (3, pipe.shared.get().unwrap_or(0) as u64, 0),
+                Kind::Writes(pipe) => (4, pipe.shared.get().unwrap_or(0) as u64, 0),
+                Kind::Count(count, ones) => (5, count.get(), u64::from(*ones)),
+            };
+            out.text(&open.full)?;
+            for number in [kind, a, b, open.flags.get(), open.at.get()] {
+                out.number(number)?;
+            }
+        }
+        out.number(self.0.len() as u64)?;
+        for entry in &self.0 {
+            let at = entry.as_ref().and_then(|e| Some((opens.iter().position(|open| Rc::ptr_eq(open, &e.open))?, e.closes)));
+            out.number(at.map_or(0, |(at, closes)| (at as u64 + 1) << 1 | u64::from(closes)))?;
+        }
+        Ok(())
+    }
+    pub fn shown(way: &mut impl Way, body: impl Fn(u64) -> Option<Rc<Body>>) -> Result<Self, u64> {
+        let (mut opens, mut pipes) = (Vec::new(), Vec::<Rc<Pipe>>::new());
+        let mut pipe = |n: u64| {
+            let n = Some(n as usize);
+            if let Some(pipe) = pipes.iter().find(|pipe| pipe.shared.get() == n) {
+                return pipe.clone();
+            }
+            let pipe = Rc::new(Pipe { shared: Cell::new(n), ..Pipe::default() });
+            pipes.push(pipe.clone());
+            pipe
+        };
+        for _ in 0..way.number(0)? {
+            let full = way.text("")?;
+            let [kind, a, b, flags, at] = [way.number(0)?, way.number(0)?, way.number(0)?, way.number(0)?, way.number(0)?];
+            let kind = match (kind, path::place(&full)) {
+                (0, Some(Place::Device(device))) => Kind::Device(device),
+                (1, _) => Kind::File(body(a).ok_or(EINVAL)?),
+                (2, _) => Kind::Folder(RefCell::default()),
+                (3, _) => Kind::Reads(pipe(a)),
+                (4, _) => Kind::Writes(pipe(a)),
+                (5, _) => Kind::Count(Cell::new(a), b != 0),
+                _ => return Err(EINVAL),
+            };
+            let open = Open::new(kind, &full, flags);
+            open.at.set(at);
+            if matches!(open.kind, Kind::File(_)) {
+                open.place.set(Some(b as usize));
+            }
+            opens.push(open);
+        }
+        let count = way.number(0)?;
+        if count > MOST as u64 {
+            return Err(EINVAL);
+        }
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            let at = way.number(0)?;
+            entries.push(((at >> 1) as usize).checked_sub(1).and_then(|n| opens.get(n)).map(|open| Entry { open: open.clone(), closes: at & 1 != 0 }));
+        }
+        Ok(Self(entries))
+    }
+
     pub fn close_for_program(&mut self) {
         self.0.iter_mut().filter(|e| e.as_ref().is_some_and(|e| e.closes)).for_each(|e| *e = None);
     }
@@ -251,28 +453,28 @@ impl Linux {
                 Ok(to.len() as u64)
             }
             Kind::File(body) => {
-                let at = place.unwrap_or(open.at.get());
+                body.settle(false)?;
+                let at = place.unwrap_or_else(|| open.at());
                 let count = body.read(at, to)? as u64;
                 if place.is_none() {
-                    open.at.set(at + count);
+                    open.set_at(at + count);
                 }
                 Ok(count)
             }
             Kind::Folder(_) => Err(EISDIR.into()),
             _ if place.is_some() => Err(ESPIPE.into()),
             Kind::Reads(pipe) => {
-                let mut bytes = pipe.bytes.borrow_mut();
-                if bytes.is_empty() && !to.is_empty() {
-                    if pipe.writers.get() == 0 {
-                        return Ok(0);
-                    }
-                    return self.not_yet(open);
+                if to.is_empty() {
+                    return Ok(0);
                 }
-                let count = bytes.len().min(to.len());
-                to.iter_mut().zip(bytes.drain(..count)).for_each(|(to, b)| *to = b);
-                drop(bytes);
-                self.news();
-                Ok(count as u64)
+                match pipe.read(to) {
+                    Moved::Bytes(count) => {
+                        self.pipe_news(pipe);
+                        Ok(count as u64)
+                    }
+                    Moved::Alone => Ok(0),
+                    Moved::Later => self.not_yet(open),
+                }
             }
             Kind::Count(count, ones) => {
                 let to = to.first_chunk_mut::<8>().ok_or(EINVAL)?;
@@ -301,30 +503,29 @@ impl Linux {
             Kind::Device(Device::Full) => Err(ENOSPC.into()),
             Kind::Device(_) => Ok(from.len() as u64),
             Kind::File(body) => {
-                let at = if open.flags.get() & flag::APPEND != 0 { body.size() } else { place.unwrap_or(open.at.get()) };
+                // Where others left it is known when it is this one's turn.
+                body.settle(true)?;
+                let at = if open.flags.get() & flag::APPEND != 0 { body.size() } else { place.unwrap_or_else(|| open.at()) };
                 body.write(at, from)?;
                 if place.is_none() {
-                    open.at.set(at + from.len() as u64);
+                    open.set_at(at + from.len() as u64);
                 }
                 Ok(from.len() as u64)
             }
             _ if place.is_some() => Err(ESPIPE.into()),
             Kind::Writes(pipe) => {
-                if pipe.readers.get() == 0 {
-                    let id = self.running;
-                    self.send(Some(id), Why { signal: signal::PIPE, ..Why::default() })?;
-                    return Err(EPIPE.into());
+                match pipe.write(from) {
+                    Moved::Bytes(count) => {
+                        self.pipe_news(pipe);
+                        Ok(count as u64)
+                    }
+                    Moved::Later => self.not_yet(open),
+                    Moved::Alone => {
+                        let id = self.running;
+                        self.send(Some(id), Why { signal: signal::PIPE, ..Why::default() })?;
+                        Err(EPIPE.into())
+                    }
                 }
-                let mut bytes = pipe.bytes.borrow_mut();
-                let room = PIPE - bytes.len();
-                if room < from.len().min(WHOLE) {
-                    return self.not_yet(open);
-                }
-                let count = room.min(from.len());
-                bytes.extend(&from[..count]);
-                drop(bytes);
-                self.news();
-                Ok(count as u64)
             }
             Kind::Count(count, _) => {
                 let more = u64::from_le_bytes(*from.first_chunk::<8>().ok_or(EINVAL)?);
@@ -349,7 +550,14 @@ impl Linux {
             return Err(EAGAIN.into());
         }
         self.me().woken = false;
-        Err(Stop::Wait(Wait { until: self.until(None), outside: false }))
+        let outside = matches!(&open.kind, Kind::Reads(pipe) | Kind::Writes(pipe) if pipe.shared.get().is_some());
+        Err(Stop::Wait(Wait { until: self.until(None), outside }))
+    }
+    fn pipe_news(&mut self, pipe: &Pipe) {
+        self.news();
+        if pipe.shared.get().is_some() {
+            family::tell();
+        }
     }
     /// Something changed that a thread may wait for.
     fn news(&mut self) {
@@ -415,19 +623,19 @@ impl Linux {
         };
         let from = match whence {
             0 => 0,
-            1 => open.at.get(),
+            1 => open.at(),
             2 => size,
             // DATA, HOLE: files here have no holes but for the one at the end.
             3 | 4 if (0..size as i64).contains(&offset) => {
                 let at = if whence == 3 { offset as u64 } else { size };
-                open.at.set(at);
+                open.set_at(at);
                 return Ok(at);
             }
             3 | 4 => return Err(Stop::Errno(6)),
             _ => return Err(EINVAL.into()),
         };
         let at = (from as i64).checked_add(offset).filter(|&at| at >= 0).ok_or(EINVAL)? as u64;
-        open.at.set(at);
+        open.set_at(at);
         Ok(at)
     }
 
@@ -540,7 +748,7 @@ impl Linux {
             }
             6 | 7 | 37 | 38 => Ok(0),
             // GETPIPE_SZ
-            1032 if matches!(open.kind, Kind::Reads(_) | Kind::Writes(_)) => Ok(PIPE as u64),
+            1032 => if let Kind::Reads(pipe) | Kind::Writes(pipe) = &open.kind { Ok(pipe.room() as u64) } else { Err(EBADF.into()) },
             _ => Err(EINVAL.into()),
         }
     }
@@ -565,8 +773,8 @@ impl Linux {
             // FIONREAD
             0x541b => {
                 let count = match &open.kind {
-                    Kind::Reads(pipe) => pipe.bytes.borrow().len() as u64,
-                    Kind::File(body) => body.size().saturating_sub(open.at.get()),
+                    Kind::Reads(pipe) => pipe.state().0 as u64,
+                    Kind::File(body) => body.size().saturating_sub(open.at()),
                     _ => return Err(ENOTTY.into()),
                 };
                 self.put(value, count as u32)?;
@@ -607,7 +815,7 @@ impl Linux {
             return Ok(0);
         }
         self.me().woken = false;
-        Err(Stop::Wait(Wait { until, outside: false }))
+        Err(Stop::Wait(Wait { until, outside: family::board().is_some() }))
     }
 
     /// `select` and `pselect6`: sets of 1024 bits to read, to write, and of

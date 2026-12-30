@@ -80,6 +80,9 @@ impl Linux {
     /// can run nothing has changed.
     pub fn load(&mut self, given: &str, words: Vec<Vec<u8>>, surroundings: Vec<Vec<u8>>) -> Result<(), Refused> {
         let (mut full, mut words) = (path::full(&self.here, given), words);
+        if path::place(&full) == Some(path::Place::Program) {
+            full = files::program();
+        }
         let (mut body, mut head) = read(&full)?;
         let mut left = SCRIPTS;
         while let Some((interpreter, word)) = script(&head) {
@@ -113,7 +116,7 @@ impl Linux {
             && had
         {
             println!("linux: {}: {}", full, why.text());
-            self.end(128 + wolfos_linuxabi::signal::KILL as i32);
+            self.end(crate::process::End::Signal(wolfos_linuxabi::signal::KILL));
         }
         done
     }

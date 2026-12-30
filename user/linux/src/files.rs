@@ -14,10 +14,16 @@ use alloc::{
 };
 use core::cell::{Cell, RefCell};
 
-use crate::{global::Global, time};
+use crate::{
+    family,
+    global::Global,
+    process::{Out, Way},
+    time,
+};
 use wolfos::{File, NewFile};
 use wolfos_linuxabi::{
     errno::*,
+    family::{Board, file as hash},
     path::{self, Device, Place},
     record::{self, About},
 };
@@ -43,16 +49,49 @@ pub struct Kept {
     /// Not saved yet.
     changed: Cell<bool>,
     date: Cell<u64>,
+    /// How many files the family had saved when this was read.
+    seen: Cell<u32>,
 }
 
 /// A file on the volume, as it was when it was opened.
 pub struct Held {
-    file: RefCell<File>,
+    native: String,
+    /// Only the last few that were read are open, as WolfOS has few open files
+    /// for all programs.
+    file: RefCell<Option<File>>,
+    /// The reading it was last used for.
+    used: Cell<u64>,
     size: u64,
     date: u64,
 }
 
 static OPEN: Global<Vec<Weak<Body>>> = Global::new(Vec::new());
+
+/// Files on the volume that this process has, and how often one was read.
+static HELD: Global<(Vec<Weak<Body>>, u64)> = Global::new((Vec::new(), 0));
+/// How many of them are open at a time.
+const READING: usize = 2;
+
+fn held(held: Held) -> Rc<Body> {
+    let body = Rc::new(Body::Held(held));
+    let mut all = HELD.get();
+    all.0.retain(|body| body.strong_count() != 0);
+    all.0.push(Rc::downgrade(&body));
+    drop(all);
+    close_but(READING);
+    body
+}
+
+/// Close all but the `most` that were read last.
+pub fn close_but(most: usize) {
+    let mut open: Vec<Rc<Body>> = HELD.get().0.iter().filter_map(Weak::upgrade).filter(|body| matches!(&**body, Body::Held(held) if held.file.borrow().is_some())).collect();
+    open.sort_by_key(|body| core::cmp::Reverse(if let Body::Held(held) = &**body { held.used.get() } else { 0 }));
+    for body in open.iter().skip(most) {
+        if let Body::Held(held) = &**body {
+            *held.file.borrow_mut() = None;
+        }
+    }
+}
 
 /// The kept file at a place on the volume.
 fn opened(native: &str) -> Option<Rc<Body>> {
@@ -62,7 +101,10 @@ fn opened(native: &str) -> Option<Rc<Body>> {
 impl Body {
     pub fn size(&self) -> u64 {
         match self {
-            Self::Kept(kept) => kept.bytes.borrow().len() as u64,
+            Self::Kept(kept) => {
+                kept.look_again();
+                kept.bytes.borrow().len() as u64
+            }
             Self::Held(held) => held.size,
         }
     }
@@ -77,6 +119,7 @@ impl Body {
     pub fn read(&self, at: u64, to: &mut [u8]) -> Result<usize, u64> {
         match self {
             Self::Kept(kept) => {
+                kept.look_again();
                 let bytes = kept.bytes.borrow();
                 let from = bytes.get(usize::try_from(at).unwrap_or(usize::MAX)..).unwrap_or(&[]);
                 let count = from.len().min(to.len());
@@ -87,7 +130,22 @@ impl Body {
                 if at >= held.size || to.is_empty() {
                     return Ok(0);
                 }
+                if held.file.borrow().is_none() {
+                    close_but(READING - 1);
+                    // It has to be what it was.
+                    let info = wolfos::file_info(&held.native).map_err(|_| EIO)?;
+                    if (info.size, info.date) != (held.size, held.date) {
+                        return Err(EIO);
+                    }
+                    *held.file.borrow_mut() = Some(have(&held.native)?);
+                }
+                held.used.set({
+                    let count = &mut HELD.get().1;
+                    *count += 1;
+                    *count
+                });
                 let mut file = held.file.borrow_mut();
+                let file = file.as_mut().ok_or(EIO)?;
                 file.seek(at as i64, 0)?;
                 let mut done = 0;
                 while done < to.len() {
@@ -114,6 +172,7 @@ impl Body {
 
     pub fn write(&self, at: u64, from: &[u8]) -> Result<(), u64> {
         let kept = self.kept()?;
+        kept.own_turn()?;
         let end = at.checked_add(from.len() as u64).filter(|&end| end <= MOST).ok_or(EFBIG)? as usize;
         let mut bytes = kept.bytes.borrow_mut();
         if bytes.len() < end {
@@ -131,6 +190,7 @@ impl Body {
         if size > MOST {
             return Err(EFBIG);
         }
+        kept.own_turn()?;
         let mut bytes = kept.bytes.borrow_mut();
         let more = (size as usize).saturating_sub(bytes.len());
         bytes.try_reserve(more).map_err(|_| ENOSPC)?;
@@ -146,6 +206,107 @@ impl Body {
             Self::Held(_) => Ok(()),
         }
     }
+
+    /// Before a place in it is read that another process may have moved: its
+    /// turn is this one's, if it `writes`.
+    pub fn settle(&self, writes: bool) -> Result<(), u64> {
+        match self {
+            Self::Kept(kept) if writes => kept.own_turn(),
+            Self::Kept(kept) => {
+                kept.look_again();
+                Ok(())
+            }
+            Self::Held(_) => Ok(()),
+        }
+    }
+
+    /// The same file in a process that is a copy of this one. One without a
+    /// name goes over as it is: from then on each has its own.
+    pub fn show(&self, out: &mut Out<'_>) -> Result<(), u64> {
+        match self {
+            Self::Kept(kept) => {
+                // It may be removed since.
+                kept.look_again();
+                let native = kept.native.borrow();
+                let bytes = kept.bytes.borrow();
+                out.number(if native.is_some() { 1 } else { 0 })?;
+                out.text(native.as_deref().unwrap_or(""))?;
+                out.number(bytes.len() as u64)?;
+                out.number(kept.date.get())?;
+                if native.is_none() {
+                    out.give(&bytes)?;
+                }
+            }
+            Self::Held(held) => {
+                out.number(2)?;
+                out.text(&held.native)?;
+                out.number(held.size)?;
+                out.number(held.date)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn shown(way: &mut impl Way) -> Result<Rc<Self>, u64> {
+        let (kind, native) = (way.number(0)?, way.text("")?);
+        let (size, date) = (way.number(0)?, way.number(0)?);
+        let on_volume = |native| Held { native, file: RefCell::new(None), used: Cell::new(0), size, date };
+        match kind {
+            0 => {
+                if size > MOST {
+                    return Err(EINVAL);
+                }
+                let mut bytes = alloc::vec![0; size as usize];
+                way.bytes(&mut bytes)?;
+                Ok(keep(None, bytes, date, 0))
+            }
+            // The other one may not know yet what a third one did to it.
+            1 => whole(native),
+            _ => Ok(held(on_volume(native))),
+        }
+    }
+}
+
+/// How long to wait for another process that changes the same file.
+const PATIENCE: u32 = 1000;
+
+/// Wait until this process may read a file of the volume, or change it if it
+/// `writes`.
+fn wait_for(native: &str, writes: bool) -> Result<(), u64> {
+    let Some(board) = family::others() else { return Ok(()) };
+    let file = hash(native);
+    for _ in 0..PATIENCE {
+        if board.claim(file, writes) {
+            return Ok(());
+        }
+        // The other one may wait for one that this one has.
+        make_way(&board);
+        family::tell();
+        wolfos::sleep(1);
+    }
+    Err(EBUSY)
+}
+
+/// The volume has what this process did to a file.
+fn done_with(native: &str) {
+    if let Some(board) = family::board() {
+        board.saved(hash(native));
+        family::tell();
+    }
+}
+
+/// All that this process changed is on the volume, for the others to see.
+pub fn settle_all(board: &Board<'_>) {
+    // Whoever closes the file learns if that fails.
+    if save_all().is_ok() {
+        board.release();
+    }
+}
+
+/// Save what another process waits for.
+pub fn make_way(board: &Board<'_>) {
+    if board.is_wanted() {
+        settle_all(board);
+    }
 }
 
 impl Kept {
@@ -158,7 +319,50 @@ impl Kept {
         let Some(native) = native.as_ref().filter(|_| self.changed.get()) else { return Ok(()) };
         write(native, &self.bytes.borrow())?;
         self.changed.set(false);
+        done_with(native);
         Ok(())
+    }
+
+    /// This process is the one that changes it, and has it as it is.
+    fn own_turn(&self) -> Result<(), u64> {
+        let native = self.native.borrow().clone();
+        if let Some(native) = native.filter(|_| !self.changed.get() && family::board().is_some()) {
+            wait_for(&native, true)?;
+            self.read_again(&native)?;
+        }
+        Ok(())
+    }
+    /// The same to read it.
+    fn look_again(&self) {
+        let native = self.native.borrow().clone();
+        if let Some(native) = native.filter(|_| !self.changed.get() && family::board().is_some()) {
+            // One that never comes to an end leaves it as it was.
+            let _ = wait_for(&native, false).and_then(|()| self.read_again(&native));
+        }
+    }
+    /// Another process may have saved it since.
+    fn read_again(&self, native: &str) -> Result<(), u64> {
+        let Some(board) = family::board() else { return Ok(()) };
+        let now = board.sequence();
+        if !board.changed(hash(native), self.seen.get()) {
+            self.seen.set(now);
+            return Ok(());
+        }
+        match look(native).and_then(|info| have(native).map(|file| (info, file))) {
+            Ok((info, file)) => {
+                let held = Held { native: native.into(), file: RefCell::new(Some(file)), used: Cell::new(0), size: info.size, date: info.date };
+                *self.bytes.borrow_mut() = held.all()?;
+                self.date.set(info.date);
+            }
+            // Removed: who has it open goes on with it.
+            Err(ENOENT) => *self.native.borrow_mut() = None,
+            Err(errno) => return Err(errno),
+        }
+        self.seen.set(now);
+        Ok(())
+    }
+    pub fn is_changed(&self) -> bool {
+        self.changed.get()
     }
 }
 
@@ -191,9 +395,13 @@ fn write(native: &str, bytes: &[u8]) -> Result<(), u64> {
 }
 
 fn hold(native: &str, info: &wolfos::Info) -> Result<Held, u64> {
+    Ok(Held { native: native.into(), file: RefCell::new(Some(have(native)?)), used: Cell::new(0), size: info.size, date: info.date })
+}
+
+fn have(native: &str) -> Result<File, u64> {
     for _ in 0..300 {
         match File::open(native) {
-            Ok(file) => return Ok(Held { file: RefCell::new(file), size: info.size, date: info.date }),
+            Ok(file) => return Ok(file),
             Err(EAGAIN | ENOMEM | EMFILE) => wolfos::sleep(1),
             Err(errno) => return Err(errno),
         }
@@ -201,8 +409,14 @@ fn hold(native: &str, info: &wolfos::Info) -> Result<Held, u64> {
     Err(EMFILE)
 }
 
-fn keep(native: String, bytes: Vec<u8>, date: u64) -> Rc<Body> {
-    let body = Rc::new(Body::Kept(Kept { native: RefCell::new(Some(native)), bytes: RefCell::new(bytes), changed: Cell::new(false), date: Cell::new(date) }));
+/// How many files the family has saved: asked before one is read, so that what
+/// is saved meanwhile is not missed.
+fn sequence() -> u32 {
+    family::board().map_or(0, |board| board.sequence())
+}
+
+fn keep(native: Option<String>, bytes: Vec<u8>, date: u64, seen: u32) -> Rc<Body> {
+    let body = Rc::new(Body::Kept(Kept { seen: Cell::new(seen), native: RefCell::new(native), bytes: RefCell::new(bytes), changed: Cell::new(false), date: Cell::new(date) }));
     let mut open = OPEN.get();
     open.retain(|body| body.strong_count() != 0);
     open.push(Rc::downgrade(&body));
@@ -251,6 +465,8 @@ fn look(native: &str) -> Result<wolfos::Info, u64> {
         // Nothing may ever have been written there; it is there all the same.
         return Ok(wolfos::Info { size: 0, folder: true, own: true, date: 0 });
     }
+    // Another process may have more of it than the volume.
+    let _ = wait_for(native, false);
     wolfos::file_info(native)
 }
 
@@ -299,7 +515,7 @@ pub fn open(full: &str, how: How) -> Result<What, u64> {
         _ => {}
     }
     let native = native(full)?;
-    let there = opened(&native);
+    let (seen, there) = (sequence(), opened(&native));
     if let Some(body) = there {
         if how.new && how.makes {
             return Err(EEXIST);
@@ -318,7 +534,7 @@ pub fn open(full: &str, how: How) -> Result<What, u64> {
             mine(full)?;
             // Saved at once: others may look whether it is there.
             write(&native, &[])?;
-            return Ok(What::File(keep(native, Vec::new(), time::day() / time::SECOND)));
+            return Ok(What::File(keep(Some(native), Vec::new(), time::day() / time::SECOND, seen)));
         }
         Err(errno) => return Err(errno),
     };
@@ -329,39 +545,53 @@ pub fn open(full: &str, how: How) -> Result<What, u64> {
         return if how.writes || how.makes { Err(EISDIR) } else { Ok(What::Folder) };
     }
     if !how.writes && !how.empties {
-        let held = hold(&native, &info)?;
         if info.size > SMALL {
-            return Ok(What::File(Rc::new(Body::Held(held))));
+            return Ok(What::File(held(hold(&native, &info)?)));
         }
-        return whole(native, held).map(What::File);
+        return whole(native).map(What::File);
     }
     mine(full)?;
     if how.empties {
-        let body = keep(native, Vec::new(), info.date);
+        let body = keep(Some(native), Vec::new(), info.date, seen);
         body.cut(0)?;
         return Ok(What::File(body));
     }
     if info.size > MOST {
         return Err(EFBIG);
     }
-    let held = hold(&native, &info)?;
-    whole(native, held).map(What::File)
+    whole(native).map(What::File)
 }
 
-fn whole(native: String, held: Held) -> Result<Rc<Body>, u64> {
-    let (size, date) = (held.size as usize, held.date);
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size).map_err(|_| ENOMEM)?;
-    bytes.resize(size, 0);
-    let count = Body::Held(held).read(0, &mut bytes)?;
-    bytes.truncate(count);
-    Ok(keep(native, bytes, date))
+/// A file of ours, as it is now: its size is asked for after `sequence`, so that
+/// one who saves it in between is seen later.
+fn whole(native: String) -> Result<Rc<Body>, u64> {
+    let seen = sequence();
+    let held = hold(&native, &look(&native)?)?;
+    let date = held.date;
+    Ok(keep(Some(native), held.all()?, date, seen))
+}
+
+impl Held {
+    fn all(self) -> Result<Vec<u8>, u64> {
+        let size = self.size as usize;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| ENOMEM)?;
+        bytes.resize(size, 0);
+        let count = Body::Held(self).read(0, &mut bytes)?;
+        bytes.truncate(count);
+        Ok(bytes)
+    }
 }
 
 /// Save every open file that was written.
 pub fn save_all() -> Result<(), u64> {
     let open: Vec<Rc<Body>> = OPEN.get().iter().filter_map(Weak::upgrade).collect();
     open.iter().map(|body| body.save()).fold(Ok(()), |all, one| all.and(one))
+}
+
+/// Whether any was written since.
+pub fn are_changed() -> bool {
+    OPEN.get().iter().filter_map(Weak::upgrade).any(|body| matches!(&*body, Body::Kept(kept) if kept.is_changed()))
 }
 
 /// Everything saved stays if the power goes.
@@ -384,7 +614,10 @@ pub fn remove(full: &str, folder: bool) -> Result<(), u64> {
         (false, true) => return Err(EISDIR),
         _ => {}
     }
-    wolfos::remove(own(&native))?;
+    wait_for(&native, true)?;
+    let gone = wolfos::remove(own(&native));
+    done_with(&native);
+    gone?;
     // Who has it open goes on with it; nobody else finds it.
     if let Some(Body::Kept(kept)) = opened(&native).as_deref() {
         *kept.native.borrow_mut() = None;
@@ -421,7 +654,11 @@ pub fn rename(from: &str, to: &str, over: bool) -> Result<(), u64> {
         save_all()?;
     }
     let gone = opened(&place);
-    wolfos::rename(own(&source), own(&place))?;
+    wait_for(&place, true)?;
+    let done = wolfos::rename(own(&source), own(&place));
+    done_with(&source);
+    done_with(&place);
+    done?;
     if let Some(Body::Kept(kept)) = gone.as_deref() {
         *kept.native.borrow_mut() = None;
     }

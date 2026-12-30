@@ -4,6 +4,7 @@ use alloc::{boxed::Box, vec::Vec};
 
 use crate::{
     linux::{Answer, Linux, Stop},
+    process::End,
     time,
     trap::{self, VECTORS},
 };
@@ -70,11 +71,11 @@ mod clone {
 const MOST: usize = 128;
 
 impl Linux {
-    /// `clone(flags, stack, parent_tid, child_tid, tls)`: a thread. Another
-    /// process is refused as on a Linux without them.
+    /// `clone(flags, stack, parent_tid, child_tid, tls)`: a thread, or another
+    /// process.
     pub fn clone_thread(&mut self, [flags, stack, parent, child, tls, _]: [u64; 6]) -> Answer {
         if flags & (clone::VM | clone::THREAD) != clone::VM | clone::THREAD {
-            return self.not_there(56);
+            return if flags & clone::THREAD != 0 { Err(Stop::Errno(EINVAL)) } else { self.fork(flags, [stack, parent, child, tls]) };
         }
         if stack == 0 {
             return Err(Stop::Errno(EINVAL));
@@ -108,7 +109,7 @@ impl Linux {
     pub fn end_thread(&mut self, status: i32) -> Answer {
         let (id, clear) = (self.running, self.me().clear);
         if self.threads.len() == 1 {
-            self.end(status);
+            self.end(End::Exit(status as u8));
         }
         if clear != 0 && self.put(clear, 0u32).is_ok() {
             self.wake(clear, 1, u32::MAX);

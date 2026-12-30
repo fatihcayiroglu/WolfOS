@@ -129,8 +129,8 @@ pub fn ask(clock: bool) {
     }
 }
 
-/// Go on with the first thread.
-pub fn begin() -> ! {
+/// Go on with the first thread, or the one of a copy with its registers.
+pub fn begin(copy: bool) -> ! {
     // SAFETY: CPUID; XGETBV only where the first says that it is there.
     let mask = unsafe {
         let leaf = core::arch::x86_64::__cpuid(1);
@@ -144,6 +144,9 @@ pub fn begin() -> ! {
     };
     SAVED.store(mask, Ordering::Relaxed);
     fresh(vectors());
+    if copy && let Some(linux) = LINUX.get().as_mut() {
+        linux.begin_copy();
+    }
     ask(false);
     go_on()
 }

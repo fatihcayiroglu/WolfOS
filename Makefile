@@ -579,7 +579,8 @@ desktop-windows-smoke: windows-programs
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_windows_smoke.py
 	python3 scripts/qemu_desktop_windows_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/windows
 
-# Linux programs on the desktop: our own, ripgrep, fd and jq (ADR-0541).
+# Linux programs on the desktop: our own, published ones, and a shell, make and
+# linker of this machine (ADR-0541, ADR-0542).
 .PHONY: desktop-linux-smoke linux-programs
 linux-programs:
 	python3 scripts/linux_programs.py $(OUT)/linux

@@ -9,6 +9,14 @@ use wolfos_linuxabi::{PAGE, errno::*, space::{Fault, Pages, READ, WRITE}};
 
 pub struct Machine;
 
+impl Machine {
+    /// Pages `space` just made, to be written.
+    pub fn just_made(&mut self, at: u64, count: u64) -> &mut [u8] {
+        // SAFETY: they are there, and nobody else has them.
+        unsafe { core::slice::from_raw_parts_mut(at as *mut u8, (count * PAGE) as usize) }
+    }
+}
+
 /// WolfOS gives at most so many pages at once.
 const MOST: u64 = 4096;
 
@@ -87,6 +95,11 @@ impl Linux {
         // SAFETY: the pages are there, and stay so while the program stands
         // still; nobody keeps this for longer.
         Ok(unsafe { core::slice::from_raw_parts(at as *const u8, length as usize) })
+    }
+    /// Pages that `space` says are there; every one can be read.
+    pub fn bytes_there(&self, at: u64, length: u64) -> &[u8] {
+        // SAFETY: as it says, and they stay while this is borrowed.
+        unsafe { core::slice::from_raw_parts(at as *const u8, length as usize) }
     }
     /// The same to write into.
     pub fn room(&mut self, at: u64, length: u64) -> Result<&'static mut [u8], u64> {

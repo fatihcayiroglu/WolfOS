@@ -2180,12 +2180,14 @@ pub fn free_slots() -> usize {
     without_interrupts(|| table().slots.iter().filter(|slot| slot.is_none()).count())
 }
 
-/// `child` gets as much of the CPU as `parent` has, on the same CPUs.
-pub fn inherit_cpu(parent: u64, child: u64) -> Result<(), Error> {
+/// `child` was started by `parent`: it gets as much of the CPU, on the same
+/// CPUs, and the shared memory of its family (ADR-0542).
+pub fn inherit(parent: u64, child: u64) -> Result<(), Error> {
     without_interrupts(|| {
         let (priority, affinity) = live(parent).map(|p| (p.info.priority, p.info.affinity)).ok_or(Error::NoSuchProcess)?;
         let info = &mut live(child).ok_or(Error::NoSuchProcess)?.info;
         (info.priority, info.affinity) = (priority, affinity);
+        table().regions.started(parent, child);
         Ok(())
     })
 }
