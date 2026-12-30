@@ -1,5 +1,17 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (5) — WolfLinux'ta süreçler
+
+- `638683f`: 0542. `fork/vfork/clone/wait/kill`, süreçler arası boru, ortak dosya konumu ve sırası. Çekirdekte yalnızca `SHM_GRANT` pid 0
+  (aile izni). Düzeltilen gerçek hata: kopya süreç dosyayı ebeveynin eski boyutuyla okuyor, öncekinin yazdığını siliyordu.
+- Geçenler: `qemu_desktop_linux_smoke.py` 1 ve 2 işlemci (family 106 soru, dash betiği, make ve Ninja ile as+ld derlemesi),
+  `qemu_desktop_windows_smoke.py` 1 ve 2 işlemci, linuxabi 25, shared_memory 15, user_heap 10 test. Tam `make test` ve P0 bu commit'te koşmadı.
+- ac21e98 yerel kapısı: protected-desktop, desktop-session, desktop-hibernate, measured-start, e1000e, desktop-stop, desktop-windows geçti;
+  sleep, disk, offline, devices, wolfaudio, usb-sound ve `make test` sürüyor. Geçerse 0534..0540 için PR.
+- Uyarı: kapı `$S/mt/out/windows`'u yeniden üretir; elle koşulan Windows sınaması kendi kopyasını kullansın.
+- Sırada: WolfLinux soketleri ve epoll (ADR 0543).
+- Boş: ADR 0543, sistem çağrısı 98.
+
 ## Güncelleme 2026-12-30 (4) — WolfLinux
 
 - `b0f357a`: 0541 WolfLinux, ilk aşama. `user/linuxabi` (saf, 16 test), `user/linux` (program), çekirdekte `FS_BASE` (97) ve yükleyici programlar
