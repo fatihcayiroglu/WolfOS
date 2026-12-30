@@ -883,6 +883,7 @@ version = "0.1.0"
 dependencies = [
  "libm",
  "wolfos-linuxabi",
+ "wolfos-model",
 ]
 
 [[package]]

@@ -6,7 +6,11 @@
 
 extern crate alloc;
 
+pub mod keys;
+pub mod letters;
+pub mod lines;
+pub mod paint;
 pub mod path;
 pub mod shape;
-pub mod paint;
 pub mod solve;
+pub mod wire;

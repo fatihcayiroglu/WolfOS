@@ -156,6 +156,11 @@ pub const ERR: u16 = 8;
 pub const HUP: u16 = 16;
 pub const RDHUP: u16 = 0x2000;
 
+/// How large the collection of fonts is; 0 if WolfOS started without.
+fn fonts_size() -> u64 {
+    wolfos::fonts_size().unwrap_or(0)
+}
+
 pub struct Table(Vec<Option<Entry>>);
 pub const MOST: usize = 1024;
 
@@ -423,6 +428,22 @@ impl Linux {
                 wolfos::random(to).map_err(|_| EIO)?;
                 Ok(to.len() as u64)
             }
+            Kind::Device(Device::Fonts) => {
+                let at = place.unwrap_or_else(|| open.at());
+                let left = fonts_size().saturating_sub(at);
+                let most = to.len().min(left as usize);
+                let mut count = 0;
+                while count < most {
+                    match wolfos::fonts(at + count as u64, &mut to[count..most]) {
+                        Ok(0) | Err(_) => return Err(EIO.into()),
+                        Ok(now) => count += now,
+                    }
+                }
+                if place.is_none() {
+                    open.set_at(at + count as u64);
+                }
+                Ok(count as u64)
+            }
             Kind::File(body) => {
                 body.settle(false)?;
                 let at = place.unwrap_or_else(|| open.at());
@@ -485,6 +506,8 @@ impl Linux {
                 Ok(from.len() as u64)
             }
             Kind::Device(Device::Full) => Err(ENOSPC.into()),
+            // Nobody can add a font for others.
+            Kind::Device(Device::Fonts) => Err(EACCES.into()),
             Kind::Device(_) => Ok(from.len() as u64),
             Kind::File(body) => {
                 // Where others left it is known when it is this one's turn.
@@ -607,6 +630,7 @@ impl Linux {
         let size = match &open.kind {
             Kind::File(body) => body.size(),
             Kind::Folder(_) => 0,
+            Kind::Device(Device::Fonts) => fonts_size(),
             Kind::Device(device) if *device != Device::Terminal => return Ok(0),
             _ => return Err(ESPIPE.into()),
         };

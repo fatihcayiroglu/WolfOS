@@ -53,15 +53,18 @@ pub enum Device {
     Full,
     Random,
     Terminal,
+    /// The fonts WolfOS starts with, a TrueType collection: read as a file is.
+    Fonts,
 }
 
-pub const DEVICES: [(&str, Device); 6] = [
+pub const DEVICES: [(&str, Device); 7] = [
     ("null", Device::Null),
     ("zero", Device::Zero),
     ("full", Device::Full),
     ("random", Device::Random),
     ("urandom", Device::Random),
     ("tty", Device::Terminal),
+    ("wolf-fonts", Device::Fonts),
 ];
 
 /// Where a path from the root on is; None where there can be nothing.
@@ -124,6 +127,7 @@ mod tests {
         assert_eq!(place("/device/x"), Some(Place::Own("device/x".into())));
         assert_eq!(place("/dev"), Some(Place::Devices));
         assert_eq!(place("/dev/urandom"), Some(Place::Device(Device::Random)));
+        assert_eq!(place("/dev/wolf-fonts"), Some(Place::Device(Device::Fonts)));
         assert_eq!(place("/dev/sda"), None);
         assert_eq!(place("/proc/self/exe"), Some(Place::Program));
         assert_eq!(place("/proc/1/mem"), None);
