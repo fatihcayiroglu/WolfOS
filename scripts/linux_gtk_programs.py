@@ -80,6 +80,8 @@ def arrange(root: Path, out: Path) -> None:
     for name in CURSORS:
         put(f"usr/share/icons/default/cursors/{name}", (share / "icons/Adwaita/cursors" / name).read_bytes())
     put("usr/share/fonts/DejaVuSans.ttf", (share / "fonts/truetype/dejavu/DejaVuSans.ttf").read_bytes())
+    put("usr/share/icons/hicolor/index.theme", (share / "icons/hicolor/index.theme").read_bytes())
+    put("usr/share/pixmaps/l3afpad.png", (share / "pixmaps/l3afpad.png").read_bytes())
     put("etc/fonts/fonts.conf", FONTS.encode())
     put("usr/share/mime/magic", MAGIC)
     put("usr/share/mime/globs2", GLOBS.encode())

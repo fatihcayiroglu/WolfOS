@@ -153,6 +153,11 @@ static void signals(void)
     double kept = 1.5;
     __asm__ volatile("ud2" : "=a"(answer), "+x"(kept));
     ASK(came == SIGILL && answer == 7 && kept == 1.5);
+    /* A breakpoint is told once, and the program goes on behind it. */
+    signal(SIGTRAP, count);
+    came = 0;
+    __asm__ volatile("int3");
+    ASK(came == SIGTRAP);
     /* Blocked, it waits; the same twice comes once. */
     sigset_t set, was;
     signal(SIGUSR1, count);

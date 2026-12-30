@@ -589,6 +589,13 @@ desktop-linux-smoke: linux-programs
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_linux_smoke.py
 	python3 scripts/qemu_desktop_linux_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/linux
 
+# GTK 3 programs with their libraries, all as Ubuntu published them (ADR-0563).
+.PHONY: desktop-gtk-smoke
+desktop-gtk-smoke:
+	python3 scripts/linux_gtk_programs.py $(OUT)/gtk
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_gtk_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/gtk
+
 # Programs for macOS on the desktop (WolfDarwin, ADR-0544): own ones, made here
 # with clang and LLVM's linker, and ripgrep, fd and jq as they were published.
 .PHONY: desktop-mac-smoke mac-programs
