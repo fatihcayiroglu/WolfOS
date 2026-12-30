@@ -1463,6 +1463,31 @@ pub fn add(class: *mut Class, name: Sel, does: Imp, types: &'static str) {
 }
 extern "C" fn method_types_of_nothing() {}
 
+/// A class the program needs and that is not there: it starts without it, and
+/// ends when it wants an object of it, or of one of its own that is one of these.
+/// Who asks for it by its name is told that there is none.
+pub fn absent(name: &str) -> Option<*const ()> {
+    static KNOWN: Shared<BTreeMap<Vec<u8>, usize>> = Shared::new(BTreeMap::new());
+    extern "C" fn end(class: Id, _: Sel) -> ! {
+        let class = class.cast::<Class>();
+        let missing = core::iter::successors(Some(class), |one| Some(get(*one).parent).filter(|parent| !parent.is_null())).find(|one| KNOWN.take().values().any(|known| *known == *one as usize));
+        say(&alloc::format!("the program needs the class {}, which is not there", class_name(missing.unwrap_or(class))));
+        crate::process::abort()
+    }
+    let (own, meta) = match name.strip_prefix("_OBJC_CLASS_$_") {
+        Some(own) => (own, false),
+        None => (name.strip_prefix("_OBJC_METACLASS_$_")?, true),
+    };
+    let known = KNOWN.take().get(own.as_bytes()).copied();
+    let class = known.unwrap_or_else(|| {
+        let class = make(class("NSObject"), own.as_bytes(), None);
+        put_methods(get(class).meta, own_methods(does! { "alloc" end; "allocWithZone:" end; "new" end; }), true);
+        KNOWN.take().insert(own.as_bytes().to_vec(), class as usize);
+        class as usize
+    }) as *const Class;
+    Some(if meta { get(class).meta.cast_const().cast() } else { class.cast() })
+}
+
 /// The runtime's functions, and things, by the names programs ask for.
 pub fn find_name(name: &str) -> Option<*const ()> {
     if let Some(class_name) = name.strip_prefix("_OBJC_CLASS_$_") {

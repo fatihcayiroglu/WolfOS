@@ -150,6 +150,8 @@ extern "C" fn paragraph_create(settings: *const Setting, count: usize) -> Id {
 const FAMILY: &str = "NSFontFamilyAttribute";
 const SIZE: &str = "NSFontSizeAttribute";
 const TRAITS: &str = "NSCTFontTraitsAttribute";
+/// `kCTFontFormatTrueType`: what all of them are.
+const TRUE_TYPE: i64 = 3;
 fn record(wanted: Id) -> Id {
     kept::<Wanted>(wanted).0.get()
 }
@@ -186,7 +188,7 @@ fn described(font: Id) -> Id {
     ]);
     want(table::make(&[
         (word(FAMILY), word(family)), (word("NSFontNameAttribute"), objc::send!(font, "fontName")), (word("NSFontFaceAttribute"), word(&style)), (word(SIZE), number::real(size)),
-        (word(TRAITS), traits),
+        (word(TRAITS), traits), (word("FontFormatAttribute"), number::whole(TRUE_TYPE)),
     ]))
 }
 extern "C" fn font_descriptor(font: Id) -> Id {

@@ -13,6 +13,7 @@ mod block;
 mod classes;
 mod cxx;
 mod cxxlib;
+mod cxxshare;
 mod dispatch;
 mod file;
 mod folder;
