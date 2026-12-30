@@ -42,9 +42,8 @@ use wolfos_model::speech::Speaker;
 use wolfos_model::wolfgpu_backend::Report;
 use wolfos_model::boot_slots::SlotState;
 use wolfos_model::system_disk;
-use wolfos_model::write_behind::{Command, Drive, Failure};
 use crate::{
-    acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
+    acpi_walk, ap_desktop, app_files, app_windows, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
     win_calls,
 };
 use crate::user_app::{Demand, cycles};
@@ -93,76 +92,86 @@ impl Boot {
     }
 }
 
-/// The persistent disk, when a legacy IDE channel has one (ADR-0342).
-struct AtaDisk(ata_pio::Ata<ata_pio::LegacyPorts>, Command);
+/// The legacy IDE disk, which a live start never touches (ADR-0604).
+#[cfg(not(feature = "live-usb"))]
+mod legacy_disk {
+    use super::*;
+    use crate::ata_pio;
+    use wolfos_model::write_behind::{Command, Drive, Failure};
 
-fn ata_failure(error: ata_pio::AtaError) -> Failure {
-    match error {
-        ata_pio::AtaError::Timeout => Failure::Broken("command_timeout"),
-        _ => Failure::Refused,
-    }
-}
+    /// The persistent disk, when a legacy IDE channel has one (ADR-0342).
+    struct AtaDisk(ata_pio::Ata<ata_pio::LegacyPorts>, Command);
 
-/// One command at a time, moved by the processor itself.
-impl Drive for AtaDisk {
-    fn blocks(&self) -> u64 {
-        self.0.sectors()
-    }
-    fn start_read(&mut self, _: usize, lba: u64, count: usize) -> Result<(), Failure> {
-        self.1 = Command::Read(0);
-        self.0.start_read(lba, count).map_err(ata_failure)
-    }
-    fn take(&mut self, _: usize, blocks: &mut [u8]) {
-        self.0.take(blocks);
-    }
-    fn start_write(&mut self, _: usize, lba: u64, blocks: &[u8], _: bool) -> Result<(), Failure> {
-        self.1 = Command::Write(0);
-        self.0.start_write(lba, blocks).map_err(ata_failure)
-    }
-    fn start_flush(&mut self) -> Result<(), Failure> {
-        self.1 = Command::Flush;
-        self.0.start_flush().map_err(ata_failure)
-    }
-    fn finished(&mut self) -> Option<(Command, Result<(), Failure>)> {
-        Some((self.1, self.0.finished()?.map_err(ata_failure)))
-    }
-    fn restart(&mut self) -> Result<(), &'static str> {
-        self.0.restart();
-        Ok(())
-    }
-}
-
-static mut ATA_DISK: Option<AtaDisk> = None;
-
-/// A disk on the primary channel of a PCI IDE controller in
-/// compatibility mode. No port is touched unless PCI reports one, and no
-/// DMA or PCI command register is ever written.
-fn find_disk() -> Option<&'static mut dyn wolf_files::Disk> {
-    let mut legacy = None;
-    crate::pci::for_each_function(|address| {
-        let id = crate::pci::function_identity(address);
-        if ata_pio::legacy_primary(id.class, id.subclass, id.programming_interface) {
-            legacy = legacy.or(Some(address));
-        }
-    });
-    let Some(controller) = legacy else {
-        serial::write_line("WOLFOS_DISK_NONE reason=no_legacy_ide_channel");
-        return None;
-    };
-    match ata_pio::Ata::probe(ata_pio::LegacyPorts, ata_pio::PRIMARY, ata_pio::PRIMARY_CONTROL) {
-        Ok(ata) => {
-            serial::write_fmt(format_args!("WOLFOS_DISK_FOUND bus=ata_pio sectors={} dma=0\n", ata.sectors()));
-            crate::device_watch::claim(controller, "ATA PIO", false);
-            // SAFETY: boot CPU only, once, before the desk exists.
-            let slot = unsafe { &mut *(&raw mut ATA_DISK) };
-            Some(crate::desktop_disk::lend(slot.insert(AtaDisk(ata, Command::Flush))))
-        }
-        Err(error) => {
-            serial::write_fmt(format_args!("WOLFOS_DISK_NONE reason={error:?}\n"));
-            None
+    fn ata_failure(error: ata_pio::AtaError) -> Failure {
+        match error {
+            ata_pio::AtaError::Timeout => Failure::Broken("command_timeout"),
+            _ => Failure::Refused,
         }
     }
+
+    /// One command at a time, moved by the processor itself.
+    impl Drive for AtaDisk {
+        fn blocks(&self) -> u64 {
+            self.0.sectors()
+        }
+        fn start_read(&mut self, _: usize, lba: u64, count: usize) -> Result<(), Failure> {
+            self.1 = Command::Read(0);
+            self.0.start_read(lba, count).map_err(ata_failure)
+        }
+        fn take(&mut self, _: usize, blocks: &mut [u8]) {
+            self.0.take(blocks);
+        }
+        fn start_write(&mut self, _: usize, lba: u64, blocks: &[u8], _: bool) -> Result<(), Failure> {
+            self.1 = Command::Write(0);
+            self.0.start_write(lba, blocks).map_err(ata_failure)
+        }
+        fn start_flush(&mut self) -> Result<(), Failure> {
+            self.1 = Command::Flush;
+            self.0.start_flush().map_err(ata_failure)
+        }
+        fn finished(&mut self) -> Option<(Command, Result<(), Failure>)> {
+            Some((self.1, self.0.finished()?.map_err(ata_failure)))
+        }
+        fn restart(&mut self) -> Result<(), &'static str> {
+            self.0.restart();
+            Ok(())
+        }
+    }
+
+    static mut ATA_DISK: Option<AtaDisk> = None;
+
+    /// A disk on the primary channel of a PCI IDE controller in
+    /// compatibility mode. No port is touched unless PCI reports one, and no
+    /// DMA or PCI command register is ever written.
+    pub(super) fn find_disk() -> Option<&'static mut dyn wolf_files::Disk> {
+        let mut legacy = None;
+        crate::pci::for_each_function(|address| {
+            let id = crate::pci::function_identity(address);
+            if ata_pio::legacy_primary(id.class, id.subclass, id.programming_interface) {
+                legacy = legacy.or(Some(address));
+            }
+        });
+        let Some(controller) = legacy else {
+            serial::write_line("WOLFOS_DISK_NONE reason=no_legacy_ide_channel");
+            return None;
+        };
+        match ata_pio::Ata::probe(ata_pio::LegacyPorts, ata_pio::PRIMARY, ata_pio::PRIMARY_CONTROL) {
+            Ok(ata) => {
+                serial::write_fmt(format_args!("WOLFOS_DISK_FOUND bus=ata_pio sectors={} dma=0\n", ata.sectors()));
+                crate::device_watch::claim(controller, "ATA PIO", false);
+                // SAFETY: boot CPU only, once, before the desk exists.
+                let slot = unsafe { &mut *(&raw mut ATA_DISK) };
+                Some(crate::desktop_disk::lend(slot.insert(AtaDisk(ata, Command::Flush))))
+            }
+            Err(error) => {
+                serial::write_fmt(format_args!("WOLFOS_DISK_NONE reason={error:?}\n"));
+                None
+            }
+        }
+    }
 }
+#[cfg(not(feature = "live-usb"))]
+use legacy_disk::find_disk;
 
 /// The HHDM offset launches need; fixed before the desk starts.
 static HHDM: AtomicU64 = AtomicU64::new(0);
@@ -2974,7 +2983,16 @@ fn desktop(
     // A WolfFS volume on a persistent disk replaces the RAM disk; a blank
     // disk waits for `disk format`; any other disk is left alone.
     let mut spare: Option<&'static mut dyn wolf_files::Disk> = None;
-    if let Some(disk) = disk.or_else(find_disk) {
+    // A live start keeps to the RAM disk: no disk of the machine's is
+    // mounted, probed or formatted, whatever is typed (ADR-0604).
+    #[cfg(feature = "live-usb")]
+    let disk = {
+        serial::write_fmt(format_args!("WOLFOS_LIVE_NO_DISK offered={}\n", u8::from(disk.is_some())));
+        None::<&'static mut dyn wolf_files::Disk>
+    };
+    #[cfg(not(feature = "live-usb"))]
+    let disk = disk.or_else(find_disk);
+    if let Some(disk) = disk {
         match wolf_files.use_disk(disk) {
             Ok(()) => {}
             Err((disk, why)) => {
