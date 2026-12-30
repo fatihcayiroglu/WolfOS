@@ -85,6 +85,7 @@ pub mod display_mode_transaction;
 pub mod display_multi_connector;
 pub mod display_viewport;
 pub mod paint;
+pub mod pixel_order;
 pub mod people;
 pub mod bidi;
 pub mod fit;

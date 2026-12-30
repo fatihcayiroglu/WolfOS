@@ -58,7 +58,9 @@ not signed by a key the firmware knows, and no key is added to make it so.
 | Part | State | Evidence |
 |---|---|---|
 | BIOS (CSM) and UEFI start, Limine | works in QEMU | QEMU |
-| UEFI GOP and VBE framebuffer, 32 bits per pixel with 8:8:8 masks | works in QEMU; any other pixel format stops the boot before a screen exists | QEMU |
+| UEFI GOP and VBE framebuffer, 32 bits per pixel, blue in the low byte (BGRX) | works in QEMU | QEMU |
+| The same with red in the low byte (RGBX), as some GOP implementations give | drawn with red and blue traded (ADR-0606); no machine at hand gives it, so only the model's tests cover the order | model tests |
+| Any other pixel format (24 bits, 16 bits, other masks) | the desktop says `WOLFOS_DESKTOP_UNAVAILABLE` and stops | QEMU |
 | ACPI tables (RSDP, XSDT/RSDT, MADT, FADT, MCFG, DMAR, IVRS) | read and checked; firmware errors are refused | host, QEMU |
 | Local APIC in xAPIC mode, I/O APIC | in QEMU | QEMU |
 | Firmware that hands over with the local APIC in x2APIC mode (many newer UEFI PCs) | the desktop runs, its processors through MSRs; devices stay off (ADR-0601) | host, QEMU 9.2 built here |

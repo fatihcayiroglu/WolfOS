@@ -182,7 +182,7 @@ fn show(screen: &Frame, log: &[u8], again: bool) {
         for x in 0..screen.width as usize {
             // SAFETY: a pixel of the screen that is shown; nobody else draws
             // any more.
-            unsafe { screen.pixels.add(y * screen.stride + x).write_volatile(GROUND) };
+            unsafe { screen.pixels.add(y * screen.stride + x).write_volatile(screen.order.put(GROUND)) };
         }
     }
     line(screen, 2, LEFT, b"WolfOS had to stop. What was not saved is lost.");
@@ -210,7 +210,7 @@ fn line(screen: &Frame, row: usize, column: usize, text: &[u8]) {
                 }
                 let lit = x < CELL_W - 1 && bits.get(y).is_some_and(|row| row & 0x10 >> x != 0);
                 // SAFETY: inside the screen, as just seen; see `show`.
-                unsafe { screen.pixels.add(py * screen.stride + px).write_volatile(if lit { PLAIN } else { GROUND }) };
+                unsafe { screen.pixels.add(py * screen.stride + px).write_volatile(screen.order.put(if lit { PLAIN } else { GROUND })) };
             }
         }
     }
