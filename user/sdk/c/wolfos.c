@@ -480,6 +480,41 @@ i64 wolf_audio_drain(i64 handle) {
     return queued;
 }
 
+/* The desktop's clipboard (ADR-0553). */
+i64 wolf_clip_copy(i64 win, const char *text, size_t length) {
+    size_t at = 0;
+    if (length > 32768) return -EINVAL;
+    do {
+        size_t part = length - at < 4096 ? length - at : 4096;
+        i64 given = wolf_call(SYS_CLIP_SET, (u64)win, (u64)(text + at), (u64)at << 32 | part);
+        if (given < 0) return given;
+        at += part;
+    } while (at < length);
+    return 0;
+}
+i64 wolf_clip_paste(i64 win, char *to, size_t room) {
+    size_t at = 0;
+    if (!room) return -EINVAL;
+    while (at + 1 < room) {
+        size_t part = room - 1 - at < 4096 ? room - 1 - at : 4096;
+        i64 got = wolf_call(SYS_CLIP_GET, (u64)win, (u64)(to + at), (u64)at << 32 | part);
+        if (got < 0) return got;
+        if (!got) break;
+        at += (size_t)got;
+    }
+    /* Not the first bytes of a letter whose end did not fit. */
+    if (at + 1 == room) {
+        size_t start = at;
+        while (start && ((unsigned char)to[start - 1] & 0xc0) == 0x80) start--;
+        if (start && (unsigned char)to[start - 1] >= 0xc0) {
+            unsigned char first = (unsigned char)to[start - 1];
+            if (at - start + 1 < (first >= 0xf0 ? 4u : first >= 0xe0 ? 3u : 2u)) at = start - 1;
+        }
+    }
+    to[at] = 0;
+    return (i64)at;
+}
+
 /* What the person allows (ADR-0536). */
 i64 wolf_ask(u64 kind, const char *name) { return wolf_call(SYS_ASK, kind, (u64)name, strlen(name)); }
 i64 wolf_ask_wait(u64 kind, const char *name, u64 ticks) {

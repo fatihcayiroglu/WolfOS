@@ -11,13 +11,12 @@
 
 use wolfos_model::line_edit::{self, Step};
 use wolfos_model::speech::Language;
+use wolfos_model::clipboard::Clipboard;
 use wolfos_model::unicode_text;
 use wolfos_model::desk_words as words;
 
 /// The most text one file can hold in the editor.
 pub const TEXT_BYTES: usize = 8192;
-/// The clipboard's size.
-pub const CLIP_BYTES: usize = 1024;
 /// Edits kept for undo, and the most bytes one edit may remove or insert
 /// and still be undone.
 pub const UNDO: usize = 16;
@@ -116,7 +115,7 @@ pub struct Editor {
     cursor: usize,
     /// Where a Shift selection started, if one is active.
     anchor: Option<usize>,
-    clip: Bytes<CLIP_BYTES>,
+    clip: Clipboard,
     /// Undo history: `done` edits, of which the last `undone` were undone.
     history: [Edit; UNDO],
     done: usize,
@@ -145,7 +144,7 @@ impl Editor {
             len: 0,
             cursor: 0,
             anchor: None,
-            clip: Bytes::EMPTY,
+            clip: Clipboard::new(),
             history: [Edit::EMPTY; UNDO],
             done: 0,
             undone: 0,
@@ -182,14 +181,17 @@ impl Editor {
     /// The desktop's clipboard: what Ctrl+C or Ctrl+X last copied, here or
     /// in another application.
     pub fn clipboard(&self) -> &[u8] {
-        self.clip.get()
+        self.clip.text().as_bytes()
+    }
+
+    /// The same for what programs do with it.
+    pub fn clip(&mut self) -> &mut Clipboard {
+        &mut self.clip
     }
 
     /// Another application copied `text`.
     pub fn set_clipboard(&mut self, text: &str) {
-        if let Some(clip) = Bytes::of(text.as_bytes()) {
-            self.clip = clip;
-        }
+        self.clip.set(text.as_bytes());
     }
 
     /// An empty text with no file and no history; the clipboard stays.
@@ -313,13 +315,12 @@ impl Editor {
             }
             [CTRL_X] => {
                 if self.copy() {
-                    self.replace_selection(b"");
+                    self.replace_selection(Some(b""));
                 }
                 Request::Changed
             }
             [CTRL_V] => {
-                let clip = self.clip;
-                self.replace_selection(clip.get());
+                self.replace_selection(None);
                 Request::Changed
             }
             [CTRL_Z] => {
@@ -331,7 +332,7 @@ impl Editor {
                 Request::Changed
             }
             b"\r" => {
-                self.replace_selection(b"\n");
+                self.replace_selection(Some(b"\n"));
                 Request::Changed
             }
             [0x7f] | [0x08] => {
@@ -342,7 +343,7 @@ impl Editor {
                         self.anchor = Some(start);
                     }
                 }
-                self.replace_selection(b"");
+                self.replace_selection(Some(b""));
                 Request::Changed
             }
             b"\x1b[3~" => {
@@ -350,12 +351,12 @@ impl Editor {
                     let end = self.next(self.cursor);
                     self.anchor = (end > self.cursor).then_some(end);
                 }
-                self.replace_selection(b"");
+                self.replace_selection(Some(b""));
                 Request::Changed
             }
             [0x1b, b'[', rest @ ..] | [0x1b, b'O', rest @ ..] => self.movement(rest),
             _ if bytes[0] >= 0x20 && bytes[0] != 0x7f && core::str::from_utf8(bytes).is_ok() => {
-                self.replace_selection(bytes);
+                self.replace_selection(Some(bytes));
                 Request::Changed
             }
             _ => Request::None,
@@ -391,34 +392,33 @@ impl Editor {
 
     fn copy(&mut self) -> bool {
         let Some((start, end)) = self.selection() else { return false };
-        match Bytes::of(&self.text[start..end]) {
-            Some(clip) => {
-                self.clip = clip;
-                true
-            }
-            None => {
-                self.note = Note::Full;
-                false
-            }
+        let kept = self.clip.set(&self.text[start..end]);
+        if !kept {
+            self.note = Note::Full;
         }
+        kept
     }
 
-    /// Replace the selection (or nothing, at the cursor) with `with`.
-    fn replace_selection(&mut self, with: &[u8]) {
+    /// Replace the selection (or nothing, at the cursor) with `with`,
+    /// or with what the clipboard holds.
+    fn replace_selection(&mut self, with: Option<&[u8]>) {
+        let from = with.unwrap_or(self.clip.text().as_bytes());
+        let len = from.len();
         let (start, end) = self.selection().unwrap_or((self.cursor, self.cursor));
         self.anchor = None;
-        if start == end && with.is_empty() {
+        if start == end && len == 0 {
             return;
         }
-        if self.len - (end - start) + with.len() > TEXT_BYTES {
+        if self.len - (end - start) + len > TEXT_BYTES {
             self.note = Note::Full;
             return;
         }
         let before = self.cursor;
         let removed = Bytes::<UNDO_BYTES>::of(&self.text[start..end]);
-        let inserted = Bytes::<UNDO_BYTES>::of(with);
-        self.splice(start, end, with);
-        self.cursor = start + with.len();
+        let inserted = Bytes::<UNDO_BYTES>::of(from);
+        self.make_room(start, end, len);
+        self.text[start..start + len].copy_from_slice(with.unwrap_or(self.clip.text().as_bytes()));
+        self.cursor = start + len;
         self.dirty = true;
         self.undone = 0;
         match (removed, inserted) {
@@ -431,11 +431,14 @@ impl Editor {
     }
 
     fn splice(&mut self, start: usize, end: usize, with: &[u8]) {
-        let tail = self.len - end;
-        let new_end = start + with.len();
-        self.text.copy_within(end..self.len, new_end);
-        self.text[start..new_end].copy_from_slice(with);
-        self.len = new_end + tail;
+        self.make_room(start, end, with.len());
+        self.text[start..start + with.len()].copy_from_slice(with);
+    }
+
+    /// Room for `len` bytes where `start..end` was.
+    fn make_room(&mut self, start: usize, end: usize, len: usize) {
+        self.text.copy_within(end..self.len, start + len);
+        self.len = start + len + self.len - end;
     }
 
     fn remember(&mut self, edit: Edit) {

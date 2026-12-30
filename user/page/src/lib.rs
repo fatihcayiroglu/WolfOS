@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+pub mod choose;
 pub mod css;
 pub mod data;
 pub mod entities;

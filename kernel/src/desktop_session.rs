@@ -31,6 +31,7 @@ use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{AUTO, Viewport};
 use wolfos_model::process_calls;
 use wolfos_model::camera_service;
+use wolfos_model::clipboard;
 use wolfos_model::console_input;
 use wolfos_model::questions;
 use wolfos_model::power_policy;
@@ -570,6 +571,27 @@ impl win_calls::Windows for DeskWindows<'_, '_> {
     }
     fn image_destroy(&mut self, pid: u64, handle: u64) -> Result<(), win_calls::Refused> {
         self.0.image_destroy(pid, handle).map_err(refused)
+    }
+    fn clip_set(&mut self, pid: u64, handle: u64, at: usize, part: &[u8]) -> Result<u64, win_calls::Refused> {
+        let (clip, window) = self.0.program_clip(pid, handle).map_err(refused)?;
+        clip.give(window, at, part).map(|given| given as u64).map_err(no_clip)
+    }
+    fn clip_get(&mut self, pid: u64, handle: u64, at: usize, to: &mut [u8]) -> Result<usize, win_calls::Refused> {
+        let (clip, window) = self.0.program_clip(pid, handle).map_err(refused)?;
+        let text = clip.take(window, at).map_err(no_clip)?;
+        let len = text.len().min(to.len());
+        to[..len].copy_from_slice(&text[..len]);
+        Ok(len)
+    }
+    fn clip_any(&mut self, pid: u64, handle: u64) -> Result<bool, win_calls::Refused> {
+        self.0.program_clip(pid, handle).map(|(clip, _)| !clip.is_empty()).map_err(refused)
+    }
+}
+
+fn no_clip(error: clipboard::No) -> win_calls::Refused {
+    match error {
+        clipboard::No::Denied => win_calls::Refused::Denied,
+        clipboard::No::Invalid => win_calls::Refused::Invalid,
     }
 }
 
@@ -1416,7 +1438,7 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
                 0
             });
             if let win_calls::Answer::Now(value) = answer {
-                changed |= request.number != win_calls::SYS_WIN_EVENT;
+                changed |= !matches!(request.number, win_calls::SYS_WIN_EVENT | win_calls::SYS_CLIP_SET | win_calls::SYS_CLIP_GET);
                 let _ = user_app::answer(request.pid, value);
             }
             continue;

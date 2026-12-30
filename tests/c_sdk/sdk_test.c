@@ -28,6 +28,8 @@ static int audio_calls, sleeps;
 static u64 named[4];
 static u64 asked[2], asks;
 static char asked_name[33];
+static char clip[32768];
+static size_t clip_len;
 
 static u8 described[ACCESS_BYTES];
 static u64 described_len;
@@ -121,6 +123,20 @@ i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
         memcpy(described, (const void *)b, c);
         described_len = c;
         return 0;
+    case SYS_CLIP_SET:
+        if ((c >> 32) != clip_len && c >> 32) return -EINVAL;
+        assert(a == 7 && (c & 0xffffffff) <= 4096);
+        clip_len = c >> 32;
+        memcpy(clip + clip_len, (const void *)b, c & 0xffffffff);
+        return (i64)(clip_len += c & 0xffffffff);
+    case SYS_CLIP_GET: {
+        size_t at = c >> 32, room = c & 0xffffffff;
+        if (a != 7) return -EACCES;
+        assert(room && room <= 4096 && at <= clip_len);
+        if (room > clip_len - at) room = clip_len - at;
+        memcpy((void *)b, clip + at, room);
+        return (i64)room;
+    }
     case SYS_ASK:
         /* The third answer is the last. */
         asked[0] = a, asked[1] = c;
@@ -129,6 +145,22 @@ i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
     default:
         return -ENOSYS;
     }
+}
+
+/* The clipboard's text goes in parts and ends at a whole letter (ADR-0553). */
+static void the_clipboard_goes_in_parts(void) {
+    static char text[32769], back[32769];
+    for (size_t n = 0; n < sizeof text; n++) text[n] = (char)('a' + n % 23);
+    assert(wolf_clip_copy(7, text, 32769) == -EINVAL && clip_len == 0);
+    assert(wolf_clip_copy(7, text, 32768) == 0 && clip_len == 32768);
+    assert(wolf_clip_paste(7, back, sizeof back) == 32768 && !memcmp(text, back, 32768) && !back[32768]);
+    assert(wolf_clip_paste(8, back, sizeof back) == -EACCES && wolf_clip_paste(7, back, 0) == -EINVAL);
+    assert(wolf_clip_copy(7, "a\xc3\xbc\xe2\x82\xac", 6) == 0);
+    const i64 whole[] = { 0, 1, 1, 3, 3, 3, 6, 6 };
+    for (size_t room = 1; room <= 8; room++) {
+        assert(wolf_clip_paste(7, back, room) == whole[room - 1] && !back[whole[room - 1]]);
+    }
+    assert(wolf_clip_copy(7, "", 0) == 0 && wolf_clip_paste(7, back, 9) == 0 && !*back);
 }
 
 /* A question waits for its answer and gives it on (ADR-0536). */
@@ -219,6 +251,7 @@ static void count(const char *name, int folder, void *ctx) {
 int main(void) {
     a_window_is_described();
     a_question_waits_for_the_person();
+    the_clipboard_goes_in_parts();
     a_look_is_told();
     /* Small blocks share an arena; freed ones are reused. */
     char *a = malloc(10), *b = malloc(100);

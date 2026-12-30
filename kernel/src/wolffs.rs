@@ -93,7 +93,6 @@ pub use seal::Seal;
 #[path = "wolffs_pages.rs"]
 mod pages;
 use pages::{Index, MAX_PAGES, Page};
-#[cfg(any(test, wolfos_desktop, feature = "nvme-boot-volume-smoke"))]
 pub use pages::MOST_FILES;
 
 
@@ -1042,14 +1041,14 @@ fn directory_index<const FILES: usize>(entries: &Table<FILES>, id: u16) -> Optio
 #[cfg(any(test, wolffs_writer))]
 #[inline(never)]
 fn free_id<const FILES: usize>(entries: &Table<FILES>) -> Option<u16> {
-    let mut taken = [0u64; pages::MOST_FILES / 64 + 1];
+    let mut taken = [0u64; MOST_FILES / 64 + 1];
     for raw in entries.raw().iter().filter(|raw| Entry::kind_of(*raw) == 1) {
         let id = u64_at(raw, 40) as usize;
         if let Some(word) = taken.get_mut(id / 64) {
             *word |= 1 << (id % 64);
         }
     }
-    (1..=pages::MOST_FILES).find(|id| taken[id / 64] & 1 << (id % 64) == 0).map(|id| id as u16)
+    (1..=MOST_FILES).find(|id| taken[id / 64] & 1 << (id % 64) == 0).map(|id| id as u16)
 }
 
 /// How many names the path of `entries[index]` holds, or `None` for a

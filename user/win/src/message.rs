@@ -903,6 +903,7 @@ fn key(top: Word, event: Event) {
     if key == 0 {
         return;
     }
+    let pastes;
     let (before, alt) = {
         let mut input = INPUT.get();
         let before = input.keys[usize::from(key)] & 0x80 != 0;
@@ -912,8 +913,13 @@ fn key(top: Word, event: Event) {
             set_key(&mut input.keys, key, event.down);
         }
         let control = input.keys[usize::from(vk::CONTROL)] & 0x80 != 0;
+        let shift = input.keys[usize::from(vk::SHIFT)] & 0x80 != 0;
+        pastes = event.down && (control && key == u16::from(b'V') || shift && key == vk::INSERT);
         (before, alt && (!control || matches!(key, 0xa4 | 0xa5)))
     };
+    if pastes {
+        crate::user::ask_desktop(top);
+    }
     let target = focused();
     // Without a window for the keys they are the active one's, as commands.
     let (target, system) = if target != 0 { (target, alt) } else { (active(), true) };

@@ -1306,15 +1306,15 @@ impl<'a> Files<'a> {
         let size = self.volume.as_mut().ok_or(Error::NotFormatted)?.hold(self.holds, path)?;
         Ok((self.holds, size))
     }
-    #[cfg(any(test, wolfos_desktop))]
+    #[cfg(wolfos_desktop)]
     pub fn check_hold(&mut self, who: u64, id: u64) -> Result<Step, Error> {
         self.volume.as_mut().ok_or(Error::NotFormatted)?.check_hold(&mut self.disk, &mut self.scratch, who, id)
     }
-    #[cfg(any(test, wolfos_desktop))]
+    #[cfg(wolfos_desktop)]
     pub fn hold_ready(&mut self, who: u64, id: u64, offset: u64, len: usize) -> bool {
         self.volume.as_ref().is_none_or(|volume| volume.hold_ready(&mut self.disk, who, id, offset, len))
     }
-    #[cfg(any(test, wolfos_desktop))]
+    #[cfg(wolfos_desktop)]
     pub fn read_hold(&mut self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
         self.volume.as_ref().ok_or(Error::NotFormatted)?.read_hold(&mut self.disk, &mut self.scratch, id, offset, out)
     }
@@ -1324,7 +1324,7 @@ impl<'a> Files<'a> {
         self.volume.as_mut().ok_or(Error::NotFormatted)?.draft(self.holds)?;
         Ok(self.holds)
     }
-    #[cfg(any(test, wolfos_desktop))]
+    #[cfg(wolfos_desktop)]
     pub fn append(&mut self, id: u64, data: &[u8]) -> Result<(), Error> {
         self.volume.as_mut().ok_or(Error::NotFormatted)?.append(&mut self.disk, &mut self.scratch, id, data)
     }

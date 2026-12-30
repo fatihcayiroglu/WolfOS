@@ -151,6 +151,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     }
 
     /// The keys that were given.
+    #[cfg(wolfos_desktop)]
     pub fn cipher(&self) -> Option<&'static dyn Cipher> {
         self.root.cipher()
     }

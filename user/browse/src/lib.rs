@@ -17,6 +17,11 @@
 //! or Ctrl+Page goes on to the next, with Shift or Page Up back, Ctrl with 1 to 9
 //! to one. A link opens behind with Ctrl or the middle button. Ctrl+Shift+T
 //! brings a closed one back, and Ctrl+Shift+Delete forgets all cookies.
+//!
+//! The mouse chooses words of a page, twice pressed a whole one, and Shift with
+//! the arrows, Home or End goes on from there; so do Shift and the keys where
+//! something is written. Ctrl+A chooses all, Ctrl+C copies, Ctrl+X cuts and
+//! Ctrl+V pastes, on the desktop's clipboard (ADR-0553).
 //! `--ca` names another authority for servers, as for `get`.
 #![no_std]
 
@@ -42,6 +47,7 @@ use alloc::{collections::{BTreeMap, VecDeque}, format, rc::Rc, string::String, v
 use wolfos::look::{Look, Theme};
 use wolfos::{ask, net, Event, Gfx, NewFile, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_LOOK, EV_POINTER, EV_RESIZE, EV_SCALE, EV_WHEEL};
 use wolfos_model::{bmp, deflate, jpeg, png};
+use wolfos_page::choose::{Chosen, Spot};
 use wolfos_page::css::{Css, Media};
 use wolfos_page::field::{Edit, Field};
 use wolfos_page::form::{self, Filled, Kind, Press};
@@ -92,6 +98,8 @@ const FORGET: &str = "start:forget";
 /// it is brought again when it is looked at.
 const MOST_BEHIND: usize = 9 << 20;
 const MOST_CLOSED: usize = 10;
+/// The longest text the desktop's clipboard takes.
+const MOST_COPIED: usize = 32 * 1024;
 const EAGAIN: u64 = 11;
 
 static mut LIST: Gfx = Gfx::new();
@@ -124,6 +132,8 @@ const TURKISH: &[(&str, &str)] = &[
     ("cannot be read", "okunamıyor"), ("no such host", "böyle bir sunucu yok"), ("no network device", "ağ aygıtı yok"),
     ("offline", "çevrimdışı"), ("host unreachable", "sunucuya ulaşılamıyor"), ("connection refused or reset", "bağlantı reddedildi ya da koptu"),
     ("no answer in time", "zamanında yanıt gelmedi"), ("not allowed", "izin yok"), ("failed", "başarısız"),
+    ("copied", "kopyalandı"), ("this is too much to copy", "bu, kopyalamak için çok fazla"), ("passwords are not copied", "parolalar kopyalanmaz"),
+    ("this does not fit here", "bu buraya sığmıyor"),
     ("too many connections, or the port is taken", "çok fazla bağlantı var"),
 ];
 
@@ -280,6 +290,12 @@ struct Browser {
     field: Field,
     find: Option<Field>,
     found: Option<usize>,
+    /// The words of the page that are chosen, and whether the button still is.
+    chosen: Option<Chosen>,
+    drags: bool,
+    /// A link the button went down on, and the last press: when and where.
+    pressed: Option<Id>,
+    click: (u64, i32, i32),
     /// What the pointer is over.
     over: Option<Id>,
     said: String,
@@ -447,7 +463,7 @@ impl Browser {
     fn lay(&mut self) {
         let (width, scale) = (self.room().0, self.scale());
         self.page.lay(width, scale);
-        self.found = None;
+        (self.found, self.chosen, self.drags) = (None, None, false);
         self.scroll_to(self.scroll);
         self.stale_page = true;
         self.stale = true;
@@ -742,6 +758,7 @@ impl Browser {
     fn show(&mut self, page: Page) {
         // What was shown goes first: two may be too much.
         self.page = page;
+        (self.chosen, self.drags, self.pressed) = (None, false, None);
         self.shrunk.clear();
         self.scroll = (0, 0);
         if self.page.from != From::Here {
@@ -942,6 +959,7 @@ impl Browser {
         (self.address, self.field) = (tab.address.clone(), Field::new(&tab.address));
         self.on = On::Page(None);
         (self.over, self.found, self.held) = (None, None, false);
+        (self.chosen, self.drags, self.pressed) = (None, false, None);
         self.shrunk.clear();
         self.stale = true;
         match (tab.page, tab.wanted) {
@@ -1136,12 +1154,8 @@ impl Browser {
 
     /// A key in something that is written in; whether it was for that.
     fn write(&mut self, event: &Event) -> bool {
-        let field = match (self.on, &mut self.find) {
-            (On::Address, _) => &mut self.field,
-            (On::Page(Some(id)), _) if self.page.writes(id) => &mut self.field,
-            (On::Find, Some(find)) => find,
-            _ => return false,
-        };
+        let choose = self.keys & 2 != 0;
+        let Some(field) = self.written_in() else { return false };
         let edit = match event.code {
             0x2a => Some(Edit::Back),
             0x4c => Some(Edit::Delete),
@@ -1153,7 +1167,7 @@ impl Browser {
         };
         let done = match edit {
             Some(edit) => {
-                field.edit(edit);
+                field.edit(edit, choose);
                 true
             }
             None => core::str::from_utf8(&event.text[..usize::from(event.text_len).min(4)]).is_ok_and(|text| text != "\n" && text != "\r" && field.write(text)),
@@ -1162,6 +1176,134 @@ impl Browser {
             self.written();
         }
         done
+    }
+
+    /// What is written in now.
+    fn written_in(&mut self) -> Option<&mut Field> {
+        match (self.on, &mut self.find) {
+            (On::Address, _) => Some(&mut self.field),
+            (On::Page(Some(id)), _) if self.page.writes(id) => Some(&mut self.field),
+            (On::Find, Some(find)) => Some(find),
+            _ => None,
+        }
+    }
+
+    // Choosing, copying and pasting.
+
+    fn choose(&mut self, chosen: Option<Chosen>) {
+        let seen = |chosen: Option<Chosen>| chosen.filter(|chosen| !chosen.is_empty());
+        self.stale_page |= seen(chosen) != seen(self.chosen);
+        self.chosen = chosen;
+    }
+
+    fn choose_all(&mut self) {
+        if let Some(field) = self.written_in() {
+            field.all();
+            (self.stale, self.stale_page) = (true, true);
+        } else {
+            self.choose(self.page.layout.everything());
+        }
+    }
+
+    /// The place of the page's words nearest to one of the window.
+    fn spot(&self, x: i32, y: i32) -> Option<Spot> {
+        let at = (self.scroll.0 + x * 100 / self.zoom, self.scroll.1 + (y - TOP) * 100 / self.zoom);
+        self.page.layout.spot(&mut Measure { scale: self.scale() }, at.0, at.1)
+    }
+
+    /// Choose up to the place at `x` and `y`, and show more of the page beyond
+    /// its edge.
+    fn drag(&mut self, x: i32, y: i32) {
+        let row = 24 * 100 / self.zoom;
+        self.scroll_by(0, if y < TOP { -row } else if y >= self.size.1 - BOTTOM { row } else { 0 });
+        let to = self.spot(x, y.clamp(TOP, self.size.1 - BOTTOM - 1));
+        if let (Some(chosen), Some(to)) = (self.chosen, to) {
+            self.choose(Some(Chosen { to, ..chosen }));
+        }
+    }
+
+    /// The button went down on the page's words: a second time soon after chooses
+    /// a word, and with Shift what is chosen reaches here.
+    fn choose_from(&mut self, link: Option<Id>, x: i32, y: i32) {
+        let (now, (then, old_x, old_y)) = (wolfos::ticks(), self.click);
+        self.click = (now, x, y);
+        let Some(spot) = self.spot(x, y) else { return };
+        let twice = link.is_none() && now - then < 50 && (x - old_x).abs() < 4 && (y - old_y).abs() < 4;
+        self.pressed = link;
+        match self.chosen {
+            Some(chosen) if self.keys & 2 != 0 => {
+                self.pressed = None;
+                self.choose(Some(Chosen { to: spot, ..chosen }));
+            }
+            _ if twice => self.choose(self.page.layout.word(spot)),
+            _ => {
+                self.choose(Some(Chosen { from: spot, to: spot }));
+                self.drags = true;
+            }
+        }
+    }
+
+    /// The other end of what is chosen goes on with the keys.
+    fn reach(&mut self, code: u16) {
+        let Some(chosen) = self.chosen else { return };
+        let (layout, mut letters) = (&self.page.layout, Measure { scale: self.scale() });
+        let place = layout.seen(&mut letters, chosen.to);
+        let to = match (code, place) {
+            (0x4f | 0x50, _) => layout.beside(chosen.to, code == 0x4f),
+            (0x4a, _) => layout.everything().map(|all| all.from),
+            (0x4d, _) => layout.everything().map(|all| all.to),
+            // The line below, or the one above, is the first that is another.
+            (_, Some((x, y, h))) => (1..16).map(|n| if code == 0x51 { y + h + n * h / 2 } else { y - n * h / 2 })
+                .find_map(|at| {
+                    let spot = layout.spot(&mut letters, x, at)?;
+                    let (_, other, _) = layout.seen(&mut letters, spot)?;
+                    (if code == 0x51 { other > y } else { other < y }).then_some(spot)
+                }),
+            _ => None,
+        };
+        if let Some(to) = to {
+            self.choose(Some(Chosen { to, ..chosen }));
+            if let Some((_, y, h)) = self.page.layout.seen(&mut letters, to) {
+                self.see(y, h);
+            }
+        }
+    }
+
+    /// Put what is chosen on the desktop's clipboard, and take it out of where it
+    /// is written.
+    fn copy(&mut self, cut: bool) {
+        let secret = matches!(self.on, On::Page(Some(id)) if self.page.control(id) == Some(Kind::Line { secret: true }));
+        let words = match self.written_in() {
+            // What is not seen is not given away either.
+            Some(_) if secret => return self.say("passwords are not copied"),
+            Some(field) if field.words().is_empty() => return,
+            Some(field) => Some(String::from(field.words())),
+            None => match self.chosen.filter(|chosen| !cut && !chosen.is_empty()) {
+                Some(chosen) => self.page.layout.words(&self.page.document, &self.page.styles, &chosen, MOST_COPIED),
+                None => return,
+            },
+        };
+        let copied = words.filter(|words| words.len() <= MOST_COPIED).is_some_and(|words| self.net.waits.window.copy(&words).is_ok());
+        if copied && cut && self.written_in().is_some_and(Field::cut) {
+            self.written();
+        }
+        self.say(if copied { "copied" } else { "this is too much to copy" });
+    }
+
+    fn paste(&mut self) {
+        let mut bytes = Vec::new();
+        if self.net.waits.window.paste(|part| bytes.extend_from_slice(part)).is_err() || bytes.is_empty() {
+            return;
+        }
+        let lines = matches!(self.on, On::Page(Some(id)) if self.page.control(id) == Some(Kind::Words));
+        let text = String::from_utf8_lossy(&bytes);
+        let text = if lines { &*text } else { text.trim_end_matches('\n') };
+        let text: String = text.chars().map(|c| if c == '\t' || c == '\n' && !lines { ' ' } else { c }).collect();
+        match self.written_in().map(|field| field.write(&text)) {
+            Some(true) => self.written(),
+            Some(false) => self.say("this does not fit here"),
+            None => {}
+        }
     }
 
     fn written(&mut self) {
@@ -1204,7 +1346,7 @@ impl Browser {
             0x3e => return self.act(On::Reload),
             0x07 if control => return self.star(),
             0x09 if control => {
-                self.find.get_or_insert_default().all = true;
+                self.find.get_or_insert_default().all();
                 return self.focus(On::Find);
             }
             0x3c => return self.find_next(),
@@ -1220,8 +1362,15 @@ impl Browser {
                     self.stale_page = true;
                 }
                 self.field = Field::new(&self.address);
+                self.choose(None);
                 return self.focus(On::Page(None));
             }
+            0x04 if control => return self.choose_all(),
+            0x06 | 0x49 if control => return self.copy(false),
+            0x1b if control => return self.copy(true),
+            0x4c if shift => return self.copy(true),
+            0x19 if control => return self.paste(),
+            0x49 if shift => return self.paste(),
             _ if control && !matches!(event.code, 0x28 | 0x58) => return,
             _ => {}
         }
@@ -1253,6 +1402,9 @@ impl Browser {
                 (Some(_), 0x2c) => return self.press(id, false),
                 _ => {}
             }
+        }
+        if shift && matches!(self.on, On::Page(_)) && self.chosen.is_some() && matches!(event.code, 0x4a | 0x4d | 0x4f..=0x52) {
+            return self.reach(event.code);
         }
         match (self.on, event.code) {
             (On::Back | On::Forward | On::Reload | On::Star | On::Home, 0x2c) => self.act(self.on),
@@ -1336,6 +1488,8 @@ impl Browser {
             EV_POINTER => {
                 if self.held {
                     self.slide(y);
+                } else if self.drags {
+                    self.drag(x, y);
                 }
                 let over = self.stop_at(x, y);
                 if over != self.over {
@@ -1343,6 +1497,14 @@ impl Browser {
                 }
             }
             EV_BUTTON if event.code == 0 => {
+                if !event.down {
+                    self.drags = false;
+                    // A link is followed where it was let go, unless its words were chosen.
+                    let link = self.pressed.take().filter(|link| self.stop_at(x, y) == Some(*link));
+                    if let Some(id) = link.filter(|_| self.chosen.is_none_or(|chosen| chosen.is_empty())) {
+                        self.press(id, self.keys & 1 != 0);
+                    }
+                }
                 self.held = event.down && x >= self.size.0 - SIDE && (TOP..self.size.1 - BOTTOM).contains(&y);
                 if self.held {
                     self.slide(y);
@@ -1366,8 +1528,9 @@ impl Browser {
                 } else if event.down {
                     let stop = self.stop_at(x, y);
                     self.focus(On::Page(stop));
-                    if let Some(id) = stop {
-                        self.press(id, self.keys & 1 != 0);
+                    match stop {
+                        Some(id) if self.page.control(id).is_some() => self.press(id, self.keys & 1 != 0),
+                        _ => self.choose_from(stop, x, y),
                     }
                 }
             }
@@ -1409,7 +1572,8 @@ impl Browser {
             let place = Place { top: TOP as u32, width: (self.size.0 - SIDE).max(1) as u32, height: (self.size.1 - TOP - BOTTOM).max(1) as u32, percent: self.percent };
             let mut strip = self.strip.take().filter(|strip| strip.place == place).or_else(|| Strip::new(place)).ok_or(28u64)?;
             let (on, scale) = (match self.on { On::Page(on) => on, _ => None }, self.scale());
-            let hand = Hand { on, at: self.field.at(), found: self.found, filled: &self.page.filled, accent: self.look.colours().accent };
+            let colours = self.look.colours();
+            let hand = Hand { on, at: self.field.at(), part: self.field.part(), chosen: self.chosen, found: self.found, filled: &self.page.filled, accent: colours.accent, on_accent: colours.on_accent };
             let page = &self.page;
             let painted = Painted { document: &page.document, styles: &page.styles, layout: &page.layout, picture: &|id| page.picture_of(id) };
             painted.draw(&self.net.waits.window, list, &mut strip, &mut self.shrunk, &hand, self.scroll, scale)?;
@@ -1482,11 +1646,15 @@ impl Browser {
         let skip = if writes { (at - room + 1).max(0) } else { 0 };
         let from = text.char_indices().nth(skip as usize).map_or(text.len(), |(at, _)| at);
         let seen = cut(&text[from..], room * LETTER);
-        if writes && self.field.all {
-            list.rect(x as i16 + 5, TABS as i16 + 8, width(seen) as u16, 12, colours.accent);
-        }
-        list.text(x as i16 + 5, TABS as i16 + 10, if writes && self.field.all { colours.on_accent } else { colours.text }, 1, seen);
-        if writes && !self.field.all {
+        let part = if writes { self.field.part() } else { 0..0 };
+        list.text(x as i16 + 5, TABS as i16 + 10, colours.text, 1, seen);
+        if !part.is_empty() {
+            // What is chosen, as far as it is seen.
+            let (first, last) = (part.start.clamp(from, from + seen.len()), part.end.clamp(from, from + seen.len()));
+            let left = x + 5 + width(&text[from..first]);
+            list.rect(left as i16, TABS as i16 + 8, width(&text[first..last]) as u16, 12, colours.accent);
+            list.text(left as i16, TABS as i16 + 10, colours.on_accent, 1, &text[first..last]);
+        } else if writes {
             list.rect((x + 5 + (at - skip) * LETTER) as i16, TABS as i16 + 8, 1, 12, colours.text);
         }
         if let Some(part) = access.add(Role::Edit, self.own("Address"), short(text, 200), (x, TABS + 4, wide, 20)) {
@@ -1673,7 +1841,7 @@ fn main(args: wolfos::Args) -> i32 {
     };
     let mut browser = Browser {
         net: Net { waits: Rc::new(Waits::new(window, RELOAD)), config, jar: Default::default() }, size: (SIZE.0 as i32, SIZE.1 as i32), percent: 100, look: Look::default(), zoom: 100, keys: 0,
-        tabs: Tabs::new(Behind::default()), closed: Vec::new(), page: Page::empty(), tab, address: String::new(), bookmarks: bookmarks(), left_at: VecDeque::new(), scroll: (0, 0), on: On::Page(None), field: Field::default(),
+        tabs: Tabs::new(Behind::default()), closed: Vec::new(), page: Page::empty(), tab, address: String::new(), bookmarks: bookmarks(), left_at: VecDeque::new(), scroll: (0, 0), on: On::Page(None), field: Field::default(), chosen: None, drags: false, pressed: None, click: (0, 0, 0),
         find: None, found: None, over: None, said: String::new(), strip: None, shrunk: Shrunk::default(), held: false, stale: true, stale_page: false,
     };
     let _ = browser.run(&first);
