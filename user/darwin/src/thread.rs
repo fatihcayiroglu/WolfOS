@@ -6,7 +6,7 @@ use core::{
     arch::{asm, naked_asm},
     cell::{Cell, RefCell},
     mem::offset_of,
-    ptr::{null, null_mut},
+    ptr::null_mut,
     sync::atomic::{AtomicU32, AtomicU64, Ordering::*},
 };
 
@@ -19,7 +19,7 @@ use crate::{
     sys::{self, PAGE, plain, sys},
     time,
 };
-use wolfos_macho::abi::errno::{self, *};
+use wolfos_macho::abi::errno::*;
 
 type Start = extern "C" fn(*mut u8) -> *mut u8;
 type End = extern "C" fn(*mut u8);
@@ -52,6 +52,8 @@ pub struct Thread {
     /// What it holds that was thrown, the last first, and how many are on their way.
     pub caught: Cell<*mut u8>,
     pub thrown: Cell<u32>,
+    /// The objects that wait for a pool to end.
+    pub pool: RefCell<Vec<*mut u8>>,
 }
 
 impl Thread {
@@ -75,6 +77,7 @@ impl Thread {
             name: RefCell::new([0; 64]),
             caught: Cell::new(null_mut()),
             thrown: Cell::new(0),
+            pool: RefCell::new(Vec::new()),
         }
     }
 }
@@ -151,6 +154,7 @@ pub extern "C" fn pthread_exit(result: *mut u8) -> ! {
     let me = me();
     me.result.set(result);
     run_ends();
+    crate::objc::pop_pool(1);
     for _ in 0..4 {
         let mut again = false;
         for key in 0..KEYS {
@@ -171,6 +175,7 @@ pub extern "C" fn pthread_exit(result: *mut u8) -> ! {
     }
     memory::free(me.values.replace(null_mut()));
     drop(me.ends.take());
+    drop(me.pool.take());
     if me.state.swap(1, AcqRel) == 2 && !me.room.0.is_null() {
         // Nobody waits: it takes its own stack away, and says nothing after.
         let _ = sys!(218, 0);
@@ -647,58 +652,6 @@ extern "C" fn make_values() -> *mut u8 {
     block
 }
 
-/// `dispatch_semaphore_t`: how often one may go on, and who else knows it.
-pub struct Semaphore {
-    value: AtomicU32,
-    waits: AtomicU32,
-    known: AtomicU32,
-}
-fn semaphore<'a>(at: *const Semaphore) -> &'a Semaphore {
-    // SAFETY: the program has it from `dispatch_semaphore_create`.
-    unsafe { &*at }
-}
-pub extern "C" fn dispatch_semaphore_create(value: i64) -> *const Semaphore {
-    let Ok(value) = u32::try_from(value) else { return null() };
-    let at: *mut Semaphore = memory::malloc(size_of::<Semaphore>()).cast();
-    if !at.is_null() {
-        put(at, Semaphore { value: AtomicU32::new(value), waits: AtomicU32::new(0), known: AtomicU32::new(1) });
-    }
-    at
-}
-/// Whether it woke one.
-pub extern "C" fn dispatch_semaphore_signal(at: *const Semaphore) -> i64 {
-    let semaphore = semaphore(at);
-    semaphore.value.fetch_add(1, Release);
-    if semaphore.waits.load(SeqCst) == 0 { 0 } else { wake(&semaphore.value, 1) as i64 }
-}
-/// `until` is a time of `dispatch_time`; not 0 if it is over.
-pub extern "C" fn dispatch_semaphore_wait(at: *const Semaphore, until: u64) -> i64 {
-    let semaphore = semaphore(at);
-    loop {
-        if semaphore.value.try_update(Acquire, Relaxed, |n| n.checked_sub(1)).is_ok() {
-            return 0;
-        }
-        let most = match until {
-            u64::MAX => None,
-            0 => return i64::from(errno::EAGAIN),
-            until => match until.checked_sub(time::now(1)).filter(|&left| left != 0) {
-                Some(left) => Some(left),
-                None => return i64::from(errno::EAGAIN),
-            },
-        };
-        semaphore.waits.fetch_add(1, SeqCst);
-        wait(&semaphore.value, 0, most);
-        semaphore.waits.fetch_sub(1, SeqCst);
-    }
-}
-pub extern "C" fn dispatch_retain(at: *const Semaphore) {
-    semaphore(at).known.fetch_add(1, Relaxed);
-}
-pub extern "C" fn dispatch_release(at: *mut Semaphore) {
-    if semaphore(at).known.fetch_sub(1, AcqRel) == 1 {
-        memory::free(at.cast());
-    }
-}
 /// A time so far from another, or from now if that is 0.
 pub extern "C" fn dispatch_time(from: u64, by: i64) -> u64 {
     match from {
