@@ -147,6 +147,18 @@ impl<const FILES: usize> VolumeOf<FILES> {
         self.index.len += 1;
     }
 
+    /// Whether no block is in two files.
+    #[cfg(any(test, wolffs_writer))]
+    pub(super) fn files_apart(&self) -> bool {
+        let mut end = 0;
+        self.index.list().iter().all(|&told| {
+            let (first, count) = run_of(&self.entries, told);
+            let apart = first >= end;
+            end = first + count;
+            apart
+        })
+    }
+
     /// Blocks files hold.
     #[cfg(any(test, wolffs_writer))]
     pub(super) fn held_by_files(&self) -> u64 {
