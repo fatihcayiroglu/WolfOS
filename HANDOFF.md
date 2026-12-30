@@ -3,12 +3,13 @@
 ## Güncelleme (25) — 2026-12-30, 18.00 UTC: ana oturum devralındı (dal `claude/sweet-darwin-ihya4k`, yedek `backup/sweet-darwin`)
 
 - main `da3f34e` (#708): üç P0 denetimi yeşil. #709 (A-01) head `964b86d1`: üçü de yeşil, birleştirilmedi (tarayıcı oturumunun payı).
-- **#711** (taslak) head `3b06644b`: WolfDarwin pencereleri (ADR-0560), tuşlarla birlikte basılı tutulan değiştiriciler, yüzde birlik günün saati. CI sürüyor.
-  Yerelde: mac smoke 1 ve 2 işlemcide, linux smoke 2 işlemcide geçti.
-- `backup/vigilant-curie`'deki `cocoa` (`9394d85`) AppKit'i ayrıca yazmış; birleştirme, iki kopya olur. Bizde olmayan parçaları taşınacak:
-  `NSLayoutAnchor`, C++ `shared_ptr` tabanı (`cxxshare.rs`), `NSBitmapImageRep` ve `NSIndexSet` mesajları, sütun bildirimleri.
-- Sırada: Paket D, ADR-0561: program belleği makineye göre büyür (şimdi 32 MiB; libui `test` 31,7 MiB kullanıyor); sonra B, C, E, F.
-- Boş: ADR 0562, sistem çağrısı 104 (103 ve 0561 ayrıldı).
+- **#711** (taslak): WolfDarwin pencereleri (ADR-0560) ve makineyle büyüyen program belleği (ADR-0561). İlk koşuda `normal-boot` düştü:
+  `Desk::open` 34 KB yığın istiyordu (olay kuyruğu 128); kuyruk 64 oldu, 29,9 KB. Yerelde geçti: masaüstü, saat, smp, vfs, mac, linux, windows 64/32.
+- `backup/vigilant-curie`'deki `cocoa` AppKit'i ayrıca yazmıştı; birleştirme. Eksikler taşındı (çapalar, dizin kümeleri, `shared_ptr` sayaçları).
+  Kalan küçük farklar: `NSBitmapImageRep` nokta mesajları, sütun taşıma bildirimleri.
+- Dikkat: çekirdek kalıbı 10 450 568 bayt, üst sınır 10 485 760; büyük bir ekleme önce yer açmalı.
+- Sırada: #711 yeşil, birleştirme, main P0; Paket B, C, D'nin kalanı, E, F.
+- Boş: ADR 0562, sistem çağrısı 104.
 
 ## Güncelleme (24) — 2026-12-30: WolfDarwin pencereleri (ADR-0560) sürüyor
 
