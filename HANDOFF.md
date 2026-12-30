@@ -1,5 +1,17 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (11) — programlar WolfTerminal'de yazılanı okur (0551)
+
+- Dal `pe32` `d80ae3a`: 0551 çekirdek, SDK'lar, `calc -`, WolfLinux, WolfDarwin ve WolfBridge konsolu.
+  Sistem çağrıları 98 TERM_READ, 99 TERM_MODE, 100 TERM_WRITE.
+- Tek başına geçti: `linux typed`, `linux sh`, `win typed`, `win32 typed`. Tam Windows, Mac ve Linux sınamaları koşuyor.
+- `891da6d` yerel kapısı: test, windows, linux, mac, usb-network, bluetooth, hibernate, measured-start, stop, e1000e, disk yeşil.
+  Kırmızılar düzeltildi: oturum (`1ea4830`), soak (dosyaları tek tek siler; 20 dakikada 117 tur, 1287 program, bellek ve disk aynı) ve
+  protected-desktop'ın AMD örneği (0548'in çerçeve sayıları). Yeni head'de kapı yeniden koşmalı.
+- main'in P0'ı `52708565038` sürüyor.
+- Sırada: yeni head'de `make test` ve kapı, PR (0545, 0547–0551), tam P0 ve uyarı denetimi; sonra donanım/uygulama/güvenlik kalemleri.
+- Boş: ADR 0552, sistem çağrısı 101.
+
 ## Güncelleme 2026-12-30 (10) — 705 main'de, WolfTerminal'de eski satırlar
 
 - PR 705 merge edildi: main `730b22e`. main'in P0'ı `52708565038` sürüyor; yeşil olmadan yeni merge yok.
