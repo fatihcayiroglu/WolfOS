@@ -149,3 +149,34 @@ pub fn verify_bsp(expected_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool
     ));
     true
 }
+
+/// The same check for a BSP whose firmware left it in x2APIC mode (ADR-0601):
+/// its ID and version through their MSRs. None when it is in xAPIC mode.
+#[cfg(wolfos_desktop)]
+pub fn verify_bsp_x2apic(expected_lapic_id: u32) -> Option<bool> {
+    let (_, x2apic) = crate::lapic_probe::bsp_base(expected_lapic_id)?;
+    if !x2apic {
+        return None;
+    }
+    use crate::x2apic_layout::msr;
+    use x86_64::registers::model_specific::Msr;
+    let (Some(id), Some(version)) = (msr(lapic_mmio_layout::XAPIC_ID_OFFSET), msr(lapic_mmio_layout::XAPIC_VERSION_OFFSET)) else {
+        return Some(false);
+    };
+    // SAFETY: the processor is in x2APIC mode, where these MSRs are its local
+    // APIC's ID and version registers; reading them has no side effects.
+    let (raw_id, raw_version) = unsafe { (Msr::new(id).read() as u32, Msr::new(version).read() as u32) };
+    if raw_id != expected_lapic_id {
+        serial::write_line("WOLFOS_LAPIC_X2APIC_ERROR id_mismatch");
+        return Some(false);
+    }
+    let Ok(version) = lapic_mmio_layout::decode_version(raw_version) else {
+        serial::write_line("WOLFOS_LAPIC_X2APIC_ERROR bad_version");
+        return Some(false);
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_LAPIC_X2APIC_OK id={} version={:#x} max_lvt={} readonly=1\n",
+        raw_id, version.version, version.max_lvt
+    ));
+    Some(true)
+}

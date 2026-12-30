@@ -54,6 +54,7 @@ pub mod civil_time;
 pub mod screenshot;
 pub mod write_behind;
 pub mod process_lifecycle;
+pub mod machine_check;
 pub mod process_table;
 pub mod ring3_event_wait_gate;
 pub mod ring3_runqueue;

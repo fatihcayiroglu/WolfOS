@@ -133,6 +133,24 @@ pub fn current_bsp_xapic() -> Option<(u32, u64)> {
     Some((id, base.physical_address))
 }
 
+/// The BSP's local APIC base and whether it is in x2APIC mode, in which the
+/// MMIO page is not used and the registers are MSRs (ADR-0601). Read-only.
+#[cfg(wolfos_desktop)]
+pub fn bsp_base(expected_apic_id: u32) -> Option<(u64, bool)> {
+    let (id, raw) = read_snapshot()?;
+    let base = lapic_layout::parse_apic_base(raw).ok()?;
+    if id != expected_apic_id || !base.bsp {
+        return None;
+    }
+    Some((base.physical_address, base.x2apic))
+}
+
+/// Whether this processor's local APIC is in x2APIC mode. Read-only.
+#[cfg(protected_desktop)]
+pub fn this_cpu_x2apic() -> bool {
+    read_snapshot().and_then(|(_, raw)| lapic_layout::parse_apic_base(raw).ok()).is_some_and(|base| base.x2apic)
+}
+
 /// BSP-only identity snapshot used to map legacy xAPIC MMIO safely.
 /// The x2APIC interface is MSR-only; do not attempt MMIO in that mode.
 pub fn bsp_mmio_base(expected_apic_id: u32) -> Option<u64> {
