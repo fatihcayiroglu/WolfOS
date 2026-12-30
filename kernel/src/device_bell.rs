@@ -73,9 +73,10 @@ impl Watch {
     pub(crate) fn rings(&self) -> u64 {
         RINGS[self.which as usize].load(Ordering::Relaxed)
     }
-    /// The device was looked at, after so many rings.
-    pub(crate) fn looked(&mut self, rings: u64, found: bool) {
-        if self.bell.looked(user_app::ticks(), rings, found) {
+    /// The device was looked at, after so many rings, and the cause of one yet to
+    /// come may have been taken.
+    pub(crate) fn looked(&mut self, rings: u64, took: bool, found: bool) {
+        if self.bell.looked(user_app::ticks(), rings, took, found) {
             serial::write_fmt(format_args!("WOLFOS_DEVICE_BELL_SILENT vector={:#x} rings={rings}\n", self.which.vector()));
         }
     }
