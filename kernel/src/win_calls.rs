@@ -50,8 +50,9 @@ pub const SYS_WIN_ACCESS: u64 = 81;
 /// `WIN_TITLE(handle, title, len)`: another title (ADR-0517). 0.
 pub const SYS_WIN_TITLE: u64 = 93;
 /// `WIN_SIZE(handle, width << 16 | height)`: another size, as when the person
-/// drags the window's corner: it becomes as large as there is room for, is
-/// cleared, and a RESIZE event says how large (ADR-0517). 0.
+/// drags the window's corner: it becomes as large as there is room for, shows
+/// what it did until it is drawn again, and a RESIZE event says how large
+/// (ADR-0517, ADR-0563). 0.
 pub const SYS_WIN_SIZE: u64 = 94;
 /// `WIN_MOST(0, 0, 0)`: the largest a window can be now, `width << 16 | height`
 /// (ADR-0563): as the screen and the memory for windows have room.

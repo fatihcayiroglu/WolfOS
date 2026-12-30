@@ -41,18 +41,19 @@ def compile_settings(desktop, start: str, name: str) -> None:
     finish(desktop, at, name, begin(desktop, start, name), 0)
 
 
-def still(window: Window, what: str, part: tuple[int, int, int, int], right) -> None:
-    """Wait until a part is `right` and has not changed for two seconds."""
+def still(what: str, look, right, seconds: float = 2):
+    """Wait until what `look` sees is `right` and has not changed for so long: what it is."""
     last, since = None, 0.0
 
     def rests() -> bool:
         nonlocal last, since
-        now = window.part(part)
+        now = look()
         if now != last:
             last, since = now, time.monotonic()
-        return right() and time.monotonic() - since > 2
+        return right(now) and time.monotonic() - since > seconds
 
-    until(what, rests)
+    until(what, rests, 60)
+    return last
 
 
 def edit(desktop, start: str, name: str) -> None:
@@ -71,11 +72,11 @@ def edit(desktop, start: str, name: str) -> None:
         # The folder is listed, and the keys go to the name.
         dialog = Window(window.person, 1096, 734, 109, 48)
         rows = (160, 130, 400, 300)
-        still(dialog, "the folder's files", rows, lambda: 0.8 < dialog.count(rows, "ffffff") / (240 * 170) < 0.999)
+        still("the folder's files", lambda: dialog.count(rows, "ffffff"), lambda white: 0.8 < white / (240 * 170) < 0.999)
         with dialog.changes("the file's name", (60, 12, 300, 40)):
             dialog.write("note")
         # GTK offers names for a moment, and Enter then only puts them away.
-        still(dialog, "the files again", rows, lambda: True)
+        still("the files again", lambda: dialog.part(rows), lambda _: True)
         dialog.press("ret")
         desktop.wait(f"WOLFOS_APP_SAVED pid={editor} path=data/linux/note bytes={len(TEXT)}\r\n", at)
         window.in_front()
@@ -98,9 +99,7 @@ def use_controls(desktop, start: str, name: str) -> None:
     with tempfile.TemporaryDirectory(prefix="wolfos-gtk-") as tmp:
         person = Person(desktop, Path(tmp))
         # It makes itself wider a few times, as its texts come.
-        seen = []
-        until("the controls", lambda: seen.append(across(person)) or len(seen) > 8 and seen[-1][1] > 1100 and len(set(seen[-8:])) == 1, 60)
-        left, right = seen[-1]
+        left, right = still("the controls", lambda: across(person), lambda ends: ends[1] > 1100, 5)
         window = Window(person, right - left, 727, left, 48)
         with window.changes("what is typed", (12, 238, 150, 262)):
             window.click(250, 250)
