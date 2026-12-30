@@ -1,5 +1,14 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (22) — PR 707 main'de, WolfDarwin'de Objective-C çalışıyor
+
+- PR 707 (0557 + 0558) birleşti: main `99e1e2f`. PR P0 `52757976214` ve uyarı denetimi yeşil, 0 uyarı. Main P0 `52770944848` sürüyor.
+- Dal `cocoa` `222fca8` (`script` üstünde): Objective-C çalışma ortamı, bloklar, istisnalar, `dispatch`, Foundation
+  (`user/darwin/src/{objc,block,dispatch}.rs`, `found/`); `tests/mac/objects.m` iki yolla derlenip WolfOS'ta geçti (`objects`, `counted`).
+  Saf sandık `user/cocoa`: yollar, boyama, yerleşim çözücüsü; 15 sınama. Henüz kullanılmayan işlevler için uyarılar AppKit ile kapanacak.
+- Sırada: `script` için `make test` (koşuyor) ve 0559 PR'ı; 0560'ın yazı tipleri, CoreGraphics, CoreText, AppKit, Wayland istemcisi.
+- Boş: ADR 0561, sistem çağrısı 103.
+
 ## Güncelleme 2026-12-30 (21) — ağ sınamaları geçti, WolfDarwin pencereleri (0560) başladı
 
 - `script` `17d9bf9`: sayfanın kendi geçmişi (`pushState`), kendiliğinden indirme reddi, `e1000e-desktop` uyarısı düzeldi.
