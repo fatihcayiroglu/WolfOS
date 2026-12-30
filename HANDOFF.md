@@ -1,5 +1,16 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (6) — WolfLinux'ta soketler
+
+- `7de0a3f`: 0543. Akış, datagram ve Unix soketleri, epoll, timerfd, C kütüphanesinin kendi ad araması. Ağ yalnızca kişinin izniyle.
+- Düzeltilen iki gerçek yarış (0542): kopya süreç ilk adımında saat tuzağına denk gelirse sonsuza dek dönüyordu; SIGCHLD, ebeveyn çocuğu
+  topladıktan sonra gelebiliyordu. Önce 8-25 koşuda bir takılıyordu, şimdi 2 x 60 koşu temiz.
+- `5be86e1`: Türkçe sözlükte iki kez duran "Locked" (ac21e98'in `make test`'i bu yüzden düşmüştü).
+- Geçenler: Linux sınaması art arda 4 kez (1 ve 2 işlemci), `linux_net_smoke.py` (e1000e), linuxabi 28 test.
+- 5be86e1 kapısı: test, desktop-linux, desktop-windows geçti; protected-desktop yan yük altında ses parçası bölündüğü için düştü, sakin makinede
+  yeniden koşmalı; desktop-session, desktop-stop, e1000e sürüyor. Hepsi geçince 0534'ten itibaren PR.
+- Boş: ADR 0544, sistem çağrısı 98.
+
 ## Güncelleme 2026-12-30 (5) — WolfLinux'ta süreçler
 
 - `638683f`: 0542. `fork/vfork/clone/wait/kill`, süreçler arası boru, ortak dosya konumu ve sırası. Çekirdekte yalnızca `SHM_GRANT` pid 0
