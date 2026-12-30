@@ -1,5 +1,17 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (12) — main yeşil, WolfBrowser sekme ve çerez (0552)
+
+- main `730b22e`'nin kendi P0'ı `52708565038` tamamen yeşil: yeni PR açılabilir.
+- Dal `pe32` `74024db`: 0551 bitti (`calc -` dahil), 0552 WolfBrowser'da 16'ya kadar sekme ve yalnızca kendi sitesine giden, pencereyle
+  silinen çerezler. Çerez kavanozu `user/web/src/cookies.rs`, site tablosu `suffixes.bin` (`scripts/build_public_suffixes.py`), sekmeler
+  `user/wolfbrowser/tabs.rs`.
+- Geçenler: `make test` (`d80ae3a`), tam Windows (1/2 işlemci × 32/64 bit), Mac, Linux; 0552 ile tarayıcı sınaması.
+  Koşan: oturum, konfor, protected-desktop, soak.
+- Sırada: bunlar geçince PR (0545, 0547–0552), tam P0 ve uyarı denetimi, merge, main P0.
+- Sonraki paket: programlar için pano (WolfBrowser'da metin seçme, WolfBridge/WolfLinux panosu), aygıt yöneticisi penceresi, Bluetooth ayar sayfası.
+- Boş: ADR 0553, sistem çağrısı 101.
+
 ## Güncelleme 2026-12-30 (11) — programlar WolfTerminal'de yazılanı okur (0551)
 
 - Dal `pe32` `d80ae3a`: 0551 çekirdek, SDK'lar, `calc -`, WolfLinux, WolfDarwin ve WolfBridge konsolu.
