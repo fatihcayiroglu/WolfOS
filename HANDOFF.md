@@ -1,5 +1,15 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (16) — WolfTerminal'de arama (0556)
+
+- `pe32` `5023c88`: 0556, Ctrl+Shift+F ile eski ve görünen satırlarda arama (`kernel/src/terminal.rs` `find`, çubuk
+  `terminal_window.rs` `paint_finding`, `model/src/paint.rs` `enter_part`). Kenardaki yer işareti büyük harflerde de doğru.
+- Geçenler: Windows masaüstü (1/2 işlemci × 64/32 bit) ve ses sınamaları `05c1146`'da; `make test` `05c1146`'da uyarısız;
+  terminal_window 144; normal ISO uyarısız; yığın ve boş veri denetimleri. Koşan: `make test` ve sensör sınaması `5023c88`'de.
+- PR 706'nın `defee09` koşusunda `build-and-boot` yeşil, `desktop-programs` kırmızı (düzeltmesi bu dalda).
+- Sırada: PR 706'ya tek itiş, tam P0 ve uyarı denetimi, merge, main P0.
+- Boş: ADR 0557, sistem çağrısı 103.
+
 ## Güncelleme 2026-12-30 (15) — WASAPI ve DirectSound (0555)
 
 - `pe32` üstünde 0555: Windows programları WASAPI ve DirectSound ile de çalar; ses sınaması 64 ve 32 bitte örnek örnek geçti
