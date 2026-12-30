@@ -402,7 +402,7 @@ impl process_calls::Backend for Family<'_, '_, '_> {
             }
         };
         let pid = started.map_err(|_| Error::NotAProgram)?;
-        if user_app::inherit_cpu(parent, pid).is_err() {
+        if user_app::inherit(parent, pid).is_err() {
             let _ = user_app::kill(pid);
             return Err(Error::Again);
         }

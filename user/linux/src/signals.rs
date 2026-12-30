@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 
 use crate::{
     linux::{Answer, Linux, Stop},
+    process::End,
     time,
     trap,
 };
@@ -29,8 +30,11 @@ impl Linux {
     }
 
     fn killed(&mut self, signal: u32) -> ! {
-        println!("linux: {}", signal::text(signal));
-        self.end(128 + signal as i32)
+        // Else that is for its parent to say.
+        if !self.has_parent() {
+            println!("linux: {}", signal::text(signal));
+        }
+        self.end(End::Signal(signal))
     }
 
     /// For one thread, or for the first that takes it.
@@ -61,7 +65,9 @@ impl Linux {
 
     /// The next signal for the running thread that it does not block.
     fn take(&mut self) -> Option<Why> {
-        let open = !self.me().mask;
+        // Who lent its memory can't use it now.
+        let lends = self.lent.is_some_and(|lent| lent.is_of(self.running));
+        let open = if lends { bit(signal::KILL) } else { !self.me().mask };
         let next = |queue: &mut Vec<Why>| queue.iter().position(|w| open & bit(w.signal) != 0).map(|at| queue.remove(at));
         next(&mut self.me().pending).or_else(|| next(&mut self.pending))
     }

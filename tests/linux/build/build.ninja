@@ -1,0 +1,10 @@
+# The same with Ninja, in a folder of its own.
+rule as
+  command = as -o $out $in
+rule ld
+  command = ld -o $out $in
+rule run
+  command = $in > $out
+build out/hello.o: as hello.s
+build out/hello: ld out/hello.o
+build out/said: run out/hello

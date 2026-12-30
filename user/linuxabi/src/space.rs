@@ -243,6 +243,59 @@ impl<P: Pages> Space<P> {
         Ok(())
     }
 
+    /// What there is, for a copy of it: where each part begins and ends, for
+    /// what it is, and what it is from.
+    pub fn regions(&self) -> impl Iterator<Item = (u64, u64, u8, Option<(&P::Source, u64)>)> {
+        self.regions.iter().map(|(&at, r)| (at, r.end, r.prot, r.source.as_ref().map(|(s, offset)| (s, *offset))))
+    }
+    /// The pages there are: where, and how many, all of one region.
+    pub fn present(&self) -> Vec<(u64, u64)> {
+        let mut all = Vec::new();
+        for (&start, region) in &self.regions {
+            let mut at = start;
+            while at < region.end {
+                let count = (0..(region.end - at) / PAGE).take_while(|n| self.there[self.index(at + n * PAGE)]).count() as u64;
+                if count != 0 {
+                    all.push((at, count));
+                }
+                at += count.max(1) * PAGE;
+            }
+        }
+        all
+    }
+    /// What is in pages that nobody may use for now.
+    pub fn kept(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        self.kept.iter().map(|(&at, bytes)| (at, &bytes[..]))
+    }
+    /// Whether the program may write there.
+    pub fn is_written(&self, at: u64) -> bool {
+        self.regions.range(..=at).next_back().is_some_and(|(_, r)| r.end > at && r.prot & WRITE != 0)
+    }
+    /// Pages of a region that `fill` puts something in, which this is a copy of.
+    pub fn adopt(&mut self, at: u64, count: u64, fill: impl FnOnce(&mut P) -> bool) -> Result<(), u64> {
+        let (at, end) = self.range(at, count.checked_mul(PAGE).ok_or(EINVAL)?)?;
+        let prot = self.regions.range(..=at).next_back().filter(|(_, r)| r.end >= end).map(|(_, r)| r.prot).ok_or(EINVAL)?;
+        let pages = self.index(at)..self.index(end);
+        if self.there[pages.clone()].iter().any(|&is| is) {
+            return Err(EINVAL);
+        }
+        if !self.pages.map(at, count) {
+            return Err(ENOMEM);
+        }
+        self.there[pages].fill(true);
+        if !fill(&mut self.pages) {
+            return Err(EIO);
+        }
+        if prot & WRITE == 0 {
+            self.pages.protect(at, count, prot);
+        }
+        Ok(())
+    }
+    /// The same for one that nobody may use for now.
+    pub fn keep(&mut self, at: u64, bytes: Box<[u8]>) {
+        self.kept.insert(at, bytes);
+    }
+
     /// Have all pages from `at` on there to be used so. It says where it is
     /// not so.
     pub fn touch(&mut self, at: u64, length: u64, want: u8) -> Result<(), (u64, Fault)> {
@@ -490,6 +543,58 @@ mod tests {
         s.forget(at + 5 * PAGE, PAGE).unwrap();
         s.touch(at + 5 * PAGE, 1, READ).unwrap();
         assert_eq!((s.pages.get(at + 5 * PAGE), s.pages.get(at + 6 * PAGE)), (0, 7));
+    }
+
+    #[test]
+    fn a_copy_has_the_same_and_is_its_own() {
+        let mut s = space(100);
+        let file = vec![6u8; 9000];
+        let code = s.map(None, 3 * PAGE, READ | EXEC, Some((file, 0))).unwrap();
+        let data = s.map(None, 40 * PAGE, READ | WRITE, None).unwrap();
+        s.touch(code, 1, EXEC).unwrap();
+        s.touch(data + 20 * PAGE, 2 * PAGE, WRITE).unwrap();
+        s.pages.put(data + 21 * PAGE, 8);
+        s.protect(data + 21 * PAGE, PAGE, 0).unwrap();
+        assert!(s.is_written(data) && !s.is_written(code) && !s.is_written(data + 21 * PAGE) && !s.is_written(TO));
+
+        let mut copy = space(100);
+        for (at, end, prot, source) in s.regions() {
+            copy.map(Some(at), end - at, prot, source.map(|(file, offset)| (file.clone(), offset))).unwrap();
+        }
+        let present = s.present();
+        assert_eq!(present.iter().map(|(_, count)| *count as usize).sum::<usize>(), s.pages.pages.len());
+        for &(at, count) in &present {
+            let from = &s.pages;
+            copy.adopt(at, count, |to| {
+                for n in 0..count {
+                    to.give(at + n * PAGE, &from.pages[&(at + n * PAGE)].1);
+                }
+                true
+            })
+            .unwrap();
+        }
+        for (at, bytes) in s.kept() {
+            copy.keep(at, bytes.into());
+        }
+        assert!(copy.pages.pages == s.pages.pages);
+        assert!(copy.regions().eq(s.regions()));
+        // What nobody could use is there when it may be used again.
+        assert_eq!(copy.touch(data + 21 * PAGE, 1, READ), Err((data + 21 * PAGE, Fault::Forbidden)));
+        copy.protect(data + 21 * PAGE, PAGE, READ | WRITE).unwrap();
+        copy.touch(data + 21 * PAGE, 1, WRITE).unwrap();
+        assert_eq!(copy.pages.get(data + 21 * PAGE), 8);
+        // Changed in one, it is not in the other.
+        copy.pages.put(data + 20 * PAGE, 5);
+        assert_eq!(s.pages.get(data + 20 * PAGE), 0);
+        // Not twice, not beside a region, not across two, and not more than fits.
+        let (at, count) = present[0];
+        assert_eq!(copy.adopt(at, count, |_| true), Err(EINVAL));
+        assert_eq!(copy.adopt(FROM, 1, |_| true), Err(EINVAL));
+        assert_eq!(copy.adopt(code, u64::MAX / 2, |_| true), Err(EINVAL));
+        copy.pages.most = copy.pages.pages.len();
+        assert_eq!(copy.adopt(data, 1, |_| true), Err(ENOMEM));
+        copy.pages.most += 1;
+        assert_eq!(copy.adopt(data, 1, |_| false), Err(EIO));
     }
 
     #[test]

@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 """Put the Linux programs WolfLinux is tested with into a folder (ADR-0541).
 
-`check`, `into` and `crash` are built here from tests/linux, by GCC as every
-program for Linux is; `check` twice, with the C library inside it and beside it.
-It is also run here, on Linux itself: what it expects is what Linux does.
-ripgrep, fd and jq are the files their projects published, taken only if every
-byte is as it was when they were first looked at. They only ever run inside
-WolfOS.
+`check`, `family`, `into` and `crash` are built here from tests/linux, by GCC as
+every program for Linux is; the first two twice, with the C library inside them
+and beside them. They are also run here, on Linux itself, and so is `shell.sh`:
+what is expected of them is what Linux does. The shell, make, the assembler, the
+linker and the like are this machine's own, with the libraries they name.
+ripgrep, fd, jq and Ninja are the files their projects published, taken only if
+every byte is as it was when they were first looked at. They only ever run
+inside WolfOS.
 """
 from __future__ import annotations
 
 import io
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 
 from windows_programs import checked, fetch
 
@@ -30,8 +34,15 @@ PUBLISHED = [
      "d9bfa25ec28624545c222992e1b00673b7c9ca5eb15393c40369f10b28f9c932", "fd-v10.2.0-x86_64-unknown-linux-musl/fd"),
     ("jq", "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64",
      "5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5", None),
+    ("ninja", "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-linux.zip",
+     "6f98805688d19672bd699fbbfa2c2cf0fc054ac3df1f0e6a47664d963d530255", "ninja"),
 ]
 LOADER = "/lib64/ld-linux-x86-64.so.2"
+# This machine's own, and what they are called there.
+OWN = {"sh": "dash", "cat": "cat", "wc": "wc", "head": "head", "rm": "rm", "make": "make", "as": "as", "ld": "ld"}
+# Its programs are asked for their ends on Linux.
+ENDS = {"check": 42, "family": 43}
+POEM = "one wolf\ntwo dogs\nthree wolves\n"
 
 
 def compile_(name: str, out: Path, *words: str) -> None:
@@ -40,31 +51,54 @@ def compile_(name: str, out: Path, *words: str) -> None:
 
 
 def libraries(program: Path) -> list[str]:
-    """The libraries a program of ours names."""
+    """The libraries a program or a library names."""
     text = subprocess.run(["readelf", "-dW", str(program)], check=True, capture_output=True, text=True).stdout
     return re.findall(r"\(NEEDED\).*\[(.+)\]", text)
 
 
 def build(out: Path) -> None:
-    for name in ("check", "into", "crash"):
+    for name in (*ENDS, "into", "crash"):
         compile_(name, out / name, "-static-pie", "-fPIE", "-s")
-    compile_("check", out / "dcheck", "-pie", "-fPIE", "-s")
+    for name in ENDS:
+        compile_(name, out / f"d{name}", "-pie", "-fPIE", "-s")
+    for name, own in OWN.items():
+        (out / name).write_bytes(Path(shutil.which(own, path="/usr/bin:/bin") or own).read_bytes())
+    for name, end in ENDS.items():
+        for program in (name, f"d{name}"):
+            with tempfile.TemporaryDirectory(prefix="wolfos-linux-") as tmp:
+                done = subprocess.run([str((out / program).resolve())], cwd=tmp, timeout=120, capture_output=True, text=True)
+            if done.returncode != end:
+                raise ValueError(f"{program} ended with {done.returncode} on Linux itself:\n{done.stdout}{done.stderr}")
+    with tempfile.TemporaryDirectory(prefix="wolfos-linux-") as tmp:
+        (Path(tmp) / "poem").write_text(POEM)
+        # By the name it has in WolfOS, as it says that before its complaints.
+        (Path(tmp) / "shell.sh").write_bytes((SOURCE / "shell.sh").read_bytes())
+        subprocess.run(["/bin/dash", "shell.sh"], cwd=tmp, timeout=120, check=True, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+        (out / "shell.said").write_bytes((Path(tmp) / "shell.said").read_bytes())
+
+
+def bring_libraries(out: Path) -> None:
+    """All that the programs name, and what those name."""
     folder = out / "lib"
     folder.mkdir(exist_ok=True)
     (folder / Path(LOADER).name).write_bytes(Path(LOADER).read_bytes())
-    for library in libraries(out / "dcheck"):
+    # Only programs that are not whole by themselves name any.
+    left = {library for path in out.iterdir() if path.is_file() and path.read_bytes()[:4] == b"\x7fELF" for library in libraries(path)}
+    done = {Path(LOADER).name}
+    while left:
+        library = left.pop()
         found = subprocess.run(["gcc", f"-print-file-name={library}"], check=True, capture_output=True, text=True).stdout.strip()
         (folder / library).write_bytes(Path(found).read_bytes())
-    for name in ("check", "dcheck"):
-        with tempfile.TemporaryDirectory(prefix="wolfos-linux-") as tmp:
-            done = subprocess.run([str((out / name).resolve())], cwd=tmp, timeout=120, capture_output=True, text=True)
-        if done.returncode != 42:
-            raise ValueError(f"{name} ended with {done.returncode} on Linux itself:\n{done.stdout}{done.stderr}")
+        done.add(library)
+        left |= set(libraries(folder / library)) - done
 
 
 def inside(content: bytes, name: str | None) -> bytes:
     if name is None:
         return content
+    if zipfile.is_zipfile(io.BytesIO(content)):
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            return archive.read(name)
     with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as archive:
         member = archive.extractfile(name)
         if member is None:
@@ -82,6 +116,7 @@ def main() -> int:
         build(out)
         for name, url, sha256, part in PUBLISHED:
             (out / name).write_bytes(inside(checked(fetch(url), sha256, None), part))
+        bring_libraries(out)
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1

@@ -719,7 +719,8 @@ pub fn port_close(port: u64) -> Result<(), u64> {
 
 /// Shared memory (ADR-0357): the owner creates a region, grants other
 /// processes read or read-write use (or takes it back), and any process
-/// it may use attaches it into its own window.
+/// it may use attaches it into its own window. Granted to process 0, it is for
+/// all that are started from here, and by them (ADR-0542).
 pub fn shm_create(pages: u64) -> Result<u64, u64> {
     check(call(sys::SHM_CREATE, pages, 0, 0))
 }

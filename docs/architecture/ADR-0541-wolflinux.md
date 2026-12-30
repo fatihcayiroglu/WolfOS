@@ -48,8 +48,8 @@ kernel should not learn the ones of Linux.
 
 ## Limits
 
-- No second process yet: `fork`, `vfork` and `clone` without threads answer
-  ENOSYS. No sockets, no epoll, no terminal input, no windows.
+- Other processes came with ADR-0542. No sockets, no epoll, no terminal input,
+  no windows.
 - 32 MiB of memory and 64 MiB of addresses. Programs linked to other places, or
   that need more, are refused or get ENOMEM.
 - Every system call is a fault and costs more than on Linux.

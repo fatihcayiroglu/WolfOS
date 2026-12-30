@@ -8,10 +8,11 @@
 use alloc::{boxed::Box, collections::BTreeSet, string::String, vec::Vec};
 
 use crate::{
-    files,
+    family, files,
     global::Global,
     memory::{self, Machine},
     open::Table,
+    process::{self, End, Lent},
     thread::{Call, Thread, Wait},
     trap::{self, Trap, VECTORS},
 };
@@ -45,6 +46,12 @@ pub struct Linux {
     /// The tick `SIGALRM` is due at, and how many ticks after it again.
     pub alarm: Option<(u64, u64)>,
     pub mask: u32,
+    /// The processes WolfOS started for this one and did not tell the end of.
+    pub started: Vec<u64>,
+    /// Whose child has this one's memory and has to be waited for.
+    pub lent: Option<Lent>,
+    /// This one's memory is its parent's, until it has a program of its own.
+    pub borrows: bool,
     /// What was asked for and is not there, if that is to be told.
     pub missing: Option<BTreeSet<u64>>,
 }
@@ -81,6 +88,9 @@ impl Linux {
             pending: Vec::new(),
             alarm: None,
             mask: 0o022,
+            started: Vec::new(),
+            lent: None,
+            borrows: false,
             missing: missing.then(BTreeSet::new),
         }
     }
@@ -160,7 +170,7 @@ impl Linux {
             Ok(()) if !again => return,
             Err((_, Fault::Full)) => {
                 println!("linux: there is no memory left");
-                self.end(128 + signal::KILL as i32)
+                self.end(End::Signal(signal::KILL))
             }
             Err((_, Fault::File)) => (signal::BUS, 2),
             Err((_, Fault::Nothing)) => (signal::SEGV, 1),
@@ -210,9 +220,15 @@ impl Linux {
         self.thread(id).is_some_and(|t| t.wait.is_none())
     }
 
+    /// The one thread of a copy goes on.
+    pub fn begin_copy(&mut self) {
+        process::first_vectors(self);
+    }
+
     /// The registers to go on with: some thread's that can.
     pub fn next(&mut self) -> State {
         loop {
+            self.hear();
             self.ring();
             let begin = self.threads.iter().position(|t| t.id == self.running).unwrap_or(0) + usize::from(core::mem::take(&mut self.turn));
             let order: Vec<u32> = (0..self.threads.len()).map(|n| self.threads[(begin + n) % self.threads.len()].id).collect();
@@ -235,7 +251,17 @@ impl Linux {
         for wait in self.threads.iter().filter_map(|t| t.wait) {
             until = until.min(if wait.outside { now + 1 } else { wait.until });
         }
-        wolfos::sleep(until.saturating_sub(now).clamp(1, 100));
+        let ticks = until.saturating_sub(now).clamp(1, 100);
+        let Some(board) = family::board() else { return wolfos::sleep(ticks) };
+        // Others may look at what this one wrote while it waits.
+        if files::are_changed() && !board.is_alone() {
+            files::settle_all(&board);
+        }
+        // They may need the few open files there are.
+        if !board.is_alone() {
+            files::close_but(0);
+        }
+        family::sleep(ticks);
     }
 
     fn go(&mut self, id: u32) -> State {
@@ -254,7 +280,7 @@ impl Linux {
             wolfos::call(sys::FS_BASE, own, 0, 0);
         }
         self.loaded = (id, own);
-        let clocked = self.threads.len() > 1 || self.alarm.is_some();
+        let clocked = self.threads.len() > 1 || self.alarm.is_some() || !self.started.is_empty() || family::others().is_some();
         if clocked != self.clocked {
             self.clocked = clocked;
             trap::ask(clocked);
@@ -274,8 +300,8 @@ impl Linux {
         }
     }
 
-    /// The program is over.
-    pub fn end(&mut self, status: i32) -> ! {
+    /// The process is over.
+    pub fn end(&mut self, end: End) -> ! {
         if let Some(missing) = self.missing.as_ref().filter(|m| !m.is_empty()) {
             print!("linux: not there:");
             for number in missing {
@@ -286,6 +312,6 @@ impl Linux {
         if let Err(errno) = files::save_all() {
             println!("linux: a file was not saved (error {})", errno);
         }
-        wolfos::exit(status)
+        wolfos::exit(self.leave(&end))
     }
 }

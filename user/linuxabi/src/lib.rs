@@ -7,6 +7,7 @@ extern crate alloc;
 
 pub mod elf;
 pub mod errno;
+pub mod family;
 pub mod path;
 pub mod record;
 pub mod signal;

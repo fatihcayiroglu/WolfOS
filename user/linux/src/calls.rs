@@ -7,6 +7,7 @@ use crate::{
     files,
     linux::{Answer, Linux, Stop},
     open::flag,
+    process::{End, clone},
     thread::Wait,
     time::{self, SECOND, TICK},
 };
@@ -87,18 +88,18 @@ impl Linux {
                 self.alarm = (a as u32 != 0).then(|| (wolfos::ticks() + a as u32 as u64 * 100, 0));
                 Ok(left)
             }
-            39 | 110 | 111 | 121 | 124 => Ok(if number == 110 { 1 } else { wolfos::pid() }),
+            39 => Ok(wolfos::pid()),
+            110 => Ok(self.parent()),
+            111 => self.group(0, false),
+            121 | 124 => self.group(a, number == 124),
             56 => self.clone_thread(args),
+            57 => self.fork(0, [0; 4]),
+            58 => self.fork(clone::VM | clone::VFORK, [0; 4]),
             59 => self.become_other(a, b, c),
             60 => self.end_thread(a as u8 as i32),
-            // No child is ever there.
-            61 | 247 => Err(ECHILD.into()),
-            62 => {
-                if a as i32 > 0 && a != wolfos::pid() {
-                    return Err(ESRCH.into());
-                }
-                self.send(None, Why { signal: b as u32, value: self.sender(), ..Why::default() })
-            }
+            61 => self.wait_child(args),
+            62 => self.kill(a as i32, b),
+            247 => self.wait_id(args),
             63 => self.answer(a, &record::names()),
             72 => self.control(a, b, c),
             73 => self.table.get(a).map(|_| 0).map_err(Stop::from),
@@ -180,7 +181,8 @@ impl Linux {
                 Ok(wolfos::ticks())
             }
             102 | 104 | 107 | 108 => Ok(record::PERSON.into()),
-            109 | 112 => Err(EPERM.into()),
+            109 => self.set_group(a, b),
+            112 => self.new_session(),
             115 => Ok(0),
             // `setuid` and its like, to what it is
             105 | 106 | 113 | 114 | 117 | 119 => {
@@ -267,7 +269,7 @@ impl Linux {
                 Ok(0)
             }
             230 => self.sleep(a, b, c),
-            231 => self.end(a as u8 as i32),
+            231 => self.end(End::Exit(a as u8)),
             257 => self.open(a, b, c),
             258 => self.make_folder(a, b),
             260 => {
@@ -575,6 +577,7 @@ impl Linux {
         let surroundings = self.strings(surroundings)?;
         self.load(&full, words, surroundings).map_err(|why| why.errno())?;
         self.table.close_for_program();
+        self.is_own();
         self.alarm = None;
         // What the old program had for signals is gone with it.
         self.actions.iter_mut().filter(|a| a.handler > 1).for_each(|a| *a = Default::default());
