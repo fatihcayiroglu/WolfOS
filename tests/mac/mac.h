@@ -17,7 +17,7 @@ typedef __builtin_va_list va_list;
 
 extern int *__error(void);
 #define errno (*__error())
-enum { ENOENT = 2, EBADF = 9, ENOMEM = 12, EBUSY = 16, EEXIST = 17, EINVAL = 22, ERANGE = 34, EAGAIN = 35, ENOTEMPTY = 66 };
+enum { ENOENT = 2, EBADF = 9, ENOMEM = 12, EBUSY = 16, EEXIST = 17, EINVAL = 22, ERANGE = 34, EAGAIN = 35, ENAMETOOLONG = 63, ENOTEMPTY = 66 };
 
 /* Text and memory */
 size_t strlen(const char *), strlcpy(char *, const char *, size_t), strlcat(char *, const char *, size_t), strspn(const char *, const char *);
@@ -77,6 +77,7 @@ struct dirent { uint64_t d_ino, d_seekoff; uint16_t d_reclen, d_namlen; uint8_t 
 typedef struct DIR DIR;
 int open(const char *, int, ...), close(int), pipe(int *), dup2(int, int), unlink(const char *), mkdir(const char *, mode_t), rmdir(const char *);
 int fcntl(int, int, ...), ftruncate(int, off_t), access(const char *, int), chdir(const char *), isatty(int), utimes(const char *, const struct timeval *);
+long pathconf(const char *, int);
 ssize_t read(int, void *, size_t), write(int, const void *, size_t), pread(int, void *, size_t, off_t);
 off_t lseek(int, off_t, int);
 char *getcwd(char *, size_t), *realpath(const char *, char *) __asm("_realpath$DARWIN_EXTSN"), *dirname(char *), *basename(char *);

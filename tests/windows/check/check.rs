@@ -786,13 +786,20 @@ unsafe fn files() {
         write(file, b"x");
         CloseHandle(file);
         check("deleted when closed", GetFileAttributesW(wide("made\\gone").at()) == u32::MAX);
-        let long = "n".repeat(200);
-        let file = CreateFileW(wide(&format!("made\\{long}.log")).at(), WRITE, 0, 0, 1, 0x80, 0);
+        // "made\" and 200 letters.
+        let mut long = [b'n' as u16; 210];
+        for (to, letter) in long.iter_mut().zip("made\\".encode_utf16()) {
+            *to = letter;
+        }
+        for (to, letter) in long[205..].iter_mut().zip(".log\0".encode_utf16()) {
+            *to = letter;
+        }
+        let file = CreateFileW(long.as_ptr(), WRITE, 0, 0, 1, 0x80, 0);
         check("a name of 204 letters", file != INVALID && CloseHandle(file) != 0);
         let find = FindFirstFileW(wide("made\\*.log").at(), &mut found);
         let name = core::slice::from_raw_parts(found.as_ptr().cast::<u16>().add(22), 205);
-        check("found whole", find != INVALID && FindClose(find) != 0 && String::from_utf16_lossy(name) == format!("{long}.log\0"));
-        check("and deleted", DeleteFileW(wide(&format!("made\\{long}.log")).at()) != 0);
+        check("found whole", find != INVALID && FindClose(find) != 0 && name == &long[5..]);
+        check("and deleted", DeleteFileW(long.as_ptr()) != 0 && GetFileAttributesW(long.as_ptr()) == u32::MAX);
         check("nothing outside its folder", CreateFileW(wide("Z:\\etc\\x").at(), WRITE, 0, 0, 2, 0, 0) == INVALID);
     }
 }
