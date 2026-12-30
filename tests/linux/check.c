@@ -393,6 +393,22 @@ static void files(void)
         fine &= unlinkat(at, path, 0) == 0;
     }
     ASK(fine && close(at) == 0 && rmdir("in") == 0);
+    /* The longest name, one that is no name any more, and folders in folders. */
+    char name[257] = "";
+    memset(name, 'n', 255);
+    ASK(close(open(name, O_CREAT | O_WRONLY, 0644)) == 0 && stat(name, &about) == 0 && pathconf(".", _PC_NAME_MAX) == 255);
+    folder = opendir(".");
+    seen = 0;
+    while ((entry = readdir(folder))) seen += !strcmp(entry->d_name, name);
+    ASK(seen == 1 && closedir(folder) == 0);
+    name[255] = 'n';
+    ASK(FAILS(open(name, O_CREAT | O_WRONLY, 0644), ENAMETOOLONG));
+    name[255] = 0;
+    ASK(rename(name, "short") == 0 && unlink("short") == 0 && FAILS(stat(name, &about), ENOENT));
+    for (n = 0; n < 20; n++) fine &= mkdir("down", 0755) == 0 && chdir("down") == 0;
+    ASK(fine && close(open("end", O_CREAT | O_WRONLY, 0644)) == 0 && getcwd(path, sizeof path) && strlen(path) > 100 && unlink("end") == 0);
+    for (n = 0; n < 20; n++) fine &= chdir("..") == 0 && rmdir("down") == 0;
+    ASK(fine);
     ASK(realpath("../work/./", path) && !strcmp(path + strlen(path) - 5, "/work"));
     ASK(readlink("/proc/self/exe", path, sizeof path) > 5);
     at = open("/dev/null", O_RDWR);

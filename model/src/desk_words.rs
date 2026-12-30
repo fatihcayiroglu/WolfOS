@@ -354,7 +354,7 @@ const TURKISH: &[(&str, &str)] = &[
     ("Created.", "Oluşturuldu."),
     ("Renamed.", "Adı değişti."),
     ("Not done:", "Olmadı:"),
-    ("Not done: names are 1 to 32 characters, no '/'.", "Olmadı: ad 1-32 karakter olur, '/' olmaz."),
+    ("Not done: the name is empty, too long or has '/' in it.", "Olmadı: ad boş, çok uzun ya da içinde '/' var."),
     ("Not done: a folder of the archive can't be copied.", "Olmadı: arşivin klasörü kopyalanamaz."),
     ("Not done: file exceeds the operation buffer.", "Olmadı: dosya bu iş için çok büyük."),
     ("Not done: the mount is read-only.", "Olmadı: bağlı yer salt okunur."),

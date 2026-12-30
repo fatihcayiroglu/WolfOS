@@ -252,9 +252,7 @@ pub const MAX_RUNS: usize = 1 + MAX_RECORDS * RUNS_PER_RECORD;
 /// that kernels from before ADR-0564 read.
 pub const MAX_DEPTH: usize = wolfos_model::vfs_path::WOLF_DEPTH;
 const FEW_NAMES: usize = 8;
-/// The longest path a program or a person can name, with a '/' between names. A
-/// folder may be moved to where what is in it has a longer one: it is reached
-/// again once a folder above it is moved or gets a shorter name.
+/// The longest path, with a '/' between names.
 pub const PATH_BYTES: usize = wolfos_model::vfs_path::WOLF_PATH_BYTES;
 
 #[path = "recovery_path_contract.rs"]
@@ -1131,46 +1129,13 @@ fn free_id<const FILES: usize>(entries: &Table<FILES>) -> Option<u16> {
     (1..=MOST_FILES).find(|id| taken[id / 64] & 1 << (id % 64) == 0).map(|id| id as u16)
 }
 
-/// How many names the path of `entries[index]` holds, or `None` for a
-/// parent that is missing, a cycle, or a path deeper than `MAX_DEPTH`.
-#[cfg(any(test, wolffs_writer))]
-fn depth<const FILES: usize>(entries: &Table<FILES>, index: usize) -> Option<usize> {
-    let mut names = 1;
-    let mut parent = entries.get(index).parent;
-    while parent != 0 {
-        if names == MAX_DEPTH {
-            return None;
-        }
-        parent = entries.get(directory_index(entries, parent)?).parent;
-        names += 1;
-    }
-    Some(names)
-}
-
-/// How many names lie from `entries[index]` down to the deepest entry
-/// below it, both ends included. Only for a tree `consistent` accepts.
-#[cfg(any(test, wolffs_writer))]
-fn levels<const FILES: usize>(entries: &Table<FILES>, index: usize) -> usize {
-    let Some(id) = entries.get(index).id() else {
-        return 1;
-    };
-    let id = id.to_le_bytes();
-    1 + entries
-        .raw()
-        .iter()
-        .enumerate()
-        .filter(|(_, raw)| Entry::kind_of(*raw) < 2 && occupied(raw) && raw[60..62] == id)
-        .map(|(child, _)| levels(entries, child))
-        .max()
-        .unwrap_or(0)
-}
-
-/// The directory paths begin in, and how many names lead to it: the root of
+/// The directory paths begin in, and how many names and bytes lead to it: the root of
 /// the volume, or that of the person who uses it (ADR-0531).
 #[derive(Clone, Copy, Default)]
 struct Root {
     id: u16,
     depth: u8,
+    bytes: u16,
     #[cfg(any(test, wolfos_desktop))]
     seal: Seal,
 }
@@ -1196,7 +1161,7 @@ fn resolve<'p, const FILES: usize>(entries: &Table<FILES>, root: Root, path: &'p
     if !path.split('/').all(valid_name) {
         return Err(Error::BadName);
     }
-    if path.len() > PATH_BYTES || usize::from(root.depth) + path.split('/').count() > MAX_DEPTH {
+    if usize::from(root.bytes) + path.len() > PATH_BYTES || usize::from(root.depth) + path.split('/').count() > MAX_DEPTH {
         return Err(Error::TooDeep);
     }
     let (directories, last) = path.rsplit_once('/').unwrap_or(("", path));
@@ -1464,7 +1429,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         if !path.is_empty() {
             let (parent, name) = resolve(&self.entries, root, path)?;
             let index = lookup(&self.entries, root, parent, name).ok_or(Error::NotFound)?;
-            root = Root { id: self.entries.get(index).id().ok_or(Error::NotADirectory)?, depth: path.split('/').count() as u8, ..root };
+            root = Root { id: self.entries.get(index).id().ok_or(Error::NotADirectory)?, depth: path.split('/').count() as u8, bytes: path.len() as u16 + 1, ..root };
         }
         self.root = root;
         Ok(())
@@ -2500,6 +2465,38 @@ impl<const FILES: usize> VolumeOf<FILES> {
         self.new_entry(name, parent)
     }
 
+    /// How many names lie below `entries[index]` down to the deepest entry
+    /// there, and how many bytes down to the end of the longest path. Only for a
+    /// tree `consistent` accepts.
+    #[cfg(any(test, wolffs_writer))]
+    fn below(&self, index: usize) -> Result<(usize, usize), Error> {
+        let raw = self.entries.raw();
+        // The folders on the way down, how far each was looked through, and the
+        // bytes that lead to it. A stack of its own: one call in another for each
+        // of so many would take more than there is.
+        let mut way = [([0u8; 2], 0, 0); MAX_DEPTH];
+        let Some(id) = Entry::parse(&raw[index]).id() else { return Ok((0, 0)) };
+        (way[0].0, way[0].1) = (id.to_le_bytes(), 0);
+        let (mut at, mut levels, mut longest) = (0, 0, 0);
+        loop {
+            let (id, from, bytes) = way[at];
+            let child = raw[from..].iter().position(|raw| Entry::kind_of(raw) < 2 && raw[60..62] == id && occupied(raw));
+            let Some(child) = child.map(|child| from + child) else {
+                let Some(up) = at.checked_sub(1) else { return Ok((levels, longest)) };
+                at = up;
+                continue;
+            };
+            way[at].1 = child + 1;
+            let entry = Entry::parse(&raw[child]);
+            let bytes = bytes + 1 + self.opened(entry).name().len();
+            (levels, longest) = (levels.max(at + 1), longest.max(bytes));
+            if let Some(id) = entry.id() {
+                at += 1;
+                *way.get_mut(at).ok_or(Error::Corrupt)? = (id.to_le_bytes(), 0, bytes);
+            }
+        }
+    }
+
     #[cfg(any(test, wolffs_writer))]
     fn move_entry(&mut self, before: &mut Before, from: &str, to: &str) -> Result<(), Error> {
         let (from_parent, from_name) = resolve(&self.entries, self.root, from)?;
@@ -2529,16 +2526,17 @@ impl<const FILES: usize> VolumeOf<FILES> {
                 }
             }
         }
-        // The new parent's depth plus everything that moves with the entry.
-        let above = match directory_index(&self.entries, parent) {
-            Some(index) => depth(&self.entries, index).ok_or(Error::Corrupt)?,
-            None => 0,
-        };
-        let deepest = above + levels(&self.entries, source);
-        if deepest > MAX_DEPTH {
+        // The names above it, and everything that moves with the entry.
+        let (mut above, mut bytes, mut up) = (0, 0, parent);
+        while up != 0 {
+            let folder = self.entries.get(directory_index(&self.entries, up).ok_or(Error::Corrupt)?);
+            (above, bytes, up) = (above + 1, bytes + self.opened(folder).name().len() + 1, folder.parent);
+        }
+        let (levels, longest) = self.below(source)?;
+        if above + 1 + levels > MAX_DEPTH || bytes + name.len() + longest > PATH_BYTES {
             return Err(Error::TooDeep);
         }
-        self.spelled |= deepest > FEW_NAMES;
+        self.spelled |= above + 1 + levels > FEW_NAMES;
         let entry = self.entries.get(source);
         let moved = self.moved_entry(&entry, name, parent)?;
         let mut edit = self.edit(before);
@@ -4064,6 +4062,24 @@ mod tests {
         volume.rename(&mut dev, &mut scratch, "t", &format!("{near}/t")).unwrap();
         assert!(volume.find(&format!("{near}/t/u/v")).is_some());
         assert_eq!(Volume::mount(&mut dev, &mut scratch).unwrap().entries, volume.entries);
+        // Nor where they would have longer paths than there are.
+        let (one, two) = ("a".repeat(255), "b".repeat(255));
+        for path in [one.clone(), format!("{one}/{two}"), format!("{one}/{two}/x"), two.clone(), format!("{two}/{one}")] {
+            volume.mkdir(&mut dev, &mut scratch, &path).unwrap();
+        }
+        volume.write(&mut dev, &mut scratch, &format!("{one}/{two}/x/file"), b"1").unwrap();
+        let there = format!("{two}/{one}");
+        assert_eq!(volume.rename(&mut dev, &mut scratch, &one, &format!("{there}/{}", "c".repeat(249))), Err(Error::TooDeep));
+        let to = format!("{there}/{}", "c".repeat(248));
+        volume.rename(&mut dev, &mut scratch, &one, &to).unwrap();
+        let longest = format!("{to}/{two}/x/file");
+        let entry = volume.find(&longest).unwrap();
+        assert_eq!((longest.len(), volume.path(&entry, &mut buf)), (PATH_BYTES, Some(longest.as_str())));
+        assert_eq!(volume.write(&mut dev, &mut scratch, &format!("{longest}s"), b"1"), Err(Error::TooDeep));
+        // The same for somebody whose folder is not the root.
+        volume.enter(&to).unwrap();
+        assert_eq!(volume.write(&mut dev, &mut scratch, &format!("{two}/x/files"), b"1"), Err(Error::TooDeep));
+        volume.write(&mut dev, &mut scratch, &format!("{two}/x/fine"), b"1").unwrap();
     }
 
     #[test]

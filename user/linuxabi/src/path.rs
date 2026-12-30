@@ -6,8 +6,16 @@ use crate::proc;
 
 /// The longest path, with its zero.
 pub const MOST: usize = 4096;
-/// The longest name WolfOS has room for.
-pub const NAME: usize = 32;
+/// The longest name WolfOS has room for, the longest path on its volume, and the
+/// most names in one (ADR-0564).
+pub const NAME: usize = 255;
+pub const WHOLE: usize = 1023;
+pub const PARTS: usize = 32;
+
+/// Whether the volume has room for what is called so there.
+pub fn fits(native: &str) -> bool {
+    native.len() <= WHOLE && native.split('/').count() <= PARTS && native.split('/').all(|name| name.len() <= NAME)
+}
 
 /// `path` from the root on, seen from the folder `here`: no `.`, `..` or `//`.
 /// There are no links, so what is before `..` need not be looked at.

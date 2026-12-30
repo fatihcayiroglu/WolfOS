@@ -483,7 +483,8 @@ fn native(full: &str) -> Result<String, u64> {
         Place::Program => native(&program())?,
         Place::Device(_) | Place::Devices | Place::Told(_) | Place::Proc(_) => return Err(EACCES),
     };
-    if path::split(full).1.len() > path::NAME { Err(ENAMETOOLONG) } else { Ok(found.trim_end_matches('/').into()) }
+    let found = found.trim_end_matches('/');
+    if path::fits(found) { Ok(found.into()) } else { Err(ENAMETOOLONG) }
 }
 
 /// The same for what is to be changed.

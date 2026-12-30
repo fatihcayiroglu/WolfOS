@@ -53,6 +53,6 @@ is no `/proc/mounts`, and could not learn when a file changed.
   keeps both size and second. Moves are told as a removal and a new file. Who reads a
   file or opens it is not told, nor changes of who may use it.
 - Names on WolfFS have at most 32 bytes and paths eight parts, less than many Linux
-  programs' own files: those need shorter names.
+  programs' own files: those need shorter names. (ADR-0564: 255 bytes and 32 parts.)
 - `/proc` has no other processes, and no `task` or `fd` folder to list.
 - QEMU evidence only; no screen of a real machine was tried.
