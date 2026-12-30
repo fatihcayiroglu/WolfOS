@@ -777,7 +777,9 @@ impl Host<'_> {
     fn with_network(&self, desktop: impl FnOnce(&mut dyn net_service::Backend) -> Outcome) {
         let mut desktop = Some(desktop);
         let mut enabled = false;
-        if self.endpoint(Ethernet::NAME).is_some() {
+        // Without the clock its waits need no network device is started.
+        let clock = crate::hpet_clock::counter().is_some();
+        if clock && self.endpoint(Ethernet::NAME).is_some() {
             let outcome = self.attach::<Ethernet, { nic::FRAMES }>(|frames, probes| {
                 let run = |link: &mut dyn net_service::Backend| desktop.take().ok_or("desktop_over")?(link);
                 let evidence =
@@ -788,7 +790,7 @@ impl Host<'_> {
             self.said(Ethernet::NAME, outcome);
         }
         // One may be plugged in at any time.
-        if desktop.is_some() && self.endpoint(Usb::NAME).is_some() && let Ok(mut random) = entropy_seed::seed() {
+        if clock && desktop.is_some() && self.endpoint(Usb::NAME).is_some() && let Ok(mut random) = entropy_seed::seed() {
             let run = |link: &mut dyn net_service::Backend| desktop.take().ok_or("desktop_over")?(link);
             let outcome = net_device::run(&mut net_route::Route::new(&mut net_route::Nothing, None), None, &mut random, run);
             self.said("network", outcome);

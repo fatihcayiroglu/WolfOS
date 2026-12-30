@@ -2489,10 +2489,16 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
         fb.address().cast::<u8>(),
     ));
-    #[cfg(e1000e)]
+    #[cfg(all(e1000e, not(protected_desktop)))]
     if !e1000e_smoke::prepare(hhdm.offset, entries) {
         serial::write_line("WOLFOS_E1000E_TEST_FAILED");
         halt_forever();
+    }
+    // The desktop's network waits by the HPET. A machine without one, as
+    // VirtualBox's default chipset is, starts without the network (ADR-0605).
+    #[cfg(protected_desktop)]
+    if !e1000e_smoke::prepare(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_NETWORK_UNAVAILABLE reason=no_hpet_clock");
     }
     #[cfg(feature = "e1000e-iommu-smoke")]
     if !vtd_driver_proof::verify(hhdm.offset, entries) {
