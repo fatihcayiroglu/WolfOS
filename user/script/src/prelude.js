@@ -1,6 +1,6 @@
 (function (own) {
   "use strict";
-  const { give, job, resume, replace, isRegular, less, wrong, tell } = own;
+  const { give, job, resume, replace, isRegular, less, wrong } = own;
   const needs = (f) => { if (typeof f !== "function") wrong(typeof f + " is not a function"); };
 
   give(Array.prototype, {
@@ -256,7 +256,7 @@
       if (!lost.size) return;
       const all = [...lost];
       lost.clear();
-      for (const one of all) if (typeof own.unheard === "function") own.unheard(one, one.#value); else tell("unheard", one.#value);
+      for (const one of all) own.unheard(one, one.#value);
     }
 
     static resolve(value) { return value instanceof Promise && value.constructor === this ? value : new this((yes) => yes(value)); }
@@ -357,6 +357,7 @@
       return() { if (each.return) each.return(); return asks({ done: true }); },
     };
   };
+  own.unheard = (_, error) => own.ask("unheard", own.described(error));
   own.hooks(run, flow, told, waiting);
 
   const cloned = (value, known) => {

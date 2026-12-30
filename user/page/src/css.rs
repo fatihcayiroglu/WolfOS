@@ -341,6 +341,22 @@ fn selector(text: &str) -> Option<Selector> {
     Some(Selector { last, rest: before })
 }
 
+/// Selectors a script asks with.
+#[derive(Debug)]
+pub struct Wanted(Vec<Selector>);
+
+impl Wanted {
+    /// None if it is not understood.
+    pub fn new(text: &str) -> Option<Self> {
+        let all: Option<Vec<Selector>> = split(text, b',').into_iter().map(selector).collect();
+        all.filter(|all| !all.is_empty()).map(Self)
+    }
+
+    pub fn fits(&self, document: &Document, id: Id) -> bool {
+        self.0.iter().any(|one| fits(document, id, &one.last) && fits_rest(document, id, &one.rest, &mut { MOST_TRIES }))
+    }
+}
+
 fn weight(tests: &[Test]) -> u32 {
     tests.iter().map(|test| match test {
         Test::Id(_) => 1 << 16,

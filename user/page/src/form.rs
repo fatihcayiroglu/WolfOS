@@ -61,7 +61,7 @@ pub fn label(document: &Document, id: Id) -> String {
 /// The options of a list: what each sends, what it says, and whether it is
 /// chosen at first.
 pub fn options(document: &Document, id: Id) -> Vec<(String, String, bool)> {
-    (id..document.len() as Id).skip(1).take_while(|other| document.within(*other, id)).filter(|other| document.name(*other) == "option").map(|option| {
+    document.below(id).skip(1).filter(|other| document.name(*other) == "option").map(|option| {
         let words = document.words(option);
         let value = document.attribute(option, "value").map_or_else(|| words.clone(), String::from);
         (value, document.attribute(option, "label").map_or(words, String::from), document.attribute(option, "selected").is_some())

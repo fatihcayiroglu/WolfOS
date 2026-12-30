@@ -5,7 +5,7 @@
 //! for `sort`), and that no deeper than [`MOST_NESTED`]. Nothing is given back while such a
 //! one runs, as they hold values no list knows of.
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -94,6 +94,12 @@ pub trait Host {
     fn goes_on(&mut self) -> bool {
         true
     }
+    /// The outermost part that a part of the page is in; 0 is the page itself.
+    fn top(&self, _part: u32) -> u32 {
+        0
+    }
+    /// Only these outermost parts, and the page, are still known to scripts.
+    fn sweep(&mut self, _tops: &BTreeSet<u32>) {}
 }
 
 /// The objects the language is made of.
@@ -140,6 +146,14 @@ pub struct Engine {
     /// The symbols of `Symbol.for`.
     pub(crate) shared: BTreeMap<Text, Key>,
     pub(crate) seed: u64,
+    /// Whether there ever was a `Proxy`.
+    pub(crate) proxies: bool,
+    /// What parts of the host's page are for scripts, by their numbers there. They
+    /// are kept as long as the part is in the page, or a script has it or another in
+    /// the same tree.
+    pub(crate) nodes: BTreeMap<u32, Ref>,
+    /// Values the host keeps.
+    pub kept: Vec<Value>,
     /// Minutes the clock on the wall is ahead of UTC.
     pub ahead: i32,
 }
@@ -157,7 +171,7 @@ impl Engine {
         let global = plain(Kind::Plain);
         Self {
             heap, names: Names::new(), parents, global, errors: BTreeMap::new(), frames: Vec::new(), depth: 0, jobs: VecDeque::new(), fuel: 0, turn: TURN, room, target: Value::Undefined, host: None,
-            templates: BTreeMap::new(), hooks: Default::default(), shared: BTreeMap::new(), seed: 0x9e37_79b9_7f4a_7c15, ahead: 0,
+            templates: BTreeMap::new(), hooks: Default::default(), shared: BTreeMap::new(), seed: 0x9e37_79b9_7f4a_7c15, proxies: false, nodes: BTreeMap::new(), kept: Vec::new(), ahead: 0,
         }
     }
 
@@ -225,7 +239,14 @@ impl Engine {
     }
 
     /// What an object has itself.
-    pub fn own(&mut self, object: Ref, key: Key) -> Option<Property> {
+    pub fn own(&mut self, object: Ref, key: Key) -> Got<Option<Property>> {
+        let Kind::Proxy { target, .. } = self.heap.object(object).kind else { return Ok(self.own_plain(object, key)) };
+        let Some(mut property) = self.own(target, key)? else { return Ok(None) };
+        property.held = Held::Value(self.get(&Value::Object(object), key)?);
+        Ok(Some(property))
+    }
+
+    fn own_plain(&mut self, object: Ref, key: Key) -> Option<Property> {
         let it = self.heap.object(object);
         let plain = |value, flags| Some(Property { held: Held::Value(value), flags });
         match &it.kind {
@@ -309,7 +330,16 @@ impl Engine {
     pub fn get_from(&mut self, from: Ref, key: Key, this: &Value) -> Got<Value> {
         let mut at = Some(from);
         while let Some(object) = at {
-            match self.own(object, key).map(|property| property.held) {
+            if let Kind::Proxy { target, .. } = self.heap.object(object).kind {
+                return match self.trap(object, names::GET)? {
+                    Some((trap, handler)) => {
+                        let key = self.key_value(key);
+                        self.call(&trap, handler, alloc::vec![Value::Object(target), key, this.clone()])
+                    }
+                    None => self.get_from(target, key, this),
+                };
+            }
+            match self.own_plain(object, key).map(|property| property.held) {
                 Some(Held::Value(value)) => return Ok(value),
                 Some(Held::Asked(Value::Undefined, _)) => return Ok(Value::Undefined),
                 Some(Held::Asked(get, _)) => return self.call(&get, this.clone(), Vec::new()),
@@ -319,15 +349,31 @@ impl Engine {
         Ok(Value::Undefined)
     }
 
-    pub fn has(&mut self, object: Ref, key: Key) -> bool {
+    pub fn has(&mut self, object: Ref, key: Key) -> Got<bool> {
         let mut at = Some(object);
         while let Some(object) = at {
-            if self.own(object, key).is_some() {
-                return true;
+            if let Kind::Proxy { target, .. } = self.heap.object(object).kind {
+                return match self.trap(object, names::HAS)? {
+                    Some((trap, handler)) => {
+                        let key = self.key_value(key);
+                        self.call(&trap, handler, alloc::vec![Value::Object(target), key]).map(|has| self.truth(&has))
+                    }
+                    None => self.has(target, key),
+                };
+            }
+            if self.own_plain(object, key).is_some() {
+                return Ok(true);
             }
             at = self.heap.object(object).parent;
         }
-        false
+        Ok(false)
+    }
+
+    /// What a proxy does instead of its target, if it says so.
+    fn trap(&mut self, proxy: Ref, name: Key) -> Got<Option<(Value, Value)>> {
+        let Kind::Proxy { handler, .. } = self.heap.object(proxy).kind else { return Ok(None) };
+        let trap = self.get(&Value::Object(handler), name)?;
+        Ok(if let Value::Undefined | Value::Null = trap { None } else { Some((trap, Value::Object(handler))) })
     }
 
     fn refused(&mut self, strict: bool, key: Key, why: &str) -> Got<()> {
@@ -386,13 +432,26 @@ impl Engine {
         }
         let mut at = Some(start);
         while let Some(place) = at {
-            match self.own(place, key) {
+            if let Kind::Proxy { target, .. } = self.heap.object(place).kind {
+                return match self.trap(place, names::SET)? {
+                    Some((trap, handler)) => {
+                        let name = self.key_value(key);
+                        let done = self.call(&trap, handler, alloc::vec![Value::Object(target), name, value, Value::Object(object)])?;
+                        if self.truth(&done) { Ok(()) } else { self.refused(strict, key, "was not taken") }
+                    }
+                    None => self.set_on(target, if object == place { target } else { object }, key, value, strict),
+                };
+            }
+            match self.own_plain(place, key) {
                 Some(Property { held: Held::Asked(_, Value::Undefined), .. }) => return self.refused(strict, key, "can only be read"),
                 Some(Property { held: Held::Asked(_, set), .. }) => return self.call(&set, Value::Object(object), alloc::vec![value]).map(drop),
                 Some(Property { flags, .. }) if flags & WRITE == 0 => return self.refused(strict, key, "cannot be changed"),
                 Some(_) => break,
                 None => at = self.heap.object(place).parent,
             }
+        }
+        if let Kind::Proxy { target, .. } = self.heap.object(object).kind {
+            return self.set_on(target, target, key, value, strict);
         }
         let it = self.heap.object_mut(object);
         if let Some(had) = it.properties.get_mut(key) {
@@ -424,8 +483,17 @@ impl Engine {
     }
 
     /// Whether it went.
-    pub fn delete(&mut self, object: Ref, key: Key) -> bool {
-        match self.own(object, key) {
+    pub fn delete(&mut self, object: Ref, key: Key) -> Got<bool> {
+        if let Kind::Proxy { target, .. } = self.heap.object(object).kind {
+            return match self.trap(object, names::DELETE)? {
+                Some((trap, handler)) => {
+                    let key = self.key_value(key);
+                    self.call(&trap, handler, alloc::vec![Value::Object(target), key]).map(|gone| self.truth(&gone))
+                }
+                None => self.delete(target, key),
+            };
+        }
+        Ok(match self.own_plain(object, key) {
             None => true,
             Some(property) if property.flags & CHANGE == 0 => false,
             Some(_) => {
@@ -436,11 +504,24 @@ impl Engine {
                 }
                 true
             }
-        }
+        })
     }
 
     /// All keys of its own, whole numbers first; no private ones.
-    pub fn keys(&self, object: Ref) -> Vec<Key> {
+    pub fn keys(&mut self, object: Ref) -> Got<Vec<Key>> {
+        if let Kind::Proxy { target, .. } = self.heap.object(object).kind {
+            return match self.trap(object, names::OWN_KEYS)? {
+                Some((trap, handler)) => {
+                    let keys = self.call(&trap, handler, alloc::vec![Value::Object(target)])?;
+                    self.items(&keys)?.iter().map(|key| self.key(key)).collect()
+                }
+                None => self.keys(target),
+            };
+        }
+        Ok(self.keys_plain(object))
+    }
+
+    fn keys_plain(&self, object: Ref) -> Vec<Key> {
         let it = self.heap.object(object);
         let mut keys: Vec<Key> = match &it.kind {
             Kind::List(values) => (0..).zip(values).filter(|(_, value)| !matches!(value, Value::Empty)).map(|(at, _)| Key::index(at)).collect(),
@@ -456,8 +537,20 @@ impl Engine {
     }
 
     /// Those that `Object.keys` tells of.
-    pub fn seen_keys(&mut self, object: Ref) -> Vec<Key> {
-        self.keys(object).into_iter().filter(|key| !key.is_symbol() && self.own(object, *key).is_some_and(|property| property.flags & SEEN != 0)).collect()
+    pub fn seen_keys(&mut self, object: Ref) -> Got<Vec<Key>> {
+        let mut seen = self.keys(object)?;
+        seen.retain(|key| !key.is_symbol());
+        if let Kind::Proxy { target, .. } = self.heap.object(object).kind {
+            let mut kept = Vec::new();
+            for key in seen {
+                if self.own(target, key)?.is_some_and(|property| property.flags & SEEN != 0) {
+                    kept.push(key);
+                }
+            }
+            return Ok(kept);
+        }
+        seen.retain(|key| self.own_plain(object, *key).is_some_and(|property| property.flags & SEEN != 0));
+        Ok(seen)
     }
 
     pub fn is_function(&self, value: &Value) -> bool {
@@ -553,6 +646,17 @@ impl Engine {
                         return self.resume(&generator, how, value, Wants::Raw);
                     }
                 },
+                Kind::Proxy { target, .. } => {
+                    let target = Value::Object(*target);
+                    match self.trap(object, names::APPLY)? {
+                        Some((trap, handler)) => {
+                            let list = self.list(given);
+                            given = alloc::vec![target, this, list];
+                            (function, this) = (trap, handler);
+                        }
+                        None => function = target,
+                    }
+                }
                 Kind::Bound { of, this: own, given: first } => {
                     given.splice(0..0, first.iter().cloned());
                     this = own.clone();
@@ -584,6 +688,16 @@ impl Engine {
                 let made = run(self, &Value::Undefined, &given);
                 self.target = Value::Undefined;
                 made.map(Began::Value)
+            }
+            Kind::Proxy { target: of, .. } => {
+                let of = Value::Object(*of);
+                match self.trap(object, names::CONSTRUCT)? {
+                    Some((trap, handler)) => {
+                        let list = self.list(given);
+                        self.begin(trap, handler, alloc::vec![of, list, target])
+                    }
+                    None => self.build(of, given, target),
+                }
             }
             Kind::Bound { of, given: first, .. } => {
                 given.splice(0..0, first.iter().cloned());
@@ -775,7 +889,7 @@ impl Engine {
                 let mut find = |key| {
                     let mut at = Some(*object);
                     while let Some(object) = at {
-                        if let Some(Property { held: Held::Value(Value::Text(text)), .. }) = self.own(object, key) {
+                        if let Some(Property { held: Held::Value(Value::Text(text)), .. }) = self.own_plain(object, key) {
                             return text.string();
                         }
                         at = self.heap.object(object).parent;
@@ -822,18 +936,28 @@ impl Engine {
 
     /// Give back what nothing leads to.
     pub fn search(&mut self, frame: Option<&Frame>) {
-        let Self { heap, parents, global, errors, frames, jobs, target, templates, hooks, .. } = self;
-        heap.search(|marks| {
+        let Self { heap, parents, global, errors, frames, jobs, target, templates, hooks, kept, nodes, host, .. } = self;
+        let top = |part: u32| host.as_ref().map_or(0, |host| host.top(part));
+        let roots = |marks: &mut Marks| {
             let Parents { object, function, list, text, number, bool, symbol, error, regular, date, map, set, each, generator } = *parents;
             [object, function, list, text, number, bool, symbol, error, regular, date, map, set, each, generator, *global].into_iter().for_each(|at| marks.one(at));
             errors.values().chain(templates.values().map(|(_, list)| list)).for_each(|at| marks.one(*at));
             frames.iter().chain(frame).for_each(|frame| marks.frame(frame));
-            hooks.iter().chain([&*target]).for_each(|value| marks.value(value));
+            hooks.iter().chain([&*target]).chain(&*kept).for_each(|value| marks.value(value));
             for (function, given) in jobs {
                 marks.value(function);
                 marks.values(given);
             }
+        };
+        let mut tops = BTreeSet::new();
+        heap.search(roots, |marks| {
+            tops = nodes.iter().filter(|(_, at)| marks.has(**at)).map(|(part, _)| top(*part)).chain([0]).collect();
+            nodes.iter().filter(|(part, at)| !marks.has(**at) && tops.contains(&top(**part))).map(|(_, at)| *at).collect()
         });
+        nodes.retain(|_, at| heap.is_there(*at));
+        if let Some(host) = host {
+            host.sweep(&tops);
+        }
     }
 
     fn unreached<T>(&mut self, key: Option<Key>) -> Got<T> {
@@ -1000,7 +1124,7 @@ impl Engine {
         match self.heap.object(self.global).properties.get(key).map(|property| property.held.clone()) {
             Some(Held::Value(Value::Empty)) => self.unreached(Some(key)),
             Some(Held::Value(value)) => Ok(Some(value)),
-            None if !self.has(self.global, key) => Ok(None),
+            None if !self.has(self.global, key)? => Ok(None),
             _ => self.get(&Value::Object(self.global), key).map(Some),
         }
     }
@@ -1116,14 +1240,14 @@ impl Engine {
                         }
                         _ => {}
                     }
-                    if code.strict && !self.has(self.global, key) {
+                    if code.strict && !self.has(self.global, key)? {
                         let name = self.shown(key);
                         return self.fail("ReferenceError", format!("{name} is not there"));
                     }
                     self.set(&Value::Object(self.global), key, value, code.strict)?;
                 }
                 Op::DeclareGlobal(key) => {
-                    if self.own(self.global, key).is_none() {
+                    if self.own_plain(self.global, key).is_none() {
                         self.define(self.global, key, Value::Undefined, WRITE | SEEN);
                     }
                 }
@@ -1191,7 +1315,7 @@ impl Engine {
                     };
                     let of = pop!();
                     let gone = match of {
-                        Value::Object(object) => self.delete(object, key),
+                        Value::Object(object) => self.delete(object, key)?,
                         Value::Undefined | Value::Null => return self.wrong("nothing has no properties"),
                         _ => true,
                     };
@@ -1232,7 +1356,7 @@ impl Engine {
                 Op::HasPrivate(key) => {
                     let of = pop!();
                     let Value::Object(object) = of else { return self.wrong("in needs an object") };
-                    push!(Value::Bool(self.has(object, key)));
+                    push!(Value::Bool(self.has(object, key)?));
                 }
                 Op::Jump(to) => {
                     if (to as usize) < frame.at {
@@ -1572,7 +1696,7 @@ impl Engine {
         match &self.heap.object(object).kind {
             Kind::Function { code, .. } => !code.waits && !code.generates && !matches!(code.sort, Sort::Arrow | Sort::Method),
             Kind::Native { builds, .. } => *builds,
-            Kind::Bound { of, .. } => self.builds(*of),
+            Kind::Bound { of, .. } | Kind::Proxy { target: of, .. } => self.builds(*of),
             _ => false,
         }
     }
@@ -1627,12 +1751,17 @@ impl Engine {
     /// Give `object` all that is seen of `from`, but not `without`.
     pub fn copy(&mut self, object: Ref, from: &Value, without: &[Key]) -> Got<()> {
         let keys = match from {
-            Value::Object(from) => self.keys(*from),
+            Value::Object(from) => self.keys(*from)?,
             Value::Text(text) => (0..text.len() as u32).map(Key::index).collect(),
             _ => Vec::new(),
         };
         for key in keys {
-            if without.contains(&key) || matches!(from, Value::Object(from) if self.own(*from, key).is_none_or(|property| property.flags & SEEN == 0)) {
+            if without.contains(&key) {
+                continue;
+            }
+            if let Value::Object(from) = from
+                && self.own(*from, key)?.is_none_or(|property| property.flags & SEEN == 0)
+            {
                 continue;
             }
             let value = self.get(from, key)?;
@@ -1649,7 +1778,7 @@ impl Engine {
             of => Some(self.to_object(of)?),
         };
         while let Some(object) = at {
-            let own = self.seen_keys(object);
+            let own = self.seen_keys(object)?;
             if all.is_empty() {
                 all = own;
             } else {
@@ -1678,8 +1807,9 @@ impl Engine {
         {
             return Ok(value.clone());
         }
-        // What nobody ever used as a name no object has.
+        // What nobody ever used as a name no object has, but a proxy may.
         if let Value::Text(text) = key
+            && !self.proxies
             && !matches!(of, Value::Undefined | Value::Null)
             && self.names.known(text).is_none()
         {

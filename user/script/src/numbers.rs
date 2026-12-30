@@ -551,9 +551,9 @@ fn revived(engine: &mut Engine, holder: Ref, key: Key, by: &Value, depth: u32) -
         if depth > DEEPEST {
             return engine.fail("RangeError", "JSON: it is too deep");
         }
-        for key in engine.seen_keys(object) {
+        for key in engine.seen_keys(object)? {
             match revived(engine, object, key, by, depth + 1)? {
-                Value::Undefined => _ = engine.delete(object, key),
+                Value::Undefined => _ = engine.delete(object, key)?,
                 value => engine.set(&Value::Object(object), key, value, false)?,
             }
         }
@@ -619,8 +619,9 @@ impl Writer {
                 }
                 self.above.push(object);
                 let mut any = false;
-                if let Kind::List(values) = &engine.heap.object(object).kind {
-                    let count = values.len();
+                let is_list = engine.is_list(&Value::Object(object));
+                if is_list {
+                    let count = engine.items(&Value::Object(object))?.len();
                     self.all.push('[');
                     for at in 0..count {
                         if at > 0 {
@@ -636,7 +637,7 @@ impl Writer {
                     self.all.push('{');
                     let keys = match &self.only {
                         Some(only) => only.clone(),
-                        None => engine.seen_keys(object),
+                        None => engine.seen_keys(object)?,
                     };
                     for key in keys {
                         let before = self.all.len();
@@ -653,7 +654,7 @@ impl Writer {
                 if any {
                     self.line();
                 }
-                self.all.push(if matches!(engine.heap.object(object).kind, Kind::List(_)) { ']' } else { '}' });
+                self.all.push(if is_list { ']' } else { '}' });
                 if self.all.len() > engine.room {
                     return engine.fail("RangeError", "JSON: the text would be too long");
                 }

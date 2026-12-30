@@ -174,3 +174,14 @@ fn where_it_went_wrong() {
     let Err(stop) = engine.evaluate("page.js", "function f() {\n  throw new TypeError('no')\n}\n\nf()") else { panic!("it did not") };
     assert_eq!(engine.why(&stop), "TypeError: no\n    at f (page.js:2)\n    at the script (page.js:5)");
 }
+
+#[test]
+fn proxies() {
+    all(&[
+        ("const p = new Proxy({a: 1}, {get: (t, k) => k in t ? t[k] : 'no ' + String(k)}); p.a + p.never_named", "1no never_named"), ("const l = []; const p = new Proxy({}, {set(t, k, v) { l.push(k); t[k] = v * 2; return true }}); p.x = 4; p.x + '' + l", "8x"),
+        ("const p = new Proxy({a: 1, b: 2}, {has: (t, k) => k == 'z', deleteProperty(t, k) { delete t[k]; return true }}); delete p.a; ('z' in p) + '' + ('a' in p) + Object.keys(p)", "truefalseb"),
+        ("const p = new Proxy([1, 2], {}); p.push(3); p.map(x => x * 2) + '' + p.length + Array.isArray(p) + JSON.stringify(p) + [...p]", "2,4,63true[1,2,3]1,2,3"), ("const p = new Proxy(function (a) { return a }, {apply: (f, self, given) => f(...given) + 1}); p(1) + typeof p", "2function"),
+        ("class A { constructor(x) { this.x = x } } const P = new Proxy(A, {construct: (C, given) => new C(given[0] * 2)}); const a = new P(4); a.x + '' + (a instanceof A)", "8true"), ("const p = new Proxy({}, {ownKeys: () => ['q'], getOwnPropertyDescriptor: () => 1}); Object.keys(p).length", "0"),
+        ("'use strict'; const p = new Proxy({}, {set: () => false}); p.a = 1", "! TypeError: a was not taken"), ("Array.prototype.push.call({length: 1, 0: 'a'}, 'b')", "2"), ("const o = {...new Proxy({a: 1}, {get: () => 7})}; o.a", "7"),
+    ]);
+}
