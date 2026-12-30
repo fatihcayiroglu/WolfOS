@@ -12,7 +12,7 @@ use crate::entities;
 
 /// The most parts of a page, and how deep they may lie in each other: deeper
 /// ones are put beside each other.
-pub const MOST_NODES: usize = 60_000;
+pub const MOST_NODES: usize = 40_000;
 pub const DEEPEST: usize = 120;
 /// The most attributes of an element that are kept.
 const MOST_ATTRIBUTES: usize = 40;
@@ -383,7 +383,7 @@ impl Reader {
         if self.body.is_none() && text.bytes().all(blank) {
             return;
         }
-        if self.now() == Document::ROOT || Some(self.now()) == self.head {
+        if self.is_outside() {
             self.begin_body();
         }
         let now = self.now();
@@ -395,6 +395,12 @@ impl Reader {
         let mut whole = String::new();
         entities::decode(text, false, &mut whole);
         self.document.add(now, What::Text(whole));
+    }
+
+    /// Whether what is seen is yet to begin, also in a `noscript` before it.
+    fn is_outside(&self) -> bool {
+        let now = self.now();
+        now == Document::ROOT || Some(now) == self.head || (self.body.is_none() && self.document.name(now) == "noscript")
     }
 
     fn begin_body(&mut self) {
@@ -471,8 +477,7 @@ impl Reader {
             }
             _ => {}
         }
-        let outside = self.now() == Document::ROOT || Some(self.now()) == self.head;
-        if outside && !is(name, &HEAD) {
+        if self.is_outside() && !is(name, &HEAD) {
             self.begin_body();
         }
         if is(name, &BLOCKS) {
@@ -552,6 +557,7 @@ mod tests {
     fn what_is_left_out_is_put_in() {
         assert_eq!(read("a<p>b<p>c<div>d"), "html(body(\"a\" p(\"b\") p(\"c\") div(\"d\")))");
         assert_eq!(read("<title>t</title>x"), "html(title(\"t\") body(\"x\"))");
+        assert_eq!(read("<head><noscript><link><p>x</noscript>y"), "html(head(noscript(link)) body(p(\"xy\")))");
         assert_eq!(read("<ul><li>a<li>b<ul><li>c</ul><li>d</ul>"), "html(body(ul(li(\"a\") li(\"b\" ul(li(\"c\"))) li(\"d\"))))");
         assert_eq!(read("<dl><dt>a<dd>b<dt>c</dl>"), "html(body(dl(dt(\"a\") dd(\"b\") dt(\"c\"))))");
         assert_eq!(read("<table><tr><td>a<td>b<tr><th>c<p>d</table>e"), "html(body(table(tr(td(\"a\") td(\"b\")) tr(th(\"c\" p(\"d\")))) \"e\"))");

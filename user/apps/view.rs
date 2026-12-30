@@ -35,6 +35,8 @@ mod deflate;
 mod jpeg;
 #[path = "../../model/src/jpeg_writer.rs"]
 mod jpeg_writer;
+#[path = "picture.rs"]
+mod picture;
 #[path = "../../model/src/picture_edit.rs"]
 mod picture_edit;
 #[path = "../../model/src/picture_view.rs"]
@@ -44,7 +46,8 @@ mod png;
 #[path = "../../model/src/png_writer.rs"]
 mod png_writer;
 
-use alloc::{boxed::Box, format, string::String, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
+use picture::{room, Picture, DAMAGED, UNKNOWN};
 use picture_edit::{Edit, Way};
 use picture_view::{Scaler, View, Zoom};
 use wolfos::access::{Access, Role, SELECTED};
@@ -121,14 +124,6 @@ static mut LIST: Gfx = Gfx::new();
 static mut ACCESS: Access = Access::new();
 static mut PACK: png_writer::Work = png_writer::Work::EMPTY;
 
-/// `count` zeroes, or why not.
-fn room<T: Clone + Default>(count: usize) -> Result<Vec<T>, &'static str> {
-    let mut room = Vec::new();
-    room.try_reserve_exact(count).map_err(|_| "too large for a program's memory")?;
-    room.resize(count, T::default());
-    Ok(room)
-}
-
 fn load(path: &str) -> Result<Vec<u8>, &'static str> {
     let info = wolfos::file_info(path).map_err(|_| "no such file")?;
     if info.folder {
@@ -145,82 +140,6 @@ fn load(path: &str) -> Result<Vec<u8>, &'static str> {
         }
     }
     Ok(bytes)
-}
-
-/// A checked file of a known kind.
-enum Picture<'a> {
-    Bmp(bmp::Picture<'a>),
-    Png(png::Picture<'a>),
-    Jpeg(jpeg::Picture<'a>),
-}
-
-const DAMAGED: &str = "damaged";
-const UNKNOWN: &str = "of a kind not supported";
-
-impl<'a> Picture<'a> {
-    fn parse(bytes: &'a [u8]) -> Result<Self, &'static str> {
-        match bmp::Picture::parse(bytes) {
-            Err(bmp::Error::NotBmp) => {}
-            Err(bmp::Error::Damaged) => return Err(DAMAGED),
-            Err(bmp::Error::Unsupported) => return Err(UNKNOWN),
-            Ok(picture) => return Ok(Self::Bmp(picture)),
-        }
-        match png::Picture::parse(bytes) {
-            Err(png::Error::NotPng) => {}
-            Err(png::Error::Unsupported) => return Err(UNKNOWN),
-            Err(_) => return Err(DAMAGED),
-            Ok(picture) => return Ok(Self::Png(picture)),
-        }
-        match jpeg::Picture::parse(bytes) {
-            Err(jpeg::Error::NotJpeg) => Err("not a BMP, PNG or JPEG picture"),
-            Err(jpeg::Error::Unsupported) => Err(UNKNOWN),
-            Err(_) => Err(DAMAGED),
-            Ok(picture) => Ok(Self::Jpeg(picture)),
-        }
-    }
-
-    fn size(&self) -> (u32, u32) {
-        match self {
-            Self::Bmp(p) => (p.width, p.height),
-            Self::Png(p) => (p.width, p.height),
-            Self::Jpeg(p) => (p.width, p.height),
-        }
-    }
-
-    /// Each row of pixels from the top, while `each` wants more.
-    fn rows(&self, mut each: impl FnMut(u32, &[u32]) -> bool) -> Result<(), &'static str> {
-        match self {
-            Self::Bmp(p) => {
-                let mut line = room(p.width as usize)?;
-                for y in 0..p.height {
-                    for (x, pixel) in (0..).zip(line.iter_mut()) {
-                        *pixel = p.pixel(x, y) | 0xff00_0000;
-                    }
-                    if !each(y, &line) {
-                        break;
-                    }
-                }
-                Ok(())
-            }
-            Self::Png(p) => {
-                let mut window = room::<u8>(deflate::WINDOW)?;
-                let window = window.first_chunk_mut().ok_or(DAMAGED)?;
-                match p.rows(window, &mut room(p.work())?, &mut room(p.kept())?, each) {
-                    Ok(()) | Err(png::Error::Stopped) => Ok(()),
-                    Err(_) => Err(DAMAGED),
-                }
-            }
-            Self::Jpeg(p) => {
-                let mut work = Box::new(jpeg::Work::EMPTY);
-                let line = &mut room(p.width as usize)?;
-                match p.rows(&mut work, &mut room(p.coefficients())?, &mut room(p.samples())?, line, each) {
-                    Ok(()) | Err(jpeg::Error::Stopped) => Ok(()),
-                    Err(jpeg::Error::Unsupported) => Err(UNKNOWN),
-                    Err(_) => Err(DAMAGED),
-                }
-            }
-        }
-    }
 }
 
 /// The open file, and which part of it is shown how large, in pixels.

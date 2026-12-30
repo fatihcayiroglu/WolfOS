@@ -1,0 +1,19 @@
+[package]
+name = "wolfos-browse"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "WolfOS desktop program: WolfBrowser, pages of the web without scripts (ADR-0538)"
+
+# build.rs builds it for user/wolfos.json and links it like every program.
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+wolfos = { path = "../sdk/rust" }
+wolfos-web = { path = "../web" }
+wolfos-page = { path = "../page" }
+wolfos-model = { path = "../../model" }

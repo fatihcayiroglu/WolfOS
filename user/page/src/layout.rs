@@ -12,7 +12,7 @@ use crate::html::{Document, Id, What};
 use crate::style::{Align, BOTTOM, Blanks, Case, Display, Font, LEFT, Length, Marker, RIGHT, Style, TOP};
 
 /// The most pieces of a page.
-const MOST_PIECES: usize = 200_000;
+const MOST_PIECES: usize = 100_000;
 /// The most columns of a table, and cells one may be over.
 const MOST_COLUMNS: usize = 200;
 /// The end of a page that never ends.
@@ -924,7 +924,14 @@ impl Engine<'_> {
                 Display::Table => self.table(&mut now, id, within),
                 Display::Flex => self.flex(&mut now, id, within),
                 Display::Grid => self.grid(&mut now, id, within),
-                _ => self.inside(&mut now, id, within),
+                _ => {
+                    if self.document.name(id) == "summary" {
+                        let open = self.document.parent(id).is_some_and(|details| !self.closed(details));
+                        self.word(&mut now, id, if open { "▾" } else { "▸" }, 0, within, true);
+                        now.blank = true;
+                    }
+                    self.inside(&mut now, id, within);
+                }
             }
         }
         self.end_line(&mut now);
@@ -1711,9 +1718,9 @@ mod tests {
         assert_eq!((page.text(piece), piece.w), ("c d", 24));
         assert_eq!(page.at(piece.x + 1, piece.y + 1), Some(piece));
         assert_eq!((page.place(&document, "there"), page.place(&document, "top"), page.place(&document, "no")), (Some(piece.y), Some(0), None));
-        assert_eq!(words(&page).rsplit(':').next(), Some("s"));
+        assert!(words(&page).contains(":▸ ") && words(&page).ends_with(":s"));
         let open = layout(&document, &styles, &mut Plain, &Nothing, 300);
-        assert_eq!(words(&open).rsplit(':').next(), Some("t"));
+        assert!(words(&open).contains(":▾ ") && words(&open).ends_with(":t"));
         assert_eq!(find(&page, "C D", 0).map(|n| page.pieces[n].link), Some(link));
         assert_eq!(find(&page, "nowhere", 0), None);
     }
