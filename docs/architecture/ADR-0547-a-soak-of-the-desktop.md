@@ -10,7 +10,8 @@ window or the volume loses a little of each time was seen by no test.
 
 - `scripts/qemu_desktop_soak_smoke.py` does a person's work in rounds: programs that
   end well, that the processor or the person stops, with windows, with children and
-  with memory of their own; files copied, renamed and removed; the desktop's own
+  with memory of their own; files copied, renamed and removed, and files over 1 MiB
+  written in the place of others (since a bug that ADR-0557 tells of); the desktop's own
   windows opened and closed. The order comes from a number that is printed and can be
   given again.
 - `mem` tells the serial line how many frames and how much of the volume are free. After
