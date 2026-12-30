@@ -48,5 +48,5 @@ save write a mebibyte and a mount take minutes.
   static memory, about 2.5 MiB.
 - A name is still looked for from the first entry to the last used one; at 16384
   that is a mebibyte read from memory for each part of a path.
-- Contents are in at most 16 pieces, as before.
+- Contents are in at most 16 pieces, as before; 64 since ADR-0557.
 - QEMU only; no physical disk was measured.

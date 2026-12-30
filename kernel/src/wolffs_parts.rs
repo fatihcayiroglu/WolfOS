@@ -237,7 +237,29 @@ impl<const FILES: usize> VolumeOf<FILES> {
     /// Room for the directory that is to name it always stays.
     fn grow(&mut self, at: usize, need: u64) -> Result<(), Error> {
         let old = self.holds[at];
-        let mut have = old.blocks();
+        let mut done = self.grow_beside(at, need, (0, 0));
+        // One entry more, and records for the pieces.
+        let directory = self.directory_margin();
+        if done.is_ok() && self.allocate(directory, &[]).is_none() {
+            self.trim(at, need);
+            if self.allocate(directory, &[]).is_none() {
+                // That took the directory's room: once more, around it.
+                self.holds[at] = old;
+                done = match self.allocate(directory, &[]) {
+                    Some(keep) => self.grow_beside(at, need, (keep, directory)),
+                    None => Err(Error::NoSpace),
+                };
+            }
+        }
+        if done.is_err() {
+            self.holds[at] = old;
+        }
+        done
+    }
+
+    /// The same without a look at the directory, and clear of `keep`.
+    fn grow_beside(&mut self, at: usize, need: u64, keep: (u64, u64)) -> Result<(), Error> {
+        let mut have = self.holds[at].blocks();
         while have < need {
             let ahead = have.clamp(AHEAD.0, AHEAD.1).min(self.free_blocks() / 8);
             let more = (need - have).max(ahead);
@@ -245,7 +267,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             // On from where it ends, if that is free.
             let next = taken.checked_sub(1).and_then(|last| {
                 let (first, count) = self.holds[at].runs[last];
-                let room = self.free_from(first + count);
+                let room = self.free_from(first + count, keep);
                 (room != 0).then_some((last, room))
             });
             let run = match next {
@@ -253,38 +275,23 @@ impl<const FILES: usize> VolumeOf<FILES> {
                     self.holds[at].runs[last].1 += room.min(more);
                     room.min(more)
                 }
-                None if taken == MAX_RUNS => {
-                    self.holds[at] = old;
-                    return Err(Error::TooFragmented);
-                }
+                None if taken == MAX_RUNS => return Err(Error::TooFragmented),
                 None => {
-                    let Some((first, length)) = self.longest_free(&[]) else {
-                        self.holds[at] = old;
-                        return Err(Error::NoSpace);
-                    };
+                    let (first, length) = self.longest_free(keep).ok_or(Error::NoSpace)?;
                     self.holds[at].runs[taken] = (first, length.min(more));
                     length.min(more)
                 }
             };
             have += run;
         }
-        // One entry more, and records for the pieces.
-        let directory = self.directory_margin();
-        if self.allocate(directory, &[]).is_none() {
-            self.trim(at, need);
-            if self.allocate(directory, &[]).is_none() {
-                self.holds[at] = old;
-                return Err(Error::NoSpace);
-            }
-        }
         Ok(())
     }
 
-    /// How many blocks from `block` on are free.
-    fn free_from(&self, block: u64) -> u64 {
-        let nothing = Before::new();
+    /// How many blocks from `block` on are free and not in `keep`.
+    fn free_from(&self, block: u64, keep: (u64, u64)) -> u64 {
+        let (nothing, keep) = (Before::new(), [keep]);
         // The next free run, of files' too, if that is where it begins.
-        self.gap(block, || self.taken(&[], &nothing)).map_or(0, |(first, count)| if first == block { count } else { 0 })
+        self.gap(block, || self.taken(&keep, &nothing)).map_or(0, |(first, count)| if first == block { count } else { 0 })
     }
 
     /// Leave the draft at `at` its first `count` blocks.
@@ -624,7 +631,7 @@ mod tests {
         volume.let_go(2);
         volume.remove(&mut dev, &mut scratch, "f").unwrap();
         assert_eq!(volume.free_blocks(), 500 - 3);
-        assert!(volume.longest_free(&[]).unwrap().1 >= 490);
+        assert!(volume.longest_free((0, 0)).unwrap().1 >= 490);
     }
 
     #[test]
