@@ -31,7 +31,7 @@ until all of it was in the disk's queue.
 - Host tests: the power is cut at every write of a draft; a held file is read
   whole after it was removed and the disk was written over many times; a
   damaged one does not open; a full disk refuses a part and loses none; two
-  drafts share a disk with small files; programs that end leave nothing held.
+  drafts share a disk with small files, in 3000 changes in any order; programs that end leave nothing held.
 - `make desktop-session-smoke`, storage part: a program writes 20 MiB, reads them
   back and checks them, and `cp` copies them. The desktop waited 27 ms for the
   disk at most. With one bit of it changed on the disk, neither the file nor its

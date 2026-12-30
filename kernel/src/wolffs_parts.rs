@@ -9,7 +9,7 @@
 
 use super::{
     BY_CHECK, Before, CHECK_BLOCKS, Disk, Error, MAX_RUNS, Step, VolumeOf, blocks_for, clear_records, crc32_update,
-    overlaps, put_file, resolve, runs_of, seal,
+    put_file, resolve, runs_of, seal,
 };
 use super::Entry;
 use super::Slots as _;
@@ -290,10 +290,8 @@ impl<const FILES: usize> VolumeOf<FILES> {
     /// How many blocks from `block` on are free and not in `keep`.
     fn free_from(&self, block: u64, keep: (u64, u64)) -> u64 {
         let (nothing, keep) = (Before::new(), [keep]);
-        if block >= self.blocks || self.taken(&keep, &nothing).any(|run| overlaps(run, (block, 1))) {
-            return 0;
-        }
-        self.taken(&keep, &nothing).map(|run| run.0).filter(|&start| start > block).min().unwrap_or(self.blocks).min(self.blocks) - block
+        // The next free run, of files' too, if that is where it begins.
+        self.gap(block, || self.taken(&keep, &nothing)).map_or(0, |(first, count)| if first == block { count } else { 0 })
     }
 
     /// Leave the draft at `at` its first `count` blocks.
@@ -434,6 +432,87 @@ mod tests {
         volume.draft(2).unwrap();
         volume.finish(&mut dev, &mut scratch, 2, "empty").unwrap();
         assert_eq!(whole(&volume, &mut dev, &mut scratch, "empty"), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_draft_beside_files_leaves_them_alone() {
+        // A hole between two files, longer than what is free behind them.
+        let (mut dev, mut volume, mut scratch) = fresh(1000);
+        for (name, blocks) in [("low", 10), ("hole", 400), ("high", 500)] {
+            volume.write(&mut dev, &mut scratch, name, &pattern(blocks * BS, blocks as u8)).unwrap();
+        }
+        volume.remove(&mut dev, &mut scratch, "hole").unwrap();
+        // More than fits there.
+        let data = pattern(420 * BS, 3);
+        volume.draft(1).unwrap();
+        for part in data.chunks(64 * BS) {
+            volume.append(&mut dev, &mut scratch, 1, part).unwrap();
+        }
+        volume.finish(&mut dev, &mut scratch, 1, "draft").unwrap();
+        let volume = Volume::mount(&mut dev, &mut scratch).unwrap();
+        assert!(whole(&volume, &mut dev, &mut scratch, "high").unwrap() == pattern(500 * BS, 500usize as u8));
+        assert!(whole(&volume, &mut dev, &mut scratch, "draft").unwrap() == data);
+    }
+
+    #[test]
+    fn drafts_and_small_files_in_any_order_keep_their_contents() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |m: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m as u64) as usize
+        };
+        let (mut dev, mut volume, mut scratch) = fresh(1300);
+        let mut files = std::collections::BTreeMap::<String, Vec<u8>>::new();
+        let mut drafts: [Option<Vec<u8>>; 3] = [const { None }; 3];
+        let (mut finished, mut full) = (0, 0);
+        for step in 0..3000 {
+            let name = format!("f{}", rnd(24));
+            let at = rnd(3);
+            let id = at as u64 + 1;
+            match rnd(8) {
+                0 if volume.remove(&mut dev, &mut scratch, &name).is_ok() => assert!(files.remove(&name).is_some()),
+                1 | 2 => {
+                    let data = pattern(rnd(60 * BS), step as u8);
+                    match volume.write(&mut dev, &mut scratch, &name, &data) {
+                        Ok(()) => { files.insert(name, data); }
+                        Err(_) => full += 1,
+                    }
+                }
+                3 if drafts[at].as_ref().is_some_and(|data| data.len() > 100 * BS) => {
+                    if volume.finish(&mut dev, &mut scratch, id, &name).is_ok() {
+                        files.insert(name, drafts[at].take().unwrap());
+                        finished += 1;
+                    } else {
+                        volume.let_go(id);
+                        drafts[at] = None;
+                    }
+                }
+                _ => {
+                    let data = drafts[at].get_or_insert_with(|| {
+                        volume.draft(id).unwrap();
+                        Vec::new()
+                    });
+                    let more = pattern((1 + rnd(40)) * BS, step as u8);
+                    if volume.append(&mut dev, &mut scratch, id, &more).is_ok() {
+                        data.extend(more);
+                    } else {
+                        volume.let_go(id);
+                        drafts[at] = None;
+                        full += 1;
+                    }
+                }
+            }
+            if step % 20 == 0 {
+                let volume = Volume::mount(&mut dev, &mut scratch).unwrap();
+                assert_eq!(volume.files().count(), files.len());
+                for (name, data) in &files {
+                    assert!(whole(&volume, &mut dev, &mut scratch, name).as_ref() == Ok(data), "{step} {name}");
+                }
+            }
+        }
+        assert!(finished > 50 && full > 50, "{finished} {full}");
     }
 
     #[test]
