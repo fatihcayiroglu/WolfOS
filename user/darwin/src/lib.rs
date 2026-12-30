@@ -13,6 +13,7 @@ mod block;
 mod classes;
 mod cxx;
 mod cxxlib;
+mod cxxcount;
 mod cxxthread;
 mod dispatch;
 mod draw;

@@ -62,7 +62,24 @@ void CGContextDrawLinearGradient(CGContextRef, CGGradientRef, CGPoint, CGPoint, 
 - (void)mouseDown:(NSEvent *)event;
 - (void)keyDown:(NSEvent *)event;
 @end
+@interface NSLayoutAnchor : NSObject
+- (NSString *)name;
+- (id)constraintEqualToAnchor:(NSLayoutAnchor *)other;
+- (id)constraintEqualToAnchor:(NSLayoutAnchor *)other constant:(CGFloat)more;
+- (id)constraintLessThanOrEqualToAnchor:(NSLayoutAnchor *)other constant:(CGFloat)more;
+@end
+@interface NSLayoutDimension : NSLayoutAnchor
+- (id)constraintEqualToConstant:(CGFloat)length;
+- (id)constraintGreaterThanOrEqualToConstant:(CGFloat)length;
+- (id)constraintEqualToAnchor:(NSLayoutAnchor *)other multiplier:(CGFloat)times constant:(CGFloat)more;
+@end
 @interface NSView : NSResponder
+- (NSLayoutAnchor *)leadingAnchor;
+- (NSLayoutAnchor *)trailingAnchor;
+- (NSLayoutAnchor *)topAnchor;
+- (NSLayoutAnchor *)centerYAnchor;
+- (NSLayoutDimension *)widthAnchor;
+- (NSLayoutDimension *)heightAnchor;
 - (instancetype)initWithFrame:(NSRect)frame;
 - (NSRect)frame;
 - (NSRect)bounds;

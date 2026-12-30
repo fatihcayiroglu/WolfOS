@@ -476,7 +476,7 @@ fn files_check(object: Id) {
 fn files_rows(object: Id) -> Vec<(String, bool)> {
     let it = files_of(object);
     let all = it.all.borrow();
-    list::places_of(send!(it.table.get(), "selectedRowIndexes")).into_iter().filter_map(|n| all.get(n).cloned()).collect()
+    list::places_of(send!(it.table.get(), "selectedRowIndexes")).iter().filter_map(|n| all.get(n).cloned()).collect()
 }
 extern "C" fn files_count(object: Id, _: Sel, _: Id) -> isize {
     files_of(object).all.borrow().len() as isize

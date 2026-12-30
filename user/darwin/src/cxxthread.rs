@@ -5,7 +5,7 @@ use core::{ptr::null_mut, sync::atomic::{AtomicU64, Ordering::Release}};
 
 use crate::{
     cxx,
-    cxxlib::{self, Text},
+    cxxlib::{self, Name, Text, table},
     lock::Shared,
     memory,
     raw::{get, put, text},
@@ -171,12 +171,6 @@ from_caller! {
     t_detach rsi detach;
 }
 
-struct Name(&'static str, *const ());
-// SAFETY: it is only an address.
-unsafe impl Sync for Name {}
-macro_rules! table {
-    ($($name:literal $what:path;)*) => { &[$(Name($name, $what as *const ()),)*] };
-}
 /// All begin with `__ZNSt3__1`.
 static NAMES: &[Name] = table! {
     "20__throw_system_errorEiPKc" t_system_error;

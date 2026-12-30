@@ -74,6 +74,12 @@ fn kind_of(t: *const Type) -> usize {
     let by = (get(t).kind as usize).wrapping_sub(kind(0) as usize);
     if by.is_multiple_of(size_of_val(&KINDS[0])) { by / size_of_val(&KINDS[0]) } else { usize::MAX }
 }
+impl Type {
+    /// A class that nothing is said of but its name.
+    pub const fn class(name: &'static core::ffi::CStr) -> Self {
+        Self { kind: kind(PLAIN), name: name.as_ptr().cast(), more: null(), pointee: null() }
+    }
+}
 impl Clone for Type {
     fn clone(&self) -> Self {
         *self

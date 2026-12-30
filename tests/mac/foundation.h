@@ -105,6 +105,20 @@ __attribute__((objc_root_class)) @interface NSObject <NSObject> { Class isa; }
 + (NSValue *)valueWithRect:(NSRect)r;
 - (NSRect)rectValue;
 @end
+@interface NSIndexSet : NSObject
++ (instancetype)indexSetWithIndexesInRange:(NSRange)range;
+- (instancetype)initWithIndexSet:(NSIndexSet *)other;
+- (NSUInteger)count;
+- (NSUInteger)firstIndex;
+- (NSUInteger)lastIndex;
+- (NSUInteger)indexGreaterThanOrEqualToIndex:(NSUInteger)at;
+- (NSUInteger)indexLessThanIndex:(NSUInteger)at;
+@end
+@interface NSMutableIndexSet : NSIndexSet
+- (void)addIndex:(NSUInteger)at;
+- (void)addIndexes:(NSIndexSet *)other;
+- (void)removeIndexesInRange:(NSRange)range;
+@end
 @interface NSArray : NSObject
 + (instancetype)arrayWithObjects:(const id __unsafe_unretained [])all count:(NSUInteger)count;
 - (NSUInteger)count;

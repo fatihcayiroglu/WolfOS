@@ -121,7 +121,9 @@ pub const CLASSES: &[Own] = &[
         "convertPointToBacking:" as_point; "convertPointFromBacking:" as_point; "convertRectToBacking:" as_rect; "convertRectFromBacking:" as_rect; "convertSizeToBacking:" as_size; "convertSizeFromBacking:" as_size;
         "centerScanRect:" whole; "backingAlignedRect:options:" whole; "convertPointToBase:" point_to_base; "convertPointFromBase:" point_from_base;
         "autoresizingMask" mask; "setAutoresizingMask:" set_mask; "autoresizesSubviews" resizes; "setAutoresizesSubviews:" set_resizes; "resizeSubviewsWithOldSize:" resize_children; "resizeWithOldSuperviewSize:" resize;
-        "translatesAutoresizingMaskIntoConstraints" by_frame; "setTranslatesAutoresizingMaskIntoConstraints:" set_by_frame; "constraints" rules; "addConstraint:" add_rule; "addConstraints:" add_rules;
+        "translatesAutoresizingMaskIntoConstraints" by_frame; "setTranslatesAutoresizingMaskIntoConstraints:" set_by_frame; "leftAnchor" layout::anchor::<1>; "rightAnchor" layout::anchor::<2>; "topAnchor" layout::anchor::<3>; "bottomAnchor" layout::anchor::<4>; "leadingAnchor" layout::anchor::<5>; "trailingAnchor" layout::anchor::<6>;
+        "widthAnchor" layout::anchor::<7>; "heightAnchor" layout::anchor::<8>; "centerXAnchor" layout::anchor::<9>; "centerYAnchor" layout::anchor::<10>; "lastBaselineAnchor" layout::anchor::<11>; "firstBaselineAnchor" layout::anchor::<12>;
+        "constraints" rules; "addConstraint:" add_rule; "addConstraints:" add_rules;
         "removeConstraint:" remove_rule; "removeConstraints:" remove_rules; "intrinsicContentSize" no_size; "invalidateIntrinsicContentSize" again; "fittingSize" fitting; "contentHuggingPriorityForOrientation:" hug;
         "setContentHuggingPriority:forOrientation:" set_hug; "contentCompressionResistancePriorityForOrientation:" resist; "setContentCompressionResistancePriority:forOrientation:" set_resist;
         "baselineOffsetFromBottom" zero; "firstBaselineOffsetFromTop" zero; "lastBaselineOffsetFromBottom" zero; "alignmentRectForFrame:" as_rect; "frameForAlignmentRect:" as_rect; "alignmentRectInsets" no_edges;

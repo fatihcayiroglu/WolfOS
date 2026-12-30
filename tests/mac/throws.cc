@@ -146,6 +146,32 @@ public:
     virtual ~error_category() noexcept;
     virtual const char *name() const noexcept = 0;
 };
+/* What `shared_ptr` and `weak_ptr` count with. */
+class __shared_count {
+protected:
+    long more;
+    virtual ~__shared_count();
+private:
+    virtual void __on_zero_shared() noexcept = 0;
+public:
+    explicit __shared_count(long more_) noexcept : more(more_) {}
+};
+class __shared_weak_count : private __shared_count {
+    long more_know;
+public:
+    explicit __shared_weak_count(long more_) noexcept : __shared_count(more_), more_know(more_) {}
+protected:
+    ~__shared_weak_count() override;
+public:
+    void __add_shared() noexcept;
+    void __add_weak() noexcept;
+    void __release_shared() noexcept;
+    void __release_weak() noexcept;
+    __shared_weak_count *lock() noexcept;
+    virtual const void *__get_deleter(const std::type_info &) const noexcept;
+private:
+    virtual void __on_zero_shared_weak() noexcept = 0;
+};
 class system_error : public runtime_error {
 public:
     int value;
@@ -461,6 +487,42 @@ static void locks(void)
     MUST(seen == 2);
 }
 
+/* Shared by some, known by others: each end comes once, and in its order. */
+struct Shared : std::__shared_weak_count {
+    int *ends;
+    explicit Shared(int *ends_) : __shared_weak_count(0), ends(ends_) {}
+    void __on_zero_shared() noexcept override { ends[0] = ends[0] * 10 + 1; }
+    void __on_zero_shared_weak() noexcept override
+    {
+        ends[0] = ends[0] * 10 + 2;
+        delete this;
+    }
+};
+static void *sharer(void *own)
+{
+    for (int n = 0; n < 5000; n++) {
+        ((Shared *)own)->__add_shared();
+        ((Shared *)own)->__release_shared();
+    }
+    return nullptr;
+}
+static void counts(void)
+{
+    int ends = 0;
+    auto one = new Shared(&ends);
+    pthread_t all[2];
+    for (auto &thread : all) MUST(pthread_create(&thread, nullptr, sharer, one) == 0);
+    for (auto &thread : all) MUST(pthread_join(thread, nullptr) == 0);
+    one->__add_weak();
+    MUST(one->lock() == one && ends == 0 && one->__get_deleter(typeid(int)) == nullptr);
+    one->__release_shared();
+    MUST(ends == 0);
+    one->__release_shared();
+    MUST(ends == 1 && one->lock() == nullptr);
+    one->__release_weak();
+    MUST(ends == 12);
+}
+
 static void nothing_may(void) noexcept { deep(1, 4); }
 
 int main(int count, char **)
@@ -471,6 +533,7 @@ int main(int count, char **)
     threads();
     texts();
     locks();
+    counts();
     /* The end of one that nobody takes, in a process of its own. */
     int both[2], status;
     char said[200] = "";

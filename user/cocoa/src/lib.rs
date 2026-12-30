@@ -13,6 +13,7 @@ pub mod lines;
 pub mod paint;
 pub mod path;
 pub mod picture;
+pub mod places;
 pub mod shape;
 pub mod solve;
 pub mod wire;

@@ -7,6 +7,8 @@ use core::{
     ptr::null_mut,
 };
 
+use wolfos_cocoa::places;
+
 use super::{NOT_FOUND, Range, alike, described, out_of_bounds, raise, text};
 use crate::{
     block,
@@ -51,7 +53,7 @@ impl Drop for Walk {
     }
 }
 #[derive(Default)]
-struct Places(RefCell<Vec<usize>>);
+struct Places(RefCell<places::Places>);
 keeps!(Places);
 
 pub const CLASSES: &[Own] = &[
@@ -97,10 +99,11 @@ pub const CLASSES: &[Own] = &[
     }, class_does: does! { "dataWithCapacity:" new; "dataWithLength:" bytes_new_zeros; } },
     Own { name: "NSIndexSet", parent: "NSObject", keeps: keeping::<Places>(), does: does! {
         "count" places_count; "firstIndex" places_first; "lastIndex" places_last; "containsIndex:" places_has; "initWithIndex:" places_init; "initWithIndexesInRange:" places_init_range;
-        "indexGreaterThanIndex:" places_after; "copyWithZone:" places_copy; "mutableCopyWithZone:" places_mutable_copy; "enumerateIndexesUsingBlock:" places_each; "isEqual:" places_equal;
+        "indexGreaterThanIndex:" places_after; "indexGreaterThanOrEqualToIndex:" places_from; "indexLessThanIndex:" places_before; "initWithIndexSet:" places_init_set;
+        "copyWithZone:" places_copy; "mutableCopyWithZone:" places_mutable_copy; "enumerateIndexesUsingBlock:" places_each; "isEqual:" places_equal;
     }, class_does: does! { "indexSet" new; "indexSetWithIndex:" places_new; "indexSetWithIndexesInRange:" places_new_range; } },
     Own { name: "NSMutableIndexSet", parent: "NSIndexSet", keeps: None, does: does! {
-        "addIndex:" places_add; "removeIndex:" places_remove; "removeAllIndexes" places_clear; "addIndexesInRange:" places_add_range;
+        "addIndex:" places_add; "removeIndex:" places_remove; "removeAllIndexes" places_clear; "addIndexesInRange:" places_add_range; "addIndexes:" places_add_set; "removeIndexesInRange:" places_remove_range;
     }, class_does: &[] },
 ];
 
@@ -511,12 +514,12 @@ extern "C" fn remove_these(object: Id, name: Sel, other: Id) {
     }
 }
 extern "C" fn remove_places(object: Id, name: Sel, places: Id) {
-    for at in places_of(places).into_iter().rev() {
+    for at in places_of(places).iter().rev() {
         remove_at(object, name, at);
     }
 }
 extern "C" fn at_places(object: Id, name: Sel, places: Id) -> Id {
-    let all: Vec<Id> = places_of(places).into_iter().map(|n| at(object, name, n)).collect();
+    let all: Vec<Id> = places_of(places).iter().map(|n| at(object, name, n)).collect();
     make(&all)
 }
 extern "C" fn replace(object: Id, name: Sel, at: usize, item: Id) {
@@ -782,42 +785,58 @@ pub fn write_file(path: &str, bytes: &[u8]) -> bool {
 
 // Sets of places.
 
-pub fn places_of(object: Id) -> Vec<usize> {
-    if object.is_null() { Vec::new() } else { kept::<Places>(object).0.borrow().clone() }
+pub fn places_of(object: Id) -> places::Places {
+    if object.is_null() { places::Places::default() } else { kept::<Places>(object).0.borrow().clone() }
 }
-fn fill_places(object: Id, all: Vec<usize>) -> Id {
+fn fill_places(object: Id, all: places::Places) -> Id {
     *kept::<Places>(object).0.borrow_mut() = all;
     object
 }
-pub fn make_places(all: Vec<usize>) -> Id {
+pub fn make_places(all: places::Places) -> Id {
     objc::autorelease(fill_places(objc::create(objc::class("NSIndexSet"), 0), all))
 }
+fn or_none(at: Option<usize>) -> usize {
+    at.unwrap_or(NOT_FOUND)
+}
+/// One place as a range; there is none behind the last that a number can be.
+fn only(at: usize) -> core::ops::Range<usize> {
+    at..at.saturating_add(1)
+}
 extern "C" fn places_count(object: Id, _: Sel) -> usize {
-    kept::<Places>(object).0.borrow().len()
+    kept::<Places>(object).0.borrow().count()
 }
 extern "C" fn places_first(object: Id, _: Sel) -> usize {
-    kept::<Places>(object).0.borrow().first().copied().unwrap_or(NOT_FOUND)
+    or_none(kept::<Places>(object).0.borrow().first())
 }
 extern "C" fn places_last(object: Id, _: Sel) -> usize {
-    kept::<Places>(object).0.borrow().last().copied().unwrap_or(NOT_FOUND)
+    or_none(kept::<Places>(object).0.borrow().last())
 }
 extern "C" fn places_after(object: Id, _: Sel, at: usize) -> usize {
-    places_of(object).into_iter().find(|&one| one > at).unwrap_or(NOT_FOUND)
+    or_none(kept::<Places>(object).0.borrow().from(at.saturating_add(1)))
+}
+extern "C" fn places_from(object: Id, _: Sel, at: usize) -> usize {
+    or_none(kept::<Places>(object).0.borrow().from(at))
+}
+extern "C" fn places_before(object: Id, _: Sel, at: usize) -> usize {
+    or_none(kept::<Places>(object).0.borrow().before(at))
 }
 extern "C" fn places_has(object: Id, _: Sel, at: usize) -> bool {
-    kept::<Places>(object).0.borrow().contains(&at)
+    kept::<Places>(object).0.borrow().has(at)
 }
 extern "C" fn places_init(object: Id, _: Sel, at: usize) -> Id {
-    fill_places(object, [at].to_vec())
+    fill_places(object, places::Places::of(only(at)))
 }
 extern "C" fn places_init_range(object: Id, _: Sel, range: Range) -> Id {
-    fill_places(object, range.all().collect())
+    fill_places(object, places::Places::of(range.all()))
 }
-extern "C" fn places_new(class: Id, _: Sel, at: usize) -> Id {
-    objc::autorelease(fill_places(send!(class, "alloc"), [at].to_vec()))
+extern "C" fn places_init_set(object: Id, _: Sel, other: Id) -> Id {
+    fill_places(object, places_of(other))
 }
-extern "C" fn places_new_range(class: Id, _: Sel, range: Range) -> Id {
-    objc::autorelease(fill_places(send!(class, "alloc"), range.all().collect()))
+extern "C" fn places_new(class: Id, name: Sel, at: usize) -> Id {
+    objc::autorelease(places_init(send!(class, "alloc"), name, at))
+}
+extern "C" fn places_new_range(class: Id, name: Sel, range: Range) -> Id {
+    objc::autorelease(places_init_range(send!(class, "alloc"), name, range))
 }
 extern "C" fn places_copy(object: Id, _: Sel, _: usize) -> Id {
     objc::retain(make_places(places_of(object)))
@@ -830,7 +849,7 @@ extern "C" fn places_equal(object: Id, _: Sel, other: Id) -> bool {
 }
 extern "C" fn places_each(object: Id, _: Sel, what: Id) {
     let mut stop = false;
-    for at in places_of(object) {
+    for at in places_of(object).iter() {
         block::call_two(what, at, &raw mut stop as usize);
         if stop {
             break;
@@ -838,21 +857,24 @@ extern "C" fn places_each(object: Id, _: Sel, what: Id) {
     }
 }
 extern "C" fn places_add(object: Id, _: Sel, at: usize) {
-    let mut all = kept::<Places>(object).0.borrow_mut();
-    if let Err(place) = all.binary_search(&at) {
-        all.insert(place, at);
-    }
+    kept::<Places>(object).0.borrow_mut().add(only(at));
 }
-extern "C" fn places_add_range(object: Id, name: Sel, range: Range) {
-    for at in range.all() {
-        places_add(object, name, at);
+extern "C" fn places_add_range(object: Id, _: Sel, range: Range) {
+    kept::<Places>(object).0.borrow_mut().add(range.all());
+}
+extern "C" fn places_add_set(object: Id, _: Sel, other: Id) {
+    for range in places_of(other).ranges() {
+        kept::<Places>(object).0.borrow_mut().add(range.clone());
     }
 }
 extern "C" fn places_remove(object: Id, _: Sel, at: usize) {
-    kept::<Places>(object).0.borrow_mut().retain(|&one| one != at);
+    kept::<Places>(object).0.borrow_mut().remove(only(at));
+}
+extern "C" fn places_remove_range(object: Id, _: Sel, range: Range) {
+    kept::<Places>(object).0.borrow_mut().remove(range.all());
 }
 extern "C" fn places_clear(object: Id, _: Sel) {
-    kept::<Places>(object).0.borrow_mut().clear();
+    kept::<Places>(object).0.take();
 }
 
 // Core Foundation.

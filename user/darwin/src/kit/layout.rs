@@ -55,12 +55,71 @@ impl Default for Rule {
 }
 keeps!(Rule);
 
+/// One side, middle or length of a view (`NSLayoutAnchor`), to make rules of.
+#[derive(Default)]
+struct Anchor {
+    of: Known,
+    side: Cell<isize>,
+}
+keeps!(Anchor);
+
 pub const CLASSES: &[Own] = &[Own { name: "NSLayoutConstraint", parent: "NSObject", keeps: keeping::<Rule>(), does: does! {
     "firstItem" first; "secondItem" second; "firstAttribute" of_first; "secondAttribute" of_second; "relation" relation; "multiplier" times; "constant" plus; "setConstant:" set_plus; "priority" matters;
     "setPriority:" set_matters; "isActive" is_active; "setActive:" set_active; "identifier" name; "setIdentifier:" set_name; "shouldBeArchived" view::no; "setShouldBeArchived:" ignored;
 }, class_does: does! {
     "constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:constant:" new; "constraintsWithVisualFormat:options:metrics:views:" by_picture; "activateConstraints:" activate; "deactivateConstraints:" deactivate;
-} }];
+} },
+Own { name: "NSLayoutAnchor", parent: "NSObject", keeps: keeping::<Anchor>(), does: does! {
+    "constraintEqualToAnchor:" tie::<0>; "constraintGreaterThanOrEqualToAnchor:" tie::<1>; "constraintLessThanOrEqualToAnchor:" tie::<-1>;
+    "constraintEqualToAnchor:constant:" tie_plus::<0>; "constraintGreaterThanOrEqualToAnchor:constant:" tie_plus::<1>; "constraintLessThanOrEqualToAnchor:constant:" tie_plus::<-1>;
+    "item" anchored; "name" anchor_name;
+}, class_does: &[] },
+Own { name: "NSLayoutXAxisAnchor", parent: "NSLayoutAnchor", keeps: None, does: &[], class_does: &[] },
+Own { name: "NSLayoutYAxisAnchor", parent: "NSLayoutAnchor", keeps: None, does: &[], class_does: &[] },
+Own { name: "NSLayoutDimension", parent: "NSLayoutAnchor", keeps: None, does: does! {
+    "constraintEqualToConstant:" tie_length::<0>; "constraintGreaterThanOrEqualToConstant:" tie_length::<1>; "constraintLessThanOrEqualToConstant:" tie_length::<-1>;
+    "constraintEqualToAnchor:multiplier:" tie_times::<0>; "constraintGreaterThanOrEqualToAnchor:multiplier:" tie_times::<1>; "constraintLessThanOrEqualToAnchor:multiplier:" tie_times::<-1>;
+    "constraintEqualToAnchor:multiplier:constant:" tie_all::<0>; "constraintGreaterThanOrEqualToAnchor:multiplier:constant:" tie_all::<1>;
+    "constraintLessThanOrEqualToAnchor:multiplier:constant:" tie_all::<-1>;
+}, class_does: &[] }];
+
+/// What the sides are called, from `NSLayoutAttributeLeft` = 1 on.
+const SIDES: [&str; 12] = ["left", "right", "top", "bottom", "leading", "trailing", "width", "height", "centerX", "centerY", "lastBaseline", "firstBaseline"];
+/// A view's anchor of `SIDE`: a new one each time, alike all of them.
+pub extern "C" fn anchor<const SIDE: isize>(object: Id, _: Sel) -> Id {
+    let class = match SIDE {
+        7 | 8 => "NSLayoutDimension",
+        3 | 4 | 10..=12 => "NSLayoutYAxisAnchor",
+        _ => "NSLayoutXAxisAnchor",
+    };
+    let new = objc::create(objc::class(class), 0);
+    kept::<Anchor>(new).of.set(object);
+    kept::<Anchor>(new).side.set(SIDE);
+    objc::autorelease(new)
+}
+extern "C" fn anchored(object: Id, _: Sel) -> Id {
+    kept::<Anchor>(object).of.get()
+}
+extern "C" fn anchor_name(object: Id, _: Sel) -> Id {
+    text::make(SIDES[kept::<Anchor>(object).side.get() as usize - 1])
+}
+extern "C" fn tie_all<const IS: isize>(object: Id, _: Sel, other: Id, times: f64, plus: f64) -> Id {
+    let (a, b) = (kept::<Anchor>(object), kept::<Anchor>(other));
+    make(a.of.get(), a.side.get(), IS, b.of.get(), b.side.get(), times, plus)
+}
+extern "C" fn tie<const IS: isize>(object: Id, name: Sel, other: Id) -> Id {
+    tie_all::<IS>(object, name, other, 1., 0.)
+}
+extern "C" fn tie_plus<const IS: isize>(object: Id, name: Sel, other: Id, plus: f64) -> Id {
+    tie_all::<IS>(object, name, other, 1., plus)
+}
+extern "C" fn tie_times<const IS: isize>(object: Id, name: Sel, other: Id, times: f64) -> Id {
+    tie_all::<IS>(object, name, other, times, 0.)
+}
+extern "C" fn tie_length<const IS: isize>(object: Id, _: Sel, plus: f64) -> Id {
+    let a = kept::<Anchor>(object);
+    make(a.of.get(), a.side.get(), IS, null_mut(), 0, 1., plus)
+}
 
 extern "C" fn ignored(_: Id, _: Sel, _: bool) {}
 fn rule(object: Id) -> &'static Rule {
