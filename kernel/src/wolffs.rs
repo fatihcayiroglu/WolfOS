@@ -258,14 +258,27 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 /// so a directory spread over several blocks has one checksum.
 fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
+        crc = crc >> 8 ^ CRC32[usize::from(crc as u8 ^ byte)];
     }
     crc
 }
+
+/// What each value of the lowest byte does to the state.
+static CRC32: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut value = 0;
+    while value < table.len() {
+        let mut crc = value as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = crc >> 1 ^ 0xedb8_8320 & (crc & 1).wrapping_neg();
+            bit += 1;
+        }
+        table[value] = crc;
+        value += 1;
+    }
+    table
+};
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or([0; 4]))
@@ -2207,6 +2220,8 @@ impl<const FILES: usize> VolumeOf<FILES> {
             let index = lookup(&volume.entries, volume.root, parent, name).ok_or(Error::NotFound)?;
             let old = runs_of(&volume.entries, index, volume.block_size).flat_map(|(first, count)| first..first + count);
             let (opens, seals) = (volume.root.opens(source.tag)?, volume.root.opens(placed.tag)?);
+            // What is as it was has the checksum it had.
+            let turned = opens.is_some() || seals.is_some();
             let (mut crc, mut sealed, mut left) = (!0u32, !0u32, source.size);
             for (old, new) in old.zip(placed.blocks()) {
                 dev.read(old, scratch)?;
@@ -2219,15 +2234,19 @@ impl<const FILES: usize> VolumeOf<FILES> {
                 if let Some(cipher) = seals {
                     cipher.block(new, scratch, true);
                 }
-                // As `write` would have it.
-                sealed = crc32_update(sealed, &scratch[..if seals.is_some() { volume.block_size } else { take }]);
+                if turned {
+                    // As `write` would have it.
+                    sealed = crc32_update(sealed, &scratch[..if seals.is_some() { volume.block_size } else { take }]);
+                }
                 dev.write(new, scratch)?;
                 left -= take as u64;
             }
             if left != 0 || !crc != source.crc {
                 return Err(Error::Corrupt);
             }
-            volume.set_crc(placed.index, !sealed);
+            if turned {
+                volume.set_crc(placed.index, !sealed);
+            }
             Ok(Some(placed.directory))
         })
     }
@@ -2499,6 +2518,11 @@ mod tests {
         format(&mut dev, &mut scratch).unwrap();
         let volume = Volume::mount(&mut dev, &mut scratch).unwrap();
         (dev, volume, scratch)
+    }
+
+    #[test]
+    fn the_checksum_is_the_one_everybody_uses() {
+        assert_eq!((crc32(b"123456789"), crc32(b"")), (0xcbf4_3926, 0));
     }
 
     #[test]
