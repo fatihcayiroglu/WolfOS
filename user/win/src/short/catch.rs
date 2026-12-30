@@ -24,6 +24,8 @@ pub struct Running {
     /// `try` in it writes its own there.
     frame: Word,
     stack: Word,
+    /// The first and the last state the function has while this runs.
+    states: [i32; 2],
     /// Another exception has left it.
     pub over: bool,
 }
@@ -101,16 +103,18 @@ pub extern "C" fn handler(record: *mut Record, frame: Word, context: *mut Contex
                     copy(ebp_of(frame).wrapping_add_signed(catch.object), *thing, *its_base, kind, catch);
                 }
             }
-            Some((block.low, block.high, catch.at))
+            Some((block.low, [block.high + 1, block.catch_high], catch.at))
         })
     });
-    if let Some((low, high, run)) = taker {
+    if let Some((low, states, run)) = taker {
         fault::leave(frame, record, context);
+        // Of this function's own, those that this one is not in.
+        leave_those(told, |r| r.frame == frame && !(r.states[0]..=r.states[1]).contains(&low));
         unwind(&function, base, frame, low - 1);
-        put(state_of(frame), high + 1);
+        put(state_of(frame), states[0]);
         // This is never come back to: nothing here may be left to be freed.
         drop((thrown, function));
-        let next = caught(record, frame, base + run);
+        let next = caught(record, frame, states, base + run);
         // SAFETY: the `catch` said where its function goes on.
         unsafe { fault::go_into(next, ebp_of(frame), get(stack_of(frame))) }
     }
@@ -121,7 +125,7 @@ pub extern "C" fn handler(record: *mut Record, frame: Word, context: *mut Contex
 }
 
 /// Run a `catch`: where its function goes on.
-fn caught(record: *const Record, frame: Word, run: Word) -> Word {
+fn caught(record: *const Record, frame: Word, states: [i32; 2], run: Word) -> Word {
     let me = thread::id();
     let record = get(record);
     let place = &raw const record as Word;
@@ -131,7 +135,7 @@ fn caught(record: *const Record, frame: Word, run: Word) -> Word {
         if let Some(at) = all.flying.iter().position(|&t| t == me) {
             all.flying.remove(at);
         }
-        all.running.push(Running { thread: me, record, place, frame, stack, over: false });
+        all.running.push(Running { thread: me, record, place, frame, stack, states, over: false });
     }
     // SAFETY: a piece of the function whose frame this is.
     let next = unsafe { fault::piece(run, ebp_of(frame)) };
@@ -141,13 +145,16 @@ fn caught(record: *const Record, frame: Word, run: Word) -> Word {
     next
 }
 
-/// The stack up to `sp` is being left for `going`: with it each `catch` that
-/// ran there, and what it had caught.
-pub fn leave(sp: Word, going: &Record) {
+/// Functions whose parts of the chain are before `end` are being left for `going`:
+/// with them each `catch` of theirs that ran, and what it had caught.
+pub fn leave(end: Word, going: &Record) {
+    leave_those(going, |r| r.frame < end);
+}
+fn leave_those(going: &Record, those: impl Fn(&Running) -> bool) {
     let me = thread::id();
     let flying = object(going).map_or(0, |o| o.0);
     loop {
-        let left = CXX.get().running.iter_mut().rev().find(|r| r.thread == me && !r.over && r.place < sp).map(|r| {
+        let left = CXX.get().running.iter_mut().rev().find(|r| r.thread == me && !r.over && those(r)).map(|r| {
             r.over = true;
             (r.record, r.frame, r.stack)
         });

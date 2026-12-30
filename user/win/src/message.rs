@@ -27,6 +27,7 @@ pub struct Message {
     pub time: u32,
     pub at: Point,
 }
+as_large!(Message: 28, 48);
 
 struct Sent {
     message: Message,
@@ -1359,6 +1360,7 @@ pub struct Track {
     pub window: Word,
     pub time: u32,
 }
+as_large!(Track: 16, 24);
 pub extern "win64" fn track_mouse(at: *mut Track) -> u32 {
     let track = get(at);
     let (flags, window) = (track.flags, track.window);

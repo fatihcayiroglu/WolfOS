@@ -65,6 +65,7 @@ pub struct Font {
     pub pitch: u8,
     pub face: [u16; 32],
 }
+as_large!(Font: 92, 92);
 /// Pixels in the program's own memory: a DIB section.
 struct Section {
     layout: Layout,

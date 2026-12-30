@@ -108,6 +108,7 @@ pub struct Overlapped {
     pub offset: [u32; 2],
     pub event: Word,
 }
+as_large!(Overlapped: 20, 32);
 /// `Overlapped::status` while it is under way.
 pub const PENDING: Word = 0x103;
 

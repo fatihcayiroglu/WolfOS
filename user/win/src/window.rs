@@ -1056,6 +1056,7 @@ pub struct Create {
     pub class: Word,
     pub ex: u32,
 }
+as_large!(Create: 48, 80);
 const DEFAULT: i32 = i32::MIN;
 
 pub struct New<'a> {
@@ -1376,6 +1377,7 @@ struct Position {
     height: i32,
     flags: u32,
 }
+as_large!(Position: 28, 40);
 
 /// Ask the program for the window's client area; whether it changed.
 fn renew_client(window: Word) -> bool {
@@ -1712,8 +1714,9 @@ pub struct Paint {
     pub dc: Word,
     pub erase: u32,
     pub place: Place,
-    rest: [u32; 11],
+    rest: [u32; 10],
 }
+as_large!(Paint: 64, 72);
 pub extern "win64" fn begin_paint(window: Word, to: *mut Paint) -> Word {
     if asked(window, |_| ()).is_none() {
         return 0;

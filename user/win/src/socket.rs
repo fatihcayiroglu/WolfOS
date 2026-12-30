@@ -1342,6 +1342,7 @@ struct Info {
     address: Word,
     next: Word,
 }
+as_large!(Info: 32, 48);
 /// An answer with what it points to, in one piece.
 #[repr(C)]
 struct Whole {

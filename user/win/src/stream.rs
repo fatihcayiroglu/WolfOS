@@ -197,6 +197,7 @@ struct Stat {
     state: u32,
     reserved: u32,
 }
+as_large!(Stat: 72, 80);
 extern "win64" fn stat(this: This, to: *mut Stat, _flags: u32) -> u32 {
     put(to, Stat { name: 0, kind: 2, size: me(this).memory.length.get(), times: [[0; 2]; 3], mode: 0, locks: 0, class: [0; 4], state: 0, reserved: 0 });
     0

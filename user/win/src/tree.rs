@@ -99,11 +99,13 @@ struct Item {
     children: i32,
     data: Long,
 }
+as_large!(Item: 40, 56);
 #[repr(C)]
 struct AboutItem {
     head: common::Head,
     item: Item,
 }
+as_large!(AboutItem: 52, 80);
 /// NMTREEVIEW
 #[repr(C)]
 struct Change {
@@ -113,6 +115,7 @@ struct Change {
     new: Item,
     at: Point,
 }
+as_large!(Change: 104, 152);
 /// Programs that take UTF-16 have other numbers for the same.
 fn code(window: Word, ansi: i32) -> i32 {
     if with(window, |t| t.wide) == Some(true) { ansi - 49 } else { ansi }
@@ -261,7 +264,7 @@ fn draw(window: Word, dc: Word, all: Place) {
     use_font(dc, s.font);
     let keys = focused() == window;
     let custom = |stage: u32, n: Word, state: u32, place: Place, data: Long, deep: i32| {
-        let mut c = Custom { head: head(window, -12), stage, dc, place, item: n, state, data, text: usual_ink, back: gdi::colour(field), sub: deep, more: [0; 13] };
+        let mut c = Custom { head: head(window, -12), stage, dc, place, item: n, state, data, text: usual_ink, back: gdi::colour(field), sub: deep, more: [0; 11] };
         (tell(window, &mut c), c.text, c.back)
     };
     let answer = custom(1, 0, 0, all, 0, 0).0;

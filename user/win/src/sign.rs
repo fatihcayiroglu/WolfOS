@@ -544,6 +544,7 @@ pub struct IconInfo {
     mask: Word,
     colours: Word,
 }
+as_large!(IconInfo: 20, 32);
 pub extern "win64" fn icon_indirect(from: *const IconInfo) -> Word {
     let info = get(from);
     let Some((mask, _)) = gdi::bitmap_copy(info.mask) else {

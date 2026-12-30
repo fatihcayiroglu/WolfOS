@@ -4,6 +4,7 @@
 use alloc::{format, string::String, vec::Vec};
 use core::cmp::Ordering;
 
+use crate::WORD;
 use crate::{Word, either};
 use crate::files::error::*;
 use crate::global::Global;
@@ -346,13 +347,13 @@ pub extern "efiapi" fn atexit(function: Word) -> i32 {
 pub extern "efiapi" fn table_onexit(function: Word, begin: *mut Word, end: *mut Word) -> Word {
     let (from, to) = (get(begin), get(end));
     let bytes = to.saturating_sub(from);
-    let more = memory::heap_realloc(memory::HEAP, 0, from, bytes + 8);
+    let more = memory::heap_realloc(memory::HEAP, 0, from, bytes + WORD as Word);
     if more == 0 {
         return 0;
     }
     put((more + bytes) as *mut Word, function);
     put(begin, more);
-    put(end, more + bytes + 8);
+    put(end, more + bytes + WORD as Word);
     function
 }
 /// `_onexit_table_t`: first, last and end.
@@ -374,7 +375,7 @@ pub extern "efiapi" fn table_run(table: *mut [Word; 3]) -> i32 {
     put(table, [0; 3]);
     let mut at = to;
     while at > from {
-        at -= 8;
+        at -= WORD as Word;
         call(get(at as *const Word));
     }
     memory::give(from);
@@ -743,15 +744,24 @@ texts!(u8, small: strlen strnlen strcpy strncpy strcat strncat strcmp strncmp st
 texts!(u16, small: wcslen wcsnlen wcscpy wcsncpy wcscat wcsncat wcscmp wcsncmp wcsicmp wcsnicmp wcschr wcsrchr wcsstr wcsspn
     wcscspn wcspbrk wcsdup wcscpy_s wcsncpy_s wcscat_s wcsncat_s wcstok_s wcslwr wcsupr wcsrev);
 
-pub extern "efiapi" fn strtok(at: *mut u8, set: *const u8) -> *mut u8 {
-    static NEXT: Global<Vec<(u32, Word)>> = Global::new(Vec::new());
-    let me = thread::id();
-    let mut next = NEXT.get().iter().find(|(id, _)| *id == me).map_or(core::ptr::null_mut(), |&(_, at)| at as *mut u8);
-    let word = strtok_s(at, set, &mut next);
-    let mut all = NEXT.get();
-    all.retain(|(id, _)| *id != me);
-    all.push((me, next as Word));
-    word
+/// The two that keep the place by themselves, each thread's own.
+macro_rules! keeps_place {
+    ($($name:ident $by:ident $unit:ty;)*) => {$(
+        pub extern "efiapi" fn $name(at: *mut $unit, set: *const $unit) -> *mut $unit {
+            static NEXT: Global<Vec<(u32, Word)>> = Global::new(Vec::new());
+            let me = thread::id();
+            let mut next = NEXT.get().iter().find(|(id, _)| *id == me).map_or(core::ptr::null_mut(), |&(_, at)| at as *mut $unit);
+            let word = $by(at, set, &mut next);
+            let mut all = NEXT.get();
+            all.retain(|(id, _)| *id != me);
+            all.push((me, next as Word));
+            word
+        }
+    )*};
+}
+keeps_place! {
+    strtok strtok_s u8;
+    wcstok wcstok_s u16;
 }
 pub extern "efiapi" fn wmemcpy(to: *mut u16, from: *const u16, count: usize) -> *mut u16 {
     memcpy(to.cast(), from.cast(), count * 2).cast()

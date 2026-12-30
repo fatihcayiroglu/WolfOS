@@ -40,6 +40,7 @@ struct Header {
     next: Word,
     reserved: Word,
 }
+as_large!(Header: 32, 48);
 const DONE: u32 = 1;
 const PREPARED: u32 = 2;
 const LOOP_BEGINS: u32 = 4;

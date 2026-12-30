@@ -48,7 +48,7 @@ pub extern "C" fn throw(context: *mut Context) -> ! {
     } else {
         let again = catch::latest(me);
         let Some(again) = again else { gave_up("nothing is there to be thrown again") };
-        record = Record { address, flags: again.flags | 1, next: 0, ..again };
+        record = Record { address, flags: 1, next: 0, ..again };
     }
     CXX.get().flying.push(me);
     fault::dispatch(context, &mut record)

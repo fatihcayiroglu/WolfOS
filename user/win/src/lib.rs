@@ -16,6 +16,14 @@ extern crate alloc;
 use alloc::string::String;
 use wolfos::Args;
 
+/// A structure of Windows' is as many bytes as in its own headers, in programs for
+/// x86 and in those for x86-64: one byte more and theirs would be damaged.
+macro_rules! as_large {
+    ($what:ty: $short:expr, $long:expr) => {
+        const _: () = assert!(core::mem::size_of::<$what>() == $crate::either($long, $short));
+    };
+}
+
 mod ask;
 #[cfg_attr(target_pointer_width = "32", path = "short/catch.rs")]
 mod catch;

@@ -24,7 +24,7 @@ pub struct Own {
     functions: fn() -> &'static [Function],
 }
 
-static ALL: [Own; 23] = [
+static ALL: [Own; 24] = [
     Own {
         name: "kernel32.dll",
         also: &["kernelbase.dll", "api-ms-win-core-", "ext-ms-win-core-"],
@@ -35,7 +35,8 @@ static ALL: [Own; 23] = [
     Own { name: "advapi32.dll", also: &["cryptbase.dll"], numbers: &[], functions: || &ADVAPI.0 },
     Own { name: "bcrypt.dll", also: &[], numbers: &[], functions: || &BCRYPT.0 },
     Own { name: "bcryptprimitives.dll", also: &[], numbers: &[], functions: || &PRNG.0 },
-    Own { name: "msvcrt.dll", also: &["msvcr", "ucrtbase", "vcruntime", "api-ms-win-crt-"], numbers: &[], functions: || &C.0 },
+    Own { name: OLD_C, also: &["msvcr"], numbers: &[], functions: || &C.0 },
+    Own { name: NEW_C, also: &["vcruntime", "api-ms-win-crt-"], numbers: &[], functions: || &C.0 },
     Own { name: "gdi32.dll", also: &["gdi32full.dll", "ext-ms-win-gdi-"], numbers: &[], functions: || &GDI.0 },
     Own { name: "user32.dll", also: &["ext-ms-win-ntuser-"], numbers: &[], functions: || &USER.0 },
     Own { name: "msimg32.dll", also: &[], numbers: &[], functions: || &IMAGE.0 },
@@ -91,6 +92,10 @@ static ALL: [Own; 23] = [
     Own { name: "imm32.dll", also: &[], numbers: &[], functions: || &INPUT.0 },
 ];
 
+/// The C library, up to 2013 and since: one function takes other arguments.
+const OLD_C: &str = "msvcrt.dll";
+const NEW_C: &str = "ucrtbase.dll";
+
 /// Their handles: addresses where no program can have anything.
 #[cfg(target_pointer_width = "64")]
 const FIRST: Word = 0x7ff8_0000_0000;
@@ -124,9 +129,12 @@ impl Own {
             Wanted::Name(name) => name,
             Wanted::Number(number) => self.numbers.iter().find(|n| n.0 == number)?.1,
         };
+        if name == "wcstok" && self.name == OLD_C {
+            return Some(crate::crt::wcstok as *const () as Word);
+        }
         let functions = (self.functions)();
         let look = |all: &[Function]| all.binary_search_by(|(known, _)| (*known).cmp(name)).ok().map(|n| all[n].1 as Word);
-        look(functions).or_else(|| look(&MACHINE.0).filter(|_| matches!(self.name, "kernel32.dll" | "ntdll.dll" | "msvcrt.dll")))
+        look(functions).or_else(|| look(&MACHINE.0).filter(|_| matches!(self.name, "kernel32.dll" | "ntdll.dll" | OLD_C | NEW_C)))
     }
 }
 
@@ -151,7 +159,7 @@ static MACHINE: Table<16> = Table([
     ("__intrinsic_setjmpex", fault::win_setjmp as *const ()),
     ("_setjmpex", fault::win_setjmp as *const ()),
 ]);
-static KERNEL: Table<386> = Table([
+static KERNEL: Table<387> = Table([
     ("AcquireSRWLockExclusive", sync::slim_take as *const ()),
     ("AcquireSRWLockShared", sync::slim_take_shared as *const ()),
     ("AddVectoredExceptionHandler", fault::add_vectored as *const ()),
@@ -306,7 +314,7 @@ static KERNEL: Table<386> = Table([
     ("GetModuleHandleA", kernel::module_a as *const ()),
     ("GetModuleHandleExW", kernel::module_ex_w as *const ()),
     ("GetModuleHandleW", kernel::module_w as *const ()),
-    ("GetNativeSystemInfo", kernel::system_info as *const ()),
+    ("GetNativeSystemInfo", kernel::whole_system_info as *const ()),
     ("GetOEMCP", text::code_page as *const ()),
     ("GetOverlappedResult", io::overlapped_result as *const ()),
     ("GetPrivateProfileIntA", profile::int_a as *const ()),
@@ -362,6 +370,7 @@ static KERNEL: Table<386> = Table([
     ("GlobalAlloc", memory::local_alloc as *const ()),
     ("GlobalFree", memory::local_free as *const ()),
     ("GlobalLock", memory::local_lock as *const ()),
+    ("GlobalMemoryStatus", memory::old_status as *const ()),
     ("GlobalMemoryStatusEx", memory::status as *const ()),
     ("GlobalReAlloc", memory::local_realloc as *const ()),
     ("GlobalSize", memory::local_size as *const ()),

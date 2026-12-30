@@ -274,6 +274,7 @@ pub struct About {
     protect: u32,
     kind: Word,
 }
+as_large!(About: 28, 48);
 /// `VirtualQuery`
 pub extern "win64" fn virtual_query(at: Word, to: *mut About, room: Word) -> Word {
     const SIZE: Word = size_of::<About>() as Word;
@@ -303,18 +304,36 @@ pub extern "win64" fn flush_code(_process: Word, _at: Word, _bytes: Word) -> u32
 
 /// `GlobalMemoryStatusEx`: what a program may have here.
 pub extern "win64" fn status(to: *mut u64) -> u32 {
-    const ALL: u64 = 32 << 20;
-    let used = REGIONS.get().iter().map(|r| r.pages.len() as u64 * u64::from(PAGE)).sum();
-    let free = ALL.saturating_sub(used);
-    let load = (used * 100 / ALL).min(100);
+    let (load, [all, free]) = shares();
     // SAFETY: the program's: 64 bytes, of which it filled in the first word.
     unsafe {
         to.write_unaligned(64 | load << 32);
-        for (n, value) in [ALL, free, ALL, free, ALL, free, 0].into_iter().enumerate() {
+        for (n, value) in [all, free, all, free, all, free, 0].into_iter().enumerate() {
             to.add(1 + n).write_unaligned(value);
         }
     }
     1
+}
+/// `GlobalMemoryStatus`: the same in words of the program's width.
+pub extern "win64" fn old_status(to: *mut Word) {
+    let (load, [all, free]) = shares();
+    // SAFETY: the program's: how large it is and the share, 32 bits each, and
+    // six words.
+    unsafe {
+        to.cast::<[u32; 2]>().write_unaligned([(8 + 6 * size_of::<Word>()) as u32, load as u32]);
+        let to = to.cast::<u8>().add(8).cast::<Word>();
+        for (n, value) in [all, free, all, free, all, free].into_iter().enumerate() {
+            to.add(n).write_unaligned(value as Word);
+        }
+    }
+}
+/// How much of a program's memory is used, in hundredths, and how much there is
+/// and is free.
+fn shares() -> (u64, [u64; 2]) {
+    const ALL: u64 = 32 << 20;
+    let used = REGIONS.get().iter().map(|r| r.pages.len() as u64 * u64::from(PAGE)).sum();
+    let free = ALL.saturating_sub(used);
+    ((used * 100 / ALL).min(100), [ALL, free])
 }
 
 // Another process' memory is its own; a program may only ask for its own.
