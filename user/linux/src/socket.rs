@@ -771,8 +771,11 @@ impl Linux {
             *socket.other.borrow_mut() = to;
         }
         match socket.reached() {
+            // Even if it is there already: Linux never says so at once, and
+            // there are programs that only know its answer.
+            _ if !begun && !waits => Err(EINPROGRESS.into()),
             None if waits => self.later(&open, &socket, 0, true),
-            None => Err(if begun { EALREADY } else { EINPROGRESS }.into()),
+            None => Err(EALREADY.into()),
             Some(true) if begun && self.me().wait.is_none() => Err(EISCONN.into()),
             Some(true) => Ok(0),
             Some(false) => {
