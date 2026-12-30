@@ -3844,7 +3844,7 @@ impl Shell {
                 reply.field(b"pci devices", facts.pci_devices as u64);
                 memory(&facts, reply);
             }
-            Command::Clear => reply.put(b"\x1b[2J\x1b[H"),
+            Command::Clear => reply.put(b"\x1b[2J\x1b[H\x1b[3J"),
             Command::Halt => {
                 reply.action = Action::Halt;
                 reply.put(b"halting the boot CPU. Goodbye.\r\n");

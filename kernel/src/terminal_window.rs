@@ -248,6 +248,18 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
         self.redraw(desktop)
     }
 
+    /// Show older lines, or newer ones for less than none (ADR-0550).
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn look_back<const N: usize>(&mut self, desktop: &mut Compositor<'_, N>, lines: isize) -> Result<(), Error> {
+        if self.term.look_back(lines) { self.redraw(desktop) } else { Ok(()) }
+    }
+
+    /// Keep what leaves the top in `past`.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn keep_in(&mut self, past: &'static mut terminal::Past) {
+        self.term.keep_in(past);
+    }
+
     /// Mark the rows that changed for repaint, drawn into the window if it
     /// has pixels.
     fn redraw<const N: usize>(&mut self, desktop: &mut Compositor<'_, N>) -> Result<(), Error> {
@@ -970,6 +982,11 @@ pub mod desk {
     const PLUS: [u16; 2] = [0x2e, 0x57];
     const PAGE_UP: u16 = 0x4b;
     const PAGE_DOWN: u16 = 0x4e;
+    const HOME: u16 = 0x4a;
+    const END: u16 = 0x4d;
+    /// The mark at WolfTerminal's edge, and its least length.
+    const PLACE_WIDTH: u32 = 3;
+    const PLACE_LEAST: u32 = 12;
     /// The number pad's 0 to 9: 1 first, 0 last.
     const PAD_1: u16 = 0x59;
     const PAD_0: u16 = 0x62;
@@ -1113,6 +1130,7 @@ pub mod desk {
     /// `TerminalWindow::closed` and opened by the desk.
     pub struct Buffers<'a> {
         pub settings_window: &'a mut SettingsWindow,
+        /// It keeps its older lines (`keep_in`).
         pub terminal_window: &'a mut Term,
         /// WolfFiles' volume and browser, started by the caller.
         pub wolf_files: &'a mut Files<'static>,
@@ -3259,12 +3277,45 @@ pub mod desk {
             }
         }
 
+        /// Where in all its lines WolfTerminal is, at its right edge, while
+        /// that is not the end.
+        fn paint_place(&self, width: u32, height: u32, painter: &mut Painter<'_, '_>) {
+            let ((back, all), (_, rows)) = (self.term.term.back(), self.term.grid());
+            if back == 0 {
+                return;
+            }
+            let whole = (all + rows) as u32;
+            let long = (height * rows as u32 / whole).clamp(PLACE_LEAST, height);
+            let top = (height - long) * (all - back) as u32 / all as u32;
+            let colours = super::terminal_render::palette(self.theme());
+            painter.fill((width - PLACE_WIDTH) as i32, 0, PLACE_WIDTH, height, colours[8]);
+            painter.fill((width - PLACE_WIDTH) as i32, top as i32, PLACE_WIDTH, long, colours[15]);
+        }
+
+        /// Shift with a key that goes through WolfTerminal's older lines, a
+        /// screen less a line at a time or to either end. Whether it was one.
+        fn look_back(&mut self, usage: u16) -> Result<bool, DeskError> {
+            let page = self.term.grid().1 as isize - 1;
+            let lines = match usage {
+                PAGE_UP => page,
+                PAGE_DOWN => -page,
+                HOME => isize::MAX,
+                END => isize::MIN,
+                _ => return Ok(false),
+            };
+            self.term.look_back(&mut self.desktop, lines)?;
+            Ok(true)
+        }
+
         /// Draw what is in an application's window, in the window the painter
         /// is at.
         fn paint_content(&self, app: u32, width: u32, height: u32, painter: &mut Painter<'_, '_>) {
             let theme = self.theme();
             match app {
-                TERMINAL_ID => self.term.paint(theme, painter),
+                TERMINAL_ID => {
+                    self.term.paint(theme, painter);
+                    self.paint_place(width, height, painter);
+                }
                 MONITOR_ID => self.monitor.paint(theme, painter),
                 SETTINGS_ID => self.settings_window.paint(theme, painter),
                 FILES_ID => self.files_window.paint(theme, painter),
@@ -4120,8 +4171,11 @@ pub mod desk {
                 Some(Delivery::Key { id, code, down }) if program(id).is_some() => {
                     self.program_key(id, code, down);
                 }
+                Some(Delivery::Key { id: TERMINAL_ID, code, down: true }) if self.shift && !self.ctrl && self.look_back(code as u16)? => {}
                 _ => {
                     if let Some(bytes) = delivery.and_then(|d| self.term.deliver(d)) {
+                        // What is typed is seen.
+                        self.term.look_back(&mut self.desktop, isize::MIN)?;
                         (ran, action) = self.terminal_input(Some(bytes.as_bytes()), facts)?;
                     }
                 }
@@ -7433,6 +7487,7 @@ pub mod desk {
             let usage = if dy < 0 { UP } else { DOWN };
             let steps = dy.unsigned_abs().min(WHEEL_MOST);
             match id {
+                TERMINAL_ID => self.term.look_back(&mut self.desktop, -((steps * WHEEL_LINES) as isize * dy.signum() as isize))?,
                 FILES_ID => {
                     self.files.scroll((steps * WHEEL_LINES) as i32 * dy.signum());
                     self.show_files()?;
@@ -9224,7 +9279,12 @@ pub mod desk {
             Bufs {
                 screen: vec![0; SCREEN_PIXELS],
                 settings_window: closed(Layout::Us),
-                terminal_window: closed(Layout::TurkishQ),
+                terminal_window: {
+                    let mut window: Box<Term> = closed(Layout::TurkishQ);
+                    // SAFETY: all of it zero is an empty one.
+                    window.keep_in(Box::leak(unsafe { Box::<super::super::terminal::Past>::new_zeroed().assume_init() }));
+                    window
+                },
                 wolf_files: Box::new(Files::start(Box::leak(vec![0u8; wolf_files::RAM_BYTES].into_boxed_slice()))),
                 files_window: closed(Layout::Us),
                 editor_window: closed(Layout::TurkishQ),
@@ -9669,6 +9729,47 @@ pub mod desk {
             let (row, _) = desk.term.terminal().cursor();
             let line = latin5(&desk.term.terminal().row_text(row));
             assert!(line.ends_with("$ abc"), "{line}");
+        }
+
+        #[test]
+        fn older_lines_of_the_terminal_are_a_key_or_the_wheel_away() {
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            for _ in 0..4 {
+                type_line(&mut desk, b"help\r", &mut b.screen);
+            }
+            let first = |desk: &Desk<'_>| latin5(&desk.terminal().row_text(0));
+            let (newest, rows) = (first(&desk), desk.term.grid().1);
+            let before = b.screen.clone();
+            let shifted = |desk: &mut Desk<'_>, usage, screen: &mut Vec<u32>| {
+                desk.key(LEFT_SHIFT, true, facts, screen).unwrap();
+                press(desk, usage, screen);
+                desk.key(LEFT_SHIFT, false, facts, screen).unwrap();
+            };
+            shifted(&mut desk, PAGE_UP, &mut b.screen);
+            assert_eq!(desk.terminal().back().0, rows - 1);
+            assert!(b.screen != before);
+            shifted(&mut desk, HOME, &mut b.screen);
+            assert_eq!(desk.terminal().back().0, desk.terminal().back().1);
+            assert!(first(&desk) != newest);
+            shifted(&mut desk, END, &mut b.screen);
+            assert!(first(&desk) == newest && b.screen == before, "as if nothing had been");
+            // The wheel, then a letter, which is seen.
+            let ((x, y, w, h), (px, py)) = (desk.window(TERMINAL_ID).unwrap(), desk.pointer_at());
+            desk.speed = 1;
+            desk.pointer(x + w as i32 / 2 - px, y + h as i32 / 2 - py, 0, &mut 0, &mut b.screen).unwrap();
+            desk.wheel(-2).unwrap();
+            assert_eq!(desk.terminal().back().0, 6);
+            desk.wheel(1).unwrap();
+            assert_eq!(desk.terminal().back().0, 3);
+            press(&mut desk, usage(b'a'), &mut b.screen);
+            assert_eq!((desk.terminal().back().0, first(&desk)), (0, newest));
+            // Whoever signs in next has none of them.
+            desk.sign_out();
+            drop(desk);
+            let desk = open!(1024, 768, b).unwrap();
+            assert_eq!(desk.terminal().back(), (0, 0));
         }
 
         #[test]

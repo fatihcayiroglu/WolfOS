@@ -1499,6 +1499,8 @@ static mut SPEAKER: RefCell<Speaker> = RefCell::new(Speaker::new());
 /// The windows with grids, built and opened in place: WolfTerminal's
 /// (ADR-0333), WolfSettings', WolfFiles' and WolfEditor's (ADR-0336).
 static mut TERMINAL_WINDOW: MaybeUninit<desk::Term> = MaybeUninit::uninit();
+/// The lines that left WolfTerminal's grid (ADR-0550).
+static mut TERMINAL_PAST: crate::terminal::Past = crate::terminal::Past::NONE;
 static mut SETTINGS_WINDOW: MaybeUninit<desk::SettingsWindow> = MaybeUninit::uninit();
 static mut FILES_WINDOW: MaybeUninit<desk::FilesWindow> = MaybeUninit::uninit();
 static mut EDITOR_WINDOW: MaybeUninit<desk::EditorWindow> = MaybeUninit::uninit();
@@ -2933,7 +2935,12 @@ fn session(
         // SAFETY: BSP only, once; the desk exclusively owns its cells.
         settings_window: desk::SettingsWindow::closed(unsafe { &mut *(&raw mut SETTINGS_WINDOW) }, Layout::Us),
         // SAFETY: boot CPU only, once; nothing else refers to these.
-        terminal_window: desk::Term::closed(unsafe { &mut *(&raw mut TERMINAL_WINDOW) }, Layout::TurkishQ),
+        terminal_window: {
+            let window = desk::Term::closed(unsafe { &mut *(&raw mut TERMINAL_WINDOW) }, Layout::TurkishQ);
+            // SAFETY: as above; the window before this one is gone.
+            window.keep_in(unsafe { &mut *(&raw mut TERMINAL_PAST) });
+            window
+        },
         // SAFETY: as for the windows above; `desktop` is done with it.
         wolf_files: unsafe { (*(&raw mut WOLF_FILES)).assume_init_mut() },
         files_window: desk::FilesWindow::closed(unsafe { &mut *(&raw mut FILES_WINDOW) }, Layout::Us),

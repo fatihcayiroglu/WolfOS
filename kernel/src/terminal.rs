@@ -26,6 +26,9 @@
 //!   sequences with intermediates or unknown finals are consumed and
 //!   ignored.
 //!
+//! With a [`Past`] the lines that leave the top of the grid are kept, and
+//! `look_back` shows them (ADR-0550).
+//!
 //! Writing in the last column leaves the cursor there with a pending wrap,
 //! as xterm does: the next printable character wraps first.
 
@@ -88,6 +91,13 @@ impl Cell {
 
     fn cluster(self) -> Option<usize> {
         (self.bits() & SCALAR_MASK).checked_sub(FIRST_CLUSTER).map(|n| n as usize).filter(|&n| n < CLUSTERS)
+    }
+
+    /// The same for a cell of the [`Past`], whose clusters have a table of
+    /// their own.
+    #[cfg(any(test, wolfos_desktop))]
+    fn past_cluster(self) -> Option<usize> {
+        (self.bits() & SCALAR_MASK).checked_sub(FIRST_CLUSTER + CLUSTERS as u32).map(|n| n as usize).filter(|&n| n < CLUSTERS)
     }
 
     fn with_cluster(self, n: usize) -> Self {
@@ -183,6 +193,100 @@ impl Rows {
     }
 }
 
+/// The characters and lines a terminal keeps of what left its grid.
+#[cfg(any(test, wolfos_desktop))]
+const PAST_CELLS: usize = 1 << 17;
+#[cfg(any(test, wolfos_desktop))]
+const PAST_LINES: usize = 4096;
+
+/// The lines that left the top of a grid, the oldest of which make room for
+/// new ones. Each takes as many cells as it has up to its last one that is not
+/// blank. All zero while it is empty.
+#[cfg(any(test, wolfos_desktop))]
+pub struct Past {
+    cells: [Cell; PAST_CELLS],
+    /// Where each line begins, and how long it is.
+    lines: [(u32, u32); PAST_LINES],
+    /// The oldest line, and how many there are.
+    first: usize,
+    count: usize,
+    /// Where the next cell goes, and how many are in use.
+    next: usize,
+    used: usize,
+    clusters: [[u32; CLUSTER]; CLUSTERS],
+}
+
+#[cfg(any(test, wolfos_desktop))]
+impl Past {
+    #[cfg(wolfos_desktop)]
+    pub const NONE: Self = Self {
+        cells: [BLANK; PAST_CELLS], lines: [(0, 0); PAST_LINES], first: 0, count: 0, next: 0, used: 0, clusters: [[0; CLUSTER]; CLUSTERS],
+    };
+
+    /// Forget all of it: the next person may not read it.
+    fn clear(&mut self) {
+        self.cells.fill(BLANK);
+        self.clusters.fill([0; CLUSTER]);
+        core::hint::black_box(&self.cells);
+        (self.first, self.count, self.next, self.used) = (0, 0, 0, 0);
+    }
+
+    fn drop_oldest(&mut self) {
+        self.used -= self.lines[self.first].1 as usize;
+        self.first = (self.first + 1) % PAST_LINES;
+        self.count -= 1;
+    }
+
+    /// Keep `line`, whose cells name clusters of the terminal's table.
+    fn keep(&mut self, line: &[Cell], clusters: &[[u32; CLUSTER]]) {
+        let len = line.iter().rposition(|&cell| cell != BLANK).map_or(0, |last| last + 1);
+        while self.count == PAST_LINES || self.used + len > PAST_CELLS {
+            self.drop_oldest();
+        }
+        self.lines[(self.first + self.count) % PAST_LINES] = (self.next as u32, len as u32);
+        for &cell in &line[..len] {
+            self.cells[self.next] = match cell.cluster().and_then(|n| clusters.get(n)) {
+                None => cell,
+                Some(entry) => match self.name(entry) {
+                    Some(n) => cell.with_cluster(CLUSTERS + n),
+                    // Its first letter, where there are too many.
+                    None => cell.with_char(characters(entry).next().unwrap_or(' ')),
+                },
+            };
+            self.next = (self.next + 1) % PAST_CELLS;
+            self.used += 1;
+        }
+        self.count += 1;
+    }
+
+    fn name(&mut self, entry: &[u32; CLUSTER]) -> Option<usize> {
+        let empty = [0; CLUSTER];
+        if let Some(n) = self.clusters.iter().position(|had| had == entry || *had == empty) {
+            self.clusters[n] = *entry;
+            return Some(n);
+        }
+        // Those that no line has any more make room.
+        let mut there = [0u64; CLUSTERS.div_ceil(64)];
+        for back in 0..self.used {
+            if let Some(n) = self.cells[(self.next + PAST_CELLS - 1 - back) % PAST_CELLS].past_cluster() {
+                there[n / 64] |= 1 << (n % 64);
+            }
+        }
+        for (_, had) in self.clusters.iter_mut().enumerate().filter(|(n, _)| there[n / 64] & 1 << (n % 64) == 0) {
+            *had = empty;
+        }
+        let n = self.clusters.iter().position(|had| *had == empty)?;
+        self.clusters[n] = *entry;
+        Some(n)
+    }
+
+    /// The cell at `col` of the line `back` lines before the grid, from 1.
+    fn cell(&self, back: usize, col: usize) -> Cell {
+        let (start, len) = self.lines[(self.first + self.count - back) % PAST_LINES];
+        if col < len as usize { self.cells[(start as usize + col) % PAST_CELLS] } else { BLANK }
+    }
+}
+
 /// `NAMES` is how many different clusters of several characters it shows at
 /// once, at most [`CLUSTERS`].
 pub struct Terminal<const COLS: usize, const ROWS: usize, const NAMES: usize = CLUSTERS> {
@@ -213,6 +317,12 @@ pub struct Terminal<const COLS: usize, const ROWS: usize, const NAMES: usize = C
     clusters: [[u32; CLUSTER]; NAMES],
     /// How many of them were used, from the first.
     named: usize,
+    /// The lines that left the top, if they are kept.
+    #[cfg(any(test, wolfos_desktop))]
+    past: Option<&'static mut Past>,
+    /// How many of those are shown above the grid's first lines.
+    #[cfg(any(test, wolfos_desktop))]
+    back: usize,
 }
 
 /// The ISO-8859-9 (Latin-5) byte for a printable code point: ASCII, and
@@ -269,6 +379,10 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             dirty: Self::all_rows(ROWS),
             clusters: [[0; CLUSTER]; NAMES],
             named: 0,
+            #[cfg(any(test, wolfos_desktop))]
+            past: None,
+            #[cfg(any(test, wolfos_desktop))]
+            back: 0,
         }
     }
 
@@ -288,7 +402,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
         let () = Self::VALID;
         // Taken apart, so that a field added later can't be forgotten here.
         let Terminal::<2, 2> {
-            cells: _, cols: _, rows: _, top: _, bottom: _, dirty: _, clusters: _, named: _,
+            cells: _, cols: _, rows: _, top: _, bottom: _, dirty: _, clusters: _, named: _, past: _, back: _,
             cursor, saved, cursor_visible, application_cursor, state, params, count, private,
             utf8_left, utf8_value, utf8_len,
         } = Terminal::<2, 2>::new();
@@ -299,6 +413,8 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             (&raw mut (*p).cells).write_bytes(0, 1);
             (&raw mut (*p).clusters).write_bytes(0, 1);
             (&raw mut (*p).named).write(0);
+            (&raw mut (*p).past).write(None);
+            (&raw mut (*p).back).write(0);
             (&raw mut (*p).cols).write(COLS);
             (&raw mut (*p).rows).write(ROWS);
             (&raw mut (*p).top).write(0);
@@ -329,6 +445,8 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             line[..cols].fill(BLANK);
         }
         self.named = 0;
+        #[cfg(any(test, wolfos_desktop))]
+        self.forget();
         let cursor = Cursor {
             row: 0,
             col: 0,
@@ -369,6 +487,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
         }
         if self.cursor.row >= rows {
             let lost = self.cursor.row + 1 - rows;
+            self.keep(lost);
             self.cells.copy_within(lost..self.rows, 0);
             self.cursor.row -= lost;
             self.saved.row = self.saved.row.saturating_sub(lost);
@@ -380,6 +499,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             let from = if r < keep_rows { keep_cols } else { 0 };
             line[from..used_cols].fill(BLANK);
         }
+        self.back = 0;
         (self.cols, self.rows) = (cols, rows);
         (self.top, self.bottom) = (0, rows - 1);
         for cursor in [&mut self.cursor, &mut self.saved] {
@@ -391,8 +511,64 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
         true
     }
 
+    /// What is shown at a place: of the grid, or of what left it.
     pub fn cell(&self, row: usize, col: usize) -> Cell {
+        #[cfg(any(test, wolfos_desktop))]
+        if let (Some(past), 1..) = (&self.past, self.back) {
+            return if row < self.back { past.cell(self.back - row, col) } else { self.cells[row - self.back][col] };
+        }
         self.cells[row][col]
+    }
+
+    /// Keep the lines that leave the top from now on in `past`.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn keep_in(&mut self, past: &'static mut Past) {
+        past.clear();
+        (self.past, self.back) = (Some(past), 0);
+    }
+
+    /// Let go of the lines that left the top.
+    #[cfg(any(test, wolfos_desktop))]
+    fn forget(&mut self) {
+        if let Some(past) = &mut self.past {
+            past.clear();
+        }
+        if core::mem::take(&mut self.back) != 0 {
+            self.dirty = Self::all_rows(self.rows);
+        }
+    }
+
+    /// The first `rows` lines of the grid are about to leave it.
+    #[cfg(any(test, wolfos_desktop))]
+    fn keep(&mut self, rows: usize) {
+        let Some(past) = &mut self.past else { return };
+        for line in &self.cells[..rows] {
+            past.keep(&line[..self.cols], &self.clusters);
+        }
+        if self.back != 0 {
+            // Who reads an old line goes on reading it, while there is one.
+            self.back = (self.back + rows).min(past.count);
+        }
+    }
+
+    /// Show so many older lines, or newer ones for less than none. Whether
+    /// that changed anything.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn look_back(&mut self, lines: isize) -> bool {
+        let most = self.past.as_ref().map_or(0, |past| past.count);
+        let back = self.back.saturating_add_signed(lines).min(most);
+        if back == self.back {
+            return false;
+        }
+        self.back = back;
+        self.dirty = Self::all_rows(self.rows);
+        true
+    }
+
+    /// How many older lines are shown, and how many there are.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn back(&self) -> (usize, usize) {
+        (self.back, self.past.as_ref().map_or(0, |past| past.count))
     }
 
     /// Lossy legacy Latin-5 projection for existing ASCII/Latin-5 fixtures.
@@ -400,8 +576,8 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
     #[cfg(test)]
     pub fn row_text(&self, row: usize) -> [u8; COLS] {
         let mut text = [0u8; COLS];
-        for (out, cell) in text.iter_mut().zip(self.cells[row].iter()) {
-            *out = latin5(cell.ch() as u32).unwrap_or(b'?');
+        for (col, out) in text.iter_mut().enumerate() {
+            *out = latin5(self.cell(row, col).ch() as u32).unwrap_or(b'?');
         }
         text
     }
@@ -412,6 +588,10 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
     }
 
     pub fn cursor_visible(&self) -> bool {
+        #[cfg(any(test, wolfos_desktop))]
+        if self.back != 0 {
+            return false;
+        }
         self.cursor_visible
     }
 
@@ -429,6 +609,11 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
 
     /// Rows changed since the last call, one bit per row.
     pub fn take_dirty(&mut self) -> Rows {
+        #[cfg(any(test, wolfos_desktop))]
+        if self.back != 0 && self.dirty != Rows::NONE {
+            // They are shown further down.
+            self.dirty = Self::all_rows(self.rows);
+        }
         core::mem::take(&mut self.dirty)
     }
 
@@ -603,12 +788,16 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
 
     /// The characters of a cell's cluster; for any other cell, its one.
     pub fn cluster(&self, cell: Cell, out: &mut [char; CLUSTER]) -> usize {
-        let Some(n) = cell.cluster() else {
+        #[cfg(any(test, wolfos_desktop))]
+        let past = self.past.as_ref().zip(cell.past_cluster()).map(|(past, n)| &past.clusters[n]);
+        #[cfg(not(any(test, wolfos_desktop)))]
+        let past = None;
+        let Some(entry) = cell.cluster().map(|n| &self.clusters[n]).or(past) else {
             out[0] = cell.ch();
             return 1;
         };
         let mut count = 0;
-        for (out, ch) in out.iter_mut().zip(characters(&self.clusters[n])) {
+        for (out, ch) in out.iter_mut().zip(characters(entry)) {
             *out = ch;
             count += 1;
         }
@@ -618,7 +807,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
     /// Whether a cell holds more than one character.
     #[cfg(any(test, wolfos_desktop))]
     pub fn is_cluster(&self, cell: Cell) -> bool {
-        cell.cluster().is_some()
+        cell.cluster().is_some() || cell.past_cluster().is_some()
     }
 
     /// Make `ch` part of the cluster just written, if it belongs to that.
@@ -764,6 +953,10 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
     }
 
     fn scroll_up(&mut self, n: usize) {
+        #[cfg(any(test, wolfos_desktop))]
+        if self.top == 0 {
+            self.keep(n.min(self.bottom + 1));
+        }
         self.shift_rows(self.top, self.bottom, n, true);
     }
 
@@ -921,6 +1114,10 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
                     for r in 0..self.rows {
                         self.erase(r, 0, self.cols);
                     }
+                    #[cfg(any(test, wolfos_desktop))]
+                    if self.raw(0) == 3 {
+                        self.forget();
+                    }
                 }
                 _ => {}
             },
@@ -1001,6 +1198,111 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
 
 #[cfg(test)]
 mod tests {
+    fn past() -> &'static mut Past {
+        // SAFETY: all of it zero is an empty one.
+        std::boxed::Box::leak(unsafe { std::boxed::Box::<Past>::new_zeroed().assume_init() })
+    }
+
+    fn shown<const C: usize, const R: usize, const N: usize>(term: &Terminal<C, R, N>) -> std::vec::Vec<std::string::String> {
+        let (cols, rows) = term.size();
+        (0..rows).map(|row| {
+            let line: std::string::String = (0..cols).filter(|&col| term.cell(row, col).ch() != WIDE_TAIL || term.is_cluster(term.cell(row, col))).flat_map(|col| {
+                let mut all = ['\0'; CLUSTER];
+                let count = term.cluster(term.cell(row, col), &mut all);
+                all.into_iter().take(count)
+            }).collect();
+            line.trim_end().into()
+        }).collect()
+    }
+
+    #[test]
+    fn lines_that_left_the_top_are_shown_again() {
+        let mut term: Terminal<8, 3> = Terminal::new();
+        term.keep_in(past());
+        for n in 0..10 {
+            term.feed(std::format!("\x1b[3{}mline {n}\r\n", n % 8).as_bytes());
+        }
+        assert_eq!((shown(&term), term.back()), (std::vec!["line 8".into(), "line 9".into(), "".into()], (0, 8)));
+        assert!(term.look_back(2) && !term.cursor_visible());
+        assert_eq!(shown(&term), ["line 6", "line 7", "line 8"]);
+        assert_eq!(term.cell(0, 0).fg(), 6, "with their colours");
+        // What is written meanwhile does not move what is read.
+        term.take_dirty();
+        term.feed(b"new 1\r\nnew 2\r\n");
+        assert_eq!((shown(&term), term.back()), (std::vec!["line 6".into(), "line 7".into(), "line 8".into()], (4, 10)));
+        assert!(term.look_back(isize::MAX) && !term.look_back(1));
+        assert_eq!(shown(&term), ["line 0", "line 1", "line 2"]);
+        assert!(term.look_back(isize::MIN) && !term.look_back(-1) && term.cursor_visible());
+        assert_eq!(shown(&term), ["new 1", "new 2", ""]);
+        // A region that does not begin at the top leaves nothing.
+        term.feed(b"\x1b[2;3r\x1b[3;1H\n\n\n\x1b[r");
+        assert_eq!(term.back(), (0, 10));
+        // `CSI 2 J` leaves them, `CSI 3 J` and a reset do not.
+        term.feed(b"\x1b[2J");
+        assert_eq!(term.back(), (0, 10));
+        term.look_back(3);
+        term.feed(b"\x1b[3J");
+        assert_eq!((term.back(), shown(&term)), ((0, 0), std::vec!["".into(); 3]));
+        term.feed(b"secret\n\n\n\n");
+        assert_eq!(term.back().1, 2);
+        term.reset();
+        assert!(!term.look_back(5) && term.back() == (0, 0));
+        assert!(term.past.as_ref().unwrap().cells.iter().all(|&cell| cell == BLANK));
+    }
+
+    #[test]
+    fn older_lines_keep_their_letters_when_the_grid_is_another() {
+        let mut term: Terminal<20, 6> = Terminal::new();
+        term.keep_in(past());
+        term.feed("क्षि 漢字 é end\r\nsecond\r\nthird\r\nfourth\r\nfifth".as_bytes());
+        // Lines that the smaller grid has no room for are kept too.
+        assert!(term.resize(10, 3));
+        assert_eq!(shown(&term), ["third", "fourth", "fifth"]);
+        assert!(term.look_back(2));
+        assert_eq!(shown(&term)[1..], ["second", "third"]);
+        assert!(term.resize(20, 3) && term.back() == (0, 2));
+        term.look_back(2);
+        assert_eq!(shown(&term)[0], "क्षि 漢字 é end");
+        // The grid's table is used again without changing the older line.
+        for n in 0..2000u32 {
+            let mark = char::from_u32(0x0300 + n % 0x40).unwrap();
+            term.feed(std::format!("\x1b[H{}{mark}{mark}", char::from_u32(0x0915 + n / 0x40).unwrap()).as_bytes());
+        }
+        assert_eq!(shown(&term)[0], "क्षि 漢字 é end");
+    }
+
+    #[test]
+    fn the_oldest_lines_make_room() {
+        let mut term: Terminal<100, 2> = Terminal::new();
+        term.keep_in(past());
+        for n in 0..PAST_LINES + 50 {
+            term.feed(std::format!("{n}\r\n").as_bytes());
+        }
+        assert_eq!(term.back().1, PAST_LINES);
+        term.look_back(isize::MAX);
+        assert_eq!(shown(&term)[0], "49");
+        // Reading the oldest, what goes is replaced by what is the oldest then.
+        term.feed(b"\n\n");
+        assert_eq!((shown(&term)[0].as_str(), term.back().0), ("51", PAST_LINES));
+        // Long ones take more room.
+        for n in 0..3000 {
+            term.feed(std::format!("{n:099}\r\n").as_bytes());
+        }
+        let past = term.past.as_ref().unwrap();
+        assert!(past.used <= PAST_CELLS && past.count < 3000 && past.used == (0..past.count).map(|n| past.lines[(past.first + n) % PAST_LINES].1 as usize).sum());
+        term.look_back(isize::MAX);
+        let first: usize = shown(&term)[0].parse().unwrap();
+        assert_eq!(first + term.back().1, 2999);
+        // More different clusters than there is a table for: letters stay.
+        term.reset();
+        for n in 0..1200u32 {
+            let mark = |n: u32| char::from_u32(0x0300 + n).unwrap();
+            term.feed(std::format!("क{}{}\r\n", mark(n % 48), mark(n / 48)).as_bytes());
+        }
+        term.look_back(isize::MAX);
+        assert!((0..1000).all(|_| { term.look_back(-1); shown(&term)[0].starts_with('क') }));
+    }
+
     use super::*;
 
     #[test]

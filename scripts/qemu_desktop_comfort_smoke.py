@@ -5,6 +5,8 @@ the normal ISO with a WolfFS disk.
 - The button under the pointer lights up in a title bar and goes out again.
 - The panel of notices opens from the keyboard and leaves nothing behind.
 - The launcher finds a program by a part of its name and starts it.
+- WolfTerminal's older lines come back by Shift+Home and the wheel, a letter
+  typed leads back to the newest, and `clear` leaves none (ADR-0550).
 - With the filter for greys nothing on the screen has a colour, and without it
   the picture is the one before.
 - Letters smoothed by stripes have coloured edges, others none.
@@ -56,6 +58,11 @@ def coloured(picture):
     """Pixels that are no grey."""
     data = picture[2]
     return sum(r != g or g != b for r, g, b in zip(data[::3], data[1::3], data[2::3]))
+
+
+def require(what, why):
+    if not what:
+        raise ValueError(why)
 
 
 def pixels(picture, colour):
@@ -130,6 +137,42 @@ def launcher(guest):
     guest.press("ret")
     ended(guest, "hello", 0, begun)
     print("PASS: the launcher found hello by four letters and started it")
+
+
+def older(guest):
+    x, y = (int(n) for n in SCALE.findall(guest.text.encode())[-1][4:6])
+    run_line(guest, "clear", "clear")
+    run_line(guest, "font", "font")
+    # The command and what it wrote, without the mark at the right edge.
+    first = lambda picture: crop(picture, x, y, TERMINAL_WIDTH - 8, 11 * 10)
+    corner(guest)
+    wanted = first(guest.capture("one"))
+    for _ in range(4):
+        run_line(guest, "help", "help")
+    newest = below(guest.capture("one"))
+    require(first(guest.capture("one")) != wanted, "font is still on the screen after four times help")
+    guest.press("shift", "home")
+    require(first(guest.capture("one")) == wanted, "Shift+Home does not show the first line")
+    guest.press("shift", "end")
+    same(guest, newest, "after Shift+End")
+    guest.press("shift", "pgup")
+    page = below(guest.capture("one"))
+    require(page != newest, "Shift+Page Up shows nothing older")
+    guest.press("x")
+    guest.press("backspace")
+    same(guest, newest, "after a letter was typed and taken back")
+    go(guest, x + 200, y + 100)
+    still = below(guest.capture("one"))
+    guest.wheel(-3)
+    require(below(guest.capture("one")) != still, "the wheel shows nothing older")
+    guest.wheel(3)
+    require(below(guest.capture("one")) == still, "the wheel does not lead back")
+    run_line(guest, "clear", "clear")
+    corner(guest)
+    empty = below(guest.capture("one"))
+    guest.press("shift", "home")
+    same(guest, empty, "after clear: there are older lines")
+    print("PASS: older lines came back by the keys and the wheel, and clear left none")
 
 
 def looks(guest):
@@ -324,6 +367,7 @@ def run(iso, work):
         run_line(guest, "clear", "clear")
         panel(guest, buttons(guest))
         launcher(guest)
+        older(guest)
         looks(guest)
         run_line(guest, "install plot", "install")
         programs(guest)

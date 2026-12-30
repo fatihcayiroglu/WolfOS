@@ -233,6 +233,7 @@ PAINT_COMMANDS = (
 HEAP_COMMAND = ("r", "u", "n", "spc", "h", "e", "a", "p", "ret")
 HEAP_RUN = ("heap", 11, 0, 14 + len("heap ok\n") + 1)
 C_AND_RUST = ("14", "15", "16", "17", "18", "19", "20", "21")
+MEMORY = re.compile(r"WOLFOS_DESKTOP_MEMORY free_frames=(\d+) volume_free_kib=(\d+)")
 HEAP_FREED = "WOLFOS_APP_HEAP_FREED pid=11 frames=4115"
 # `run pingd &` and `run ping` (ADR-0351). pingd: CREATE, a RECEIVE that
 # waits, SEND, CLOSE, EXIT, plus a RECEIVE for each wait that ran out.
@@ -828,6 +829,8 @@ def validate(output: str, events: list[dict], returncode: int, adapters: str = "
     expected = [
         viewport,
         "WOLFOS_DESKTOP_COMMAND name=mem",
+        # What is free (ADR-0547), whose numbers are looked at below.
+        "WOLFOS_DESKTOP_MEMORY",
         "WOLFOS_DESKTOP_COMMAND name=cpu",
         "WOLFOS_DESKTOP_COMMAND name=help",
         "WOLFOS_DESKTOP_COMMAND name=help",
@@ -959,8 +962,13 @@ def validate(output: str, events: list[dict], returncode: int, adapters: str = "
     recall = check_recall(rows)
     inputs = [m for m in marks if m.startswith("WOLFOS_DESKTOP_INPUT ")]
     others = [m for m in marks if not m.startswith("WOLFOS_DESKTOP_INPUT ")]
+    free = [MEMORY.fullmatch(m) for m in others if m.startswith("WOLFOS_DESKTOP_MEMORY")]
+    others = ["WOLFOS_DESKTOP_MEMORY" if MEMORY.fullmatch(m) else m for m in others]
     if others != expected:
         raise ValueError(f"desktop events {others} != {expected}")
+    # The volume is the RAM disk's 4 MiB, less what WolfFS and its files take.
+    if not (0 < int(free[0][1]) and 0 < int(free[0][2]) < 4096):
+        raise ValueError(f"free memory malformed: {free[0][0]!r}")
     if len(inputs) != 1 or marks[-1] != inputs[0]:
         raise ValueError("expected one input count line, last")
     match = INPUT.fullmatch(inputs[0])
