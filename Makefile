@@ -622,6 +622,14 @@ desktop-open-smoke: mac-programs
 	$(MAKE) iso FLAVOR=normal
 	python3 scripts/qemu_desktop_open_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/linux $(OUT)/windows $(OUT)/mac
 
+# Linux programs from Ubuntu's packages, which WolfLinux installs, and from an AppImage
+# (ADR-0570, ADR-0571).
+.PHONY: desktop-apps-smoke
+desktop-apps-smoke:
+	python3 scripts/linux_app_files.py $(OUT)/apps
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_apps_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/apps
+
 # Programs for macOS on the desktop (WolfDarwin, ADR-0544): own ones, made here
 # with clang and LLVM's linker, and ripgrep, fd and jq as they were published.
 .PHONY: desktop-mac-smoke mac-programs

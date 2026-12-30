@@ -1,0 +1,23 @@
+# A small Linux of packages, which WolfLinux installs itself (ADR-0571): bash, the
+# programs of coreutils, mawk and jq with all they depend on, of Ubuntu 24.04 as it was
+# released. Each line has the SHA-256 and the place under pool/.
+cd06729c776397bb74779773f4dece372a1a3f795e5992804022bffab0278ffb main/b/base-files/base-files_13ubuntu10_amd64.deb
+73de311a21e094e29ac01527d2b52226cc87fde0a5b57032902251b426d92c66 main/b/bash/bash_5.2.21-2ubuntu4_amd64.deb
+0d19c3e94f04ff1aafde46701fe1783da0a068a4904adc3794c30140f1aaeb8f main/c/coreutils/coreutils_9.4-3ubuntu6_amd64.deb
+1047a9a57018e18531f76e5b00e226a68554b6f1d147f2a5c1b32518c7b20636 main/d/debianutils/debianutils_5.17build1_amd64.deb
+bc5a682c694a1ce5af50772b7c737a21e9a74f0f0edaae98e97bc9c4af583fef main/g/gcc-14/gcc-14-base_14-20240412-0ubuntu1_amd64.deb
+36276dcac711c742776377001886f5a72293391446b5d5e7646541336f2234aa main/j/jq/jq_1.7.1-3build1_amd64.deb
+892dd9edaded972367e19713e5b0a3144409d9ef6613da5b7734a56f8e8f582b main/a/acl/libacl1_2.3.2-1build1_amd64.deb
+204e45dde86d1cf762114bd91fdab9d820de08e3da8216c7b25382924a96aa9f main/a/attr/libattr1_2.5.2-1build1_amd64.deb
+af36c7ac770770fe3d3c10e85d6bc538e76e57570ba7db7d397fb9f654783ef3 main/g/glibc/libc6_2.39-0ubuntu8_amd64.deb
+9474785cd6f398512bf8c305c3901dbb111569dccb6f5832002373c0a8ac5832 main/libx/libxcrypt/libcrypt1_4.4.36-4build1_amd64.deb
+a39efdcaa2245f026dc3254ce14fcff255fc430a17064632b6ba7c5da974a912 main/g/gcc-14/libgcc-s1_14-20240412-0ubuntu1_amd64.deb
+649a5ee5f74f0aa1e1b9c4f169eabbae56a79aa5aac51ef733eb9e18700bd8fc main/g/gmp/libgmp10_6.3.0+dfsg-2ubuntu6_amd64.deb
+aaecde9f29e7485de2e6bb12f1d322b6da7bee5a63914c40b599bce517ef3938 main/j/jq/libjq1_1.7.1-3build1_amd64.deb
+605f42287d2bcb6c84f5a02377c7cd777090c5e857259a4030a571989f19dde2 main/libo/libonig/libonig5_6.9.9-1build1_amd64.deb
+bb38c38adb4ef548f2851b5cf7f70bbdbcb27d582c17550aa053edb9e4098d84 main/p/pcre2/libpcre2-8-0_10.42-4ubuntu2_amd64.deb
+c0fe6dfac61d458f3e65c4a2bf6a920030a97d2429e33d0b405a8c4a63ef2864 main/libs/libselinux/libselinux1_3.5-2ubuntu2_amd64.deb
+6cde53feabd28f26586a4db2ffb9fc84e7b0598aee15b33bee907b6392a92d24 main/o/openssl/libssl3t64_3.0.13-0ubuntu3_amd64.deb
+53e1e1753729d04cf65b05e6e58abe06e2bb76cc07eff0e1b2a638a638ca209b main/n/ncurses/libtinfo6_6.4+20240113-1ubuntu2_amd64.deb
+dc7f7f4dad4b48f6012ea65de3198d8376604afef39f06d65ec6167740e203c9 main/m/mawk/mawk_1.3.4.20240123-1build1_amd64.deb
+0b93d16d7498f092fa3070fbbad28cdbc6b3d640f1a7681b96fc37f20d1219f1 main/z/zlib/zlib1g_1.3.dfsg-3.1ubuntu2_amd64.deb

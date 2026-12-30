@@ -144,6 +144,9 @@ static void files(void)
     MUST(seen == 2 && closedir(here) == 0 && (here = opendir(".")) != NULL && readdir_r(here, &own, &found) == 0 && found == &own && closedir(here) == 0);
     MUST(rename("two", "three") == 0 && access("two", 0) == -1 && remove("three") == 0);
     MUST(getcwd(a, sizeof a) == a && same(basename(a), "check.dir") && realpath("../check.dir/./one", NULL) != NULL && realpath("none", a) == NULL);
+    /* A link, what it goes to, and that alone it goes. */
+    MUST(symlink("one", "goes") == 0 && readlink("goes", a, sizeof a) == 3 && a[0] == 'o' && lstat("goes", &about) == 0 && S_ISLNK(about.st_mode) && stat("goes", &about) == 0 && S_ISREG(about.st_mode));
+    MUST(realpath("goes", a) == a && same(basename(a), "one") && unlink("goes") == 0 && stat("one", &about) == 0);
     char path[] = "/a/b/", plain[] = "x";
     MUST(same(dirname(path), "/a") && same(dirname(plain), "."));
     MUST(chdir("..") == 0 && rmdir("check.dir") == -1 && errno == ENOTEMPTY && unlink("check.dir/one") == 0 && rmdir("check.dir") == 0);

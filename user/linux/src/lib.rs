@@ -2,6 +2,10 @@
 //! program for x86-64 processors.
 //!
 //!     linux [--missing] PROGRAM [WORDS]
+//!     linux PACKAGE.deb [MORE.deb]
+//!     linux FOLDER_OF_PACKAGES
+//!     linux --packages
+//!     linux --remove NAMES
 //!     mac [--missing] PROGRAM [WORDS]
 //!
 //! The program runs in this process, in Ring 3, with what this one may do and
@@ -26,6 +30,7 @@ mod family;
 mod files;
 mod folder;
 mod global;
+mod install;
 mod kind;
 mod linux;
 mod load;
@@ -45,7 +50,9 @@ mod trap;
 use linux::{LINUX, Linux};
 
 /// What a program finds around it when the terminal starts it.
-const SURROUNDINGS: [&str; 9] = ["PATH=/bin:/usr/bin", "HOME=/home", "PWD=/", "USER=wolf", "LANG=C.UTF-8", "TERM=linux", "TMPDIR=/tmp", "XDG_RUNTIME_DIR=/tmp", "WAYLAND_DISPLAY=wayland-0"];
+/// The last has an AppImage unpack itself (ADR-0570): it would mount its files by FUSE,
+/// which is not here.
+const SURROUNDINGS: [&str; 10] = ["PATH=/bin:/usr/bin", "HOME=/home", "PWD=/", "USER=wolf", "LANG=C.UTF-8", "TERM=linux", "TMPDIR=/tmp", "XDG_RUNTIME_DIR=/tmp", "WAYLAND_DISPLAY=wayland-0", "APPIMAGE_EXTRACT_AND_RUN=1"];
 
 /// All of a small file.
 fn said(full: &str) -> Option<Vec<u8>> {
@@ -66,6 +73,17 @@ fn application(folder: &str) -> String {
     alloc::format!("{folder}/Contents/MacOS/{name}")
 }
 
+/// Where what the person named is. Only a name is one in the root or on the path; a path is
+/// WolfOS's own, as WolfFiles gives it.
+fn find(given: &str) -> Option<String> {
+    let own = files::from_native(given);
+    if given.starts_with("data/") || given.starts_with("documents/") {
+        return Some(own);
+    }
+    ["/", "/bin/", "/usr/bin/"].iter().map(|folder| alloc::format!("{folder}{}", given.trim_start_matches('/'))).find_map(|path| files::follow("/", &path, true).ok().filter(|path| files::is_file(path)))
+        .or_else(|| Some(own).filter(|path| given.starts_with('/') && (files::is_file(path) || files::is_folder(path))))
+}
+
 fn main(args: Args) -> i32 {
     let mut words: Vec<String> = (1..args.len()).filter_map(|n| args.get(n)).map(String::from).collect();
     // Started by one of the same kind, as a copy of it.
@@ -80,6 +98,11 @@ fn main(args: Args) -> i32 {
         *LINUX.get() = Some(linux);
         trap::begin(true)
     }
+    match words.first().map(String::as_str) {
+        Some("--packages") if words.len() == 1 => return install::list(),
+        Some("--remove") if words.len() > 1 => return install::remove(&words[1..]),
+        _ => {}
+    }
     let missing = words.first().is_some_and(|w| w == "--missing");
     if missing {
         words.remove(0);
@@ -89,26 +112,33 @@ fn main(args: Args) -> i32 {
         return 2;
     };
     let mut linux = Linux::new(missing);
-    // Only a name is one in the root or on the path; a path is WolfOS's own, as
-    // WolfFiles gives it.
     let own = files::from_native(&given);
-    let found = if given.starts_with("data/") || given.starts_with("documents/") {
-        Some(own.clone())
-    } else {
-        ["/", "/bin/", "/usr/bin/"].iter().map(|folder| alloc::format!("{folder}{}", given.trim_start_matches('/'))).find(|path| files::is_file(path))
-            .or_else(|| Some(own.clone()).filter(|path| given.starts_with('/') && (files::is_file(path) || files::is_folder(path))))
-    };
+    let found = find(&given);
     let application = found.as_ref().filter(|path| !kind::starter().is_empty() && files::is_folder(path)).map(|path| application(path));
     let is_own = application.is_some() || found.as_ref() == Some(&own);
     let Some(path) = application.or(found) else {
         println!("{}: {}: there is no such program", crate::kind::name(), given);
         return 1;
     };
+    if kind::starter().is_empty() && files::is_folder(&path) {
+        // All packages in it, which need each other.
+        let all = install::packages(&path);
+        if !all.is_empty() {
+            return install::install(&all);
+        }
+    }
+    if kind::starter().is_empty() && install::is_package(&path) {
+        let Some(all) = words.iter().map(|word| find(word)).collect::<Option<Vec<_>>>() else {
+            println!("linux: not all of these files are there");
+            return 1;
+        };
+        return install::install(&all);
+    }
     // What a program starts itself by has to be there for it.
     if is_own {
         words[0] = path.clone();
     }
-    let surroundings = SURROUNDINGS.iter().map(|s| s.as_bytes().to_vec()).collect();
+    let surroundings = SURROUNDINGS.into_iter().map(|s| s.as_bytes().to_vec()).collect();
     let words = words.into_iter().map(String::into_bytes).collect();
     if let Err(why) = linux.load(&path, words, surroundings) {
         println!("{}: {}: {}", crate::kind::name(), given, why.text());

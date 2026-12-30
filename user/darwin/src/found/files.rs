@@ -34,7 +34,7 @@ pub const CLASSES: &[Own] = &[
     Own { name: "NSFileManager", parent: "NSObject", keeps: None, does: does! {
         "fileExistsAtPath:" exists; "fileExistsAtPath:isDirectory:" exists_as; "isReadableFileAtPath:" can::<4>; "isWritableFileAtPath:" can::<2>; "isExecutableFileAtPath:" can::<1>; "contentsOfDirectoryAtPath:error:" inside;
         "contentsAtPath:" contents; "createFileAtPath:contents:attributes:" create; "createDirectoryAtPath:withIntermediateDirectories:attributes:error:" create_folder; "removeItemAtPath:error:" remove;
-        "moveItemAtPath:toPath:error:" rename; "copyItemAtPath:toPath:error:" copy; "currentDirectoryPath" here; "attributesOfItemAtPath:error:" facts; "attributesOfFileSystemForPath:error:" volume_facts; "homeDirectoryForCurrentUser" home; "displayNameAtPath:" shown;
+        "moveItemAtPath:toPath:error:" rename; "copyItemAtPath:toPath:error:" copy; "createSymbolicLinkAtPath:withDestinationPath:error:" make_link; "destinationOfSymbolicLinkAtPath:error:" where_to; "currentDirectoryPath" here; "attributesOfItemAtPath:error:" facts; "attributesOfFileSystemForPath:error:" volume_facts; "homeDirectoryForCurrentUser" home; "displayNameAtPath:" shown;
         "stringWithFileSystemRepresentation:length:" from_bytes; "URLsForDirectory:inDomains:" places;
     }, class_does: does! { "defaultManager" manager; } },
     Own { name: "NSSortDescriptor", parent: "NSObject", keeps: keeping::<Order>(), does: does! {
@@ -177,22 +177,34 @@ fn ask(number: u64, path: &str, with: usize, more: usize) -> crate::sys::Answer 
     let path = cut(path);
     sys!(number, path.as_ptr(), with, more)
 }
-/// What Linux tells of a file: its kind, size, and when it was changed.
-fn told(path: &str) -> Option<(u32, u64, i64)> {
+/// What Linux tells of a file: its kind, size, and when it was changed. `itself` is of a
+/// link and not of what it goes to.
+fn told(path: &str, itself: bool) -> Option<(u32, u64, i64)> {
     let mut room = [0u64; 18];
-    ask(4, path, room.as_mut_ptr() as usize, 0).ok()?;
+    ask(if itself { 6 } else { 4 }, path, room.as_mut_ptr() as usize, 0).ok()?;
     Some((room[3] as u32, room[6], room[11] as i64))
 }
 /// Whether something is a folder, if it is there.
 pub fn kind(path: &str) -> Option<bool> {
-    told(path).map(|told| told.0 & 0xf000 == 0x4000)
+    told(path, false).map(|told| told.0 & 0xf000 == 0x4000)
 }
-/// The names in a folder, in the order of the alphabet.
+/// Where a link goes.
+fn link(path: &str) -> Option<String> {
+    let mut room = alloc::vec![0u8; 4096];
+    let count = ask(89, path, room.as_mut_ptr() as usize, room.len()).ok()?;
+    String::from_utf8(room[..count as usize].to_vec()).ok()
+}
+fn link_to(to: &str, path: &str) -> bool {
+    let to = cut(to);
+    let path = cut(path);
+    sys!(88, to.as_ptr(), path.as_ptr()).is_ok()
+}
 /// The new file is there instead of the old one.
 pub fn put_in_place(new: &str, path: &str) -> bool {
     let [new, path] = [new, path].map(|path| [path.as_bytes(), b"\0"].concat());
     sys!(82, new.as_ptr(), path.as_ptr()).is_ok()
 }
+/// The names in a folder, in the order of the alphabet.
 pub fn names(path: &str) -> Option<Vec<String>> {
     let file = ask(2, path, 0x9_0000, 0).ok()?;
     let (mut all, mut room) = (Vec::new(), alloc::vec![0u8; 16384]);
@@ -293,6 +305,9 @@ extern "C" fn rename(_: Id, _: Sel, from: Id, to: Id, error: *mut Id) -> bool {
     done
 }
 fn copy_all(from: &str, to: &str) -> bool {
+    if let Some(goes) = link(from) {
+        return link_to(&goes, to);
+    }
     if kind(from) == Some(true) {
         return ask(83, to, 0o777, 0).is_ok() && names(from).unwrap_or_default().iter().all(|name| copy_all(&format!("{from}/{name}"), &format!("{to}/{name}")));
     }
@@ -307,11 +322,27 @@ extern "C" fn copy(_: Id, _: Sel, from: Id, to: Id, error: *mut Id) -> bool {
     }
     done
 }
+extern "C" fn make_link(_: Id, _: Sel, path: Id, to: Id, error: *mut Id) -> bool {
+    let done = link_to(&text::shown(to), &text::shown(path));
+    if !done {
+        failed(error, 512);
+    }
+    done
+}
+extern "C" fn where_to(_: Id, _: Sel, path: Id, error: *mut Id) -> Id {
+    match link(&text::shown(path)) {
+        Some(to) => text::make(&to),
+        None => {
+            failed(error, 260);
+            null_mut()
+        }
+    }
+}
 extern "C" fn here(_: Id, _: Sel) -> Id {
     text::make(&current())
 }
 extern "C" fn facts(_: Id, _: Sel, path: Id, error: *mut Id) -> Id {
-    let Some((mode, size, time)) = told(&text::shown(path)) else {
+    let Some((mode, size, time)) = told(&text::shown(path), true) else {
         failed(error, 260);
         return null_mut();
     };

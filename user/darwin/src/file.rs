@@ -298,21 +298,13 @@ pub extern "C" fn realpath(path: *const u8, to: *mut u8) -> *mut u8 {
         if given.is_empty() {
             return Err(errno::ENOENT);
         }
-        let from = if given[0] == b'/' { Vec::new() } else { here()? };
-        let mut parts: Vec<&[u8]> = Vec::new();
-        for part in from.split(|&b| b == b'/').chain(given.split(|&b| b == b'/')) {
-            match part {
-                b"" | b"." => {}
-                b".." => {
-                    parts.pop();
-                }
-                part => parts.push(part),
-            }
-        }
-        let whole = [b"/", &parts.join(&b'/')[..]].concat();
-        let mut linux = [0u8; STAT];
-        // As it was given: `file/` is no file.
-        sys!(4, path, linux.as_mut_ptr())?;
+        // Opened only for where it is (`O_PATH`), and asked for that.
+        let file = sys!(2, path, 0x28_0000)?;
+        let name = alloc::format!("/proc/self/fd/{file}\0");
+        let mut whole = alloc::vec![0u8; 4096];
+        let count = sys!(89, name.as_ptr(), whole.as_mut_ptr(), whole.len());
+        let _ = sys!(3, file);
+        whole.truncate(count? as usize);
         Ok(whole)
     })();
     match whole {

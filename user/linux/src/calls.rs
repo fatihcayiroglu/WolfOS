@@ -22,7 +22,6 @@ use wolfos_linuxabi::{
 const HERE: u64 = -100i64 as u64;
 /// `AT_REMOVEDIR`, `AT_EMPTY_PATH`
 const REMOVE_FOLDER: u64 = 0x200;
-const EMPTY_PATH: u64 = 0x1000;
 
 impl Linux {
     pub fn not_there(&mut self, number: u64) -> Answer {
@@ -39,8 +38,9 @@ impl Linux {
             1 => self.write(a, b, c, None),
             2 => self.open(HERE, a, b),
             3 => self.close(a),
-            4 | 6 => self.stat(HERE, a, b, 0),
-            5 => self.stat(a, 0, b, EMPTY_PATH),
+            4 => self.stat(HERE, a, b, 0),
+            6 => self.stat(HERE, a, b, flag::SYMLINK_NOFOLLOW),
+            5 => self.stat(a, 0, b, flag::EMPTY_PATH),
             7 => self.poll(a, b, if (c as i32) < 0 { None } else { Some(c * 1_000_000) }),
             8 => self.seek(a, b as i64, c),
             9 => self.map(args),
@@ -129,7 +129,7 @@ impl Linux {
                 self.watch_wait(a, b, c, span)
             }
             137 => {
-                let full = self.path(HERE, a)?;
+                let full = self.real_path(HERE, a, true)?;
                 self.answer(b, &record::statfs(&files::volume(&full)?))
             }
             138 => {
@@ -141,7 +141,7 @@ impl Linux {
             253 => self.notes(0),
             294 => self.notes(a),
             254 => {
-                let full = self.path(HERE, b)?;
+                let full = self.real_path(HERE, b, true)?;
                 self.note(a, Some(&full), c)
             }
             255 => self.note(a, None, b),
@@ -158,7 +158,7 @@ impl Linux {
             73 => self.table.get(a).map(|_| 0).map_err(Stop::from),
             74 | 75 => self.save(a),
             76 => {
-                let full = self.path(HERE, a)?;
+                let full = self.real_path(HERE, a, true)?;
                 let files::What::File(body) = files::open(&full, files::How { writes: true, ..files::How::default() })? else { return Err(EISDIR.into()) };
                 body.cut(b)?;
                 body.save()?;
@@ -175,7 +175,7 @@ impl Linux {
                 Ok(text.len() as u64)
             }
             80 => {
-                let full = self.path(HERE, a)?;
+                let full = self.real_path(HERE, a, true)?;
                 self.go_to(full)
             }
             81 => {
@@ -187,6 +187,7 @@ impl Linux {
             84 => self.remove(HERE, a, REMOVE_FOLDER),
             85 => self.open(HERE, a, flag::CREAT | flag::WRONLY | flag::TRUNC),
             87 => self.remove(HERE, a, 0),
+            88 => self.make_link(a, HERE, b),
             89 => self.link(HERE, a, b, c),
             90 => self.change_mode(HERE, a, b),
             91 => {
@@ -194,7 +195,7 @@ impl Linux {
                 same_mode(mode, b)
             }
             92 | 94 => {
-                let about = self.about_at(HERE, a, false)?;
+                let about = self.about_at(HERE, a, if number == 94 { flag::SYMLINK_NOFOLLOW } else { 0 })?;
                 let _ = about;
                 same_owner(b, c)
             }
@@ -326,12 +327,13 @@ impl Linux {
             257 => self.open(a, b, c),
             258 => self.make_folder(a, b),
             260 => {
-                let _ = self.about_at(a, b, e & EMPTY_PATH != 0)?;
+                let _ = self.about_at(a, b, e)?;
                 same_owner(c, d)
             }
             262 => self.stat(a, b, c, d),
             263 => self.remove(a, b, c),
             264 => self.rename(a, b, c, d, 0),
+            266 => self.make_link(a, b, c),
             267 => self.link(a, b, c, d),
             268 => self.change_mode(a, b, c),
             269 | 439 => self.may(a, b, c),
@@ -426,7 +428,7 @@ impl Linux {
                 _ => Err(EINVAL.into()),
             },
             332 => {
-                let about = self.about_at(a, b, c & EMPTY_PATH != 0)?;
+                let about = self.about_at(a, b, c)?;
                 self.answer(e, &record::statx(&about))
             }
             _ => self.not_there(number),
@@ -501,13 +503,13 @@ impl Linux {
     }
 
     fn stat(&mut self, folder: u64, at: u64, to: u64, flags: u64) -> Answer {
-        let about = self.about_at(folder, at, flags & EMPTY_PATH != 0)?;
+        let about = self.about_at(folder, at, flags)?;
         self.answer(to, &record::stat(&about))
     }
 
     /// `access`
     fn may(&mut self, folder: u64, at: u64, want: u64) -> Answer {
-        let about = self.about_at(folder, at, false)?;
+        let about = self.about_at(folder, at, 0)?;
         if want & 2 != 0 && about.mode & 0o200 == 0 { Err(EROFS.into()) } else { Ok(0) }
     }
 
@@ -540,13 +542,13 @@ impl Linux {
     }
 
     fn make_folder(&mut self, folder: u64, at: u64) -> Answer {
-        let full = self.path(folder, at)?;
+        let full = self.real_path(folder, at, false)?;
         files::make_folder(&full)?;
         Ok(0)
     }
 
     fn remove(&mut self, folder: u64, at: u64, flags: u64) -> Answer {
-        let full = self.path(folder, at)?;
+        let full = self.real_path(folder, at, false)?;
         files::remove(&full, flags & REMOVE_FOLDER != 0)?;
         Ok(0)
     }
@@ -556,14 +558,25 @@ impl Linux {
         if flags & !1 != 0 {
             return Err(EINVAL.into());
         }
-        let (from, to) = (self.path(folder, from)?, self.path(other, to)?);
+        let (from, to) = (self.real_path(folder, from, false)?, self.real_path(other, to, false)?);
         files::rename(&from, &to, flags == 0)?;
         Ok(0)
     }
 
-    /// `readlink`: the only links are to the program itself and to what is open.
+    /// `symlink`
+    fn make_link(&mut self, to: u64, folder: u64, at: u64) -> Answer {
+        let to = self.text(to)?;
+        if to.is_empty() {
+            return Err(ENOENT.into());
+        }
+        let full = self.real_path(folder, at, false)?;
+        files::link_to(&to, &full)?;
+        Ok(0)
+    }
+
+    /// `readlink`: also to the program itself and to what is open.
     fn link(&mut self, folder: u64, at: u64, to: u64, room: u64) -> Answer {
-        let full = self.path(folder, at)?;
+        let full = self.real_path(folder, at, false)?;
         if let Some(number) = full.strip_prefix("/proc/self/fd/").and_then(|n| n.parse::<u32>().ok()) {
             let open = self.table.get(number.into()).map_err(|_| ENOENT)?;
             // A pipe has no name.
@@ -571,18 +584,21 @@ impl Linux {
             self.give(to, name)?;
             return Ok(name.len() as u64);
         }
-        if path::place(&full) != Some(path::Place::Program) {
+        let goes = if path::place(&full) == Some(path::Place::Program) {
+            files::program()
+        } else if let Some(to) = files::link(&full) {
+            to
+        } else {
             files::about(&full)?;
             return Err(EINVAL.into());
-        }
-        let program = files::program();
-        let bytes = &program.as_bytes()[..program.len().min(room as usize)];
+        };
+        let bytes = &goes.as_bytes()[..goes.len().min(room as usize)];
         self.give(to, bytes)?;
         Ok(bytes.len() as u64)
     }
 
     fn change_mode(&mut self, folder: u64, at: u64, mode: u64) -> Answer {
-        let about = self.about_at(folder, at, false)?;
+        let about = self.about_at(folder, at, 0)?;
         same_mode(about.mode, mode)
     }
 
@@ -594,7 +610,7 @@ impl Linux {
         let [_, read, _, written] = if times == 0 { [NOW; 4] } else { self.get::<[u64; 4]>(times)? };
         match (read, written) {
             (NOW | OMIT, OMIT) => {
-                self.about_at(folder, at, true)?;
+                self.about_at(folder, at, flag::EMPTY_PATH)?;
                 Ok(0)
             }
             (NOW | OMIT, NOW) => {
@@ -604,7 +620,7 @@ impl Linux {
                     body.write(0, &[])?;
                     return Ok(0);
                 }
-                let full = self.path(folder, at)?;
+                let full = self.real_path(folder, at, true)?;
                 if files::is_folder(&full) {
                     return Err(EPERM.into());
                 }
@@ -672,7 +688,7 @@ impl Linux {
 
     /// `execve`
     fn become_other(&mut self, at: u64, words: u64, surroundings: u64) -> Answer {
-        let full = self.path(HERE, at)?;
+        let full = self.real_path(HERE, at, true)?;
         let words = self.strings(words)?;
         let surroundings = self.strings(surroundings)?;
         self.load(&full, words, surroundings).map_err(|why| why.errno())?;

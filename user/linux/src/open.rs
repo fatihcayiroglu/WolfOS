@@ -34,8 +34,12 @@ pub mod flag {
     pub const APPEND: u64 = 0o2000;
     pub const NONBLOCK: u64 = 0o4000;
     pub const DIRECTORY: u64 = 0o200_000;
+    pub const NOFOLLOW: u64 = 0o400_000;
     pub const CLOEXEC: u64 = 0o2_000_000;
     pub const PATH: u64 = 0o10_000_000;
+    // Of `fstatat` and those like it.
+    pub const SYMLINK_NOFOLLOW: u64 = 0x100;
+    pub const EMPTY_PATH: u64 = 0x1000;
 }
 
 pub enum Kind {
@@ -363,24 +367,28 @@ const HERE: i32 = -100;
 /// How much one call reads or writes.
 pub const PART: u64 = 1 << 20;
 
+/// Out of a folder that a link goes to is not out of where the link is.
+fn joined(here: &str, text: &str) -> Result<String, u64> {
+    if text.split('/').any(|part| part == "..") { files::follow(here, text, false) } else { Ok(path::full(here, text)) }
+}
+
 impl Linux {
-    /// A path the program gave with the folder it is in.
-    pub fn path(&mut self, folder: u64, at: u64) -> Result<String, u64> {
+    /// A path the program gave with the folder it is in, without links in it; the `last`
+    /// one stays if it is meant itself.
+    pub fn real_path(&mut self, folder: u64, at: u64, last: bool) -> Result<String, u64> {
         let text = self.text(at)?;
-        if text.is_empty() {
-            return Err(ENOENT);
-        }
-        self.within(folder, &text)
+        let full = if text.is_empty() { Err(ENOENT) } else { self.within(folder, &text) }?;
+        files::follow("/", &full, last || text.ends_with('/'))
     }
     fn within(&mut self, folder: u64, text: &str) -> Result<String, u64> {
         if text.starts_with('/') || folder as i32 == HERE {
-            return Ok(path::full(&self.here, text));
+            return joined(&self.here, text);
         }
         let open = self.table.get(folder)?;
         if !matches!(open.kind, Kind::Folder(_)) {
             return Err(ENOTDIR);
         }
-        Ok(path::full(&open.full, text))
+        joined(&open.full, text)
     }
 
     pub fn open(&mut self, folder: u64, at: u64, flags: u64) -> Answer {
@@ -388,12 +396,16 @@ impl Linux {
         if text.is_empty() {
             return Err(ENOENT.into());
         }
-        let full = self.within(folder, &text)?;
+        let mut full = self.within(folder, &text)?;
+        if text.ends_with('/') {
+            full = files::follow("/", &full, true)?;
+        }
         let how = How { writes: flags & 3 != 0, makes: flags & flag::CREAT != 0, new: flags & flag::EXCL != 0, empties: flags & flag::TRUNC != 0 };
         if text.ends_with('/') && !files::is_folder(&full) {
             return Err(if files::is_file(&full) { ENOTDIR } else if how.makes { EISDIR } else { ENOENT }.into());
         }
-        let kind = match files::open(&full, how)? {
+        let (what, full) = files::open_found(&full, how, flags & flag::NOFOLLOW != 0)?;
+        let kind = match what {
             What::File(_) | What::Device(_) | What::Told(_) if flags & flag::DIRECTORY != 0 => return Err(ENOTDIR.into()),
             What::File(body) => Kind::File(body),
             What::Told(told) => Kind::File(files::nameless(self.told(told))),
@@ -681,7 +693,8 @@ impl Linux {
         })
     }
     /// What is at a path, or with an empty one, if `may_be_empty`, the file.
-    pub fn about_at(&mut self, folder: u64, at: u64, may_be_empty: bool) -> Result<About, u64> {
+    pub fn about_at(&mut self, folder: u64, at: u64, flags: u64) -> Result<About, u64> {
+        let may_be_empty = flags & flag::EMPTY_PATH != 0;
         let text = if at == 0 { String::new() } else { self.text(at)? };
         if text.is_empty() {
             return if !may_be_empty {
@@ -693,7 +706,7 @@ impl Linux {
             };
         }
         let full = self.within(folder, &text)?;
-        let about = files::about(&full)?;
+        let about = files::found(&full, flags & flag::SYMLINK_NOFOLLOW == 0 || text.ends_with('/'))?;
         if text.ends_with('/') && about.mode & 0o170_000 != record::FOLDER {
             return Err(ENOTDIR);
         }

@@ -85,7 +85,7 @@ impl Linux {
     /// Put a program in the place of what there is. Until it is known that it
     /// can run nothing has changed.
     pub fn load(&mut self, given: &str, words: Vec<Vec<u8>>, surroundings: Vec<Vec<u8>>) -> Result<(), Refused> {
-        let (mut full, mut words) = (path::full(&self.here, given), words);
+        let (mut full, mut words) = (files::follow(&self.here, given, true)?, words);
         if path::place(&full) == Some(path::Place::Program) {
             full = files::program();
         }
@@ -95,7 +95,7 @@ impl Linux {
             left = left.checked_sub(1).ok_or(Refused::Wrong(Wrong::NotElf))?;
             let rest = words.split_off(words.len().min(1));
             words = [Some(interpreter.clone().into_bytes()), word, Some(full.clone().into_bytes())].into_iter().flatten().chain(rest).collect();
-            full = path::full(&self.here, &interpreter);
+            full = files::follow(&self.here, &interpreter, true)?;
             (body, head) = read(&full).map_err(|_| Refused::Interpreter(interpreter))?;
         }
         if macho::is_one(&head) {
@@ -113,7 +113,7 @@ impl Linux {
                 let mut name = vec![0; length as usize];
                 body.read(at, &mut name)?;
                 let name = String::from_utf8(name).map_err(|_| Refused::Wrong(Wrong::Damaged))?;
-                let (body, head) = read(&path::full("/", &name)).map_err(|_| Refused::Interpreter(name))?;
+                let (body, head) = files::follow("/", &name, true).and_then(|full| read(&full)).map_err(|_| Refused::Interpreter(name))?;
                 let image = elf::parse(&head, body.size()).map_err(Refused::Wrong)?;
                 Some(File { body, image })
             }

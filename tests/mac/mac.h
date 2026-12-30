@@ -81,6 +81,10 @@ long pathconf(const char *, int);
 ssize_t read(int, void *, size_t), write(int, const void *, size_t), pread(int, void *, size_t, off_t);
 off_t lseek(int, off_t, int);
 char *getcwd(char *, size_t), *realpath(const char *, char *) __asm("_realpath$DARWIN_EXTSN"), *dirname(char *), *basename(char *);
+int lstat(const char *, struct stat *) __asm("_lstat$INODE64"), symlink(const char *, const char *);
+ssize_t readlink(const char *, char *, size_t);
+#define S_ISLNK(mode) (((mode) & 0xf000) == 0xa000)
+#define S_ISREG(mode) (((mode) & 0xf000) == 0x8000)
 int stat(const char *, struct stat *) __asm("_stat$INODE64"), fstat(int, struct stat *) __asm("_fstat$INODE64");
 int statfs(const char *, struct statfs *) __asm("_statfs$INODE64"), fstatfs(int, struct statfs *) __asm("_fstatfs$INODE64"), statvfs(const char *, struct statvfs *);
 DIR *opendir(const char *) __asm("_opendir$INODE64");

@@ -26,7 +26,9 @@ impl Folder {
         let entries = self.entries.as_deref().unwrap_or(&[]);
         let (mut out, mut next) = (Vec::new(), at);
         for (name, folder) in entries.iter().skip(at as usize) {
-            let mode = if full == "/dev" && !name.starts_with('.') { record::DEVICE } else if *folder { record::FOLDER } else { record::FILE };
+            let link = name.strip_suffix(path::LINK).filter(|_| !folder);
+            let mode = if full == "/dev" && !name.starts_with('.') { record::DEVICE } else if *folder { record::FOLDER } else if link.is_some() { record::LINK } else { record::FILE };
+            let name = link.unwrap_or(name);
             let one = record::entry(path::number(&path::full(full, name)), next + 1, mode, name.as_bytes());
             if out.len() + one.len() > room {
                 if out.is_empty() {
