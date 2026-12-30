@@ -110,24 +110,24 @@ def expect(name: str, got, wanted) -> None:
         raise ValueError(f"{name}: {got}, not {wanted}")
 
 
-def begin(desktop: Seen, site: Site, first: bool) -> int:
+def begin(desktop: Seen, site: Site) -> int:
     begun = len(desktop.output)
     desktop.enter(f"run browse --ca ca.pem 10.0.2.2:{site.port}/app &", "WOLFOS_APP_SPAWN name=browse pid=")
     # The number may come a moment later.
     desktop.wait("\r\n", desktop.output.index(b"WOLFOS_APP_SPAWN name=browse pid=", begun))
     pid = int(desktop.text()[begun:].split("WOLFOS_APP_SPAWN name=browse pid=")[1].split()[0])
-    if first:
-        desktop.wait(f"WOLFOS_ASK pid={pid} program=browse kind=Network name=-\r\n", begun)
-        key(desktop, "meta_l", "y")
-        key(desktop, "left")
-        key(desktop, "ret")
+    # Asked for with each start.
+    desktop.wait(f"WOLFOS_ASK pid={pid} program=browse kind=Network name=-\r\n", begun)
+    key(desktop, "meta_l", "y")
+    key(desktop, "left")
+    key(desktop, "ret")
     return pid
 
 
 def browsing(desktop: Seen, root: Path, site: Site, elsewhere: Site, others: str) -> None:
     desktop.wait("WOLFOS_NET_ONLINE ")
     desktop.enter("layout us", "WOLFOS_DESKTOP_LAYOUT name=us\r\n")
-    pid = begin(desktop, site, True)
+    pid = begin(desktop, site)
     site.wait("GET /app", 0)
     time.sleep(3)
     if desktop.screen(root, "without").get(PLAIN, 0) < 60_000:
@@ -198,7 +198,7 @@ def browsing(desktop: Seen, root: Path, site: Site, elsewhere: Site, others: str
     key(desktop, "ctrl", "q")
     desktop.wait(f"WOLFOS_APP_EXIT name=browse pid={pid} exit=0 ")
     begun = len(site.seen)
-    pid = begin(desktop, site, False)
+    pid = begin(desktop, site)
     told(site, "ready", begun, 90)
     begun, seen = len(desktop.output), len(site.seen)
     key(desktop, "ctrl", "j")
