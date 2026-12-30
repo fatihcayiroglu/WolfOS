@@ -64,6 +64,8 @@ pub struct Linux {
     pub lent: Option<Lent>,
     /// This one's memory is its parent's, until it has a program of its own.
     pub borrows: bool,
+    /// The words the program was started with.
+    pub words: Vec<Vec<u8>>,
     /// What was asked for and is not there, if that is to be told.
     pub missing: Option<BTreeSet<u64>>,
 }
@@ -98,6 +100,7 @@ impl Linux {
             here: String::from("/"),
             brk: (from, from),
             actions: [Action::default(); signal::COUNT as usize + 1],
+            words: Vec::new(),
             desks: Vec::new(),
             served: 0,
             pending: Vec::new(),

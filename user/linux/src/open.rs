@@ -5,7 +5,7 @@ use core::cell::{Cell, RefCell};
 
 use crate::{
     shared::Source,
-    event::{Timer, Watch},
+    event::{Noted, Timer, Watch},
     family,
     files::{self, Body, How, What},
     folder::Folder,
@@ -50,6 +50,8 @@ pub enum Kind {
     Timer(Timer),
     /// `epoll`
     Watch(Watch),
+    /// `inotify`
+    Notes(Noted),
 }
 
 /// What `open` gave: shared by all numbers that were made from it.
@@ -108,6 +110,7 @@ impl Open {
             Kind::Timer(_) => true,
             Kind::Device(Device::Terminal) => terminal::is_there(),
             Kind::Watch(watch) => watch.is_outside(),
+            Kind::Notes(noted) => noted.is_watching(),
             _ => false,
         }
     }
@@ -119,6 +122,7 @@ impl Open {
             Kind::Socket(socket) => socket.came(),
             Kind::Timer(timer) => timer.rung(),
             Kind::Device(Device::Terminal) => terminal::came(self),
+            Kind::Notes(noted) => noted.came(),
             _ => 0,
         }
     }
@@ -136,6 +140,7 @@ impl Open {
             Kind::Socket(socket) => socket.ready(),
             Kind::Timer(timer) => if timer.rung() != 0 { IN } else { 0 },
             Kind::Watch(watch) => if watch.is_ready() { IN } else { 0 },
+            Kind::Notes(noted) => if noted.held() != 0 { IN } else { 0 },
             Kind::Device(Device::Terminal) => if terminal::is_ready() { IN | OUT } else { OUT },
             _ => IN | OUT,
         }
@@ -167,7 +172,8 @@ pub const MOST: usize = 1024;
 /// What a kind is called for a process that is a copy.
 const TIMER: u64 = 6;
 const WATCH: u64 = 7;
-const SOCKET: u64 = 8;
+const NOTES: u64 = 8;
+const SOCKET: u64 = 9;
 
 impl Table {
     pub fn new() -> Self {
@@ -268,6 +274,7 @@ impl Table {
                     (next, every) => (TIMER, next, every),
                 },
                 Kind::Watch(_) => (WATCH, 0, 0),
+                Kind::Notes(_) => (NOTES, 0, 0),
             };
             out.text(&open.full)?;
             for number in [kind, a, b, open.flags.get(), open.at.get()] {
@@ -280,8 +287,10 @@ impl Table {
             out.number(at.map_or(0, |(at, closes)| (at as u64 + 1) << 1 | u64::from(closes)))?;
         }
         for open in &opens {
-            if let Kind::Watch(watch) = &open.kind {
-                watch.show(out, |other| opens.iter().position(|open| Rc::ptr_eq(open, other)))?;
+            match &open.kind {
+                Kind::Watch(watch) => watch.show(out, |other| opens.iter().position(|open| Rc::ptr_eq(open, other)))?,
+                Kind::Notes(noted) => noted.show(out)?,
+                _ => {}
             }
         }
         Ok(())
@@ -309,6 +318,7 @@ impl Table {
                 (5, _) => Kind::Count(Cell::new(a), b != 0),
                 (TIMER, _) => Kind::Timer(Timer::of(a, b)),
                 (WATCH, _) => Kind::Watch(Watch::default()),
+                (NOTES, _) => Kind::Notes(Noted::default()),
                 (SOCKET.., _) => {
                     let (reads, writes) = (a.checked_sub(1).map(|n| Reader::new(pipe(n))), b.checked_sub(1).map(|n| Writer::new(pipe(n))));
                     Kind::Socket(Rc::new(Socket::copied(kind - SOCKET, reads, writes)))
@@ -332,8 +342,10 @@ impl Table {
             entries.push(((at >> 1) as usize).checked_sub(1).and_then(|n| opens.get(n)).map(|open| Entry { open: open.clone(), closes: at & 1 != 0 }));
         }
         for open in &opens {
-            if let Kind::Watch(watch) = &open.kind {
-                watch.shown(way, &opens)?;
+            match &open.kind {
+                Kind::Watch(watch) => watch.shown(way, &opens)?,
+                Kind::Notes(noted) => noted.shown(way)?,
+                _ => {}
             }
         }
         Ok(Self(entries))
@@ -381,8 +393,9 @@ impl Linux {
             return Err(if files::is_file(&full) { ENOTDIR } else if how.makes { EISDIR } else { ENOENT }.into());
         }
         let kind = match files::open(&full, how)? {
-            What::File(_) | What::Device(_) if flags & flag::DIRECTORY != 0 => return Err(ENOTDIR.into()),
+            What::File(_) | What::Device(_) | What::Told(_) if flags & flag::DIRECTORY != 0 => return Err(ENOTDIR.into()),
             What::File(body) => Kind::File(body),
+            What::Told(told) => Kind::File(files::nameless(self.told(told))),
             What::Device(device) => Kind::Device(device),
             What::Folder => Kind::Folder(RefCell::default()),
         };
@@ -490,6 +503,10 @@ impl Linux {
                     }
                 }
             }
+            Kind::Notes(noted) => match noted.read(to)? {
+                0 => self.not_yet(open),
+                count => Ok(count as u64),
+            },
             Kind::Watch(_) => Err(EINVAL.into()),
             Kind::Writes(_) => Err(EBADF.into()),
         }
@@ -548,7 +565,7 @@ impl Linux {
             }
             Kind::Socket(socket) => self.transmit(open, socket, from, 0),
             Kind::Timer(_) | Kind::Watch(_) => Err(EINVAL.into()),
-            Kind::Folder(_) | Kind::Reads(_) => Err(EBADF.into()),
+            Kind::Folder(_) | Kind::Reads(_) | Kind::Notes(_) => Err(EBADF.into()),
         }
     }
 
@@ -657,7 +674,7 @@ impl Linux {
         Ok(match &open.kind {
             Kind::File(body) => About { size: body.size(), date: body.date(), ..files::about(&open.full).unwrap_or(About { number: path::number(&open.full), mode: record::FILE | 0o600, ..About::default() }) },
             Kind::Reads(_) | Kind::Writes(_) => About { number: 1, mode: record::PIPE | 0o600, ..About::default() },
-            Kind::Count(..) | Kind::Timer(_) | Kind::Watch(_) => About { number: 2, mode: 0o600, ..About::default() },
+            Kind::Count(..) | Kind::Timer(_) | Kind::Watch(_) | Kind::Notes(_) => About { number: 2, mode: 0o600, ..About::default() },
             Kind::Socket(_) => About { number: 3, mode: record::SOCKET | 0o777, ..About::default() },
             _ => files::about(&open.full)?,
         })
@@ -798,6 +815,7 @@ impl Linux {
                     Kind::Reads(pipe) => pipe.state().0 as u64,
                     Kind::File(body) => body.size().saturating_sub(open.at()),
                     Kind::Socket(socket) => socket.held() as u64,
+                    Kind::Notes(noted) => noted.held() as u64,
                     _ => return Err(ENOTTY.into()),
                 };
                 self.put(value, count as u32)?;

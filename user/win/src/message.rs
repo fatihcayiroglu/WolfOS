@@ -1440,5 +1440,5 @@ pub fn beep() {
     user::message_beep(0);
 }
 pub fn screen() -> Place {
-    Place::new(0, 0, gdi::SCREEN.0, gdi::SCREEN.1)
+    Place::new(0, 0, gdi::screen().0, gdi::screen().1)
 }

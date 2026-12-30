@@ -591,7 +591,8 @@ pub fn value<T>(value: T) -> *const () {
 const NAMED: &[&str] = &[
     "NSGenericException", "NSRangeException", "NSInvalidArgumentException", "NSInternalInconsistencyException", "NSMallocException", "NSObjectInaccessibleException",
     "NSCocoaErrorDomain", "NSPOSIXErrorDomain", "NSOSStatusErrorDomain", "NSMachErrorDomain", "NSLocalizedDescription", "NSLocalizedDescriptionKey", "NSUnderlyingErrorKey",
-    "NSKeyValueChangeNewKey", "NSKeyValueChangeOldKey", "NSKeyValueChangeKindKey",
+    "NSFileSize", "NSFileType", "NSFilePosixPermissions", "NSFileModificationDate", "NSFileTypeDirectory", "NSFileTypeSymbolicLink", "NSFileTypeRegular", "NSFileSystemSize",
+    "NSFileSystemFreeSize", "NSKeyValueChangeNewKey", "NSKeyValueChangeOldKey", "NSKeyValueChangeKindKey",
 ];
 
 pub fn find_name(name: &str) -> Option<*const ()> {

@@ -12,7 +12,7 @@ use crate::{
     sys::{Answer, fail, sys, told},
     terminal,
 };
-use wolfos_macho::abi::{self, STAT, errno};
+use wolfos_macho::abi::{self, STAT, STATFS, STATVFS, errno};
 
 /// Darwin's word for "from the folder one is in", and Linux'.
 const HERE: i32 = -2;
@@ -153,6 +153,38 @@ pub extern "C" fn lstat(path: *const u8, to: *mut [u8; STAT]) -> i32 {
 }
 pub extern "C" fn fstat(file: i32, to: *mut [u8; STAT]) -> i32 {
     about(|own| sys!(5, file, own), to)
+}
+type Linux = [u8; 120];
+fn volume(answer: impl FnOnce(*mut u8) -> Answer) -> Result<Linux, i32> {
+    let mut linux = [0; 120];
+    answer(linux.as_mut_ptr()).map(|_| linux)
+}
+fn give<const N: usize>(volume: Result<Linux, i32>, to: *mut [u8; N], darwin: impl FnOnce(&Linux) -> [u8; N]) -> i32 {
+    match volume {
+        Ok(linux) => {
+            put(to, darwin(&linux));
+            0
+        }
+        Err(errno) => fail(errno) as i32,
+    }
+}
+/// Bytes of the volume a path is on: all, and free.
+pub fn volume_room(path: *const u8) -> Result<(u64, u64), i32> {
+    let linux = volume(|own| sys!(137, path, own))?;
+    let long = |at: usize| u64::from_le_bytes(linux[at..at + 8].try_into().unwrap_or([0; 8]));
+    Ok((long(16) * long(8), long(32) * long(8)))
+}
+pub extern "C" fn statfs(path: *const u8, to: *mut [u8; STATFS]) -> i32 {
+    give(volume(|own| sys!(137, path, own)), to, |linux| abi::statfs(linux, b"/"))
+}
+pub extern "C" fn fstatfs(file: i32, to: *mut [u8; STATFS]) -> i32 {
+    give(volume(|own| sys!(138, file, own)), to, |linux| abi::statfs(linux, b"/"))
+}
+pub extern "C" fn statvfs(path: *const u8, to: *mut [u8; STATVFS]) -> i32 {
+    give(volume(|own| sys!(137, path, own)), to, abi::statvfs)
+}
+pub extern "C" fn fstatvfs(file: i32, to: *mut [u8; STATVFS]) -> i32 {
+    give(volume(|own| sys!(138, file, own)), to, abi::statvfs)
 }
 pub extern "C" fn fstatat(from: i32, path: *const u8, to: *mut [u8; STAT], flags: i32) -> i32 {
     match at_flags(flags) {

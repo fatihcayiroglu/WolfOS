@@ -35,3 +35,4 @@ disks that are in use: the fonts begin right behind it.
   or not.
 - The room is still 10 MiB.
 - DEFLATE would make them about a tenth smaller, and `model/src/deflate.rs` is slower.
+  ADR-0562 packs them another way since, by more than a quarter smaller.

@@ -65,7 +65,7 @@ pub extern "win64" fn set_screen(_device: Word, mode: *const u8, _window: Word, 
     }
     let number = |at: usize| get(mode.wrapping_add(at).cast::<u32>());
     let fields = number(72);
-    let screen = gdi::SCREEN;
+    let screen = gdi::screen();
     let same = |field: u32, at: usize, is: u32| fields & field == 0 || number(at) == is;
     let fine = same(0x4_0000, 168, 32) && same(0x8_0000, 172, screen.0 as u32) && same(0x10_0000, 176, screen.1 as u32) && same(0x40_0000, 184, 60);
     // DISP_CHANGE_BADMODE

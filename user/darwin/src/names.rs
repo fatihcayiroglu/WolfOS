@@ -168,6 +168,10 @@ names! {
     "_lstat$INODE64" file::lstat;
     "_fstat$INODE64" file::fstat;
     "_fstatat$INODE64" file::fstatat;
+    "_statfs$INODE64" file::statfs;
+    "_fstatfs$INODE64" file::fstatfs;
+    "_statvfs" file::statvfs;
+    "_fstatvfs" file::fstatvfs;
     "_opendir$INODE64" folder::opendir;
     "_fdopendir$INODE64" folder::fdopendir;
     "_readdir$INODE64" folder::readdir;

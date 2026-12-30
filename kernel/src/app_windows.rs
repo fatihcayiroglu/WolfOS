@@ -43,9 +43,12 @@
 
 /// Windows that programs may have at once.
 pub const SLOTS: usize = 4;
-/// The largest (ADR-0443) and smallest content a program window can have.
-pub const MAX_W: u32 = 1024;
-pub const MAX_H: u32 = 768;
+/// The largest (ADR-0563) and smallest content a program window can have.
+pub const MAX_W: u32 = 1920;
+pub const MAX_H: u32 = 1080;
+/// The largest there is always memory for (ADR-0443).
+pub const SURE_W: u32 = 1024;
+pub const SURE_H: u32 = 768;
 pub const MIN_W: u32 = 64;
 pub const MIN_H: u32 = 48;
 /// Longest window title.

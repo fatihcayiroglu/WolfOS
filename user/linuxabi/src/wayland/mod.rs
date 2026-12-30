@@ -24,8 +24,6 @@ use shell::Positioner;
 use surface::{Buffer, Pool, Role, Surface};
 use wire::{Input, Message, Output, Words};
 
-/// The largest window there is, and so the whole screen for programs.
-pub const SCREEN: (i32, i32) = (1024, 768);
 /// The most objects a program has; and surfaces.
 const OBJECTS: usize = 4096;
 const SURFACES: usize = 128;
@@ -56,6 +54,8 @@ pub trait Desk {
     /// The end of a pipe that is read.
     type Reader;
 
+    /// The largest window there can be, and so the whole screen for the program.
+    fn screen(&self) -> (i32, i32);
     fn size_of(&self, file: &Self::File) -> u64;
     /// Bytes from `at` on; false if they are not all there.
     fn read(&self, file: &Self::File, at: u64, to: &mut [u8]) -> bool;
@@ -115,6 +115,9 @@ enum Object<F> {
     Popup(u32),
     Decorations,
     Decoration,
+    /// The same, as KDE's programs and GTK 3's ask for it.
+    Frames,
+    Frame,
     DataManager,
     DataDevice,
     /// What kinds of a text it has.
@@ -123,7 +126,7 @@ enum Object<F> {
 }
 
 /// The interfaces there are, in the versions this knows.
-const GLOBALS: [(&str, u32); 8] = [
+const GLOBALS: [(&str, u32); 9] = [
     ("wl_compositor", 4),
     ("wl_subcompositor", 1),
     ("wl_shm", 1),
@@ -132,6 +135,7 @@ const GLOBALS: [(&str, u32); 8] = [
     ("xdg_wm_base", 4),
     ("zxdg_decoration_manager_v1", 1),
     ("wl_data_device_manager", 3),
+    ("org_kde_kwin_server_decoration_manager", 1),
 ];
 
 /// A text has these names; the first is the one that is asked for.
@@ -144,6 +148,8 @@ const OWN: u32 = 0xff00_0000;
 
 pub struct Server<D: Desk> {
     pub desk: D,
+    /// As large as when the program called.
+    screen: (i32, i32),
     input: Input,
     files: VecDeque<D::File>,
     pub output: Output<D::File>,
@@ -184,6 +190,7 @@ pub struct Server<D: Desk> {
 impl<D: Desk> Server<D> {
     pub fn new(desk: D) -> Self {
         Self {
+            screen: desk.screen(),
             desk,
             input: Input::default(),
             files: VecDeque::new(),
@@ -424,6 +431,18 @@ impl<D: Desk> Server<D> {
                 self.send(Message::new(new, 0).number(2));
             }
             (Object::Decoration, 1 | 2) => self.send(Message::new(id, 0).number(2)),
+            (Object::Frames, 0) => {
+                let new = words.number().map_err(short)?;
+                self.add(new, Object::Frame, version)?;
+                self.send(Message::new(new, 0).number(2));
+            }
+            (Object::Frame, 0) => self.gone(id),
+            // One that draws its own is let: told otherwise, GTK asks for ever. The
+            // desktop's frame is there all the same.
+            (Object::Frame, 1) => {
+                let wanted = words.number().map_err(short)?;
+                self.send(Message::new(id, 0).number(wanted.min(2)))
+            }
             (Object::DataManager, 0) => self.add(words.number().map_err(short)?, Object::DataSource(Vec::new()), version)?,
             (Object::DataManager, 1) => self.add(words.number().map_err(short)?, Object::DataDevice, version)?,
             (Object::DataSource(mut kinds), 0) => {
@@ -474,6 +493,7 @@ impl<D: Desk> Server<D> {
             "wl_output" => Object::Output,
             "xdg_wm_base" => Object::WmBase,
             "zxdg_decoration_manager_v1" => Object::Decorations,
+            "org_kde_kwin_server_decoration_manager" => Object::Frames,
             _ => Object::DataManager,
         };
         self.add(new, object, version)?;
@@ -492,8 +512,8 @@ impl<D: Desk> Server<D> {
             "wl_output" => {
                 // As large as if it had 96 pixels to an inch.
                 let millimetres = |pixels: i32| pixels * 254 / 960;
-                self.send(Message::new(new, 0).signed(0).signed(0).signed(millimetres(SCREEN.0)).signed(millimetres(SCREEN.1)).signed(0).text("WolfOS").text("Desktop").signed(0));
-                self.send(Message::new(new, 1).number(3).signed(SCREEN.0).signed(SCREEN.1).signed(60_000));
+                self.send(Message::new(new, 0).signed(0).signed(0).signed(millimetres(self.screen.0)).signed(millimetres(self.screen.1)).signed(0).text("WolfOS").text("Desktop").signed(0));
+                self.send(Message::new(new, 1).number(3).signed(self.screen.0).signed(self.screen.1).signed(60_000));
                 if version >= 4 {
                     self.send(Message::new(new, 4).text("WOLF-1"));
                     self.send(Message::new(new, 5).text("WolfOS desktop"));
@@ -503,6 +523,8 @@ impl<D: Desk> Server<D> {
                     self.send(Message::new(new, 2));
                 }
             }
+            // The desktop has the frames.
+            "org_kde_kwin_server_decoration_manager" => self.send(Message::new(new, 0).number(2)),
             _ => {}
         }
         Ok(())

@@ -118,7 +118,7 @@ pub static PROGRAMS: [(&str, &str); 39] = [
     ("mac", "runs a program for macOS: mac PROGRAM [WORDS] (Rust)"),
 ];
 
-/// Their ELF images, in the same order, packed (ADR-0546).
+/// Their ELF images, in the same order, packed (ADR-0562).
 static PACKED: [&[u8]; PROGRAMS.len()] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.packed")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.packed")),
@@ -174,6 +174,9 @@ const PLACES: [usize; PACKED.len() + 1] = {
 struct Images {
     room: UnsafeCell<[u8; PLACES[PACKED.len()]]>,
     states: [AtomicU8; PACKED.len()],
+    /// What unpacking needs beside it, for one at a time.
+    models: UnsafeCell<packed::Models>,
+    in_use: AtomicBool,
 }
 // SAFETY: `get` gives a part of the room to one writer, and to readers only after
 // that one is done.
@@ -181,6 +184,8 @@ unsafe impl Sync for Images {}
 static IMAGES: Images = Images {
     room: UnsafeCell::new([0; PLACES[PACKED.len()]]),
     states: [const { AtomicU8::new(Images::PACKED) }; PACKED.len()],
+    models: UnsafeCell::new(packed::Models::all(0)),
+    in_use: AtomicBool::new(false),
 };
 impl Images {
     const PACKED: u8 = 0;
@@ -193,8 +198,15 @@ impl Images {
         let at = unsafe { self.room.get().cast::<u8>().add(PLACES[index]) };
         match self.states[index].compare_exchange(Self::PACKED, Self::BUSY, Ordering::Acquire, Ordering::Acquire) {
             Ok(_) => {
-                // SAFETY: only who made it busy has this part, until it is ready.
-                packed::unpack(PACKED[index], unsafe { core::slice::from_raw_parts_mut(at, count) })?;
+                if self.in_use.swap(true, Ordering::Acquire) {
+                    self.states[index].store(Self::PACKED, Ordering::Release);
+                    return None;
+                }
+                // SAFETY: only who made it busy has this part, until it is ready, and
+                // only who set `in_use` has the models.
+                let done = packed::unpack(PACKED[index], unsafe { core::slice::from_raw_parts_mut(at, count) }, unsafe { &mut *self.models.get() });
+                self.in_use.store(false, Ordering::Release);
+                done?;
                 self.states[index].store(Self::READY, Ordering::Release);
             }
             Err(Self::READY) => {}
@@ -2783,7 +2795,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         }
         app_files::SYS_OPEN | app_files::SYS_READ | app_files::SYS_CLOSE | app_files::SYS_CREATE | app_files::SYS_WRITE
         | app_files::SYS_SEEK | app_files::SYS_LIST
-        | app_files::SYS_REMOVE..=app_files::SYS_FILE_INFO | app_files::SYS_SYNC
+        | app_files::SYS_REMOVE..=app_files::SYS_FILE_INFO | app_files::SYS_SYNC | app_files::SYS_VOLUME_ROOM
         | win_calls::SYS_WIN_CREATE..=win_calls::SYS_WIN_NOTICE
         | win_calls::SYS_WIN_ACCESS
         | win_calls::SYS_CLIP_SET..=win_calls::SYS_CLIP_GET
@@ -2793,6 +2805,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE
         | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE
         | win_calls::SYS_WIN_TITLE..=win_calls::SYS_WIN_SIZE
+        | win_calls::SYS_WIN_MOST
         | wolfos_model::random_service::SYS_RANDOM
         | wolfos_model::font_service::SYS_FONTS
         | wolfos_model::questions::SYS_ASK

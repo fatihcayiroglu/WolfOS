@@ -143,6 +143,12 @@ __attribute__((objc_root_class)) @interface NSObject <NSObject> { Class isa; }
 @interface NSMutableDictionary : NSDictionary
 - (void)setObject:(id)o forKeyedSubscript:(id)key;
 @end
+@interface NSFileManager : NSObject
++ (NSFileManager *)defaultManager;
+- (NSDictionary *)attributesOfFileSystemForPath:(NSString *)path error:(id *)error;
+- (NSDictionary *)attributesOfItemAtPath:(NSString *)path error:(id *)error;
+@end
+extern NSString *const NSFileSize, *const NSFileType, *const NSFileTypeDirectory, *const NSFileSystemSize, *const NSFileSystemFreeSize;
 @interface NSException : NSObject
 + (void)raise:(NSString *)name format:(NSString *)form, ...;
 - (NSString *)name;
