@@ -808,6 +808,12 @@ impl Scripts {
         world.policy.runs_from(&world.place.address, to, document.attribute(id, "nonce").unwrap_or(""), !self.is_first(id))
     }
 
+    /// Whether the page's site lets its scripts ask this address.
+    pub fn may_ask(&self, to: &str) -> bool {
+        let world = self.world.borrow();
+        world.policy.connects(&world.place.address, to)
+    }
+
     fn is_first(&self, id: Id) -> bool {
         self.steps.iter().any(|step| matches!(step, Step::State("complete"))) && self.waits == Some(id)
     }
