@@ -15,6 +15,7 @@ pub mod signal;
 pub mod space;
 pub mod start;
 pub mod tty;
+pub mod wayland;
 
 /// The page of the processor, and of Linux on it.
 pub const PAGE: u64 = 4096;
