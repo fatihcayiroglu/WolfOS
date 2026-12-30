@@ -17,7 +17,7 @@
 //! makes out what they mean (ADR-0477).
 //!
 //! A Bluetooth adapter's keyboards and mice are `bluetooth`'s (ADR-0484), a
-//! camera's pictures `camera`'s (ADR-0486).
+//! camera's pictures `camera`'s (ADR-0486), a network `network`'s (ADR-0548).
 //!
 //! Not here: SuperSpeed hubs, and more than a device's first interface, but
 //! for sound, whose interfaces are one function, and a camera, which may have
@@ -50,6 +50,7 @@ use crate::serial;
 
 pub(crate) mod bluetooth;
 pub(crate) mod camera;
+pub(crate) mod network;
 
 pub(crate) use crate::xhci_regs::{COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_MEMORY, PCI_COMMAND};
 pub(crate) const NAME: &str = "xhci";
@@ -95,7 +96,9 @@ const SOUND: Roles = Roles::from(FIRST_SOUND);
 const FIRST_RADIO: usize = FIRST_SOUND + sound::FRAMES;
 /// The camera's.
 const FIRST_CAMERA: usize = FIRST_RADIO + bluetooth::FRAMES;
-pub(crate) const READ_TARGET: usize = FIRST_CAMERA + camera::FRAMES;
+/// The network's.
+const FIRST_NETWORK: usize = FIRST_CAMERA + camera::FRAMES;
+pub(crate) const READ_TARGET: usize = FIRST_NETWORK + network::FRAMES;
 pub(crate) const REVOKED: usize = READ_TARGET + 1;
 pub(crate) const FRAMES: usize = REVOKED + 1;
 
@@ -125,7 +128,8 @@ pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = {
         if match role {
             ..FIRST_RADIO => SOUND.written(role),
             ..FIRST_CAMERA => bluetooth::written(role - FIRST_RADIO),
-            _ => camera::written(role - FIRST_CAMERA),
+            ..FIRST_NETWORK => camera::written(role - FIRST_CAMERA),
+            _ => network::written(role - FIRST_NETWORK),
         } {
             access[role] = WRITE;
         }
@@ -221,6 +225,8 @@ enum Kind {
     Bluetooth,
     /// What it shows is the host's `camera`; its microphone may be `sound`.
     Camera { sound: bool },
+    /// What it carries is the host's `net`.
+    Network,
 }
 
 impl Kind {
@@ -236,6 +242,7 @@ impl Kind {
             Self::Sound => "sound",
             Self::Bluetooth => "Bluetooth",
             Self::Camera { .. } => "camera",
+            Self::Network => "network",
         }
     }
 }
@@ -387,6 +394,7 @@ pub(crate) struct Host<'a> {
     sound: &'a mut Engine,
     radio: &'a mut bluetooth::Radio,
     camera: &'a mut camera::Camera,
+    net: network::Net,
     /// Changes with every sound device that comes or goes.
     sounds: u64,
     started: Option<Started>,
@@ -490,6 +498,7 @@ impl<'a> Host<'a> {
             sound,
             radio,
             camera,
+            net: network::Net::new(),
             sounds: 0,
             started: None,
             counts: Counts::default(),
@@ -644,6 +653,11 @@ impl<'a> Host<'a> {
     /// going to `to`, or what it is told coming from there; the completion code. The endpoint goes on whatever
     /// that is: a device may refuse a request and take the next.
     fn request(&mut self, index: usize, packet: device::SetupPacket, to: u64) -> Done<u8> {
+        self.exchange(index, packet, to, true)
+    }
+
+    /// That; unless `exact`, an answer may be shorter and is none the worse.
+    fn exchange(&mut self, index: usize, packet: device::SetupPacket, to: u64, exact: bool) -> Done<u8> {
         let ring_role = role(index, CONTROL);
         let base = self.caps.reachable(self.frames.dma[ring_role])?;
         // Both ways go the same page length at most; none is an answer to
@@ -664,7 +678,8 @@ impl<'a> Host<'a> {
             let cycle = one.control.cycle;
             self.frames.write_words(ring_role, at, match stage {
                 0 => device::setup_stage(&packet, cycle),
-                1 => device::data_stage(to, packet.length, reads, cycle)?,
+                1 if exact => device::data_stage(to, packet.length, reads, cycle)?,
+                1 => device::up_to(device::data_stage(to, packet.length, reads, cycle)?),
                 _ => device::status_stage(moves.then_some(reads), cycle),
             });
             if let Some((at, cycle)) = link {
@@ -674,7 +689,10 @@ impl<'a> Host<'a> {
         }
         self.regs.ring_doorbell(slot, device::EP0_DCI);
         let done = self.transferred(slot, device::EP0_DCI, status, TRANSFER);
-        if !matches!(done, Ok(event) if event.trb == status && event.code == device::CC_SUCCESS) && !matches!(done, Err(Why::Controller(_))) {
+        let ended = |event: device::TransferEvent| {
+            event.trb == status && (event.code == device::CC_SUCCESS || !exact && event.code == device::CC_SHORT_PACKET)
+        };
+        if !matches!(done, Ok(event) if ended(event)) && !matches!(done, Err(Why::Controller(_))) {
             self.resume_control(index)?;
         }
         Ok(done?.code)
@@ -719,6 +737,20 @@ impl<'a> Host<'a> {
         match self.request(index, packet, to)? {
             device::CC_SUCCESS => Ok(&self.frames.page(heard)[..usize::from(packet.length)]),
             device::CC_SHORT_PACKET => Err(Why::Device("short_descriptor")),
+            _ => Err(Why::Device("request_refused")),
+        }
+    }
+
+    /// An answer of at most so many bytes; what did not come is 0.
+    fn ask_up_to(&mut self, index: usize, packet: device::SetupPacket) -> Done<&'a [u8]> {
+        let (heard, length) = (role(index, HEARD), usize::from(packet.length));
+        if length > REPORT_AT {
+            return Err(Why::Device("descriptor_too_long"));
+        }
+        self.frames.page(heard)[..REPORT_AT].fill(0);
+        let to = self.caps.reachable(self.frames.dma[heard])?;
+        match self.exchange(index, packet, to, false)? {
+            device::CC_SUCCESS | device::CC_SHORT_PACKET => Ok(&self.frames.page(heard)[..length]),
             _ => Err(Why::Device("request_refused")),
         }
     }
@@ -777,7 +809,7 @@ impl<'a> Host<'a> {
                 self.set_up_bluetooth(index, &config, pair)?
             }
             (usb_video::CLASS, ..) => self.set_up_camera(index, config.value, whole, speed)?,
-            _ => return Err(Why::Device(NO_DRIVER)),
+            _ => self.set_up_network(index, about.configurations, whole)?,
         };
         serial::write_fmt(format_args!(
             "WOLFOS_USB_PLUGGED port={way} slot={slot} speed={} id={:04x}:{:04x} kind={}\n",
@@ -987,6 +1019,14 @@ impl<'a> Host<'a> {
             }
             return;
         }
+        if let Some(index) = self.networking().filter(|&index| self.is_slot(index, event.slot))
+            && self.carries(&event)
+        {
+            if let Err(why) = self.take_network(&event) {
+                self.trouble(index, why);
+            }
+            return;
+        }
         if let Some(index) = self.radioing().filter(|&index| self.is_slot(index, event.slot)) {
             if let Err(why) = self.take_radio(&event) {
                 self.trouble(index, why);
@@ -1072,6 +1112,7 @@ impl<'a> Host<'a> {
                 }
                 self.look |= (bits >> 1 & ((1 << HUB_PORTS) - 1)) << (PORTS + *number * HUB_PORTS);
             }
+            Some(Kind::Network) => self.net.notice(report),
             _ => {}
         }
         if typed {
@@ -1085,6 +1126,9 @@ impl<'a> Host<'a> {
     fn mute(&mut self, index: usize) {
         if self.filming() == Some(index) {
             self.camera.forget();
+        }
+        if self.networking() == Some(index) {
+            self.net.forget();
         }
         if self.sounding() == Some(index) && self.sound.device.is_some() {
             self.sound.forget();
@@ -1140,6 +1184,7 @@ impl<'a> Host<'a> {
             let sound = matches!(device.kind, Some(Kind::Sound | Kind::Camera { sound: true }));
             let camera = matches!(device.kind, Some(Kind::Camera { .. }));
             let radio = matches!(device.kind, Some(Kind::Bluetooth));
+            let network = matches!(device.kind, Some(Kind::Network));
             match device.kind {
                 // What is behind a hub went with it.
                 Some(Kind::Hub { number }) => {
@@ -1180,6 +1225,9 @@ impl<'a> Host<'a> {
             }
             if camera {
                 self.wipe_camera();
+            }
+            if network {
+                self.wipe_network();
             }
         }
         Ok(())
@@ -1446,6 +1494,12 @@ impl<'a> Host<'a> {
                 done => done?,
             }
         }
+        if let Some(index) = self.networking() {
+            match self.step_network(index) {
+                Err(Why::Device(why)) => self.trouble(index, why),
+                done => done?,
+            }
+        }
         for spot in 0..SPOTS {
             self.follow(spot)?;
         }
@@ -1474,6 +1528,7 @@ impl<'a> Host<'a> {
             self.mute(index);
         }
         self.camera.forget();
+        self.net.forget();
         if self.radioing().is_some() {
             self.radio.end(&mut self.input);
         }
@@ -1494,12 +1549,14 @@ impl<'a> Host<'a> {
             self.wipe_sound();
             self.wipe_radio();
             self.wipe_camera();
+            self.wipe_network();
         }
         if let Err(why) = started {
             if stop_and_reset(self.regs).is_ok() {
                 self.wipe_sound();
                 self.wipe_radio();
                 self.wipe_camera();
+                self.wipe_network();
             }
             self.stopped = Some(why);
             serial::write_fmt(format_args!("WOLFOS_USB_STOPPED reason={why}\n"));

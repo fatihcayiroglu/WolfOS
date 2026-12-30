@@ -38,6 +38,16 @@ pub trait Nic {
     fn look(&mut self) {}
     #[cfg(net_stack)]
     fn looked(&mut self, _found: bool) {}
+    /// Whether there is a device at all.
+    #[cfg(net_stack)]
+    fn present(&self) -> bool {
+        true
+    }
+    /// The address, if frames go over another device from now on.
+    #[cfg(net_stack)]
+    fn moved(&mut self) -> Option<Mac> {
+        None
+    }
     /// Whether it interrupts for whatever comes in.
     #[cfg(net_stack)]
     fn tells(&self) -> bool {

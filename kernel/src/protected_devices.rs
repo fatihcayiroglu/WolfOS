@@ -50,7 +50,7 @@ use crate::vtd_unit::{
     source_id,
 };
 use crate::{ahci_iommu_smoke as ahci, e1000e_smoke as nic, nvme_iommu_smoke as nvme};
-use crate::{desktop_session, pmm, serial, usb_host, wolffs};
+use crate::{desktop_session, entropy_seed, net_device, net_route, pmm, serial, usb_host, wolffs};
 use crate::wolfaudio_hda_smoke::translated as hda;
 
 pub(crate) const TAG: &str = "DEVICES";
@@ -719,6 +719,12 @@ impl Host<'_> {
                 Ok(())
             });
             self.said(Ethernet::NAME, outcome);
+        }
+        // One may be plugged in at any time.
+        if desktop.is_some() && self.endpoint(Usb::NAME).is_some() && let Ok(mut random) = entropy_seed::seed() {
+            let run = |link: &mut dyn net_service::Backend| desktop.take().ok_or("desktop_over")?(link);
+            let outcome = net_device::run(&mut net_route::Route::new(&mut net_route::Nothing, None), None, &mut random, run);
+            self.said("network", outcome);
         }
         if let Some(desktop) = desktop {
             self.said("desktop", desktop(&mut net_service::NoDevice));

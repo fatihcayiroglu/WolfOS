@@ -491,6 +491,14 @@ pub fn data_stage(
     ))
 }
 
+/// The same for an answer that may be shorter: only the status stage tells of
+/// its end then, whatever came.
+#[cfg(any(test, protected_desktop))]
+pub fn up_to(mut stage: [u32; 4]) -> [u32; 4] {
+    stage[3] &= !TRB_ISP;
+    stage
+}
+
 /// Status Stage TRB, opposite in direction to the data stage (IN when
 /// there is none), completing the transfer with an event (IOC).
 pub fn status_stage(data_inbound: Option<bool>, cycle: bool) -> [u32; 4] {
@@ -703,6 +711,15 @@ pub struct ConfigSummary {
     /// Additional transactions per microframe (wMaxPacketSize bits 12:11).
     pub endpoint_burst: u8,
     pub endpoint_interval: u8,
+}
+
+#[cfg(any(test, protected_desktop))]
+impl ConfigSummary {
+    const NONE: Self = Self {
+        total: 0, interfaces: 0, value: 0, attributes: 0, max_power_ma: 0, interface_number: 0, interface_class: 0,
+        interface_subclass: 0, interface_protocol: 0, hid_descriptors: 0, report_descriptor_length: 0, endpoints: 0,
+        endpoint_address: 0, endpoint_attributes: 0, endpoint_max_packet: 0, endpoint_burst: 0, endpoint_interval: 0,
+    };
 }
 
 /// Walk a whole configuration: every descriptor must fit, the interface
@@ -1065,6 +1082,17 @@ pub fn configure_interrupt_input(
     context[ep + 3] = (ring >> 32) as u32;
     context[ep + 4] = payload | (payload << 16);
     Ok((context, dci))
+}
+
+/// The same for an endpoint that is not the first interface's first.
+#[cfg(any(test, protected_desktop))]
+pub fn configure_interrupt(
+    port: u8, speed: u32, address: u8, max_packet: u16, interval: u8, ring: u64, dcs: bool,
+) -> Result<([u32; CONFIGURE_DWORDS], u8), DeviceError> {
+    let config = ConfigSummary {
+        endpoint_address: address, endpoint_attributes: 3, endpoint_max_packet: max_packet, endpoint_interval: interval, ..ConfigSummary::NONE
+    };
+    configure_interrupt_input(port, speed, &config, ring, dcs)
 }
 
 /// Configure Endpoint for `slot` with the input context at `input`.
