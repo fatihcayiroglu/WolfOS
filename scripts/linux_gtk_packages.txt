@@ -4,6 +4,7 @@
 e97728d8deaa51300255f0572bbd68b9549e0894a184c056dc420fc4e0ba0781 main/d/dash/dash_0.5.12-6ubuntu5_amd64.deb
 40049660c194f3b8a2541fc7369efebb10e9f94bdac836a2f38fafedd10fa73a main/f/fonts-dejavu/fonts-dejavu-core_2.37-8_all.deb
 c3892a0ed2ea1205f79d205de9a8cde411dd9110efaa12213abd271a94a7ef6c main/g/gtk+3.0/gtk-3-examples_3.24.41-4ubuntu1_amd64.deb
+9000eb98868252261978ff49501c0ace3124cb369c395e9f5015ddc556fe2ba6 main/h/hicolor-icon-theme/hicolor-icon-theme_0.17-2_all.deb
 77a385298053735a00a7b293f8015a90e6cfb6376601bb1ca14c1282c3f503a9 universe/l/l3afpad/l3afpad_0.8.18.1.11-4build2_amd64.deb
 22b7d47e3c0f7953a78d3cfd309d1b20771085de9220fbe610c0989b9e808c9b main/a/at-spi2-core/libatk-bridge2.0-0t64_2.52.0-1build1_amd64.deb
 42c5d4b00954f17c2c3c4b866844f691eb8b6d57bf08b59203e65f12dc84a4f9 main/a/at-spi2-core/libatk1.0-0t64_2.52.0-1build1_amd64.deb

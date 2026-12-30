@@ -154,6 +154,12 @@ impl Linux {
                 self.attempt();
             }
             14 => self.page_fault(trap),
+            // WolfOS lets no program use the gate of `int3`: what it stopped at is
+            // that one (gate 3, of the table), and Linux goes on behind it.
+            13 if trap.error == 3 << 3 | 2 => {
+                self.me().state.rip += 1;
+                self.force(Why { signal: signal::TRAP, code: 128, value: 0, vector: 3, error: 0 });
+            }
             vector => {
                 let (signal, code) = match vector {
                     0 => (signal::FPE, 1),

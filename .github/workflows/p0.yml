@@ -535,6 +535,8 @@ jobs:
         run: make desktop-windows-smoke
       - name: Linux programs on the desktop, on one processor and on two, with the C library in them and beside them
         run: make desktop-linux-smoke
+      - name: GTK programs on the desktop, on one processor and on two, as Ubuntu published them; a text is typed and saved
+        run: make desktop-gtk-smoke
       - name: Programs for macOS on the desktop, on one processor and on two; ripgrep, fd and jq as they were published
         run: make desktop-mac-smoke
       - name: Programs, windows and files again and again on the desktop give back all memory and disk space, and the last round is as quick (QEMU)
