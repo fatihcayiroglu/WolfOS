@@ -3164,19 +3164,9 @@ fn session(
         serial::write_line("WOLFOS_DESKTOP_KEYBOARD_UNAVAILABLE reason=no_8042_and_no_usb_host");
         tell(&mut desk, format_args!("No keyboard: no PS/2 port, and USB input needs VT-d or AMD-Vi"));
     }
-    serial::write_fmt(format_args!(
-        "WOLFOS_DESKTOP_READY width={} height={} at={},{} terminal={tx},{ty} monitor={mx},{my} settings={sx},{sy} keyboard={keyboard} pointer={} layout={} focus={}\n",
-        width,
-        height,
-        view.physical().x,
-        view.physical().y,
-        if shown.arrow { "ps2-irq12" } else { "none" },
-        desk.layout().code(),
-        if desk.focused() == Some(desk::TERMINAL_ID) { "terminal" } else { "none" },
-    ));
-
     // The facts a compatibility report is made of (ADR-0600), for whoever
-    // has the serial log; `hw` shows the same on the screen.
+    // has the serial log; `hw` shows the same on the screen. Before READY,
+    // which the viewport follows at once.
     {
         let machine = machine();
         let named = |text: Option<&'static str>| text.unwrap_or("unknown");
@@ -3193,6 +3183,17 @@ fn session(
             Quoted(named(boot.device.smbios.product)),
         ));
     }
+    serial::write_fmt(format_args!(
+        "WOLFOS_DESKTOP_READY width={} height={} at={},{} terminal={tx},{ty} monitor={mx},{my} settings={sx},{sy} keyboard={keyboard} pointer={} layout={} focus={}\n",
+        width,
+        height,
+        view.physical().x,
+        view.physical().y,
+        if shown.arrow { "ps2-irq12" } else { "none" },
+        desk.layout().code(),
+        if desk.focused() == Some(desk::TERMINAL_ID) { "terminal" } else { "none" },
+    ));
+
     let p = view.physical();
     let frame = adapters.borrow().frame(0).unwrap_or(adapters.borrow().boot);
     serial::write_fmt(format_args!(

@@ -67,7 +67,7 @@ and checked (Bedo, 2026-12-30: "Güvenlik kurallarını gevşetme").
   notes in `docs/HARDWARE_COMPATIBILITY.md`).
 - Several VT-d or AMD-Vi units, firmware-reserved DMA regions (RMRR, IVMD) and bridges on
   bus 0 still keep devices off; they come next.
-- A machine whose firmware hands over in x2APIC mode stops before the desktop: the
-  local APIC is used through MMIO only.
+- A machine whose firmware hands over in x2APIC mode stopped before the desktop; ADR-0601
+  lets it start, with devices off.
 - A framebuffer that is not 32 bits with 8:8:8 masks still stops the boot before a
   screen exists.

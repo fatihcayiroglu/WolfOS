@@ -19,6 +19,8 @@ ifeq ($(FLAVOR),smoke)
 FEATURES := --features smoke-exit
 else ifeq ($(FLAVOR),desktop-ap-stall)
 FEATURES := --features desktop-ap-stall
+else ifeq ($(FLAVOR),x2apic-handover)
+FEATURES := --features x2apic-handover
 else ifeq ($(FLAVOR),pmm-high-memory)
 FEATURES := --features pmm-high-memory-smoke
 else ifeq ($(FLAVOR),qemu-stdvga-dispi)
@@ -652,6 +654,15 @@ measured-start-smoke:
 desktop-stop-smoke:
 	$(MAKE) iso FLAVOR=normal
 	python3 scripts/qemu_desktop_stop_smoke.py $(OUT)/wolfos-normal.iso
+
+# The desktop on processors the bootloader put in x2APIC mode, as newer
+# firmware hands them over (ADR-0601), on a QEMU built to emulate it.
+.PHONY: x2apic-desktop-smoke
+QEMU_X2APIC ?= $(HOME)/qemu-x2apic
+x2apic-desktop-smoke:
+	$(MAKE) iso FLAVOR=x2apic-handover
+	sh scripts/build_qemu_x2apic.sh $(QEMU_X2APIC)
+	WOLFOS_QEMU_X2APIC=$(QEMU_X2APIC)/bin/qemu-system-x86_64 python3 scripts/qemu_desktop_session_smoke.py $(OUT)/wolfos-x2apic-handover.iso --x2apic --no-network-adapter
 
 # The normal ISO on QEMU machines dressed as VMware, VirtualBox and newer
 # PCs, and from a USB stick beside other systems' disks (ADR-0600). QEMU
@@ -1985,6 +1996,8 @@ test:
 	$(OUT)/lapic_irq_layout_tests
 	rustc --edition=2024 --test kernel/src/ipi_layout.rs -o $(OUT)/ipi_layout_tests
 	$(OUT)/ipi_layout_tests
+	rustc --edition=2024 --test kernel/src/x2apic_layout.rs -o $(OUT)/x2apic_layout_tests
+	$(OUT)/x2apic_layout_tests
 	rustc --edition=2024 --test kernel/src/remote_runqueue.rs -o $(OUT)/remote_runqueue_tests
 	$(OUT)/remote_runqueue_tests
 	rustc --edition=2024 --test kernel/src/percpu_work_queue.rs -o $(OUT)/percpu_work_queue_tests

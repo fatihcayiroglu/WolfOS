@@ -1240,6 +1240,8 @@ mod kernel_threads;
 mod context_batch;
 mod percpu_context;
 mod lapic_layout;
+#[cfg(any(test, wolfos_desktop))]
+mod x2apic_layout;
 mod lapic_probe;
 mod lapic_mmio_layout;
 #[cfg(any(test, feature = "apic-timer-smoke", feature = "p2-ring3-timer-observe-smoke",
@@ -1449,7 +1451,11 @@ static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 
 #[used]
 #[unsafe(link_section = ".requests")]
-static MP_REQUEST: MpRequest = MpRequest::new(0);
+static MP_REQUEST: MpRequest = MpRequest::new(if cfg!(feature = "x2apic-handover") {
+    limine::mp::MP_FLAG_X2APIC
+} else {
+    0
+});
 
 /// Its entry points are physical addresses in this base revision.
 #[cfg(wolfos_desktop)]
@@ -2204,7 +2210,12 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         serial::write_line("WOLFOS_AP_RING3_ERROR prepare_failed");
         halt_forever();
     }
-    if !lapic_mmio::verify_bsp(mp.bsp_lapic_id, hhdm.offset, entries) {
+    // Firmware may hand the desktop over in x2APIC mode (ADR-0601).
+    #[cfg(wolfos_desktop)]
+    let local_apic = lapic_mmio::verify_bsp_x2apic(mp.bsp_lapic_id);
+    #[cfg(not(wolfos_desktop))]
+    let local_apic = None;
+    if !local_apic.unwrap_or_else(|| lapic_mmio::verify_bsp(mp.bsp_lapic_id, hhdm.offset, entries)) {
         serial::write_line("WOLFOS_LAPIC_MMIO_TEST_FAILED");
         halt_forever();
     }

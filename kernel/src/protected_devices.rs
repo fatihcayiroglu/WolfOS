@@ -856,6 +856,10 @@ fn round(hhdm: u64, entries: &[&Entry]) {
     // SAFETY: boot CPU only; ACPI discovery is over and nothing writes it.
     let firmware = unsafe { &*(&raw const FIRMWARE) };
     let unit = firmware.unit.and_then(|unit| if pci::bridge_on_bus0() { Err("pci_bridge_present") } else { Ok(unit) });
+    // A device's interrupt names its processor in the xAPIC format the
+    // remapping tables are kept in; in x2APIC mode that needs the unit's
+    // extended interrupt mode, which is not used yet (ADR-0601).
+    let unit = unit.and_then(|unit| if crate::lapic_probe::this_cpu_x2apic() { Err("local_apic_in_x2apic_mode") } else { Ok(unit) });
     // The default refusal only says that no unit was recorded.
     decide(unit.err().filter(|&why| why != "no_single_remapping_unit"), unit.is_ok());
     let session = match unit {

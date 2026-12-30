@@ -183,9 +183,35 @@ pub fn directed_fixed_ipi(
     })
 }
 
+/// The same in x2APIC mode (ADR-0601): one 64-bit command with the whole
+/// 32-bit destination; the mode has no delivery status bit to wait on.
+#[cfg(any(test, wolfos_desktop))]
+pub fn x2apic_fixed_ipi(sender_id: u32, target_id: u32, vector: u8) -> Result<u64, IpiError> {
+    if !(VECTOR_MIN..=VECTOR_MAX).contains(&vector) || vector == SPURIOUS_VECTOR {
+        return Err(IpiError::InvalidVector);
+    }
+    if target_id == u32::MAX {
+        // The broadcast destination.
+        return Err(IpiError::InvalidTarget);
+    }
+    if target_id == sender_id {
+        return Err(IpiError::TargetIsSelf);
+    }
+    Ok(u64::from(target_id) << 32 | u64::from(vector))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x2apic_ipi_reaches_ids_past_255_and_no_broadcast() {
+        assert_eq!(x2apic_fixed_ipi(0, 0x1_0000, 0xe8), Ok(0x0001_0000_0000_00e8));
+        assert_eq!(x2apic_fixed_ipi(3, 3, 0xe8), Err(IpiError::TargetIsSelf));
+        assert_eq!(x2apic_fixed_ipi(0, u32::MAX, 0xe8), Err(IpiError::InvalidTarget));
+        assert_eq!(x2apic_fixed_ipi(0, 1, 0x10), Err(IpiError::InvalidVector));
+        assert_eq!(x2apic_fixed_ipi(0, 1, SPURIOUS_VECTOR), Err(IpiError::InvalidVector));
+    }
 
     #[test]
     fn register_offsets_are_xapic_aligned_and_in_single_page() {
