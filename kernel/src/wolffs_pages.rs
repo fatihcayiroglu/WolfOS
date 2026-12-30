@@ -63,7 +63,7 @@ fn run_of<const FILES: usize>(entries: &Table<FILES>, told: u16) -> (u64, u64) {
 }
 
 /// Blocks a page takes, and the list of so many.
-const fn page_blocks(block_size: usize) -> u64 {
+pub(super) const fn page_blocks(block_size: usize) -> u64 {
     (PAGE_FILES * ENTRY_BYTES / block_size) as u64
 }
 pub(super) const fn list_blocks(pages: usize, block_size: usize) -> u64 {
@@ -272,11 +272,16 @@ impl<const FILES: usize> VolumeOf<FILES> {
             }
         }
 
+        // `records` is in order of whose they are.
+        let split = (0..records.len().saturating_sub(FEW_RECORDS)).any(|at| owner(&records[at]) == owner(&records[at + FEW_RECORDS]));
+
         let names = gather(entries, room, |raw| Entry::kind_of(raw) != 2);
         let names = &mut room[..names];
         let key = |slot: u16| (&raw(slot)[60..62], Entry::tag_of(raw(slot)), &raw(slot)[..NAME_BYTES]);
         names.sort_unstable_by(|&a, &b| key(a).cmp(&key(b)));
-        names.windows(2).all(|two| key(two[0]) != key(two[1]))
+        let unique = names.windows(2).all(|two| key(two[0]) != key(two[1]));
+        self.split = split;
+        unique
     }
 
     /// Whether the directory, as it is in memory, is to be written in pages.
