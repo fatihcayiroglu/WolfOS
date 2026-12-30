@@ -9,7 +9,9 @@ QEMU stays, and its memory with it, while the machine starts again:
 2. the third stop in a row is the last: the machine waits;
 3. a machine that is reset while it runs finds the log of that start too, and
    the one before it is kept beside it;
-4. after a stop in order nothing is said or written.
+4. after a stop in order nothing is said or written;
+5. a machine whose firmware tables WolfOS refuses stops before the desktop, and
+   the screen says so all the same (ADR-0602): here a second MADT.
 
 This proves nothing about physical machines, whose firmware may clear or use
 that memory.
@@ -61,6 +63,40 @@ class Machine(Desktop):
         data = picture.read_bytes()
         pixels = data[data.index(b"\n255\n") + 5:]
         return sum(pixels[at:at + 3] == b"\x10\x14\x1c" for at in range(0, len(pixels), 3)) * 3 / len(pixels)
+
+
+class Early(Machine):
+    """A machine that stops before the desktop."""
+
+    READY = ("WOLFOS_ACPI_MADT_ERROR duplicate MADT\r\n", "WOLFOS_STOPPED in_a_row=1 restarting=1\r\n")
+
+
+def early(iso):
+    with tempfile.TemporaryDirectory(prefix="wolfos-stop-") as tmp:
+        root = Path(tmp)
+        # The body of a second interrupt controller table: the local APIC
+        # address and flags, and no entries.
+        body = root / "madt.bin"
+        body.write_bytes(bytes([0x00, 0x00, 0xe0, 0xfe, 0x01, 0x00, 0x00, 0x00]))
+        machine = Early(iso, root, ["-acpitable", f"sig=APIC,rev=3,oem_id=WOLFTS,data={body}"])
+        try:
+            time.sleep(1)
+            share = machine.ground(root / "screen.ppm")
+            require(share > 0.7, f"the screen shows something else: {share:.2f}")
+            for count in (2, 3):
+                machine.deadline = time.monotonic() + 150
+                machine.wait(f"WOLFOS_STOPPED in_a_row={count} restarting={int(count < 3)}\r\n")
+            end = len(machine.output)
+            time.sleep(15)
+            require(len(machine.output) == end, "it did not wait after the third stop")
+            require(machine.ground(root / "screen.ppm") > 0.7, "the last stop's screen is gone")
+            require("WOLFOS_DESKTOP_READY" not in machine.text(), "the desktop started")
+        except Exception:
+            print(machine.text()[-6000:], file=sys.stderr)
+            raise
+        finally:
+            machine.stop()
+    print("PASS: before the desktop: firmware tables refused, WolfOS said so on the screen, started again twice and waited", flush=True)
 
 
 def require(what, why):
@@ -133,3 +169,4 @@ if __name__ == "__main__":
     iso = parser.parse_args().iso.resolve()
     stops(iso, "behind an IOMMU", UNIT_DEVICE)
     stops(iso, "without one, with its files in memory")
+    early(iso)

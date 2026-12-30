@@ -9558,6 +9558,7 @@ pub mod desk {
                 no_sleep: None,
                 panel: None,
                 device: Default::default(),
+                machine: Default::default(),
             }
         }
 

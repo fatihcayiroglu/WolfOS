@@ -36,13 +36,13 @@ use core::{
 use limine::{memmap::Entry, mp::MpInfo};
 use x86_64::{
     PhysAddr, VirtAddr,
-    registers::control::Cr3,
+    registers::{control::Cr3, model_specific::Msr},
     structures::paging::{FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB, Translate},
 };
 
 use crate::{
     core_rest::Rest,
-    ipi_layout, lapic_layout, lapic_mmio, lapic_probe, pmm,
+    ipi_layout, lapic_layout, lapic_mmio, lapic_probe, pmm, x2apic_layout,
     smp::MAX_BOOT_CPUS,
     tlb_shootdown::{Round, ShootdownBarrier},
     user_app::{Bases, SHORT_CODE, set_bases, user_segments},
@@ -244,6 +244,10 @@ static MAILBOXES: [Mailbox; MAX_APS] = [const {
 static SLOT_OF: [AtomicUsize; MAX_BOOT_CPUS] = [const { AtomicUsize::new(0) }; MAX_BOOT_CPUS];
 static PREPARED: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicU64 = AtomicU64::new(0);
+/// Whether the local APICs are in x2APIC mode, where the registers are MSRs
+/// and the page at `VA` is not mapped (ADR-0601). Every processor is in the
+/// mode the BSP is in, or the APs are not used.
+static X2APIC: AtomicBool = AtomicBool::new(false);
 /// The BSP's local APIC, and whether it sleeps.
 static BSP_ID: AtomicU32 = AtomicU32::new(0);
 static BSP_REST: Rest = Rest::new();
@@ -260,21 +264,55 @@ unsafe impl FrameAllocator<Size4KiB> for Tables {
     }
 }
 
+/// A local APIC register. In x2APIC mode one the mode does not have, such as
+/// the destination format, reads 0.
 fn read(offset: usize) -> u32 {
+    if X2APIC.load(Ordering::Relaxed) {
+        // SAFETY: the processor is in x2APIC mode, in which these MSRs are
+        // its local APIC's registers and reading one has no side effects.
+        return x2apic_layout::msr(offset).map_or(0, |msr| unsafe { Msr::new(msr).read() } as u32);
+    }
     // SAFETY: VA maps the local APIC page, uncached, once PREPARED.
     unsafe { ((VA as usize + offset) as *const u32).read_volatile() }
 }
+/// In x2APIC mode a register the mode has not, or keeps read-only, such as
+/// the logical destination, is left as it is.
 fn write(offset: usize, value: u32) {
+    if X2APIC.load(Ordering::Relaxed) {
+        if let Some(msr) = x2apic_layout::writable(offset) {
+            // SAFETY: as in `read`; the register is writable in this mode.
+            unsafe { Msr::new(msr).write(u64::from(value)) };
+        }
+        return;
+    }
     // SAFETY: as in `read`; each CPU reaches its own local APIC there.
     unsafe { ((VA as usize + offset) as *mut u32).write_volatile(value) }
 }
+/// The interrupt command with a destination, whichever the mode.
+fn command(destination: u32, low: u32) {
+    if X2APIC.load(Ordering::Relaxed) {
+        // SAFETY: x2APIC mode; writing the command MSR sends it.
+        unsafe { Msr::new(x2apic_layout::COMMAND).write(x2apic_layout::command(destination, low)) };
+    } else {
+        // The destination first: writing the low word sends.
+        write(ipi_layout::ICR_HIGH_OFFSET, destination << 24);
+        write(ipi_layout::ICR_LOW_OFFSET, low);
+    }
+}
 fn local_id() -> u32 {
-    read(ID) >> 24
+    if X2APIC.load(Ordering::Relaxed) { read(ID) } else { read(ID) >> 24 }
 }
 
 /// Map the local APIC, once, before the APs start.
 pub fn map_own(hhdm: u64, bsp_id: u32, entries: &[&Entry]) -> bool {
-    let Some(base) = lapic_probe::bsp_mmio_base(bsp_id) else { return false };
+    let Some((base, x2apic)) = lapic_probe::bsp_base(bsp_id) else { return false };
+    if x2apic {
+        // The registers are MSRs; the page is not used.
+        X2APIC.store(true, Ordering::Relaxed);
+        BSP_ID.store(bsp_id, Ordering::Relaxed);
+        BASE.store(base, Ordering::Release);
+        return local_id() == bsp_id;
+    }
     if !lapic_mmio::safe_mmio_region(base, entries) {
         return false;
     }
@@ -453,7 +491,9 @@ fn identity_ok(mailbox: &Mailbox) -> bool {
              options(nomem, nostack, preserves_flags));
     }
     lapic_layout::parse_apic_base(u64::from(high) << 32 | u64::from(low))
-        .is_ok_and(|b| !b.bsp && !b.x2apic && b.physical_address == BASE.load(Ordering::Acquire))
+        .is_ok_and(|b| {
+            !b.bsp && b.x2apic == X2APIC.load(Ordering::Relaxed) && b.physical_address == BASE.load(Ordering::Acquire)
+        })
         && local_id() == mailbox.lapic_id.load(Ordering::Relaxed)
 }
 
@@ -912,18 +952,25 @@ fn send_to(target: u32, vector: u8) -> bool {
     if !icr_idle() {
         return false;
     }
+    if X2APIC.load(Ordering::Relaxed) {
+        let Ok(ipi) = ipi_layout::x2apic_fixed_ipi(local_id(), target, vector) else { return false };
+        command((ipi >> 32) as u32, ipi as u32);
+        return true;
+    }
     let Ok(ipi) = ipi_layout::directed_fixed_ipi(local_id(), target, vector, read(ipi_layout::ICR_LOW_OFFSET))
     else {
         return false;
     };
-    // The destination first: writing the low word sends.
-    write(ipi_layout::ICR_HIGH_OFFSET, ipi.high);
-    write(ipi_layout::ICR_LOW_OFFSET, ipi.low);
+    command(ipi.high >> 24, ipi.low);
     icr_idle()
 }
 
 /// Whether this processor's last IPI has left its local APIC, waiting a moment.
 fn icr_idle() -> bool {
+    // An x2APIC command has no delivery status to wait for.
+    if X2APIC.load(Ordering::Relaxed) {
+        return true;
+    }
     for _ in 0..ICR_SPINS {
         if read(ipi_layout::ICR_LOW_OFFSET) & ipi_layout::DELIVERY_PENDING == 0 {
             return true;
@@ -1001,6 +1048,11 @@ pub fn rest(halt: impl FnOnce()) {
 #[cfg(protected_desktop)]
 pub fn boot_cpu() -> Option<u8> {
     if BASE.load(Ordering::Acquire) == 0 || read(SVR) & 1 << 8 == 0 {
+        return None;
+    }
+    // A message's destination is an xAPIC one; in x2APIC mode devices are not
+    // given the processor (ADR-0601).
+    if X2APIC.load(Ordering::Relaxed) {
         return None;
     }
     u8::try_from(BSP_ID.load(Ordering::Relaxed)).ok().filter(|id| *id != 0xff)
@@ -1169,9 +1221,8 @@ pub mod machine_sleep {
 
     const INIT: u32 = 0x4500;
     const START: u32 = 0x4600;
-    fn order(m: &Mailbox, command: u32) -> bool {
-        write(ipi_layout::ICR_HIGH_OFFSET, m.lapic_id.load(Ordering::Relaxed) << 24);
-        write(ipi_layout::ICR_LOW_OFFSET, command);
+    fn order(m: &Mailbox, low: u32) -> bool {
+        command(m.lapic_id.load(Ordering::Relaxed), low);
         icr_idle()
     }
 
