@@ -27,7 +27,7 @@ pub struct Declaration {
 }
 
 /// What the window is, for `@media`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Media {
     pub width: i32,
     pub height: i32,

@@ -160,7 +160,7 @@ impl Compiler<'_> {
 
     fn lead(&mut self, at: usize, to: u32) {
         match &mut self.now().ops[at] {
-            Op::Jump(place) | Op::JumpIf(_, place) | Op::JumpKeep(_, place) | Op::JumpThere(place) | Op::JumpNone(place) | Op::JumpNone2(place) | Op::Try(place) | Op::Unless(_, place) | Op::NextOr(place) => *place = to,
+            Op::Jump(place) | Op::JumpIf(_, place) | Op::JumpKeep(_, place) | Op::JumpThere(place) | Op::JumpNone(place) | Op::JumpNone2(place) | Op::Try(place) | Op::Unless(_, place) | Op::NextOr(place) | Op::Made(place) => *place = to,
             _ => {}
         }
     }
@@ -385,8 +385,9 @@ impl Compiler<'_> {
     /// `[value →]`, ending the function.
     fn answer(&mut self) {
         if self.now().sort == Sort::Derived {
+            let made = self.put(Op::Made(0));
             self.load(THIS);
-            self.put(Op::Made);
+            self.land(made);
         }
         self.put(Op::Return);
     }

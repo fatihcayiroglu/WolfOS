@@ -1569,9 +1569,8 @@ impl Engine {
                         None => push!(Value::Undefined),
                     }
                 }
-                Op::Made => {
-                    let (this, value) = (pop!(), pop!());
-                    push!(if let Value::Object(_) = value { value } else { this });
+                Op::Made(to) => {
+                    if let Some(Value::Object(_)) = frame.values.last() { frame.at = to as usize } else { drop(pop!()) }
                 }
                 Op::Join(count) => {
                     let all = take!(count);

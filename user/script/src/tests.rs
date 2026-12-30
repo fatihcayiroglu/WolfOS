@@ -176,6 +176,14 @@ fn where_it_went_wrong() {
 }
 
 #[test]
+fn constructors_that_return_another() {
+    all(&[
+        ("class A {} class B extends A { constructor() { return {x: 1} } } new B().x", "1"), ("class A {} class B extends A { constructor() { return 1 } } new B()", "! ReferenceError: this is not there before super()"),
+        ("class A { constructor() { return Object.create(new.target.prototype, {y: {value: 2}}) } } class B extends A { z = 3; f() { return this.y + this.z } } new B().f()", "5"),
+    ]);
+}
+
+#[test]
 fn proxies() {
     all(&[
         ("const p = new Proxy({a: 1}, {get: (t, k) => k in t ? t[k] : 'no ' + String(k)}); p.a + p.never_named", "1no never_named"), ("const l = []; const p = new Proxy({}, {set(t, k, v) { l.push(k); t[k] = v * 2; return true }}); p.x = 4; p.x + '' + l", "8x"),

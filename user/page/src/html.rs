@@ -50,7 +50,7 @@ struct Node {
     what: What,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Document {
     nodes: Vec<Node>,
     /// Whether some of the page was left out.
@@ -87,7 +87,7 @@ const OTHERS: [&str; 56] = [
     "progress", "q", "s", "samp", "select", "small", "span", "strike", "strong", "sub", "sup", "svg", "tbody", "td", "tfoot", "th", "thead", "time", "tr", "u",
 ];
 
-fn known(name: &str) -> Option<&'static str> {
+pub(crate) fn known(name: &str) -> Option<&'static str> {
     BLOCKS.iter().chain(&EMPTY).chain(&OTHERS).chain(PLAIN.iter().map(|(name, _)| name)).chain(&WALLS).find(|known| **known == name).copied()
 }
 
@@ -108,6 +108,14 @@ impl Document {
     pub fn parse_live(text: &str) -> Self {
         let mut reader = Reader::new(true);
         reader.read(text);
+        // Scripts count on a head and a body.
+        if reader.head.is_none() && reader.document.first("head").is_none() && let Some(head) = reader.document.new_element("head") {
+            let first = reader.document.children(Self::ROOT).next();
+            reader.document.put(head, Self::ROOT, first);
+        }
+        if reader.body.is_none() {
+            reader.begin_body();
+        }
         reader.document
     }
 
@@ -158,6 +166,10 @@ impl Document {
 
     pub fn children(&self, id: Id) -> impl Iterator<Item = Id> {
         core::iter::successors(Some(self.node(id).first).filter(|id| *id != NONE), |id| self.next(*id))
+    }
+
+    pub fn last(&self, id: Id) -> Option<Id> {
+        Some(self.node(id).last).filter(|id| *id != NONE)
     }
 
     /// What it is in, from the nearest on.
@@ -867,12 +879,12 @@ mod tests {
     #[test]
     fn what_scripts_do() {
         let mut page = Document::parse_live("<div id=a>x<p>y<b>z</b></p>w</div><script>a<b</script><!--c-->");
-        assert_eq!(tree(&page, 0), "html(body(div[id=a](\"x\" p(\"y\" b(\"z\")) \"w\") script(\"a<b\") #comment(\"c\")))");
+        assert_eq!(tree(&page, 0), "html(head body(div[id=a](\"x\" p(\"y\" b(\"z\")) \"w\") script(\"a<b\") #comment(\"c\")))");
         let (body, div, p, bold) = (page.first("body").unwrap(), page.first("div").unwrap(), page.first("p").unwrap(), page.first("b").unwrap());
         // Moved before, to the end, and never into itself.
         assert!(page.put(bold, body, Some(div)) && page.put(p, body, None));
         assert!(!page.put(div, div, None) && !page.put(body, div, None) && !page.put(p, div, Some(bold)));
-        assert_eq!(page.elements().map(|(_, element)| &*element.name).collect::<Vec<_>>(), ["html", "body", "b", "div", "script", "p"]);
+        assert_eq!(page.elements().map(|(_, element)| &*element.name).collect::<Vec<_>>(), ["html", "head", "body", "b", "div", "script", "p"]);
         assert_eq!(page.text(body), "zxwa<by");
         let mut out = String::new();
         page.set_attribute(div, "title", "\"<&");

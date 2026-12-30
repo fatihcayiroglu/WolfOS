@@ -146,8 +146,9 @@ pub enum Op {
     CallSuper,
     /// `[this constructor → value]`: give it the fields of the class.
     InitFields,
-    /// `[value this → value]`: what a derived constructor makes.
-    Made,
+    /// `[value →]`, but one a derived constructor makes instead of `this` stays
+    /// and jumps.
+    Made(u32),
     /// `[texts and values… → text]`
     Join(u16),
     /// Of what the function was called with: one, those from there on, or all.

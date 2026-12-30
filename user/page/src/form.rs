@@ -137,6 +137,24 @@ impl Filled {
         }
     }
 
+    /// What a script says is on, chosen or written.
+    pub fn set_on(&mut self, document: &Document, id: Id, on: bool) {
+        if on && Kind::of(document, id) == Kind::Choice {
+            self.turn(document, id);
+        } else {
+            self.0.insert(id, Value::On(on));
+        }
+    }
+
+    pub fn choose(&mut self, id: Id, one: usize) {
+        self.0.insert(id, Value::One(one));
+    }
+
+    /// This part is no more.
+    pub fn drop(&mut self, id: Id) {
+        self.0.remove(&id);
+    }
+
     pub fn reset(&mut self, document: &Document, form: Option<Id>) {
         self.0.retain(|id, _| form_of(document, *id) != form);
     }
@@ -175,18 +193,11 @@ pub struct Sent {
     pub body: Option<String>,
 }
 
-/// Send the form that `by`, a button or a field, belongs to.
-pub fn send(document: &Document, filled: &Filled, by: Id) -> Option<Sent> {
-    let form = form_of(document, by)?;
-    let mut fields = String::new();
-    let mut add = |name: &str, value: &str| {
-        if !fields.is_empty() {
-            fields.push('&');
-        }
-        encode(name, &mut fields);
-        fields.push('=');
-        encode(value, &mut fields);
-    };
+/// The fields of a form that are sent, and what they say; of the buttons only
+/// `by`.
+pub fn fields(document: &Document, filled: &Filled, form: Id, by: Option<Id>) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    let mut add = |name: &str, value: &str| fields.push((String::from(name), String::from(value)));
     for (id, element) in document.elements() {
         let Some(name) = element.attribute("name").filter(|name| !name.is_empty()) else { continue };
         if !matches!(&*element.name, "input" | "select" | "textarea" | "button") || element.attribute("disabled").is_some() || form_of(document, id) != Some(form) {
@@ -201,19 +212,38 @@ pub fn send(document: &Document, filled: &Filled, by: Id) -> Option<Sent> {
                     add(name, value);
                 }
             }
-            Kind::Button(Press::Send) if id == by => add(name, element.attribute("value").unwrap_or("")),
+            Kind::Button(Press::Send) if Some(id) == by => add(name, element.attribute("value").unwrap_or("")),
             _ => {}
         }
     }
-    let own = |name: &str| document.attribute(by, name).filter(|_| Kind::of(document, by) == Kind::Button(Press::Send));
+    fields
+}
+
+/// Send the form that `by`, a button or a field, belongs to.
+pub fn send(document: &Document, filled: &Filled, by: Id) -> Option<Sent> {
+    Some(send_form(document, filled, form_of(document, by)?, Some(by)))
+}
+
+/// Send this form, `by` one of its buttons or fields if it was that.
+pub fn send_form(document: &Document, filled: &Filled, form: Id, by: Option<Id>) -> Sent {
+    let mut all = String::new();
+    for (name, value) in fields(document, filled, form, by) {
+        if !all.is_empty() {
+            all.push('&');
+        }
+        encode(&name, &mut all);
+        all.push('=');
+        encode(&value, &mut all);
+    }
+    let own = |name: &str| by.filter(|by| Kind::of(document, *by) == Kind::Button(Press::Send)).and_then(|by| document.attribute(by, name));
     let action = own("formaction").or(document.attribute(form, "action")).unwrap_or("").trim();
     let method = own("formmethod").or(document.attribute(form, "method")).unwrap_or("");
     if method.eq_ignore_ascii_case("post") {
-        return Some(Sent { to: action.into(), body: Some(fields) });
+        return Sent { to: action.into(), body: Some(all) };
     }
     // The fields take the place of what was asked for.
     let plain = action.split(['?', '#']).next().unwrap_or("");
-    Some(Sent { to: alloc::format!("{plain}?{fields}"), body: None })
+    Sent { to: alloc::format!("{plain}?{all}"), body: None }
 }
 
 #[cfg(test)]
