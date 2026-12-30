@@ -13,6 +13,6 @@
   "plt-by-default": false,
   "relocation-model": "pic",
   "rustc-abi": "x86-sse2",
-  "stack-probes": {"kind": "inline"},
+  "stack-probes": {"kind": "none"},
   "target-pointer-width": 32
 }

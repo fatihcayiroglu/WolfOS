@@ -126,8 +126,8 @@ impl Region {
 
 /// A process's window, as the caller finds it for a pid.
 pub trait Spaces {
-    /// The heap of live process `pid`, if it is one.
-    fn heap(&mut self, pid: u64) -> Option<&mut Heap>;
+    /// The window of live process `pid`, if it is one, that `address` is in.
+    fn heap(&mut self, pid: u64, address: u64) -> Option<&mut Heap>;
 }
 
 /// Every shared region.
@@ -228,7 +228,7 @@ impl Regions {
                 let address = core::mem::take(&mut region.attached[at]).address;
                 let count = region.count as u64;
                 // A process that ended has already let its window go.
-                if let Some(heap) = spaces.heap(pid) {
+                if let Some(heap) = spaces.heap(pid, address) {
                     let _ = heap.detach(frames, address, count);
                 }
             }
@@ -245,6 +245,18 @@ impl Regions {
         id: u64,
         prot: u64,
     ) -> Result<u64, Fail> {
+        self.attach_by(frames, caller, id, prot, |frames, shared| heap.attach(frames, shared, prot))
+    }
+
+    /// The same where `place` puts the region's frames.
+    pub fn attach_by(
+        &mut self,
+        frames: &mut dyn Frames,
+        caller: u64,
+        id: u64,
+        prot: u64,
+        place: impl FnOnce(&mut dyn Frames, &[u64]) -> Result<u64, user_heap::Fail>,
+    ) -> Result<u64, Fail> {
         if prot != PROT_READ && prot != PROT_READ | PROT_WRITE {
             return Err(Fail::Invalid);
         }
@@ -257,7 +269,7 @@ impl Regions {
             return Err(Fail::Busy);
         }
         let free = region.attachment(0).ok_or(Fail::NoMemory)?;
-        let address = heap.attach(frames, region.frames(), prot).map_err(|fail| match fail {
+        let address = place(frames, region.frames()).map_err(|fail| match fail {
             user_heap::Fail::Invalid => Fail::Invalid,
             user_heap::Fail::NoMemory | user_heap::Fail::Busy => Fail::NoMemory,
         })?;
@@ -387,7 +399,7 @@ mod tests {
     }
 
     impl Spaces for Procs {
-        fn heap(&mut self, pid: u64) -> Option<&mut Heap> {
+        fn heap(&mut self, pid: u64, _address: u64) -> Option<&mut Heap> {
             self.0.get_mut(&pid)
         }
     }
@@ -460,7 +472,7 @@ mod tests {
         // Narrowed to read-only: the writable mapping goes.
         regions.grant(&mut m, &mut procs, 1, id, 2, PROT_READ).unwrap();
         assert_eq!(leaf(&mut m, 0x2000, a2), 0);
-        assert_eq!(procs.heap(2).unwrap().held(), 2, "its table and record");
+        assert_eq!(procs.heap(2, 0).unwrap().held(), 2, "its table and record");
         let mut two = procs.take(2);
         let a2 = regions.attach(&mut m, &mut two, 2, id, PROT_READ).unwrap();
         procs.put(2, two);

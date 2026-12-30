@@ -139,7 +139,7 @@ fn main(args: Args) -> i32 {
             }
         }
     } else if args.len() < 2 {
-        println!("usage: win PROGRAM.exe [WORDS]   (programs are in data/win, which is C:)");
+        println!("usage: {} PROGRAM.exe [WORDS]   (programs are in data/win, which is C:)", either("win", "win32"));
         return 2;
     } else {
         // Only a name is one in `data/win`; a path is WolfOS's own.

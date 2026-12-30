@@ -739,6 +739,10 @@ pub fn shm_grant(region: u64, pid: u64, writable: Option<bool>) -> Result<(), u6
 pub fn shm_attach(region: u64, writable: bool) -> Result<*mut u8, u64> {
     check(call(sys::SHM_ATTACH, region, if writable { 3 } else { 1 }, 0)).map(|a| a as *mut u8)
 }
+/// The same by a program that knows how many pages the region has: one of
+/// 32-bit code finds the place itself (`short.rs`).
+#[cfg(not(target_arch = "x86"))]
+pub fn attach(region: u64, _pages: u64, writable: bool) -> Result<*mut u8, u64> { shm_attach(region, writable) }
 pub fn shm_detach(at: *mut u8) -> Result<(), u64> {
     check(call(sys::SHM_DETACH, at as u64, 0, 0)).map(|_| ())
 }

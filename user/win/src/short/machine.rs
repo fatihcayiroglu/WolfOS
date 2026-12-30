@@ -88,7 +88,7 @@ global_asm!(
     ".global win_trap",
     "win_trap:",
     ".code64",
-    "    push 0x33",
+    "    push 0x3b",
     "    lea rax, [rip + 2f]",
     "    push rax",
     "    retfq",

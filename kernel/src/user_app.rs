@@ -61,7 +61,7 @@ use crate::{
 /// The programs that may have pages of their heap executable, never writable
 /// at the same time, and say where they are to be: they load Windows' and
 /// Linux' programs (ADR-0515, ADR-0541).
-const LOADERS: [&str; 3] = ["win", "linux", "mac"];
+const LOADERS: [&str; 4] = ["win", "win32", "linux", "mac"];
 
 /// Whether this is such a program as it came with the kernel; a file is not
 /// for being called the same.
@@ -70,7 +70,7 @@ fn is_loader(name: &str, file: &[u8]) -> bool {
 }
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 38] = [
+pub static PROGRAMS: [(&str, &str); 39] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -107,12 +107,13 @@ pub static PROGRAMS: [(&str, &str); 38] = [
     ("camera", "shows what a USB camera sees: camera [WxH] (Rust)"),
     ("media", "plays sounds: media FILE|FOLDER, with WAV, FLAC or MP3 (Rust)"),
     ("win", "runs a Windows program: win PROGRAM.exe [WORDS] (Rust)"),
+    ("win32", "runs a program of 32-bit Windows, as win does: win32 PROGRAM.exe [WORDS] (Rust)"),
     ("linux", "runs a Linux program: linux PROGRAM [WORDS] (Rust)"),
     ("mac", "runs a program for macOS: mac PROGRAM [WORDS] (Rust)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 38] = [
+static IMAGES: [&[u8]; 39] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -149,6 +150,7 @@ static IMAGES: [&[u8]; 38] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-camera.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-media.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-win.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-win32.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-linux.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-mac.elf")),
 ];
@@ -2280,12 +2282,12 @@ impl user_heap::Frames for HeapFrames {
 struct Spaces<'a>(&'a mut [Option<Proc>; MAX]);
 
 impl shared_memory::Spaces for Spaces<'_> {
-    fn heap(&mut self, pid: u64) -> Option<&mut user_heap::Heap> {
+    fn heap(&mut self, pid: u64, address: u64) -> Option<&mut user_heap::Heap> {
         self.0
             .iter_mut()
             .flatten()
             .find(|p| p.info.pid == pid && p.owner.is_some() && !matches!(p.info.state, State::Ended(_)))
-            .map(|p| &mut p.heap)
+            .map(|p| if p.loader && user_heap::Low::holds(address) { p.low.heap() } else { &mut p.heap })
     }
 }
 
@@ -2297,7 +2299,8 @@ fn recount(slots: &mut [Option<Proc>; MAX]) {
 }
 
 /// Serve `pid`'s waiting shared-memory call (ADR-0357): SHM_CREATE(count),
-/// SHM_GRANT(region, pid, prot), SHM_ATTACH(region, prot) or
+/// SHM_GRANT(region, pid, prot), SHM_ATTACH(region, prot[, address in the low
+/// window of a program that loads others]) or
 /// SHM_DETACH(address). No process is running while the desktop serves
 /// calls, so a changed window is seen from its process's next slice on:
 /// that CR3 load drops its translations (with PCID, `memory_call` marks
@@ -2342,6 +2345,13 @@ fn shared_call(pid: u64, number: u64, args: [u64; 3]) -> Option<u64> {
         shared_memory::SYS_SHM_ATTACH | shared_memory::SYS_SHM_DETACH => match t.slots[index].as_mut() {
             Some(proc) if number == shared_memory::SYS_SHM_ATTACH && c == 0 => {
                 t.regions.attach(frames, &mut proc.heap, pid, a, b)
+            }
+            Some(proc) if number == shared_memory::SYS_SHM_ATTACH && proc.loader => {
+                proc.low.heap().count_beside(proc.heap.mapped());
+                t.regions.attach_by(frames, pid, a, b, |frames, shared| proc.low.attach_at(frames, c, shared, b))
+            }
+            Some(proc) if b == 0 && c == 0 && proc.loader && user_heap::Low::holds(a) => {
+                t.regions.detach(frames, proc.low.heap(), pid, a).map(|_| 0)
             }
             Some(proc) if b == 0 && c == 0 => t.regions.detach(frames, &mut proc.heap, pid, a).map(|_| 0),
             _ => Err(shared_memory::Fail::Invalid),

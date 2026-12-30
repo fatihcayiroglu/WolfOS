@@ -92,14 +92,23 @@ extern "C" fn ftol() {
     )
 }
 
-/// Room on the stack, EAX bytes. All of a stack is there from the beginning, so
-/// that no page has to be touched before the next.
+/// Room on the stack, EAX bytes. Each page is looked at on the way, so that who
+/// needs too much meets the free page below a stack and not what is behind it.
+/// The compiler calls it `_alloca` in this library, and so do some programs.
 #[unsafe(naked)]
+#[unsafe(export_name = "_alloca")]
 extern "C" fn chkstk() {
     naked_asm!(
         "push ecx",
         "lea ecx, [esp + 8]",
-        "sub ecx, eax",
+        "2: cmp eax, 4096",
+        "jb 3f",
+        "sub ecx, 4096",
+        "test [ecx], ecx",
+        "sub eax, 4096",
+        "jmp 2b",
+        "3: sub ecx, eax",
+        "test [ecx], ecx",
         "mov eax, esp",
         "mov esp, ecx",
         "mov ecx, [eax]",
