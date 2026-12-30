@@ -2011,6 +2011,11 @@ fn pointer_layout(descriptor: &[u8]) -> Done<PointerLayout> {
 /// now. Boot CPU only, and no interrupt handler comes here.
 static HOST: AtomicPtr<Host<'static>> = AtomicPtr::new(core::ptr::null_mut());
 
+/// Whether the desktop drives a USB controller now.
+pub(crate) fn serving() -> bool {
+    !HOST.load(Ordering::Relaxed).is_null()
+}
+
 /// Whether a USB controller in use has to be looked after at each tick.
 pub fn ticks() -> bool {
     with(|host| host.ticks()).unwrap_or(false)

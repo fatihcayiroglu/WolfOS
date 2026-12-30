@@ -1756,6 +1756,39 @@ fn rtc_register(index: u8) -> u8 {
     })
 }
 
+/// What the desktop takes its input from, for `hw`: bit 0 a PS/2 keyboard,
+/// bit 1 a USB one, bit 2 a PS/2 mouse.
+static INPUT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// How the machine started, what it runs on and why its devices are off.
+fn machine() -> crate::desktop_shell::Machine {
+    let input = INPUT.load(Ordering::Relaxed);
+    let keyboard = if input & 1 != 0 { "ps2" } else if input & 2 != 0 { "usb" } else { "none" };
+    #[cfg(protected_desktop)]
+    let usb_pointer = crate::usb_host::points();
+    #[cfg(not(protected_desktop))]
+    let usb_pointer = false;
+    let pointer = if input & 4 != 0 { "ps2" } else if usb_pointer { "usb" } else { "none" };
+    let machine = crate::desktop_shell::Machine {
+        firmware: if crate::start_medium::by_uefi() { "uefi" } else { "bios" },
+        keyboard,
+        pointer,
+        ..Default::default()
+    };
+    #[cfg(protected_desktop)]
+    if let Some((facts, status)) = crate::protected_devices::status() {
+        return crate::desktop_shell::Machine {
+            cpu: facts.cpu.name(),
+            hypervisor: facts.hypervisor.map_or("none", |h| h.name()),
+            iommu: status.kind.code(),
+            iommu_detail: status.detail,
+            iommu_advice: status.advice,
+            ..machine
+        };
+    }
+    machine
+}
+
 fn facts(boot: &Boot) -> Facts {
     let stats = crate::pmm::statistics();
     Facts {
@@ -1777,6 +1810,7 @@ fn facts(boot: &Boot) -> Facts {
         // And this.
         zone: 0,
         device: boot.device,
+        machine: machine(),
         power_plan: boot.power.as_ref().is_some_and(|plan| plan.s5.is_some()),
         tpm: crate::tpm_desk::there(),
         #[cfg(protected_desktop)]
@@ -2010,13 +2044,32 @@ fn unavailable(reason: &str) -> ! {
     crate::halt_forever()
 }
 
-/// Whether to look for the mouse: the firmware's word on the 8042 when its
-/// FADT carries the flag, else a bounded probe. Whether it has a wheel.
+/// Whether the machine has a PS/2 controller: the firmware's word on the
+/// 8042 when its FADT carries the flag, and something at its ports.
+fn ps2_controller(boot: &Boot) -> bool {
+    boot.power.as_ref().and_then(|plan| plan.fadt.i8042()) != Some(false) && ps2_mouse::present()
+}
+
+/// Whether to look for the mouse: only with a PS/2 controller, then a
+/// bounded probe. Whether it has a wheel.
 fn mouse(boot: &Boot) -> Result<bool, &'static str> {
-    if boot.power.as_ref().and_then(|plan| plan.fadt.i8042()) == Some(false) {
+    if !ps2_controller(boot) {
         return Err("no_8042");
     }
     ps2_mouse::enable()
+}
+
+/// Where the keyboard comes from: the PS/2 controller, a USB controller the
+/// desktop drives, or nowhere.
+fn keyboard_source(boot: &Boot) -> &'static str {
+    if ps2_controller(boot) {
+        return "ps2-irq1";
+    }
+    #[cfg(protected_desktop)]
+    if crate::usb_host::serving() {
+        return "usb";
+    }
+    "none"
 }
 
 #[cfg(protected_desktop)]
@@ -3084,8 +3137,21 @@ fn session(
     let (tx, ty, _, _) = desk.window(desk::TERMINAL_ID).unwrap_or((0, 0, 0, 0));
     let (mx, my, _, _) = desk.window(desk::MONITOR_ID).unwrap_or((0, 0, 0, 0));
     let (sx, sy, _, _) = desk.window(desk::SETTINGS_ID).unwrap_or((0, 0, 0, 0));
+    // Why the disks, network, sound and USB are off, and what would help
+    // (ADR-0600).
+    #[cfg(protected_desktop)]
+    if let Some((_, status)) = crate::protected_devices::status().filter(|(_, s)| s.kind != wolfos_model::machine_check::Kind::Usable) {
+        tell(&mut desk, format_args!("{}", status.advice));
+    }
+    let keyboard = keyboard_source(&boot);
+    INPUT.store(u8::from(keyboard == "ps2-irq1") | u8::from(keyboard == "usb") << 1 | u8::from(shown.arrow) << 2, Ordering::Relaxed);
+    if keyboard == "none" {
+        // Shown, for a machine without a serial port tells no one else.
+        serial::write_line("WOLFOS_DESKTOP_KEYBOARD_UNAVAILABLE reason=no_8042_and_no_usb_host");
+        tell(&mut desk, format_args!("No keyboard: no PS/2 port, and USB input needs VT-d or AMD-Vi"));
+    }
     serial::write_fmt(format_args!(
-        "WOLFOS_DESKTOP_READY width={} height={} at={},{} terminal={tx},{ty} monitor={mx},{my} settings={sx},{sy} keyboard=ps2-irq1 pointer={} layout={} focus={}\n",
+        "WOLFOS_DESKTOP_READY width={} height={} at={},{} terminal={tx},{ty} monitor={mx},{my} settings={sx},{sy} keyboard={keyboard} pointer={} layout={} focus={}\n",
         width,
         height,
         view.physical().x,

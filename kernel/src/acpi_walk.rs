@@ -698,6 +698,9 @@ fn discover_inner(
     if dmar_unit_count.is_none() && ivrs_unit_count.is_none() {
         serial::write_line("WOLFOS_ACPI_IOMMU_INFO no DMAR/IVRS table; DMA isolation unavailable");
     }
+    // ADR-0600: what the desktop says about the unit, or its absence.
+    #[cfg(protected_desktop)]
+    crate::protected_devices::record_tables(dmar_unit_count, ivrs_unit_count);
     if let Some(specials) = ivrs_specials {
         report_ioapic_sources(specials.as_ref(), madt.as_ref());
     }
