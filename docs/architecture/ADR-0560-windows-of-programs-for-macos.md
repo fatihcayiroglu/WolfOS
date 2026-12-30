@@ -43,7 +43,7 @@ those three libraries and expects their classes to be there with what they do.
 - `std::thread`, its locks and `std::system_error` join what is here of the C++ library.
 - **A window hears which modifiers are held** with each key and with the keyboard
   itself, in a byte of the event that was empty: Ctrl held while one window goes
-  and the next one gets the keyboard counts there. 128 events wait for a program
+  and the next one gets the keyboard counts there. 64 events wait for a program
   that is busy, not 32.
 - **A held key is written again** only once the server has told all that a person did
   before, and only in the window it was pressed in.
@@ -63,7 +63,7 @@ those three libraries and expects their classes to be there with what they do.
     itself at what was done and ends with 52 only if all of it is right.
   - `controlgallery` and `histogram`, libui's examples as its project published them for
     macOS, pinned by SHA-256 and built with Apple's own tools, are used in all their parts.
-- `throws` tries C++'s threads, locks and errors.
+- `throws` tries C++'s threads, locks and errors, and what `std::shared_ptr` counts with.
 - By hand, once, in QEMU: libui's drawtext, datetime, timer, cpp-multithread and test open
   and draw.
 

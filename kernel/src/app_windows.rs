@@ -52,7 +52,7 @@ pub const MIN_H: u32 = 48;
 pub const TITLE_BYTES: usize = 32;
 /// Input waiting per window; older events stay, newer ones are dropped
 /// once it is full: a program that is busy loses no word typed meanwhile.
-pub const QUEUE: usize = 128;
+pub const QUEUE: usize = 64;
 pub const EVENT_BYTES: usize = 16;
 /// Where the desktop puts the dropped and waiting counts in a record.
 pub const DROPPED: usize = 14;
