@@ -23,7 +23,7 @@ sockets behind Linux' system calls, is all such a library stands on.
   and its functions are called as any others, without a way into another world.
 - The functions are written anew, in Rust, from what Apple and the standards
   publish about them: names, numbers, layouts. None of Apple's code or headers
-  is used. There are nearly 600 of them: text and memory, streams with `printf` and
+  is used. There are more than 600 of them: text and memory, streams with `printf` and
   `scanf`, files and folders, time, threads with their variables, locks and
   semaphores, signals, processes with `posix_spawn`, mathematics.
 - What is thrown goes back through the program's functions by the tables every
@@ -33,6 +33,10 @@ sockets behind Linux' system calls, is all such a library stands on.
 - Of the C++ library most is in the programs themselves. Here is what is not:
   `std::string`, the errors, numbers as text, and `std::cout` with its like, laid out
   as libc++ is published.
+- Sockets are Linux' with Darwin's addresses, choices and flags put in its words.
+  `kqueue` stands on `epoll`, `eventfd` and `timerfd`. `getaddrinfo` asks by its own
+  letters what `mac` answers as WolfOS looks names up for every program. What
+  leaves the machine needs the person's leave, as for every other program.
 - A name can also be the program's own, if the file says that anybody may have
   it. Then the program's is meant.
 - A name that is not there is no reason not to start: the program ends when it
@@ -51,9 +55,12 @@ sockets behind Linux' system calls, is all such a library stands on.
   pinned by SHA-256, search the disk and reformat a file. Ninja 1.12.1, in C++,
   builds four files, nothing when asked again, and only the one that is not up
   to date after a change to what it alone has read. `throws` tries what C++ throws, again
-  in both ways, and `kit` Rust's own library for macOS: panics, threads, files,
-  processes. A program that
+  in both ways, `kit` Rust's own library for macOS: panics, threads, files, sockets,
+  processes, and `net` sockets, `kqueue` and names within the machine. A program that
   breaks its memory ends alone, and `linux` says that it is not for it.
+- `scripts/mac_net_smoke.py`, a part of `make e1000e-desktop-smoke`: `net` calls the host
+  over QEMU's 82574L and is called, both only once that was allowed, and looks up a
+  name on a network made there.
 - `wolfos-macho`'s tests, also with files changed at every byte.
 - `scripts/mac_programs.py` builds the test programs with clang and LLVM's linker
   and a header of our own.
@@ -71,7 +78,8 @@ sockets behind Linux' system calls, is all such a library stands on.
 - Published programs use what every Intel Mac's processor has, SSSE3 and SSE4.1
   among it, without asking. On one without they end with an illegal instruction.
 - The time zone is UTC, the language C's, and there is one person. A file's date
-  can be set to now, not to another. Sockets are not there yet, nor are
-  `kqueue` and Mach's own calls. What WolfLinux can not do (ADR-0541 to ADR-0543)
+  can be set to now, not to another. `kqueue` knows files, timers and what the
+  program reports itself, not signals, processes or changes of files. Mach's own
+  calls are not there. An address's name is not looked up. What WolfLinux can not do (ADR-0541 to ADR-0543)
   can not be done here.
 - QEMU evidence.

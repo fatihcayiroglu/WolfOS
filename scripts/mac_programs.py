@@ -2,8 +2,8 @@
 """Put the programs for macOS that WolfDarwin is tested with into a folder
 (ADR-0544).
 
-`check`, `into`, `crash`, `sh` and, in C++, `throws` are built here from tests/mac
-by clang and LLVM's linker, with a header of our own: there is nothing of Apple's in
+`check`, `into`, `crash`, `net`, `sh` and, in C++, `throws` are built here from
+tests/mac by clang and LLVM's linker, with a header of our own: there is nothing of Apple's in
 them. `check` and `throws` are there twice, with what is to be put right when they
 start said in the older way and in the newer. `kit` is in Rust, with Rust's own
 library for macOS. ripgrep, fd, jq and Ninja are the files their projects
@@ -76,7 +76,7 @@ def main() -> int:
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
     try:
-        for name in ("check", "into", "crash", "sh"):
+        for name in ("check", "into", "crash", "net", "sh"):
             build(out, name, f"{name}.c", "10.15")
         build(out, "chained", "check.c", "11.0", "-fixup_chains")
         build(out, "throws", "throws.cc", "10.15")

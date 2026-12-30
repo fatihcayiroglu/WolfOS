@@ -5,7 +5,9 @@ use core::ptr::null_mut;
 
 use crate::{
     lock::Shared,
+    queue,
     raw::{self, get, put, text},
+    socket,
     string::{self, new_text},
     sys::{Answer, fail, sys, told},
 };
@@ -31,12 +33,10 @@ macro_rules! same {
 }
 same! {
     read 0 (file: i32, to: *mut u8, count: usize) -> isize;
-    write 1 (file: i32, from: *const u8, count: usize) -> isize;
     pread 17 (file: i32, to: *mut u8, count: usize, at: i64) -> isize;
     pwrite 18 (file: i32, from: *const u8, count: usize, at: i64) -> isize;
     readv 19 (file: i32, parts: *const u8, count: i32) -> isize;
     writev 20 (file: i32, parts: *const u8, count: i32) -> isize;
-    close 3 (file: i32) -> i32;
     lseek 8 (file: i32, by: i64, from: i32) -> i64;
     dup 32 (file: i32) -> i32;
     dup2 33 (file: i32, to: i32) -> i32;
@@ -120,6 +120,18 @@ pub extern "C" fn ioctl(file: i32, what: u64, with: u64) -> i32 {
         _ => return fail(errno::ENOTTY) as i32,
     };
     told(sys!(16, file, linux, with)) as i32
+}
+
+pub extern "C" fn write(file: i32, from: *const u8, count: usize) -> isize {
+    if socket::is_quiet(file) {
+        return socket::send(file, from, count, 0);
+    }
+    told(sys!(1, file, from, count)) as isize
+}
+pub extern "C" fn close(file: i32) -> i32 {
+    socket::closed(file);
+    queue::closed(file);
+    told(sys!(3, file)) as i32
 }
 
 fn about(answer: impl FnOnce(*mut u8) -> Answer, to: *mut [u8; STAT]) -> i32 {
