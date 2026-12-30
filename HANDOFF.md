@@ -1,5 +1,14 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (2) — WolfBrowser
+
+- Yerel `wolfbridge` `8683a8e`: 0538 WolfBrowser (`user/page` motor, `user/browse` program, `scripts/browser_desktop_smoke.py`
+  protected-desktop'ta geçti; wolfos-page 37, wolfos-web 13 test). Ayrıca `6807e8c`: WolfFiles'ın tabloları çekirdek dosyasında yer kaplamıyor
+  (0535'in getirdiği 2,4 MB'ı yerel kapı yakaladı) ve `e1000e_desktop_smoke.py` 0536'nın hemen verilen reddini biliyor.
+- fdd7de9/6807e8c yerel kapısı: `make test`, wolfaudio, usb-sound geçti. protected-desktop (ses kaydında kayıp) ve oturum (saat, 47 s > 46 s) düştü;
+  o sırada makinede derleme vardı. 8683a8e'de üçü makine boşken yeniden koşuyor.
+- Boş: ADR 0539, sistem çağrısı 97.
+
 ## Güncelleme 2026-12-30 — sorular, güvenilen yayıncılar, WolfStore
 
 - PR #703 (0524..0533) yeşil P0 ve uyarı denetimiyle birleşti: main `6587f2c`. Main P0 koşusu 52640573414 izleniyor;
