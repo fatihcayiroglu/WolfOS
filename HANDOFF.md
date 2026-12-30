@@ -1,5 +1,19 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (7) — WolfDarwin, PR 704
+
+- PR 704 (0534..0543) açık; head `05db429`. P0 ve uyarı denetimi bu head'de koşuyor. Yeşil olunca merge, sonra main'in P0'ı doğrulanır.
+- `05db429`: beklemesiz `connect` artık hep `EINPROGRESS` der. `linux_net_smoke.py` bu yüzden iki koşudan birinde düşüyordu
+  (7de0a3f kapısı da buradan düştü); düzeltmeden sonra art arda 8 koşu temiz.
+- 7de0a3f yerel kapısı: protected-desktop, desktop-linux, test geçti; e1000e yukarıdaki hatadan düştü; desktop-session, desktop-stop sürüyor.
+- `f808143`: 0544 WolfDarwin. `mac PROGRAM`: `user/linux` ikinci kez bağlanır, içinde `user/darwin` (dyld + libSystem, Rust). Saf kısım
+  `user/macho` (13 test). `make desktop-mac-smoke` 1 ve 2 işlemcide geçti: kendi `check`'imiz ve macOS için yayımlanmış rg, fd, jq.
+  Tam `make test` ve P0 bu commit'te koşmadı. P0'a `clang lld` paketleri ve yeni adım eklendi.
+- Deneme kolaylığı: `user/darwin` sıradan bir Linux programıdır; kendi derlediğimiz Mach-O'lar bu makinede de denenebilir.
+  İndirilmiş programlar yalnızca WolfOS içinde çalıştırılır.
+- Sırada: C++ kitaplığı ve istisnalar (ninja, Rust panikleri), soketler, kqueue.
+- Boş: ADR 0545, sistem çağrısı 98.
+
 ## Güncelleme 2026-12-30 (6) — WolfLinux'ta soketler
 
 - `7de0a3f`: 0543. Akış, datagram ve Unix soketleri, epoll, timerfd, C kütüphanesinin kendi ad araması. Ağ yalnızca kişinin izniyle.
