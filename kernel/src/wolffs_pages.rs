@@ -78,7 +78,7 @@ fn has_entries<const FILES: usize>(entries: &Table<FILES>, page: usize) -> bool 
 /// The used slots that are `wanted`, into `room`; how many.
 fn gather<const FILES: usize>(entries: &Table<FILES>, room: &mut [u16], wanted: impl Fn(&[u8; ENTRY_BYTES]) -> bool) -> usize {
     let mut len = 0;
-    for (slot, _) in entries.0.iter().enumerate().filter(|(_, raw)| occupied(raw) && wanted(raw)) {
+    for (slot, _) in entries.raw().iter().enumerate().filter(|(_, raw)| occupied(raw) && wanted(raw)) {
         room[len] = slot as u16;
         len += 1;
     }
@@ -97,7 +97,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let (entries, index) = (&self.entries, &mut self.index);
         let all = index.runs.as_flattened_mut();
         index.len = 0;
-        for (slot, raw) in entries.0.iter().enumerate() {
+        for (slot, raw) in entries.raw().iter().enumerate() {
             for (at, _) in runs_in(raw).iter().enumerate().filter(|(_, run)| run.1 != 0) {
                 all[index.len] = (slot * 4 + at) as u16;
                 index.len += 1;
@@ -112,12 +112,12 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let before = runs_in(&self.entries.0[slot]);
         let after = runs_in(raw);
         if before == after {
-            self.entries.0[slot] = *raw;
+            self.entries.put(slot, raw);
         } else {
             for (at, run) in before.iter().enumerate().filter(|(_, run)| run.1 != 0) {
                 self.drop_run((slot * 4 + at) as u16, run.0);
             }
-            self.entries.0[slot] = *raw;
+            self.entries.put(slot, raw);
             for (at, run) in after.iter().enumerate().filter(|(_, run)| run.1 != 0) {
                 self.add_run((slot * 4 + at) as u16, run.0);
             }
@@ -374,6 +374,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             return Err(Error::Corrupt);
         }
         let mut files = 0;
+        self.entries.1 = FILES;
         for (at, page) in self.pages.iter().enumerate() {
             if *page == Page::NONE {
                 continue;
@@ -397,6 +398,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             }
             files += used;
         }
+        self.entries.measure();
         let pages = reach(&self.entries).div_ceil(PAGE_FILES);
         let whole = reach(&self.entries) > LONG_FILES && list_blocks(pages, self.block_size) == self.directory_blocks;
         if whole { Ok(files) } else { Err(Error::Corrupt) }
