@@ -16,7 +16,9 @@ for Linux, macOS or Windows (ADR-0515, ADR-0541, ADR-0544).
   to the next, or to the shell.
 - **At first a whole line is read at a time.** The person sees it and can change
   it: Backspace takes a letter with all its marks, Ctrl-W a word, Ctrl-U all of
-  it. Ctrl-D ends the input. A program can ask for each key instead, unseen.
+  it. Ctrl-D ends the input. A program can ask for each key instead, unseen. It
+  then also gets the keys, up to 256, that were typed for lines and not read yet,
+  as they were pressed.
 - **Ctrl-C ends the program**, unless it said that it wants to hear of it. If it
   then does not ask within two seconds, the next Ctrl-C ends it all the same. A
   program may also ask for Ctrl-C as a key.
