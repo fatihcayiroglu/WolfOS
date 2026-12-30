@@ -1097,20 +1097,20 @@ fn columns(value: &str, media: Media, em: i32, rem: i32) -> u16 {
 pub fn styles(document: &Document, css: &Css, base: &Base) -> Vec<Style> {
     let first = Style::first(base);
     let mut maker = Maker { document, css, base, rem: first.size };
-    let mut styles: Vec<Style> = Vec::with_capacity(document.len());
-    for id in 0..document.len() as Id {
-        // What it is in always has a smaller number.
+    let mut styles: Vec<Style> = alloc::vec![Style { display: Display::None, ..first.clone() }; document.len()];
+    for id in document.below(Document::ROOT) {
         let parent = document.parent(id).map_or(&first, |parent| &styles[parent as usize]);
         let style = match document.what(id) {
             What::Text(_) => parent.below(),
             // Nothing of it is seen, so nothing is asked.
             What::Element(_) if parent.display == Display::None => Style { display: Display::None, ..parent.below() },
+            What::Element(element) if element.name.starts_with('#') || (document.live && element.name == "noscript") => Style { display: Display::None, ..parent.below() },
             What::Element(_) => maker.style(id, parent),
         };
         if id == Document::ROOT {
             maker.rem = style.size;
         }
-        styles.push(style);
+        styles[id as usize] = style;
     }
     styles
 }

@@ -35,7 +35,7 @@ pub fn percent(text: &str) -> Vec<u8> {
     out
 }
 
-fn sixty_four(text: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn sixty_four(text: &[u8]) -> Option<Vec<u8>> {
     let (mut out, mut held, mut bits) = (Vec::with_capacity(text.len() * 3 / 4), 0u32, 0);
     let mut over = false;
     for &b in text.iter().filter(|b| !b.is_ascii_whitespace()) {
