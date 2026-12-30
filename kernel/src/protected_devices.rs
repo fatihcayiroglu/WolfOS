@@ -30,7 +30,7 @@ use core::cell::{Cell, RefCell};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use limine::memmap::Entry;
-use wolfos_model::{audio_route::Route, audio_service, net_service};
+use wolfos_model::{audio_route::Route, audio_service, machine_check, net_service};
 
 use crate::acpi_tables::TranslatedEndpoint;
 use crate::desktop_disk;
@@ -109,6 +109,73 @@ pub(crate) fn record_unit(family: Family, base: u64, width: u8, maker: Option<&[
     };
     // SAFETY: as above.
     unsafe { (*(&raw mut FIRMWARE)).unit = unit };
+}
+
+/// The unit counts of the DMAR and IVRS tables, `None` for a table that is
+/// not there (ADR-0600).
+static mut TABLES: (Option<usize>, Option<usize>) = (None, None);
+/// What the desktop tells about the unit, once `round` has decided.
+static mut STATUS: Option<(machine_check::Facts, machine_check::Status)> = None;
+
+/// ACPI discovery: how many units each kind of table declares.
+pub(crate) fn record_tables(dmar: Option<usize>, ivrs: Option<usize>) {
+    // SAFETY: boot CPU only, during ACPI discovery.
+    unsafe { TABLES = (dmar, ivrs) };
+}
+
+/// Whether the machine's devices are behind a unit WolfOS drives, and if
+/// not why, as `round` found it.
+pub(crate) fn status() -> Option<(machine_check::Facts, machine_check::Status)> {
+    // SAFETY: boot CPU only; written before the desktop starts.
+    unsafe { STATUS }
+}
+
+/// The facts the status is decided from.
+fn facts(refusal: Option<&'static str>) -> machine_check::Facts {
+    use core::arch::x86_64::__cpuid;
+    let leaf0 = __cpuid(0);
+    let mut vendor = [0u8; 12];
+    vendor[..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+    vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+    vendor[8..].copy_from_slice(&leaf0.ecx.to_le_bytes());
+    let cpu = machine_check::CpuMaker::of(&vendor);
+    let leaf1 = __cpuid(1);
+    let extended = (__cpuid(0x8000_0000).eax >= 0x8000_0001).then(|| __cpuid(0x8000_0001).ecx);
+    // VMX is leaf 1 ECX bit 5; SVM is leaf 0x80000001 ECX bit 2.
+    let virtualization = match cpu {
+        machine_check::CpuMaker::Intel => leaf1.ecx & (1 << 5) != 0,
+        machine_check::CpuMaker::Amd => extended.is_some_and(|ecx| ecx & (1 << 2) != 0),
+        machine_check::CpuMaker::Other => false,
+    };
+    let hypervisor = (leaf1.ecx & (1 << 31) != 0).then(|| {
+        let leaf = __cpuid(0x4000_0000);
+        let mut signature = [0u8; 12];
+        signature[..4].copy_from_slice(&leaf.ebx.to_le_bytes());
+        signature[4..8].copy_from_slice(&leaf.ecx.to_le_bytes());
+        signature[8..].copy_from_slice(&leaf.edx.to_le_bytes());
+        machine_check::Hypervisor::of(&signature)
+    });
+    // SAFETY: boot CPU only; ACPI discovery is over.
+    let (dmar_units, ivrs_units) = unsafe { TABLES };
+    machine_check::Facts { cpu, virtualization, hypervisor, dmar_units, ivrs_units, refusal }
+}
+
+/// Decide and log the unit's status.
+fn decide(refusal: Option<&'static str>, usable: bool) {
+    let facts = facts(refusal);
+    let status = machine_check::classify(&facts, usable);
+    serial::write_fmt(format_args!(
+        "WOLFOS_IOMMU_STATUS kind={} detail={} cpu={} virtualization={} hypervisor={} dmar_units={} ivrs_units={}\n",
+        status.kind.code(),
+        status.detail,
+        facts.cpu.name(),
+        u8::from(facts.virtualization),
+        facts.hypervisor.map_or("none", machine_check::Hypervisor::name),
+        facts.dmar_units.map_or(-1, |n| n as i64),
+        facts.ivrs_units.map_or(-1, |n| n as i64),
+    ));
+    // SAFETY: boot CPU only, before the desktop starts.
+    unsafe { STATUS = Some((facts, status)) };
 }
 
 /// Whether a device is attached now: it has to be let go before the machine
@@ -789,6 +856,12 @@ fn round(hhdm: u64, entries: &[&Entry]) {
     // SAFETY: boot CPU only; ACPI discovery is over and nothing writes it.
     let firmware = unsafe { &*(&raw const FIRMWARE) };
     let unit = firmware.unit.and_then(|unit| if pci::bridge_on_bus0() { Err("pci_bridge_present") } else { Ok(unit) });
+    // A device's interrupt names its processor in the xAPIC format the
+    // remapping tables are kept in; in x2APIC mode that needs the unit's
+    // extended interrupt mode, which is not used yet (ADR-0601).
+    let unit = unit.and_then(|unit| if crate::lapic_probe::this_cpu_x2apic() { Err("local_apic_in_x2apic_mode") } else { Ok(unit) });
+    // The default refusal only says that no unit was recorded.
+    decide(unit.err().filter(|&why| why != "no_single_remapping_unit"), unit.is_ok());
     let session = match unit {
         // Nothing was touched.
         Err(why) => {

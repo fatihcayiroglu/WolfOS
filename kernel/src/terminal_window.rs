@@ -8011,8 +8011,9 @@ pub mod desk {
         }
 
         /// Give a program window `width` x `height` units, kept within its
-        /// limits and the work area of screen `on`; it is cleared, its frame redrawn, and
-        /// the program told the size it now has. It has the pixels the
+        /// limits and the work area of screen `on`. What it shows stays until the
+        /// program draws again, its frame is redrawn, and the program told the size
+        /// it now has. It has the pixels the
         /// screens show it with, and is told of that too.
         fn program_resize(&mut self, slot: usize, on: u8, width: u32, height: u32) -> Result<(), DeskError> {
             let app = PROGRAM_IDS[slot];
@@ -8034,7 +8035,7 @@ pub mod desk {
             }
             let (fw, fh) = window_frame::outer_resizable(w, h);
             self.desktop.resize_painted(app + FRAME, fw, fh)?;
-            self.desktop.resize_detailed(app, (w, h), detail, |pixels, _| pixels.fill(PROGRAM_BACKGROUND))?;
+            self.desktop.resize_kept(app, (w, h), detail, PROGRAM_BACKGROUND)?;
             self.windows.push(slot, app_windows::Event::resize(w, h));
             Ok(())
         }
@@ -9572,6 +9573,7 @@ pub mod desk {
                 no_sleep: None,
                 panel: None,
                 device: Default::default(),
+                machine: Default::default(),
             }
         }
 

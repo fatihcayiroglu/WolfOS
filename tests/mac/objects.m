@@ -289,8 +289,8 @@ static void things(void)
     @autoreleasepool {
         NSString *text = @"Gr\u00fc\u00dfe, \U0001F43A!";
         NSDictionary *volume = [[NSFileManager defaultManager] attributesOfFileSystemForPath:@"/" error:NULL];
-        double all = [volume[NSFileSystemSize] doubleValue], left = [volume[NSFileSystemFreeSize] doubleValue];
-        MUST(0 < left && left < all && [[NSFileManager defaultManager] attributesOfFileSystemForPath:@"/none" error:NULL] == nil);
+        double whole = [volume[NSFileSystemSize] doubleValue], left = [volume[NSFileSystemFreeSize] doubleValue];
+        MUST(0 < left && left < whole && [[NSFileManager defaultManager] attributesOfFileSystemForPath:@"/none" error:NULL] == nil);
         MUST(SAME([[NSFileManager defaultManager] attributesOfItemAtPath:@"/" error:NULL][NSFileType], NSFileTypeDirectory));
         MUST([text length] == 10 && [text characterAtIndex:7] == 0xD83D && [text hasPrefix:@"Gr"]);
         MUST(SAME([NSString stringWithUTF8String:[text UTF8String]], text) && [text isEqual:[NSString stringWithFormat:@"%@", text]]);

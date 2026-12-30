@@ -62,7 +62,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"pkg publishers", b"pkg trust", b"pkg distrust", b"mic allow", b"mic deny", b"camera allow", b"camera deny", b"language ",
-    b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"power", b"power saver", b"power balanced", b"power performance", b"power lid ", b"energy", b"brightness", b"brightness up", b"brightness down", b"brightness auto", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
+    b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"power", b"power saver", b"power balanced", b"power performance", b"power lid ", b"energy", b"hw", b"brightness", b"brightness up", b"brightness down", b"brightness auto", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
 /// The commands whose last word Tab completes with the volume's names.
@@ -127,6 +127,25 @@ pub struct Facts {
     pub panel: Option<panel_light::Now>,
     /// What kind of machine the firmware describes (ADR-0469).
     pub device: Seen,
+    /// How it started, its processor and input, and its IOMMU (ADR-0600).
+    pub machine: Machine,
+}
+
+/// What `hw` tells: the facts a compatibility report needs (ADR-0600).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Machine {
+    /// `uefi` or `bios`.
+    pub firmware: &'static str,
+    pub cpu: &'static str,
+    /// `none` when CPUID says the machine is not virtual.
+    pub hypervisor: &'static str,
+    pub keyboard: &'static str,
+    pub pointer: &'static str,
+    /// The remapping unit's status code, and why.
+    pub iommu: &'static str,
+    pub iommu_detail: &'static str,
+    /// What the person can do about it.
+    pub iommu_advice: &'static str,
 }
 
 /// A reason as people write it; the serial log has `port_reset_timeout`.
@@ -866,6 +885,26 @@ fn device_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
 /// `access`: what makes the desktop easier to see and to use (ADR-0458);
 /// `access contrast on`, `access sticky off` and `access pointer 200`
 /// change it.
+/// The machine as a compatibility report needs it (ADR-0600): who made it,
+/// how it started, what it is driven with, and why devices are off.
+fn hardware(facts: &Facts, reply: &mut Reply) {
+    let unknown = |text: &'static str| if text.is_empty() { "unknown" } else { text };
+    let smbios = &facts.device.smbios;
+    reply.put(b"machine\r\n");
+    reply.line(format_args!("  maker: {}", smbios.maker.unwrap_or("unknown")));
+    reply.line(format_args!("  product: {}", smbios.product.unwrap_or("unknown")));
+    reply.line(format_args!("  firmware: {}", unknown(facts.machine.firmware)));
+    reply.line(format_args!("  processor: {}, {} online", unknown(facts.machine.cpu), facts.cpus));
+    reply.line(format_args!("  hypervisor: {}", unknown(facts.machine.hypervisor)));
+    reply.line(format_args!("  display: {}x{}", facts.width, facts.height));
+    reply.line(format_args!("  keyboard: {}, pointer: {}", unknown(facts.machine.keyboard), unknown(facts.machine.pointer)));
+    reply.line(format_args!("  pci: {} functions, {} storage, {} network", facts.pci_devices, facts.pci_storage, facts.pci_networks));
+    reply.line(format_args!("  iommu: {} ({})", unknown(facts.machine.iommu), unknown(facts.machine.iommu_detail)));
+    if !facts.machine.iommu_advice.is_empty() {
+        reply.line(format_args!("  {}", facts.machine.iommu_advice));
+    }
+}
+
 fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     reply.ran = Some("access");
     let (word, rest) = wanted.iter().position(|&b| b == b' ').map_or((wanted, &b""[..]), |at| (&wanted[..at], trim(&wanted[at..])));
@@ -3727,6 +3766,10 @@ impl Shell {
             {
                 return people_command(trim(rest), facts, reply, volume);
             }
+            if &copy[..n] == b"hw" {
+                reply.ran = Some("hw");
+                return hardware(&facts, reply);
+            }
             if &copy[..n] == b"signout" {
                 reply.ran = Some("signout");
                 reply.action = Action::SignOut;
@@ -4005,6 +4048,7 @@ mod tests {
             no_sleep: None,
             panel: None,
             device: Seen::default(),
+            machine: Machine::default(),
         }
     }
 
@@ -4790,6 +4834,40 @@ mod tests {
         let out = text.split_once("\r\n").map_or("", |(_, rest)| rest);
         let out = out.strip_suffix(core::str::from_utf8(PROMPT).unwrap()).unwrap_or(out).to_string();
         (out, reply.ran, reply.action)
+    }
+
+    #[test]
+    fn hw_tells_what_a_compatibility_report_needs() {
+        let mut shell = Shell::new();
+        let mut mem = Mem::seeded();
+        let (text, ran, _) = run_on(&mut shell, &mut mem, "hw");
+        assert_eq!(ran, Some("hw"));
+        // Nothing known yet: every field still says so.
+        for line in ["  maker: unknown", "  firmware: unknown", "  hypervisor: unknown", "  keyboard: unknown, pointer: unknown", "  iommu: unknown (unknown)"] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+        let machine = Machine {
+            firmware: "uefi",
+            cpu: "intel",
+            hypervisor: "none",
+            keyboard: "none",
+            pointer: "none",
+            iommu: "off_or_absent",
+            iommu_detail: "no_table_cpu_capable",
+            iommu_advice: "Devices are off: no VT-d; turn on 'VT-d' in the firmware setup if it has it",
+        };
+        let reply = shell.input_on(b"hw\r", || Facts { machine, ..facts() }, &mut mem);
+        let text = String::from_utf8(reply.as_bytes().to_vec()).unwrap();
+        for line in [
+            "  firmware: uefi\r\n",
+            "  processor: intel, 4 online\r\n",
+            "  hypervisor: none\r\n",
+            "  keyboard: none, pointer: none\r\n",
+            "  iommu: off_or_absent (no_table_cpu_capable)\r\n",
+            "  Devices are off: no VT-d; turn on 'VT-d' in the firmware setup if it has it\r\n",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
     }
 
     #[test]

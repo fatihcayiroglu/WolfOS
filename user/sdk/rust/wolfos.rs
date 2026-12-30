@@ -930,8 +930,9 @@ impl Window {
     pub fn title(&self, title: &str) -> Result<(), u64> {
         check(call(sys::WIN_TITLE, self.0, title.as_ptr() as u64, title.len() as u64)).map(|_| ())
     }
-    /// Another size, as when the person drags its corner: it is cleared, and
-    /// an EV_RESIZE says how large it became (ADR-0517).
+    /// Another size, as when the person drags its corner: it shows what it
+    /// did until it is drawn again, and an EV_RESIZE says how large it became
+    /// (ADR-0517).
     pub fn size(&self, width: u32, height: u32) -> Result<(), u64> {
         check(call(sys::WIN_SIZE, self.0, ((width as u64) << 16) | height as u64, 0)).map(|_| ())
     }

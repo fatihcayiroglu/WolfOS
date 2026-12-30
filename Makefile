@@ -19,6 +19,8 @@ ifeq ($(FLAVOR),smoke)
 FEATURES := --features smoke-exit
 else ifeq ($(FLAVOR),desktop-ap-stall)
 FEATURES := --features desktop-ap-stall
+else ifeq ($(FLAVOR),x2apic-handover)
+FEATURES := --features x2apic-handover
 else ifeq ($(FLAVOR),pmm-high-memory)
 FEATURES := --features pmm-high-memory-smoke
 else ifeq ($(FLAVOR),qemu-stdvga-dispi)
@@ -589,6 +591,13 @@ desktop-linux-smoke: linux-programs
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_linux_smoke.py
 	python3 scripts/qemu_desktop_linux_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/linux
 
+# GTK 3 programs with their libraries, all as Ubuntu published them (ADR-0563).
+.PHONY: desktop-gtk-smoke
+desktop-gtk-smoke:
+	python3 scripts/linux_gtk_programs.py $(OUT)/gtk
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_gtk_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/gtk
+
 # Programs for macOS on the desktop (WolfDarwin, ADR-0544): own ones, made here
 # with clang and LLVM's linker, and ripgrep, fd and jq as they were published.
 .PHONY: desktop-mac-smoke mac-programs
@@ -652,6 +661,28 @@ measured-start-smoke:
 desktop-stop-smoke:
 	$(MAKE) iso FLAVOR=normal
 	python3 scripts/qemu_desktop_stop_smoke.py $(OUT)/wolfos-normal.iso
+
+# The desktop on processors the bootloader put in x2APIC mode, as newer
+# firmware hands them over (ADR-0601), on a QEMU built to emulate it.
+.PHONY: x2apic-desktop-smoke
+QEMU_X2APIC ?= $(HOME)/qemu-x2apic
+x2apic-desktop-smoke:
+	$(MAKE) iso FLAVOR=x2apic-handover
+	sh scripts/build_qemu_x2apic.sh $(QEMU_X2APIC)
+	WOLFOS_QEMU_X2APIC=$(QEMU_X2APIC)/bin/qemu-system-x86_64 python3 scripts/qemu_desktop_session_smoke.py $(OUT)/wolfos-x2apic-handover.iso --x2apic --no-network-adapter
+
+# The normal ISO on QEMU machines dressed as VMware, VirtualBox and newer
+# PCs, and from a USB stick beside other systems' disks (ADR-0600). QEMU
+# only: no VMware, VirtualBox or physical computer is tested here.
+.PHONY: machine-matrix-smoke live-usb-smoke
+machine-matrix-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_machine_matrix.py
+	python3 scripts/machine_matrix.py $(OUT)/wolfos-normal.iso --report $(OUT)/machine-matrix.md
+
+live-usb-smoke:
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/live_usb_smoke.py $(OUT)/wolfos-normal.iso
 
 .PHONY: desktop-idle-smoke
 desktop-idle-smoke:
@@ -1974,6 +2005,8 @@ test:
 	$(OUT)/lapic_irq_layout_tests
 	rustc --edition=2024 --test kernel/src/ipi_layout.rs -o $(OUT)/ipi_layout_tests
 	$(OUT)/ipi_layout_tests
+	rustc --edition=2024 --test kernel/src/x2apic_layout.rs -o $(OUT)/x2apic_layout_tests
+	$(OUT)/x2apic_layout_tests
 	rustc --edition=2024 --test kernel/src/remote_runqueue.rs -o $(OUT)/remote_runqueue_tests
 	$(OUT)/remote_runqueue_tests
 	rustc --edition=2024 --test kernel/src/percpu_work_queue.rs -o $(OUT)/percpu_work_queue_tests

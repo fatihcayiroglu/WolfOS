@@ -535,6 +535,8 @@ jobs:
         run: make desktop-windows-smoke
       - name: Linux programs on the desktop, on one processor and on two, with the C library in them and beside them
         run: make desktop-linux-smoke
+      - name: GTK programs on the desktop, on one processor and on two, as Ubuntu published them; a text is typed and saved
+        run: make desktop-gtk-smoke
       - name: Programs for macOS on the desktop, on one processor and on two; ripgrep, fd and jq as they were published
         run: make desktop-mac-smoke
       - name: Programs, windows and files again and again on the desktop give back all memory and disk space, and the last round is as quick (QEMU)
@@ -545,6 +547,22 @@ jobs:
         run: make measured-start-smoke
       - name: After the kernel had to stop, the screen says why, the machine starts again and the last log is in a file (QEMU)
         run: make desktop-stop-smoke
+      - name: Cache the QEMU that emulates x2APIC
+        uses: actions/cache@v4
+        with:
+          path: ~/qemu-x2apic
+          key: qemu-x2apic-v9.2.0-${{ runner.os }}-1
+      - name: Install what that QEMU is built with
+        run: |
+          sudo env DEBIAN_FRONTEND=noninteractive timeout --signal=TERM --kill-after=15s 600s apt-get \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=40 -o Acquire::https::Timeout=40 \
+            install -y --no-install-recommends ninja-build libglib2.0-dev libpixman-1-dev python3-venv flex bison
+      - name: The desktop with every processor in x2APIC mode, as newer firmware hands them over; programs on the AP, power off (QEMU 9.2 built here)
+        run: make x2apic-desktop-smoke
+      - name: The desktop on QEMU machines dressed as VMware, VirtualBox and a PC without PS/2, under BIOS and UEFI; each says its input and why devices are off (QEMU, not those machines)
+        run: make machine-matrix-smoke
+      - name: A live USB stick starts the desktop under BIOS, UEFI and UEFI with VT-d and leaves itself and two other systems' disks as they were (QEMU)
+        run: make live-usb-smoke
       - name: Preserve ISO on failure
         if: failure()
         uses: actions/upload-artifact@v6

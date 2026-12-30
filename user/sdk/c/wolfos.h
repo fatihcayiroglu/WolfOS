@@ -221,8 +221,9 @@ static inline i64 wolf_win_event(i64 win, void *record16, u64 timeout) { return 
 /* Tell the person something under the window's title (ADR-0505), one line of
  * up to 96 bytes; -EAGAIN within five seconds of the last. */
 static inline i64 wolf_win_notice(i64 win, const char *text, size_t len) { return wolf_call(SYS_WIN_NOTICE, (u64)win, (u64)text, len); }
-/* Another title, of 1 to 32 bytes, or another size: the window is cleared and
- * an EV_RESIZE says how large it became (ADR-0517). */
+/* Another title, of 1 to 32 bytes, or another size: the window shows what
+ * it did until it is drawn again, and an EV_RESIZE says how large it became
+ * (ADR-0517). */
 static inline i64 wolf_win_title(i64 win, const char *title, size_t len) { return wolf_call(SYS_WIN_TITLE, (u64)win, (u64)title, len); }
 static inline i64 wolf_win_size(i64 win, u32 w, u32 h) { return wolf_call(SYS_WIN_SIZE, (u64)win, ((u64)w << 16) | h, 0); }
 /* The largest a window can be now, width << 16 | height (ADR-0563). */

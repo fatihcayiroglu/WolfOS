@@ -100,7 +100,7 @@ impl Packets {
 }
 
 #[cfg(not(test))]
-pub use controller::enable;
+pub use controller::{enable, present};
 #[cfg(protected_desktop)]
 pub use controller::{mode, restore};
 
@@ -130,6 +130,16 @@ mod controller {
 
     const MODE_AUX_INT: u8 = 0x02;
     const MODE_AUX_DISABLED: u8 = 0x20;
+
+    /// Whether anything answers at the 8042's ports: a status register no
+    /// device decodes reads as all ones, as on PCs without a PS/2
+    /// controller. Reading the status changes nothing.
+    pub fn present() -> bool {
+        let status: u8;
+        // SAFETY: an I/O read of the status port has no side effects.
+        unsafe { asm!("in al, dx", in("dx") STATUS, out("al") status, options(nomem, nostack, preserves_flags)) };
+        status != 0xff
+    }
 
     const MOUSE_SET_DEFAULTS: u8 = 0xf6;
     const MOUSE_ENABLE_REPORTS: u8 = 0xf4;
