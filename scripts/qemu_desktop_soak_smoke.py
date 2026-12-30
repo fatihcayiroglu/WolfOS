@@ -4,8 +4,9 @@
 
 A person's work, again and again, in an order made from a number that is printed:
 programs that end well, that are stopped by the processor or by hand, with
-windows, with children, with memory of their own, that write files; files copied,
-renamed, thrown away and brought back; windows opened, moved between and closed.
+windows, with children, with memory of their own, that write files, large ones in
+the place of others; files copied, renamed, thrown away and brought back; windows
+opened, moved between and closed.
 After each round nothing runs and what was written is removed, and as much memory
 and as much of the disk have to be free as after the second round, when all that
 is only made once was made. At the end every file on the disk is read. The last round has to be about as
@@ -35,6 +36,8 @@ ENDING = [("hello", 0), ("heap", 0), ("reader docs/readme.txt", 0), ("note again
 MADE = {"disktest": ("disktest", "disktest/large", "disktest/small-1", "disktest/small-2", "disktest/small-3"), "note": ("note", "note/note.txt")}
 # Programs with a window, which Alt+F4 closes.
 SHOWING = ["paint", "gallery", "cube", "plot", "calc"]
+# Of a disk of 64 MiB: what is left are some large files.
+FILLED = 57 << 20
 
 
 def steady(free: list[tuple[int, int]], took: list[float]) -> str | None:
@@ -104,6 +107,23 @@ class Work:
         self.command("rm soak/three")
         self.command("rm soak")
 
+    def large(self) -> None:
+        """Files over 1 MiB, which go to the disk a part at a time (ADR-0532):
+        one is removed before another, and a larger one takes its place and more.
+        FILLED leaves so little that there is no better one."""
+        def write(kib: int) -> None:
+            self.end("disktest", self.desktop.start(f"disktest {kib} 3", allow=False), 0)
+
+        size = self.order.randrange(1500, 2800)
+        for kib, name in [(size, "first"), (self.order.randrange(1100, 2500), "second")]:
+            write(kib)
+            self.command(f"mv data/disktest/large {name}")
+        self.command("rm first")
+        write(size + self.order.randrange(300, 1100))
+        self.command("disk check", "disk_check")
+        self.command("rm second")
+        self.made.update(MADE["disktest"])
+
     def windows(self) -> None:
         for app in self.order.sample(["settings", "files", "monitor"], 2):
             self.command(app, "open")
@@ -113,7 +133,7 @@ class Work:
     def round(self) -> tuple[int, int]:
         """Everything, in some order. How many frames and KiB of the disk are
         free then."""
-        parts = [self.ending] * 6 + [self.showing] * 2 + [self.stopped, self.files, self.windows]
+        parts = [self.ending] * 6 + [self.showing] * 2 + [self.stopped, self.files, self.large, self.windows]
         self.order.shuffle(parts)
         for part in parts:
             part()
@@ -137,6 +157,7 @@ def soak(iso: Path, seconds: float, number: int) -> str:
         volume.format()
         volume.mkdir("docs")
         volume.put("docs/readme.txt", b"One line.\nAnd another one.\n" * 40)
+        volume.put("docs/filled", random.Random(number).randbytes(FILLED))
         desktop = Desktop(iso, root, [*UNIT_DEVICE, *nvme(image)])
         free, took = [], []
         try:

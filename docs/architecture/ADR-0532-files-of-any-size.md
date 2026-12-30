@@ -42,6 +42,6 @@ until all of it was in the disk's queue.
 - Opening a large file takes as long as reading it once, each time.
 - A file that is written can't be read or changed before it is saved, and an
   existing one is only replaced whole.
-- At most 16 pieces a file: a disk that is full of small holes refuses a large one.
+- At most 64 pieces a file (ADR-0557): a disk that is full of small holes refuses a large one.
 - WolfEditor, packages and programs themselves stay below 4 MiB.
 - QEMU only; no physical disk was tried.

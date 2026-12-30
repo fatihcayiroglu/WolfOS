@@ -418,6 +418,51 @@ static void rest(void)
     ASK(getenv("PATH") && getppid() > 0 && sysconf(_SC_NPROCESSORS_ONLN) >= 1);
 }
 
+/* Memory with a number: who maps it shared and who reads the file see the same. */
+static void shared_memory(void)
+{
+    size_t page = 4096, size = 5 * page;
+    int file = memfd_create("wolf", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    struct stat about;
+    char text[8] = "";
+    ASK(file >= 0 && fcntl(file, F_GETFD) == FD_CLOEXEC && ftruncate(file, size) == 0);
+    ASK(fstat(file, &about) == 0 && about.st_size == (off_t)size && S_ISREG(about.st_mode));
+    ASK(pwrite(file, "early", 5, page + 1) == 5);
+    char *at = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+    ASK(at != MAP_FAILED && !memcmp(at + page + 1, "early", 5) && at[4 * page] == 0);
+    if (at == MAP_FAILED) return;
+    memcpy(at + 3 * page - 2, "over", 4);
+    ASK(pread(file, text, 4, 3 * page - 2) == 4 && !memcmp(text, "over", 4));
+    ASK(pwrite(file, "OV", 2, 3 * page - 2) == 2 && !memcmp(at + 3 * page - 2, "OVer", 4));
+    /* Again, and a part of it: both stay when one goes. */
+    char *again = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+    char *part = mmap(NULL, 2 * page, PROT_READ, MAP_SHARED, file, 2 * page);
+    char *own = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, file, 0);
+    ASK(again != MAP_FAILED && part != MAP_FAILED && own != MAP_FAILED);
+    at[7] = 'x';
+    at[2 * page] = 'y';
+    ASK(again[7] == 'x' && part[0] == 'y');
+    own[7] = 'z';
+    ASK(at[7] == 'x' && munmap(own, size) == 0);
+    ASK(munmap(again, size) == 0 && munmap(part, 2 * page) == 0 && at[7] == 'x' && at[2 * page] == 'y');
+    /* It grows, and its place with it. */
+    ASK(ftruncate(file, 2 * size) == 0 && (at = mremap(at, size, 2 * size, MREMAP_MAYMOVE)) != MAP_FAILED);
+    at[2 * size - 1] = 'e';
+    ASK(at[7] == 'x' && pread(file, text, 1, 2 * size - 1) == 1 && text[0] == 'e');
+    ASK(mprotect(at, page, PROT_NONE) == 0 && pread(file, text, 1, 7) == 1 && text[0] == 'x');
+    ASK(madvise(at + 2 * page, page, MADV_DONTNEED) == 0 && at[2 * page] == 'y');
+    ASK(munmap(at, 2 * size) == 0 && pread(file, text, 1, 2 * page) == 1 && text[0] == 'y');
+    /* Smaller, and larger again: what was behind the end is gone. */
+    ASK(ftruncate(file, 7) == 0 && ftruncate(file, size) == 0 && pread(file, text, 1, 7) == 1 && text[0] == 0);
+    ASK(fcntl(file, F_GET_SEALS) == 0 && fcntl(file, F_ADD_SEALS, F_SEAL_SHRINK) == 0 && FAILS(ftruncate(file, 1), EPERM));
+    ASK(fcntl(file, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL) == 0 && FAILS(write(file, "x", 1), EPERM) && FAILS(fcntl(file, F_ADD_SEALS, F_SEAL_GROW), EPERM));
+    ASK(mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0) == MAP_FAILED && errno == EPERM);
+    close(file);
+    file = memfd_create("other", 0);
+    ASK(fcntl(file, F_GET_SEALS) == F_SEAL_SEAL && FAILS(memfd_create("other", 1u << 20), EINVAL));
+    close(file);
+}
+
 int main(int count, char **words)
 {
     if (count == 4 && !strcmp(words[1], "again")) {
@@ -433,6 +478,7 @@ int main(int count, char **words)
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
     memory();
+    shared_memory();
     signals();
     threads();
     pipes();

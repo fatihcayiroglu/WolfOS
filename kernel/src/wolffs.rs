@@ -80,6 +80,9 @@
 //! number it carries (ADR-0534): `seal` has the rest. While there is one the
 //! volume says `SEALED`, which kernels that don't know it refuse.
 //!
+//! A file lies in up to 64 runs since ADR-0557. While there may be one in more
+//! than the 16 older kernels read, the volume says `SPLIT`.
+//!
 //! Not yet: concurrent access. No allocation, no unsafe.
 
 #[cfg(any(test, wolfos_desktop))]
@@ -226,8 +229,10 @@ pub enum Error {
 
 /// Runs one extent record holds (ADR-0210).
 pub const RUNS_PER_RECORD: usize = 3;
-/// Extent records one file may have.
-pub const MAX_RECORDS: usize = 5;
+/// Extent records one file may have, and those that kernels from before
+/// ADR-0557 read.
+pub const MAX_RECORDS: usize = 21;
+const FEW_RECORDS: usize = 5;
 /// The most runs a file's blocks may lie in: its own and its records'.
 #[cfg(any(test, wolffs_writer))]
 pub const MAX_RUNS: usize = 1 + MAX_RECORDS * RUNS_PER_RECORD;
@@ -559,6 +564,8 @@ trait Slots {
     fn get(&self, index: usize) -> Entry;
     fn set(&mut self, index: usize, entry: &Entry);
     fn slots(&self) -> usize;
+    /// A file gets more records than older kernels read.
+    fn split(&mut self) {}
 
     /// The lowest free slot.
     fn free_slot(&self) -> Result<usize, Error> {
@@ -636,6 +643,9 @@ impl<const FILES: usize> Slots for Edit<'_, FILES> {
         let mut raw = [0; ENTRY_BYTES];
         entry.encode(&mut raw);
         self.volume.put_raw(index, &raw);
+    }
+    fn split(&mut self) {
+        self.volume.split = true;
     }
     fn slots(&self) -> usize {
         FILES
@@ -734,6 +744,8 @@ struct Super {
     many: bool,
     /// The directory is in pages, and `directory` the list of them.
     paged: bool,
+    /// A file may lie in more runs than kernels from before ADR-0557 read.
+    split: bool,
 }
 
 /// A look at every file against its checksum, some blocks at a time.
@@ -793,6 +805,9 @@ const SEALED: u32 = if cfg!(any(test, wolfos_desktop)) { 1 << 26 } else { 0 };
 /// pages (ADR-0535).
 const MANY: u32 = 1 << 25;
 const PAGED: u32 = 1 << 24;
+/// The bit that seals a volume against kernels that read at most
+/// `FEW_RECORDS` (ADR-0557), as `DATED` does.
+const SPLIT: u32 = 1 << 23;
 
 impl Super {
     #[cfg(any(test, wolffs_writer))]
@@ -809,7 +824,8 @@ impl Super {
             | if self.dated { DATED } else { 0 }
             | if self.sealed { SEALED } else { 0 }
             | if self.many { MANY } else { 0 }
-            | if self.paged { PAGED } else { 0 };
+            | if self.paged { PAGED } else { 0 }
+            | if self.split { SPLIT } else { 0 };
         out[20..24].copy_from_slice(&extra.to_le_bytes());
         out[24..32].copy_from_slice(&self.blocks.to_le_bytes());
         out[32..40].copy_from_slice(&self.directory.to_le_bytes());
@@ -839,7 +855,7 @@ impl Super {
             block_size: u32_at(bytes, 16),
             blocks: u64_at(bytes, 24),
             directory: u64_at(bytes, 32),
-            directory_blocks: u64::from(u32_at(bytes, 20) & !(TREE | WIDE | LONG | CLEAN | DATED | SEALED | MANY | PAGED)) + 1,
+            directory_blocks: u64::from(u32_at(bytes, 20) & !(TREE | WIDE | LONG | CLEAN | DATED | SEALED | MANY | PAGED | SPLIT)) + 1,
             directory_crc: u32_at(bytes, 40),
             files: u32_at(bytes, 44),
             tree: u32_at(bytes, 20) & TREE != 0,
@@ -850,6 +866,7 @@ impl Super {
             sealed: u32_at(bytes, 20) & SEALED != 0,
             many: u32_at(bytes, 20) & MANY != 0,
             paged: u32_at(bytes, 20) & PAGED != 0,
+            split: u32_at(bytes, 20) & SPLIT != 0,
         };
         let most = match found.paged {
             true if files <= pages::LONG_FILES => return None,
@@ -913,6 +930,12 @@ pub struct VolumeOf<const FILES: usize> {
     /// The committed superblock carries `MANY`.
     #[cfg(any(test, wolffs_writer))]
     many: bool,
+    /// There is a file in more than the runs older kernels read, or was since
+    /// the volume was mounted.
+    split: bool,
+    /// The committed superblock carries `SPLIT`.
+    #[cfg(any(test, wolffs_writer))]
+    told_split: bool,
     root: Root,
     /// The committed superblock carries `TREE`.
     #[cfg(any(test, wolffs_writer))]
@@ -985,6 +1008,9 @@ fn runs_of<const FILES: usize>(entries: &Table<FILES>, index: usize, block_size:
 fn put_file(entries: &mut impl Slots, index: usize, file: Entry, runs: &[(u64, u64)]) -> Result<(), Error> {
     let (first, count) = runs.first().copied().unwrap_or((0, 0));
     entries.set(index, &Entry { first, count, ..file });
+    if runs.len() > 1 + FEW_RECORDS * RUNS_PER_RECORD {
+        entries.split();
+    }
     for more in runs.get(1..).unwrap_or(&[]).chunks(RUNS_PER_RECORD) {
         let slot = entries.free_slot()?;
         let mut record = Entry {
@@ -1176,6 +1202,7 @@ pub fn format(dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
         sealed: false,
         many: false,
         paged: false,
+        split: false,
     }
     .encode(scratch);
     dev.write(0, scratch)?;
@@ -1287,6 +1314,9 @@ impl<const FILES: usize> VolumeOf<FILES> {
             changed: [0; MAX_PAGES / 64],
             #[cfg(any(test, wolffs_writer))]
             many: sb.many,
+            split: false,
+            #[cfg(any(test, wolffs_writer))]
+            told_split: sb.split,
             root: Root::default(),
             #[cfg(any(test, wolffs_writer))]
             tree: sb.tree,
@@ -1311,10 +1341,11 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let files = if sb.paged { volume.read_pages(dev, scratch, sb.directory_crc)? } else { volume.read_whole(dev, scratch, sb.directory_crc)? };
         // A volume with a directory or an extent record must say so where an
         // older kernel will refuse it. `TREE` without one is a seal (see
-        // `commit`), and so are `DATED` and `SEALED`.
+        // `commit`), and so are `DATED`, `SEALED` and `SPLIT`.
         let undated = sb.dated || volume.entries.iter().all(|e| e.date == 0);
         let open = sb.sealed || volume.entries.iter().all(|e| e.tag == 0);
-        if files != sb.files || !undated || !open || (needs_tree(&volume.entries) && !sb.tree) || !volume.consistent() {
+        let sound = volume.consistent();
+        if files != sb.files || !undated || !open || (needs_tree(&volume.entries) && !sb.tree) || !sound || (volume.split && !sb.split) {
             return Err(Error::Corrupt);
         }
         Ok(())
@@ -1541,7 +1572,10 @@ impl<const FILES: usize> VolumeOf<FILES> {
     /// What writing a file of `bytes` takes, in blocks and flushes.
     #[cfg(any(test, wolfos_desktop))]
     pub fn room(&self, bytes: u64) -> usize {
-        usize::try_from(bytes).unwrap_or(usize::MAX).div_ceil(self.block_size).saturating_add(COMMIT_ROOM)
+        // In pages, every one a change can touch, and their list.
+        let pages = MAX_EDITS as u64 * pages::page_blocks(self.block_size) + pages::list_blocks(MAX_PAGES, self.block_size) + 4;
+        let commit = if self.paged || self.wants_pages() { COMMIT_ROOM.max(pages as usize) } else { COMMIT_ROOM };
+        usize::try_from(bytes).unwrap_or(usize::MAX).div_ceil(self.block_size).saturating_add(commit)
     }
 
     /// Read a bounded file twice: first verify its committed CRC without
@@ -1818,12 +1852,12 @@ impl<const FILES: usize> VolumeOf<FILES> {
         }
     }
 
-    /// The longest free run clear of `avoid`, the lowest of equals.
-    #[cfg(any(test, wolffs_writer))]
-    fn longest_free(&self, avoid: &[(u64, u64)]) -> Option<(u64, u64)> {
-        let nothing = Before::new();
+    /// The longest free run clear of `keep`, the lowest of equals.
+    #[cfg(any(test, wolfos_desktop))]
+    fn longest_free(&self, keep: (u64, u64)) -> Option<(u64, u64)> {
+        let (nothing, keep) = (Before::new(), [keep]);
         let (mut best, mut from) = (None, SLOTS);
-        while let Some((first, length)) = self.gap(from, || self.taken(avoid, &nothing)) {
+        while let Some((first, length)) = self.gap(from, || self.taken(&keep, &nothing)) {
             if best.is_none_or(|(_, longest)| length > longest) {
                 best = Some((first, length));
             }
@@ -1849,22 +1883,28 @@ impl<const FILES: usize> VolumeOf<FILES> {
         if self.free_blocks() < count + keep.1 {
             return Err(Error::NoSpace);
         }
-        // The kept run first, then each run as it is taken.
-        let mut avoid = [(0u64, 0u64); MAX_RUNS + 1];
-        avoid[0] = keep;
-        let mut left = count;
-        let mut taken = 0;
-        while left != 0 {
-            if taken == MAX_RUNS {
-                return Err(Error::TooFragmented);
+        // The longest there are, the lowest of equals first, in one look
+        // through all of them.
+        let (nothing, keep) = (Before::new(), [keep]);
+        let (mut found, mut from) = (0, SLOTS);
+        while let Some(run) = self.gap(from, || self.taken(&keep, &nothing)) {
+            let at = runs[..found].partition_point(|better| better.1 >= run.1);
+            if at < MAX_RUNS {
+                found = (found + 1).min(MAX_RUNS);
+                runs[at..found].rotate_right(1);
+                runs[at] = run;
             }
-            let (first, length) = self.longest_free(&avoid[..=taken]).ok_or(Error::NoSpace)?;
-            runs[taken] = (first, length.min(left));
-            avoid[taken + 1] = runs[taken];
-            left -= runs[taken].1;
-            taken += 1;
+            from = run.0 + run.1;
         }
-        Ok(taken)
+        let mut left = count;
+        for (taken, run) in runs[..found].iter_mut().enumerate() {
+            run.1 = run.1.min(left);
+            left -= run.1;
+            if left == 0 {
+                return Ok(taken + 1);
+            }
+        }
+        Err(if found == MAX_RUNS { Error::TooFragmented } else { Error::NoSpace })
     }
 
     /// Write the directory, as a change left it, to the `count` blocks from
@@ -1918,8 +1958,10 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let dated = self.entries.iter().any(|e| e.date != 0);
         // And every one before ADR-0534 `SEALED`.
         let sealed = self.entries.iter().any(|e| e.tag != 0);
-        let refused = self.dated || self.sealed || self.many || self.paged;
-        if (older_reads_committed && !older_reads_new && !refused) || wide || long || many || (dated && !self.dated) || (sealed && !self.sealed) {
+        // And every one before ADR-0557 `SPLIT`.
+        let split = self.split;
+        let refused = self.dated || self.sealed || self.many || self.paged || self.told_split;
+        if (older_reads_committed && !older_reads_new && !refused) || wide || long || many || (dated && !self.dated) || (sealed && !self.sealed) || (split && !self.told_split) {
             if self.generation == u64::MAX - 1 {
                 return Err(Error::GenerationExhausted);
             }
@@ -1939,6 +1981,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
                 sealed: sealed || self.sealed,
                 many: many || self.many,
                 paged: self.paged,
+                split: split || self.told_split,
             }
             .encode(scratch);
             let other = 1 - self.slot;
@@ -1954,6 +1997,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             self.dated |= dated;
             self.sealed |= sealed;
             self.many |= many;
+            self.told_split |= split;
         }
         let generation = self.generation + 1;
         let mut pages = self.pages;
@@ -1983,6 +2027,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             sealed,
             many: false,
             paged,
+            split,
         }
         .encode(scratch);
         if dev.write(slot, scratch).is_err() || dev.flush().is_err() {
@@ -2000,7 +2045,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         self.long = false;
         self.dated = dated;
         self.sealed = sealed;
-        (self.many, self.paged, self.pages) = (false, paged, pages);
+        (self.many, self.paged, self.pages, self.told_split) = (false, paged, pages, split);
         self.changed = [0; MAX_PAGES / 64];
         #[cfg(any(test, wolfos_desktop))]
         {
@@ -2658,21 +2703,21 @@ mod tests {
     }
 
     /// `snapshot` of a volume already mounted.
-    fn snapshot_of(volume: &Volume, dev: &mut Mem) -> Vec<(String, Vec<u8>)> {
+    fn snapshot_of<const FILES: usize>(volume: &VolumeOf<FILES>, dev: &mut Mem) -> Vec<(String, Vec<u8>)> {
         let mut scratch = vec![0u8; dev.size];
         let mut buf = [0u8; PATH_BYTES];
         let mut files: Vec<(String, Vec<u8>)> = volume
             .entries
             .iter()
             .filter(|e| e.used())
-            .map(|e| (volume.path(&e, &mut buf).expect("path").to_string(), e.dir))
+            .map(|e| (volume.path(&e, &mut buf).expect("path").to_string(), e.dir, e.size))
             .collect::<Vec<_>>()
             .into_iter()
-            .map(|(path, dir)| {
+            .map(|(path, dir, size)| {
                 if dir {
                     return (format!("{path}/"), Vec::new());
                 }
-                let mut out = vec![0u8; 8192];
+                let mut out = vec![0u8; size as usize];
                 let n = volume.read(dev, &mut scratch, &path, &mut out).expect("reads");
                 out.truncate(n);
                 (path, out)
@@ -4180,7 +4225,7 @@ mod tests {
     /// Fill a volume with files of `each` blocks while each still fits one
     /// run, then remove every other one: free space in holes, and no file
     /// split yet.
-    fn holes(dev: &mut Mem, volume: &mut Volume, scratch: &mut [u8], each: usize) -> usize {
+    fn holes<const FILES: usize>(dev: &mut Mem, volume: &mut VolumeOf<FILES>, scratch: &mut [u8], each: usize) -> usize {
         let mut n = 0;
         loop {
             let name = format!("f{n:02}");
@@ -4200,8 +4245,27 @@ mod tests {
         n
     }
 
+    type Many = VolumeOf<1024>;
+
+    /// A volume with 80 holes of one block, and one that takes the directory
+    /// twice.
+    fn many_holes(dev: &mut Mem, scratch: &mut [u8]) -> Many {
+        let mut volume = Many::mount(dev, scratch).unwrap();
+        for n in 0..160 {
+            volume.write(dev, scratch, &format!("f{n}"), &pattern(BS - 7, n as u8)).unwrap();
+        }
+        for n in (0..160).step_by(2) {
+            volume.remove(dev, scratch, &format!("f{n}")).unwrap();
+        }
+        while let Some((_, length)) = volume.longest_free((0, 0)).filter(|run| run.1 > 60) {
+            let name = format!("room{length}");
+            volume.write(dev, scratch, &name, &pattern((length as usize - 50) * BS, 1)).unwrap();
+        }
+        volume
+    }
+
     /// The free runs of the committed state, lowest first.
-    fn free_runs(volume: &Volume) -> Vec<(u64, u64)> {
+    fn free_runs<const FILES: usize>(volume: &VolumeOf<FILES>) -> Vec<(u64, u64)> {
         let mut runs = Vec::new();
         let mut start = None;
         for block in SLOTS..=volume.blocks {
@@ -4234,12 +4298,12 @@ mod tests {
         runs
     }
 
-    fn runs_at(volume: &Volume, path: &str) -> Vec<(u64, u64)> {
+    fn runs_at<const FILES: usize>(volume: &VolumeOf<FILES>, path: &str) -> Vec<(u64, u64)> {
         let (parent, name) = resolve(&volume.entries, volume.root, path).unwrap();
         runs_of(&volume.entries, lookup(&volume.entries, volume.root, parent, name).unwrap(), volume.block_size).collect()
     }
 
-    fn records(volume: &Volume) -> usize {
+    fn records<const FILES: usize>(volume: &VolumeOf<FILES>) -> usize {
         volume.extent_records()
     }
 
@@ -4351,14 +4415,14 @@ mod tests {
     #[test]
     fn a_file_in_too_many_runs_is_refused_and_writes_nothing() {
         // One-block holes: every block of a large file is a run of its own.
-        let (mut dev, mut volume, mut scratch) = fresh(96);
-        holes(&mut dev, &mut volume, &mut scratch, 1);
+        let (mut dev, _, mut scratch) = fresh(480);
+        let volume = many_holes(&mut dev, &mut scratch);
         assert!(free_runs(&volume).len() > MAX_RUNS + 2, "{:?}", free_runs(&volume));
         let mut most = 0;
         let mut refused = None;
         for count in 1..=volume.free_blocks() {
             let mut trial = dev.clone();
-            let mut trial_volume = Volume::mount(&mut trial, &mut scratch).unwrap();
+            let mut trial_volume = Many::mount(&mut trial, &mut scratch).unwrap();
             trial.writes.clear();
             let data = pattern(count as usize * BS, count as u8);
             match trial_volume.write(&mut trial, &mut scratch, "big", &data) {
@@ -4366,7 +4430,7 @@ mod tests {
                     let runs = runs_at(&trial_volume, "big");
                     assert!(runs.len() <= MAX_RUNS);
                     assert_eq!(records(&trial_volume), (runs.len() - 1).div_ceil(RUNS_PER_RECORD));
-                    let mounted = Volume::mount(&mut trial, &mut scratch).unwrap();
+                    let mounted = Many::mount(&mut trial, &mut scratch).unwrap();
                     let mut out = vec![0u8; count as usize * BS];
                     mounted.read(&mut trial, &mut scratch, "big", &mut out).unwrap();
                     assert_eq!(out, data);
@@ -4374,7 +4438,8 @@ mod tests {
                 }
                 Err(error) => {
                     assert!(trial.writes.is_empty(), "{error:?}");
-                    assert_eq!(snapshot(&mut trial), snapshot(&mut dev.clone()));
+                    let left = Many::mount(&mut trial, &mut scratch).unwrap();
+                    assert_eq!(snapshot_of(&left, &mut trial), snapshot_of(&volume, &mut dev.clone()));
                     refused = Some((count, error));
                     break;
                 }
@@ -4384,6 +4449,87 @@ mod tests {
         assert_eq!(most, MAX_RUNS);
         let (count, error) = refused.unwrap();
         assert_eq!(error, Error::TooFragmented, "at {count} of {} free", volume.free_blocks());
+    }
+
+    /// The generation a kernel from before ADR-0557 would mount: it takes
+    /// `SPLIT` for a part of the length, and a file has 5 records at most.
+    fn few_runs_kernel_mounts(dev: &mut Mem) -> Option<u64> {
+        let mut read = |slot: u64| {
+            let (size, blocks) = (dev.size, dev.blocks());
+            let raw = dev.block(slot);
+            (u32_at(raw, 20) & SPLIT == 0).then(|| Super::read(raw, size, blocks, 1024)).flatten()
+        };
+        (0..SLOTS).filter_map(&mut read).map(|found| found.generation).max()
+    }
+
+    #[test]
+    fn a_file_in_more_runs_than_older_kernels_read_is_kept_from_them() {
+        let (mut dev, _, mut scratch) = fresh(480);
+        let mut volume = many_holes(&mut dev, &mut scratch);
+        // As many as they read: nothing is said.
+        let whole = dev.clone();
+        let blocks = (1..).find(|&blocks| {
+            let mut trial = whole.clone();
+            let mut trying = Many::mount(&mut trial, &mut scratch).unwrap();
+            trying.write(&mut trial, &mut scratch, "big", &pattern(blocks * BS, 2)).unwrap();
+            runs_at(&trying, "big").len() == 17
+        }).unwrap();
+        volume.write(&mut dev, &mut scratch, "few", &pattern((blocks - 1) * BS, 1)).unwrap();
+        assert_eq!((runs_at(&volume, "few").len(), few_runs_kernel_mounts(&mut dev)), (16, Some(volume.generation())));
+        volume.remove(&mut dev, &mut scratch, "few").unwrap();
+        // One more, with the power gone at each write: they mount the state
+        // before it or nothing, and this one that or the new one.
+        let before = snapshot_of(&volume, &mut dev);
+        let (newest, data) = (volume.generation(), pattern(blocks * BS, 2));
+        let whole = dev.clone();
+        let mut writes = 0;
+        loop {
+            let mut trial = whole.clone();
+            let mut trying = Many::mount(&mut trial, &mut scratch).unwrap();
+            trial.writes_left = Some(writes);
+            let done = trying.write(&mut trial, &mut scratch, "big", &data).is_ok();
+            (trial.writes_left, trial.fail_read) = (None, None);
+            let mut mounted = Many::mount(&mut trial, &mut scratch).unwrap();
+            assert!(few_runs_kernel_mounts(&mut trial).is_none_or(|old| old == newest && mounted.find("big").is_none()));
+            if !done {
+                // The last write may have come whole.
+                assert!(mounted.find("big").is_some() || snapshot_of(&mounted, &mut trial) == before);
+                writes += 1;
+                continue;
+            }
+            assert_eq!((runs_at(&mounted, "big").len(), few_runs_kernel_mounts(&mut trial)), (17, None));
+            let mut out = vec![0; data.len()];
+            mounted.read(&mut trial, &mut scratch, "big", &mut out).unwrap();
+            assert!(out == data);
+            // Written a part at a time it goes there too, and leaves room for
+            // the directory.
+            let data = pattern((blocks + 12) * BS, 3);
+            let mut out = vec![0; data.len()];
+            let mut parts = whole.clone();
+            let mut volume = Many::mount(&mut parts, &mut scratch).unwrap();
+            volume.draft(1).unwrap();
+            for part in data.chunks(3 * BS) {
+                volume.append(&mut parts, &mut scratch, 1, part).unwrap();
+            }
+            volume.finish(&mut parts, &mut scratch, 1, "big").unwrap();
+            assert!(runs_at(&volume, "big").len() > 16 && few_runs_kernel_mounts(&mut parts).is_none(), "{}", runs_at(&volume, "big").len());
+            Many::mount(&mut parts, &mut scratch).unwrap().read(&mut parts, &mut scratch, "big", &mut out).unwrap();
+            assert!(out == data);
+            // Without its mark it is not what a commit writes.
+            let mut bad = trial.clone();
+            let slot = mounted.slot;
+            let sb = Super::read(bad.block(slot), BS, 480, 1024).unwrap();
+            Super { split: false, ..sb }.encode(bad.block(slot));
+            assert_eq!(Many::mount(&mut bad, &mut scratch).err(), Some(Error::Corrupt));
+            // It is gone: once mounted again, the next change says so.
+            mounted.remove(&mut trial, &mut scratch, "big").unwrap();
+            let mut mounted = Many::mount(&mut trial, &mut scratch).unwrap();
+            assert_eq!((mounted.split, few_runs_kernel_mounts(&mut trial)), (false, None));
+            mounted.mkdir(&mut trial, &mut scratch, "d").unwrap();
+            assert_eq!(few_runs_kernel_mounts(&mut trial), Some(mounted.generation()));
+            break;
+        }
+        assert!(writes > 17);
     }
 
     #[test]
@@ -4613,7 +4759,7 @@ mod tests {
     /// A volume whose only file `f` lies in one-block runs as `records`
     /// say: each record holds `per[i]` runs. It mounts or it does not.
     fn records_shaped(per: &[usize]) -> Option<Error> {
-        let (mut dev, mut volume, mut scratch) = fresh(96);
+        let (mut dev, mut volume, mut scratch) = fresh(256);
         let mut entries = [Entry::EMPTY; MAX_FILES];
         let mut next = 10u64;
         let mut take = || {
@@ -4632,16 +4778,17 @@ mod tests {
         }
         let entries = Table::encoded(&entries);
         let count = directory_blocks(&entries, BS);
-        volume.commit_table(&mut dev, &mut scratch, &entries, 60, count).unwrap();
+        volume.split = per.len() > FEW_RECORDS;
+        volume.commit_table(&mut dev, &mut scratch, &entries, 200, count).unwrap();
         Volume::mount(&mut dev, &mut scratch).err()
     }
 
     #[test]
     fn a_file_has_at_most_its_records_and_all_but_the_last_full() {
-        // Sixteen runs in five full records mount.
+        // 64 runs in 21 full records mount.
         assert_eq!(records_shaped(&[3; MAX_RECORDS]), None);
         assert_eq!(records_shaped(&[3, 3, 1]), None);
-        // A sixth record, though every run is sound and they add up.
+        // One record more, though every run is sound and they add up.
         assert_eq!(records_shaped(&[3; MAX_RECORDS + 1]), Some(Error::Corrupt));
         // A record before the last that is not full.
         assert_eq!(records_shaped(&[2, 1]), Some(Error::Corrupt));
