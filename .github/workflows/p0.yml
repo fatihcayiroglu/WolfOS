@@ -17,9 +17,9 @@ concurrency:
 jobs:
   build-and-boot:
     runs-on: ubuntu-24.04
-    # The gate is this job and `normal-boot`, both required, side by side:
-    # in one job they came too near the limit, which only stops a job that
-    # hangs between the steps' own timeouts.
+    # The gate is this job, `normal-boot` and `desktop-programs`, all required,
+    # side by side: in one job they came too near the limit, which only stops a
+    # job that hangs between the steps' own timeouts.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
@@ -417,13 +417,6 @@ jobs:
         run: make apic-calibration-smoke
       - name: BSP genuine two-stack involuntary xAPIC timer preemption proof (1 and 4 vCPUs)
         run: make apic-preempt-smoke
-      # Of the normal ISO, but in this job: the other is the longer one.
-      - name: The desktop hibernates on its disk and another QEMU goes on with it, with devices and 1, 2, 4, 8 and 16 CPUs; damaged, foreign and outdated states are refused (QEMU)
-        run: make desktop-hibernate-smoke
-      - name: A passphrase opens only when the machine started as it did, under OVMF with swtpm; kernel updates go on (QEMU)
-        run: make measured-start-smoke
-      - name: After the kernel had to stop, the screen says why, the machine starts again and the last log is in a file (QEMU)
-        run: make desktop-stop-smoke
       - name: Preserve ISO on failure
         if: failure()
         uses: actions/upload-artifact@v6
@@ -480,12 +473,6 @@ jobs:
         run: make desktop-touchpad-smoke
       - name: Programs that raise every exception they can end only themselves, on one processor and on another's
         run: make desktop-fault-smoke
-      - name: Windows programs on the desktop, on one processor and on two; Ninja builds a program with YASM that runs too
-        run: make desktop-windows-smoke
-      - name: Linux programs on the desktop, on one processor and on two, with the C library in them and beside them
-        run: make desktop-linux-smoke
-      - name: Programs for macOS on the desktop, on one processor and on two; ripgrep, fd and jq as they were published
-        run: make desktop-mac-smoke
       - name: A USB camera's pictures and microphone on the desktop, only with the user's consent; broken pictures, a second program, pulled out meanwhile
         run: make desktop-camera-smoke
       - name: A Bluetooth keyboard paired by the passkey on the screen and a mouse, on the desktop; out of reach, unplugged and forgotten
@@ -507,5 +494,59 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: wolfos-normal-boot-iso
+          path: out/*.iso
+          if-no-files-found: ignore
+
+  # Programs of other systems, long use, and what outlasts a stop, on the same ISO.
+  desktop-programs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install VM build tools
+        run: |
+          # Fail closed on hung mirrors without skipping any build/QEMU gate.
+          sudo timeout --signal=TERM --kill-after=15s 420s apt-get \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=40 \
+            -o Acquire::https::Timeout=40 update
+          sudo env DEBIAN_FRONTEND=noninteractive timeout \
+            --signal=TERM --kill-after=15s 720s apt-get \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=40 \
+            -o Acquire::https::Timeout=40 install -y --no-install-recommends \
+            xorriso qemu-system-x86 qemu-system-modules-spice seabios make git binutils swtpm ovmf 7zip clang lld
+          # Package mirrors occasionally take 7+ minutes fetching QEMU 11MB.
+          # Bounded 12-minute install timeout preserves fail-closed behavior;
+          # 30-minute job still has headroom for EVERY mandatory QEMU smoke.
+          # QEMU smoke runs from an ISO using PC BIOS, not GUI/audio backends.
+          # Explicitly fail if the headless emulator or ISO builder is absent.
+          command -v qemu-system-x86_64
+          command -v xorriso
+          command -v swtpm
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          # The second for the Windows programs WolfBridge is tested with, the
+          # third for one of those for macOS.
+          targets: x86_64-unknown-none, x86_64-pc-windows-msvc, i686-pc-windows-msvc, x86_64-apple-darwin
+          components: rust-src
+      - name: Windows programs on the desktop, on one processor and on two; Ninja builds a program with YASM that runs too
+        run: make desktop-windows-smoke
+      - name: Linux programs on the desktop, on one processor and on two, with the C library in them and beside them
+        run: make desktop-linux-smoke
+      - name: Programs for macOS on the desktop, on one processor and on two; ripgrep, fd and jq as they were published
+        run: make desktop-mac-smoke
+      - name: Programs, windows and files again and again on the desktop give back all memory and disk space, and the last round is as quick (QEMU)
+        run: make desktop-soak-smoke
+      - name: The desktop hibernates on its disk and another QEMU goes on with it, with devices and 1, 2, 4, 8 and 16 CPUs; damaged, foreign and outdated states are refused (QEMU)
+        run: make desktop-hibernate-smoke
+      - name: A passphrase opens only when the machine started as it did, under OVMF with swtpm; kernel updates go on (QEMU)
+        run: make measured-start-smoke
+      - name: After the kernel had to stop, the screen says why, the machine starts again and the last log is in a file (QEMU)
+        run: make desktop-stop-smoke
+      - name: Preserve ISO on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: wolfos-desktop-programs-iso
           path: out/*.iso
           if-no-files-found: ignore

@@ -652,6 +652,14 @@ desktop-idle-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_idle_smoke.py
 	python3 scripts/qemu_desktop_idle_smoke.py $(OUT)/wolfos-normal.iso
 
+# A person's work again and again gives all memory back (ADR-0547). Longer by
+# hand: scripts/qemu_desktop_soak_smoke.py ISO MINUTES [NUMBER].
+.PHONY: desktop-soak-smoke
+desktop-soak-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_soak_smoke.py
+	python3 scripts/qemu_desktop_soak_smoke.py $(OUT)/wolfos-normal.iso 2
+
 .PHONY: desktop-usb-smoke
 desktop-usb-smoke:
 	$(MAKE) iso FLAVOR=normal
