@@ -138,7 +138,8 @@ WolfOS is an independent Rust OS, not a Linux distribution. Build and own our na
 - A soak does a person's work again and again, in an order that can be repeated, and has to find all memory and disk space given back after each round (ADR-0547).
 - Networks over USB (ADR-0548): Ethernet adapters that speak ECM or NCM, and telephones that share their connection by RNDIS, plugged in at any time and before a built-in device. QEMU and software devices only. Not there: iPhones, adapters with only their maker's protocol, Wi-Fi sticks.
 - Bluetooth devices that are kept (ADR-0549): with a passphrase their keys lie on the disk sealed, and come back once it was typed; without one they are known until the restart as before. Devices in software on QEMU only. Not there: typing the passphrase itself on a Bluetooth keyboard after a start.
-- Older lines in WolfTerminal (ADR-0550): 4096 lines are kept, by Shift with Page, Home and End or the wheel; `clear` and signing out leave none. Not there: searching them, wrapping them again.
+- Older lines in WolfTerminal (ADR-0550): 4096 lines are kept, by Shift with Page, Home and End or the wheel; `clear` and signing out leave none. Not there: wrapping them again.
+- Finding words in WolfTerminal (ADR-0556): Ctrl+Shift+F looks through all lines, older and newer, with the four Turkish i alike. Host tests.
 - Programs read what is typed in WolfTerminal (ADR-0551): lines or keys, Ctrl-C and Ctrl-D, for the SDKs, WolfLinux (`termios`, a shell), WolfDarwin and WolfBridge (the console); `calc -`. Not there: Ctrl-Z, a second screen, the mouse.
 - Tabs and cookies in WolfBrowser (ADR-0552): up to 16 tabs; a cookie goes only to its own site while that is looked at, and all are gone with the window. Not there: staying signed in, a process to each tab.
 - A page for Bluetooth in WolfMonitor (ADR-0554), reached from WolfSettings: looks, pairs with the passkey and forgets, by keys or mouse alone. Devices in software on QEMU only.

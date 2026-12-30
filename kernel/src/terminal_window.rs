@@ -276,6 +276,14 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
         self.redraw(desktop)
     }
 
+    /// Choose and show a place where a word is (ADR-0556): which one, of how many.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn find<const N: usize>(&mut self, desktop: &mut Compositor<'_, N>, word: &[char], look: terminal::Seek) -> Result<(usize, usize), Error> {
+        let found = self.term.find(word, look);
+        self.redraw(desktop)?;
+        Ok(found)
+    }
+
     /// Choose nothing; whether anything was.
     #[cfg(any(test, wolfos_desktop))]
     pub fn choose_none<const N: usize>(&mut self, desktop: &mut Compositor<'_, N>) -> Result<bool, Error> {
@@ -1016,6 +1024,21 @@ pub mod desk {
     const HOME: u16 = 0x4a;
     const END: u16 = 0x4d;
     /// The mark at WolfTerminal's edge, and its least length.
+    use super::terminal::Seek;
+    /// The longest word WolfTerminal looks for, and the columns to show it in.
+    const FINDING: usize = 48;
+    const FINDING_COLS: usize = 96;
+    struct Finding {
+        word: [char; FINDING],
+        len: usize,
+        /// Which place it is, from the newest on, and how many there are.
+        of: (usize, usize),
+    }
+    impl Default for Finding {
+        fn default() -> Self {
+            Self { word: ['\0'; FINDING], len: 0, of: (0, 0) }
+        }
+    }
     const PLACE_WIDTH: u32 = 3;
     const PLACE_LEAST: u32 = 12;
     /// The number pad's 0 to 9: 1 first, 0 last.
@@ -1669,6 +1692,8 @@ pub mod desk {
         device_row: usize,
         device_said: &'static str,
         radio_page: bluetooth_page::Page,
+        /// What is looked for in WolfTerminal, while that is.
+        finding: Option<Finding>,
         /// The batteries' charge as the status bar shows it.
         charge: Option<(u8, Flow)>,
         /// The program that sees through the camera.
@@ -2314,6 +2339,7 @@ pub mod desk {
                 device_row: 0,
                 device_said: "",
                 radio_page: bluetooth_page::Page::new(),
+                finding: None,
                 charge: None,
                 watching: None,
                 cpu: CpuSample::new(),
@@ -3402,8 +3428,101 @@ pub mod desk {
             let long = (height * rows as u32 / whole).clamp(PLACE_LEAST, height);
             let top = (height - long) * (all - back) as u32 / all as u32;
             let colours = super::terminal_render::palette(self.theme());
+            painter.zoom(100);
             painter.fill((width - PLACE_WIDTH) as i32, 0, PLACE_WIDTH, height, colours[8]);
             painter.fill((width - PLACE_WIDTH) as i32, top as i32, PLACE_WIDTH, long, colours[15]);
+        }
+
+        /// What is looked for in WolfTerminal, over its last line; over its
+        /// first where the word is in the last.
+        fn paint_finding(&self, width: u32, painter: &mut Painter<'_, '_>) {
+            let Some(finding) = &self.finding else { return };
+            let (term, (_, line)) = (&self.term.term, self.term.cell());
+            let (cols, rows) = term.size();
+            let covered = (0..cols).any(|col| term.is_chosen(rows - 1, col));
+            let mut bar = super::Terminal::<FINDING_COLS, 2, { FINDING / 2 }>::new();
+            let language = self.setup.ease.language;
+            let mut put = |part: &[u8]| bar.feed(part);
+            put(b"\x1b[7m ");
+            words::say(b"Find:", language, &mut put);
+            put(b" ");
+            // A long one from its end, where it is written on.
+            for ch in &finding.word[finding.len.saturating_sub(30)..finding.len] {
+                put(ch.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            put(b"\x1b[4m \x1b[24m  ");
+            let mut said = Line::<40>::new();
+            if finding.of.1 != 0 {
+                let _ = core::fmt::Write::write_fmt(&mut said, format_args!("{} / {}", finding.of.0, finding.of.1));
+            } else if finding.len != 0 {
+                said.say(b"not there", language);
+            }
+            put(said.as_bytes());
+            // To its end, where the last one stays in its place.
+            while !bar.wraps_next() {
+                bar.feed(b" ");
+            }
+            let ground = super::terminal_render::palette(self.theme())[usize::from(super::terminal::DEFAULT_FG)];
+            let top = if covered { 0 } else { ((rows - 1) as u32 * line) as i32 };
+            painter.zoom(100);
+            painter.fill(0, top, width, line, ground);
+            painter.enter_part(0, top, width, line);
+            painter.zoom(self.term.zoom);
+            super::terminal_render::paint(&bar, None, (super::terminal_render::palette(self.theme())[0], self.theme()), painter);
+        }
+
+        /// Look for a word in WolfTerminal from now on, or for the next one.
+        fn find_in_terminal(&mut self, look: Seek) -> Result<(), DeskError> {
+            let finding = self.finding.get_or_insert_default();
+            finding.of = self.term.find(&mut self.desktop, &finding.word[..finding.len], look)?;
+            let (_, _, width, height) = self.desktop.bounds(TERMINAL_ID)?;
+            self.desktop.changed(TERMINAL_ID, Rect { x: 0, y: 0, width, height })?;
+            Ok(())
+        }
+
+        /// What is typed while a word is looked for: letters of it, Enter and
+        /// the arrows for another place, Ctrl+C to copy it and Escape to end.
+        #[inline(never)]
+        fn find_typed(&mut self, typed: &[u8]) -> Result<(), DeskError> {
+            let Some(finding) = &mut self.finding else { return Ok(()) };
+            let look = match typed {
+                b"\r" if self.shift => Seek::Newer,
+                b"\x1b[B" | b"\x1bOB" => Seek::Newer,
+                b"\r" | b"\x1b[A" | b"\x1bOA" | b"\x06" => Seek::Older,
+                b"\x08" | b"\x7f" => {
+                    finding.len = finding.len.saturating_sub(1);
+                    Seek::Here
+                }
+                // The word stays chosen, to be copied.
+                b"\x1b" => {
+                    self.finding = None;
+                    let (_, _, width, height) = self.desktop.bounds(TERMINAL_ID)?;
+                    return Ok(self.desktop.changed(TERMINAL_ID, Rect { x: 0, y: 0, width, height })?);
+                }
+                b"\x03" => return self.copy_chosen(),
+                _ => {
+                    let letters = core::str::from_utf8(typed).unwrap_or("").chars();
+                    let mut new = false;
+                    for (room, ch) in finding.word[finding.len..].iter_mut().zip(letters.take_while(|ch| !ch.is_control())) {
+                        *room = ch;
+                        finding.len += 1;
+                        new = true;
+                    }
+                    if !new {
+                        return Ok(());
+                    }
+                    Seek::Here
+                }
+            };
+            self.find_in_terminal(look)
+        }
+
+        fn copy_chosen(&mut self) -> Result<(), DeskError> {
+            let term = self.term.terminal();
+            if !self.editor.clip().set_from(&|put| { term.chosen_text(put); }) {
+                self.notify(b"Not copied: it is longer than the clipboard.")?;
+            }
+            Ok(())
         }
 
         /// Shift with a key that goes through WolfTerminal's older lines, a
@@ -3429,6 +3548,7 @@ pub mod desk {
                 TERMINAL_ID => {
                     self.term.paint(theme, painter);
                     self.paint_place(width, height, painter);
+                    self.paint_finding(width, painter);
                 }
                 MONITOR_ID => self.monitor.paint(theme, painter),
                 SETTINGS_ID => self.settings_window.paint(theme, painter),
@@ -4288,8 +4408,14 @@ pub mod desk {
                 Some(Delivery::Key { id: TERMINAL_ID, code, down: true }) if self.shift && !self.ctrl && self.look_back(code as u16)? => {}
                 _ => {
                     if let Some(bytes) = delivery.and_then(|d| self.term.deliver(d)) {
-                        // What is typed is seen.
-                        self.term.look_back(&mut self.desktop, isize::MIN)?;
+                        if self.finding.is_none() {
+                            if self.ctrl && self.shift && bytes.as_bytes() == b"\x06" {
+                                self.find_in_terminal(Seek::Here)?;
+                                return Ok(Outcome { repaint: self.compose(screen)?, ran, action });
+                            }
+                            // What is typed is seen.
+                            self.term.look_back(&mut self.desktop, isize::MIN)?;
+                        }
                         (ran, action) = self.terminal_input(Some(bytes.as_bytes()), facts)?;
                     }
                 }
@@ -4730,14 +4856,15 @@ pub mod desk {
         /// line that waited: the command it ran, and what the kernel must do.
         #[inline(never)]
         fn terminal_input(&mut self, bytes: Option<&[u8]>, facts: impl FnOnce() -> Facts) -> Result<(Option<&'static str>, Action), DeskError> {
+                        if let Some(typed) = bytes && self.finding.is_some() {
+                            self.find_typed(typed)?;
+                            return Ok((None, Action::None));
+                        }
                         // Ctrl+C is for what is chosen, if anything is, and
                         // Escape lets go of it; so does all else that is typed.
                         if let Some(typed) = bytes && self.term.terminal().has_chosen() {
                             if typed == b"\x03" {
-                                let term = self.term.terminal();
-                                if !self.editor.clip().set_from(&|put| { term.chosen_text(put); }) {
-                                    self.notify(b"Not copied: it is longer than the clipboard.")?;
-                                }
+                                self.copy_chosen()?;
                             }
                             self.term.choose_none(&mut self.desktop)?;
                             if matches!(typed, b"\x03" | b"\x1b") {
@@ -10009,6 +10136,59 @@ pub mod desk {
         }
 
         #[test]
+        fn a_word_is_looked_for_in_the_terminals_lines() {
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            for line in [&b"echo wolf one\r"[..], b"help\r", b"help\r", b"echo two\r"] {
+                type_line(&mut desk, line, &mut b.screen);
+            }
+            type_line(&mut desk, b"ec", &mut b.screen);
+            let before = b.screen.clone();
+            let shown = |desk: &Desk<'_>| {
+                let (row, rows) = (desk.terminal().size().1, desk.term.grid().1);
+                (0..row.min(rows)).filter(|&row| (0..80).any(|col| desk.terminal().is_chosen(row, col))).map(|row| latin5(&desk.terminal().row_text(row))).collect::<String>()
+            };
+            // Its letters do not come to the shell's line.
+            chord(&mut desk, &[LEFT_CTRL, LEFT_SHIFT], usage(b'f'), &mut b.screen);
+            assert!(b.screen != before && desk.finding.is_some());
+            type_line(&mut desk, b"wolf ox", &mut b.screen);
+            assert_eq!(desk.finding.as_ref().unwrap().of, (0, 0));
+            press(&mut desk, BACKSPACE, &mut b.screen);
+            // What it said, and before that what was typed.
+            assert_eq!((desk.finding.as_ref().unwrap().of, shown(&desk).trim_end()), ((1, 2), "wolf one"));
+            assert_ne!(desk.terminal().back().0, 0);
+            press(&mut desk, ENTER, &mut b.screen);
+            assert_eq!(desk.finding.as_ref().unwrap().of, (2, 2));
+            assert!(shown(&desk).contains("echo wolf one"));
+            // What is looked for is in the bar: black on grey.
+            let bar = |desk: &Desk<'_>, screen: &[u32]| {
+                let ((x, y, w, h), line) = (desk.window(TERMINAL_ID).unwrap(), desk.term.cell().1);
+                let rows = desk.term.grid().1 as u32;
+                assert!(h >= rows * line);
+                let colours = super::super::terminal_render::palette(desk.theme());
+                let row = |y: i32| &screen[y as usize * 1024 + x as usize..][..w as usize];
+                let place = y + ((rows - 1) * line) as i32;
+                [colours[0], colours[7]].map(|colour| (place..place + line as i32).map(|y| row(y).iter().filter(|&&p| p == colour).count()).sum::<usize>())
+            };
+            let [ink, ground] = bar(&desk, &b.screen);
+            assert!((60..600).contains(&ink) && ground > 4 * ink, "{ink} {ground}");
+            let second = b.screen.clone();
+            chord(&mut desk, &[LEFT_SHIFT], ENTER, &mut b.screen);
+            assert_eq!(desk.finding.as_ref().unwrap().of, (1, 2));
+            press(&mut desk, UP, &mut b.screen);
+            assert!(b.screen == second);
+            // Escape leaves it chosen, to be copied; the shell's line is as it was.
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(desk.finding.is_none() && desk.terminal().has_chosen());
+            chord(&mut desk, &[LEFT_CTRL], usage(b'c'), &mut b.screen);
+            assert_eq!(desk.editor.clipboard(), b"wolf o");
+            type_line(&mut desk, b"h", &mut b.screen);
+            let line = latin5(&desk.terminal().row_text(desk.terminal().cursor().0));
+            assert_eq!((desk.terminal().back().0, line.trim_end()), (0, "wolf:~$ ech"));
+        }
+
+        #[test]
         fn older_lines_of_the_terminal_are_a_key_or_the_wheel_away() {
             let mut b = bufs();
             let mut desk = open!(1024, 768, b).unwrap();
@@ -10042,6 +10222,13 @@ pub mod desk {
             assert_eq!(desk.terminal().back().0, 3);
             press(&mut desk, usage(b'a'), &mut b.screen);
             assert_eq!((desk.terminal().back().0, first(&desk)), (0, newest));
+            // The mark at the edge is there with larger letters too.
+            let theme = super::super::terminal_render::palette(desk.theme());
+            desk.change_setup(Setup { letters: 200, ..desk.setup }).unwrap();
+            shifted(&mut desk, PAGE_UP, &mut b.screen);
+            let (x, y, w, h) = desk.window(TERMINAL_ID).unwrap();
+            let edge = |x: i32| (y..y + h as i32).filter(|&y| b.screen[y as usize * 1024 + x as usize] == theme[15]).count();
+            assert!(edge(x + w as i32 - 1) >= PLACE_LEAST as usize && edge(x + w as i32 - 8) < edge(x + w as i32 - 1), "{} {}", edge(x + w as i32 - 1), desk.term.zoom);
             // Whoever signs in next has none of them.
             desk.sign_out();
             drop(desk);

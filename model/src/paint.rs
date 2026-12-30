@@ -426,6 +426,18 @@ impl<'a, 'g> Painter<'a, 'g> {
         self.origin = (x, y);
     }
 
+    /// Draw in a part of the window that was entered, given in its units at 100%,
+    /// as if that were a window: also in a picture of it.
+    pub fn enter_part(&mut self, x: i32, y: i32, width: u32, height: u32) {
+        let (window, small, strength) = (self.clip, self.small, self.strength);
+        let sized = |v: i32| v * i32::from(small) / 100;
+        let (left, top) = (self.origin.0 + sized(x), self.origin.1 + sized(y));
+        self.enter(left, top, sized(width as i32) as u32, sized(height as i32) as u32);
+        self.clip = self.clip.within(window);
+        self.shrink(small);
+        self.strength(strength);
+    }
+
     /// Let what is under text and shapes drawn next show through them.
     pub fn strength(&mut self, strength: u8) {
         self.strength = strength;
@@ -886,6 +898,31 @@ mod tests {
                 }));
             }
         }
+    }
+
+    #[test]
+    fn a_part_of_a_window_is_drawn_as_a_window_there() {
+        let mut glyphs = glyphs();
+        let mut draw = |small: Option<u16>, enter: &dyn Fn(&mut Painter<'_, '_>)| {
+            let map = map(640, 480, 100);
+            let mut pixels = vec![0u32; 640 * 480];
+            let mut p = Painter::new(&mut pixels, map, whole(map), &mut glyphs).unwrap();
+            p.enter(20, 30, 100, 80);
+            if let Some(small) = small {
+                p.shrink(small);
+            }
+            p.zoom(150);
+            enter(&mut p);
+            p.fill(0, 0, 10, 10, 0xffff_0000);
+            p.zoom(200);
+            p.pattern(6, 0, 6, 10, pattern(&CROSS), 0xffff_ffff);
+            p.fill(0, 18, 200, 10, 0xff00_ff00);
+            pixels
+        };
+        assert!(draw(None, &|p| p.enter_part(0, 60, 100, 20)) == draw(None, &|p| p.enter(20, 90, 100, 20)));
+        // What is larger than the window stays in it, and so does a small picture.
+        assert!(draw(None, &|p| p.enter_part(90, 70, 100, 20)) == draw(None, &|p| p.enter(110, 100, 10, 10)));
+        assert!(draw(Some(50), &|p| p.enter_part(0, 60, 200, 20)) == draw(None, &|p| (p.enter(20, 60, 100, 10), p.shrink(50)).1));
     }
 
     #[test]

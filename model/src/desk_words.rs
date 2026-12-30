@@ -117,6 +117,8 @@ const TURKISH: &[(&str, &str)] = &[
     ("The screen did not take that size", "Ekran o boyutu almadı"),
     ("A screen is too narrow to stand like that", "Ekran öyle durmak için çok dar"),
     ("The screen has its size from before again", "Ekran önceki boyutuna döndü"),
+    ("Find:", "Bul:"),
+    ("not there", "yok"),
     ("Not copied: it is longer than the clipboard.", "Kopyalanmadı: panodan uzun."),
     ("The screens stand as before again", "Ekranlar yine eskisi gibi duruyor"),
     ("writing your files to the disk first", "önce dosyalarınız diske yazılıyor"),
