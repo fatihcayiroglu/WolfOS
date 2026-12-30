@@ -115,7 +115,9 @@ def use_window(window: Window) -> None:
     window.press("ctrl", "m")
     with window.changes("the menu", (140, 28, 220, 60)):
         window.click(138, 12)
-    window.click(160, 40)
+    # The mouse and the keys are two devices: each waits until the other was heard.
+    with window.changes("the window without the menu", (190, 28, 220, 60)):
+        window.click(160, 40)
     # The panel is a window of its own, a little to the right and below.
     panel = Window(window.person, 560, 400, LEFT + 40, TOP + 30)
     window.press("ctrl", "o")
@@ -129,7 +131,9 @@ def use_window(window: Window) -> None:
     with window.changes("the words marked", (224, 196, 300, 212)):
         window.drag(226, 204, 300, 204)
     window.press("ctrl", "c")
-    window.click(380, 280)
+    time.sleep(0.5)
+    with window.changes("the words not marked", (224, 196, 300, 212)):
+        window.click(380, 280)
     window.press("spc")
     with window.changes("the words again", (224, 212, 424, 240)):
         window.press("ctrl", "v")

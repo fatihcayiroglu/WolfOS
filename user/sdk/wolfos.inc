@@ -47,7 +47,7 @@
 .equ SYS_KILL, 76          # (child) -> 0
 
 # The time of day (ADR-0433).
-.equ SYS_TIME, 73          # (0 UTC, 1 local) -> seconds since 1970
+.equ SYS_TIME, 73          # (0 UTC, 1 local) -> seconds since 1970; 2: hundredths, UTC
 
 # Random numbers fit for keys (ADR-0462).
 .equ SYS_RANDOM, 82        # (buffer, length 1..256) -> length, or -ENODEV

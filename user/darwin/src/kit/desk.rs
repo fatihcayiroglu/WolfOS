@@ -81,6 +81,9 @@ struct Desk {
     changes: isize,
     /// A key that is held, when it is written again, and what it is.
     again: Option<(f64, u16)>,
+    /// The server's answer to this comes after all that a person did before: a
+    /// key may be up by now. 0 if nothing is asked.
+    asks: u32,
 }
 // SAFETY: only the first thread draws windows; the lock keeps others out.
 unsafe impl Send for Desk {}
@@ -201,6 +204,16 @@ impl Desk {
                     self.free.push(id);
                 }
             }
+            (id, 0) if id == self.asks => {
+                self.asks = 0;
+                if let Some((at, key)) = self.again
+                    && let Some(window) = self.board
+                    && crate::found::dates::right_now() >= at
+                {
+                    self.again = Some((crate::found::dates::right_now() + 0.04, key));
+                    tell(self.key(window, key, true, true));
+                }
+            }
             (REGISTRY, 0) => {
                 let (name, next) = told.text(1);
                 if let Some(at) = GLOBALS.iter().position(|one| one.0 == name) {
@@ -308,6 +321,8 @@ impl Desk {
             1 => {
                 self.serial = told.number(0);
                 self.board = self.of_surface(told.number(1));
+                // A key pressed in the window before is not held in this one.
+                self.again = None;
                 if let Some(window) = self.board {
                     tell(News::Focus { window, on: true });
                 }
@@ -411,15 +426,13 @@ pub fn is_there() -> bool {
 fn take() -> bool {
     let mut desk = DESK.take();
     if let Some(desk) = desk.as_mut() {
-        if !desk.hear(false) || !desk.flush() {
-            gone();
+        let hears = desk.hear(false);
+        if desk.asks == 0 && desk.again.is_some_and(|again| crate::found::dates::right_now() >= again.0) {
+            desk.asks = desk.new_id();
+            desk.out.ask(DISPLAY, 0).number(desk.asks);
         }
-        if let Some((at, key)) = desk.again
-            && let Some(window) = desk.board
-            && crate::found::dates::right_now() >= at
-        {
-            desk.again = Some((crate::found::dates::right_now() + 0.04, key));
-            NEWS.take().push(desk.key(window, key, true, true));
+        if !hears || !desk.flush() {
+            gone();
         }
     }
     drop(desk);
@@ -427,7 +440,7 @@ fn take() -> bool {
 }
 /// When a held key is written the next time.
 pub fn next_time() -> f64 {
-    DESK.take().as_ref().and_then(|desk| desk.again).map_or(f64::INFINITY, |again| again.0)
+    DESK.take().as_ref().filter(|desk| desk.asks == 0).and_then(|desk| desk.again).map_or(f64::INFINITY, |again| again.0)
 }
 pub fn holds() -> u32 {
     DESK.take().as_ref().map_or(0, |desk| desk.held)

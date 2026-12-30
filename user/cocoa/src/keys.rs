@@ -144,9 +144,9 @@ mod tests {
     fn a_servers_map_is_understood() {
         let mut keys = Keys::default();
         // A Turkish keyboard's key for the letter without its dot.
-        keys.press(0x0c, true, "ı");
-        keys.press(0xe6, true, "");
-        keys.press(0x14, true, "@");
+        keys.press(0x0c, true, 0, "ı");
+        keys.press(0xe6, true, 0x40, "");
+        keys.press(0x14, true, 0x40, "@");
         let map = Map::read(&keys.map());
         let key = |usb| linux(usb) as u16;
         assert_eq!(map.writes(key(4), 0), Some('a'));

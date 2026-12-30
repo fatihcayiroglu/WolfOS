@@ -5482,7 +5482,7 @@ pub mod desk {
                     _ => {
                         if let Some(slot) = program(target) {
                             for ch in part {
-                                self.windows.push(slot, app_windows::Event::key(0, true, ch.encode_utf8(&mut [0; 4]).as_bytes()));
+                                self.windows.push(slot, app_windows::Event::key(0, true, 0, ch.encode_utf8(&mut [0; 4]).as_bytes()));
                             }
                         }
                     }
@@ -7544,7 +7544,7 @@ pub mod desk {
             // A program hears its window gain or lose the keyboard.
             for (app, focused) in [(self.active, false), (now, true)] {
                 if let Some(slot) = app.and_then(program) {
-                    self.windows.push(slot, app_windows::Event::focus(focused));
+                    self.windows.push(slot, app_windows::Event::focus(focused, self.program_keys.held()));
                 }
             }
             for app in APPS {
@@ -7975,7 +7975,7 @@ pub mod desk {
                 let paste = text[..n] == [CTRL_V] || (usage == INSERT && self.shift && !self.ctrl);
                 self.editor.clip().pressed(slot as u32, paste);
             }
-            self.windows.push(slot, app_windows::Event::key(usage, down, &text[..n]));
+            self.windows.push(slot, app_windows::Event::key(usage, down, self.program_keys.held(), &text[..n]));
         }
 
         /// What sets the text of programs' windows; without it only plain
@@ -10503,7 +10503,7 @@ pub mod desk {
                 desk.after().unwrap();
             };
             let first = desk.program_create(6, 200, 120, b"One").unwrap();
-            assert_eq!(events(&mut desk, 6, first), [Event::focus(true)], "dark is how it starts");
+            assert_eq!(events(&mut desk, 6, first), [Event::focus(true, 0)], "dark is how it starts");
             look(&mut desk, Ease { light: true, ..Ease::PLAIN }, 150);
             assert_eq!(events(&mut desk, 6, first), [Event::look(1, 150)]);
             desk.after().unwrap();
@@ -10685,13 +10685,18 @@ pub mod desk {
             // A list that doesn't check draws nothing.
             assert!(matches!(desk.program_draw(pid, handle, &[0xee]), Err(ProgramError::List(_))));
             // The first event says it has the keyboard; a key types text.
-            assert_eq!(events(&mut desk, pid, handle), [app_windows::Event::focus(true)]);
+            assert_eq!(events(&mut desk, pid, handle), [app_windows::Event::focus(true, 0)]);
             desk.key(usage(b'a'), true, facts, &mut b.screen).unwrap();
             desk.key(usage(b'a'), false, facts, &mut b.screen).unwrap();
             assert_eq!(
                 events(&mut desk, pid, handle),
-                [app_windows::Event::key(usage(b'a'), true, b"a"), app_windows::Event::key(usage(b'a'), false, b"")]
+                [app_windows::Event::key(usage(b'a'), true, 0, b"a"), app_windows::Event::key(usage(b'a'), false, 0, b"")]
             );
+            // With each key it hears which modifiers are held.
+            for (key, down) in [(LEFT_CTRL, true), (usage(b'g'), true), (usage(b'g'), false), (LEFT_CTRL, false)] {
+                desk.key(key, down, facts, &mut b.screen).unwrap();
+            }
+            assert_eq!(events(&mut desk, pid, handle).iter().map(|e| e.bytes[8]).collect::<Vec<_>>(), [1, 1, 1, 0]);
             // A click lands at window coordinates.
             click(&mut desk, x + 5, y + 7, &mut b.screen);
             let got = events(&mut desk, pid, handle);
@@ -10745,7 +10750,7 @@ pub mod desk {
             assert!(desk.set_scale(150).unwrap());
             let (pid, app) = (6, PROGRAM_IDS[0]);
             let handle = desk.program_create(pid, 200, 120, b"Demo").unwrap();
-            assert_eq!(events(&mut desk, pid, handle), [E::scale(150), E::focus(true)]);
+            assert_eq!(events(&mut desk, pid, handle), [E::scale(150), E::focus(true, 0)]);
             assert_eq!((desk.desktop.detail(app), desk.desktop.pixels(app).unwrap().len()), (Ok(150), 4 * PROGRAM_PIXELS));
             // A list in units gives the surface's pixels, and the screen has
             // the same ones.

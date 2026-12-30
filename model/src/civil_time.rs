@@ -165,7 +165,11 @@ impl Wall {
     }
 
     pub fn now(self, ticks: u64) -> Option<u64> {
-        (self.base != 0).then(|| self.base.saturating_add(ticks) / Self::HZ)
+        self.hundredths(ticks).map(|now| now / Self::HZ)
+    }
+    /// The same in hundredths of a second.
+    pub fn hundredths(self, ticks: u64) -> Option<u64> {
+        (self.base != 0).then(|| self.base.saturating_add(ticks))
     }
 }
 
@@ -336,6 +340,9 @@ mod tests {
         wall.follow(1_800_000_012, 1250);
         assert_eq!(wall.now(1250), Some(1_800_000_012));
         assert_eq!(Wall::with(wall.base()), wall);
+        assert_eq!(wall.hundredths(51).unwrap(), wall.hundredths(50).unwrap() + 1);
+        assert_eq!(wall.hundredths(51).map(|now| now / 100), wall.now(51));
+        assert_eq!(Wall::default().hundredths(51), None);
     }
 
     #[test]

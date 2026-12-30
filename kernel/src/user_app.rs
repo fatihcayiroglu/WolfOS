@@ -785,7 +785,11 @@ pub fn set_wall(unix: u64) {
 
 /// Seconds since 1970 in UTC, if the machine has a clock.
 pub fn wall() -> Option<u64> {
-    Wall::with(WALL.load(Ordering::Relaxed)).now(ticks())
+    wall_hundredths().map(|now| now / Wall::HZ)
+}
+/// The same in hundredths of a second.
+fn wall_hundredths() -> Option<u64> {
+    Wall::with(WALL.load(Ordering::Relaxed)).hundredths(ticks())
 }
 
 /// The time zone programs are told local time in.
@@ -2858,10 +2862,11 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
             return None;
         }
         SYS_TIME => {
-            registers.rax = match (arg0, arg1, wall()) {
-                (0, 0, Some(now)) => now,
-                (1, 0, Some(now)) => civil_time::local(now, ZONE.load(Ordering::Relaxed) as i16),
-                (0 | 1, 0, None) => ENODEV,
+            registers.rax = match (arg0, arg1, wall_hundredths()) {
+                (0, 0, Some(now)) => now / Wall::HZ,
+                (1, 0, Some(now)) => civil_time::local(now / Wall::HZ, ZONE.load(Ordering::Relaxed) as i16),
+                (2, 0, Some(now)) => now,
+                (0..=2, 0, None) => ENODEV,
                 _ => user_syscall_abi::EINVAL,
             };
             return None;

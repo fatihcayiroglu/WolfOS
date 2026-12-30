@@ -95,7 +95,7 @@ def main() -> int:
         url, sha256 = LIBUI
         examples = checked(fetch(url), sha256, None)
         for name in WINDOWS:
-            (out / name).write_bytes(inside(examples, name))
+            (out / name).write_bytes(inside(examples, f"./{name}"))
         for name, url, sha256, part in PUBLISHED:
             (out / name).write_bytes(inside(checked(fetch(url), sha256, None), part))
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as error:

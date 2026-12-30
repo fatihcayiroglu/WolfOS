@@ -425,6 +425,8 @@ struct wolf_event {
     u8 dropped, waiting;
 };
 enum { EV_KEY = 1, EV_POINTER = 2, EV_BUTTON = 3, EV_CLOSE = 4, EV_RESIZE = 5, EV_FOCUS = 6, EV_SCALE = 7, EV_WHEEL = 8, EV_LOOK = 9 };
+/* EV_KEY and EV_FOCUS: `buttons` has the modifiers held, a bit for each as USB
+ * has them, from the left Ctrl on. */
 /* EV_SCALE (ADR-0457): the window has x pixels to a hundred units now, 100
  * until told. What was drawn stays; drawn again, it has the new detail. */
 /* EV_WHEEL (ADR-0468): (i16)code steps, positive towards the user, at x, y. */

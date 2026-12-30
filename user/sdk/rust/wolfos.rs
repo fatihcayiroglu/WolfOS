@@ -169,6 +169,8 @@ pub fn ticks() -> u64 { call(sys::TICKS, 0, 0, 0) as u64 }
 /// Seconds since 1970 in UTC (ADR-0433); an errno without a clock. To
 /// measure how long something took, use `ticks`.
 pub fn time() -> Result<u64, u64> { check(call(sys::TIME, 0, 0, 0)) }
+/// The same in hundredths of a second, which begin with the ticks.
+pub fn exact_time() -> Result<u64, u64> { check(call(sys::TIME, 2, 0, 0)) }
 /// The same as clocks where the user is show it.
 pub fn local_time() -> Result<u64, u64> { check(call(sys::TIME, 1, 0, 0)) }
 
@@ -853,6 +855,8 @@ pub struct Event {
     pub code: u16,
     pub x: i16,
     pub y: i16,
+    /// Of keys and the focus: the modifiers held, a bit for each as USB has them,
+    /// from the left Ctrl on.
     pub buttons: u8,
     pub text: [u8; 4],
     pub text_len: u8,

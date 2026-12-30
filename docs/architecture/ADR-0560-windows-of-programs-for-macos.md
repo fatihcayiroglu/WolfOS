@@ -35,12 +35,21 @@ those three libraries and expects their classes to be there with what they do.
   Stuckey (`user/cocoa/src/solve.rs`). Rules that share nothing are solved apart, so
   that what goes across is not mixed with what goes up.
 - **To WolfOS it is a client of WolfLinux's Wayland server** (ADR-0558), in its own
-  process. So it has the rights of every other program and no more, and the kernel gives
-  nothing new. The menu stands in the window, as WolfOS has none at the top of the
+  process. So it has the rights of every other program and no more, and the kernel has
+  no new call. The menu stands in the window, as WolfOS has none at the top of the
   screen, and its keys are Ctrl's where a Mac's are Command's.
 - **Panels for files show what `mac` lets the program see**: the files of
   `data/mac`, not the person's.
 - `std::thread`, its locks and `std::system_error` join what is here of the C++ library.
+- **A window hears which modifiers are held** with each key and with the keyboard
+  itself, in a byte of the event that was empty: Ctrl held while one window goes
+  and the next one gets the keyboard counts there. 128 events wait for a program
+  that is busy, not 32.
+- **A held key is written again** only once the server has told all that a person did
+  before, and only in the window it was pressed in.
+- `TIME` also says hundredths of a second (ADR-0433). Programs for Linux and Windows
+  used to guess them, and their time of day jumped by up to a second soon after they
+  started.
 
 ## Evidence
 

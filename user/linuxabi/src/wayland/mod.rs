@@ -35,8 +35,8 @@ const DEEP: usize = 16;
 /// What the person does in a window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// USB's number, and what was written with it.
-    Key { key: u16, down: bool, text: [u8; 4], length: u8 },
+    /// USB's number, what was written with it, and USB's bits of what is held now.
+    Key { key: u16, down: bool, text: [u8; 4], length: u8, held: u8 },
     Pointer(i32, i32),
     /// 0 left, 1 right, 2 middle.
     Button { button: u16, down: bool, at: (i32, i32) },
@@ -44,7 +44,8 @@ pub enum Event {
     Wheel { steps: i32, at: (i32, i32) },
     Close,
     Size(i32, i32),
-    Focus(bool),
+    /// With what is held already.
+    Focus(bool, u8),
 }
 
 /// The windows and files a server needs.
@@ -164,6 +165,8 @@ pub struct Server<D: Desk> {
     /// The surface with the keyboard, the keys it knows to be down.
     focus: Option<u32>,
     pressed: Vec<u32>,
+    /// What the desktop says is held, as USB has it.
+    held: u8,
     /// The surface the pointer is over, and how many buttons are down.
     over_surface: Option<u32>,
     pointer: (i32, i32),
@@ -197,6 +200,7 @@ impl<D: Desk> Server<D> {
             keys: Keys::default(),
             focus: None,
             pressed: Vec::new(),
+            held: 0,
             over_surface: None,
             pointer: (0, 0),
             buttons: 0,
@@ -579,9 +583,9 @@ impl<D: Desk> Server<D> {
 
     fn event(&mut self, window: u32, event: Event) {
         match event {
-            Event::Key { key, down, text, length } => {
+            Event::Key { key, down, text, length, held } => {
                 let text = core::str::from_utf8(text.get(..length.into()).unwrap_or(&[])).unwrap_or("").to_owned();
-                self.key(window, key, down, &text);
+                self.key(window, key, down, held, &text);
             }
             Event::Pointer(x, y) => self.moves(window, (x, y)),
             Event::Button { button, down, at } => {
@@ -608,7 +612,10 @@ impl<D: Desk> Server<D> {
                 }
             }
             Event::Size(width, height) => self.resized(window, (width, height)),
-            Event::Focus(on) => self.focused(window, on),
+            Event::Focus(on, held) => {
+                self.held = held;
+                self.focused(window, on);
+            }
         }
     }
 
@@ -642,9 +649,9 @@ impl<D: Desk> Server<D> {
         }
         self.focus = surface;
         if let Some(surface) = surface {
-            // What was pressed elsewhere is not known here.
+            // Of what was pressed elsewhere only what is held counts here.
             self.pressed.clear();
-            self.keys.down = 0;
+            self.keys.hold(self.held);
             if let Some(text) = self.copied.clone() {
                 self.offer(&text);
             }
@@ -674,17 +681,19 @@ impl<D: Desk> Server<D> {
             self.output.put_with(Message::new(board, 0).number(1).number(size), file.clone());
         }
     }
-    fn key(&mut self, window: u32, key: u16, down: bool, text: &str) {
+    fn key(&mut self, window: u32, key: u16, down: bool, held: u8, text: &str) {
+        self.held = held;
         let number = keys::linux(key);
         if number == 0 || down == self.pressed.contains(&number) {
             // Programs repeat what is held themselves.
             return;
         }
-        if self.focus.is_none() {
+        // The news of its focus may still wait behind another window's.
+        if self.focus.is_none() || down && self.focus.and_then(|surface| self.root(surface)) != Some(window) {
             self.focus_on(Some(window));
         }
         let boards = self.all(|object| matches!(object, Object::Keyboard));
-        let (map, held) = self.keys.press(key, down, text);
+        let (map, held) = self.keys.press(key, down, held, text);
         if map {
             self.tell_map(&boards);
         }
