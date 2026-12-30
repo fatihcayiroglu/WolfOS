@@ -187,9 +187,33 @@ static NSMenu *menu(NSMenu *bar, NSString *title)
     return new;
 }
 
+/* The fonts of a family, told apart by weight and slant as programs do to choose one. */
+typedef const void *Ref;
+extern Ref CTFontDescriptorCreateWithAttributes(Ref), CTFontDescriptorCreateMatchingFontDescriptors(Ref, Ref), CTFontDescriptorCopyAttribute(Ref, Ref);
+extern Ref CTFontCreateWithFontDescriptor(Ref, CGFloat, const void *);
+extern unsigned CTFontGetSymbolicTraits(Ref);
+extern Ref kCTFontFamilyNameAttribute, kCTFontTraitsAttribute, kCTFontWeightTrait, kCTFontFormatAttribute;
+static void fonts(void)
+{
+    NSString *family = [[NSFont systemFontOfSize:12] familyName];
+    Ref wanted = CTFontDescriptorCreateWithAttributes(@{(id)kCTFontFamilyNameAttribute: family});
+    NSArray *all = (id)CTFontDescriptorCreateMatchingFontDescriptors(wanted, NULL);
+    unsigned seen = 0;
+    for (id one in all) {
+        NSNumber *format = (id)CTFontDescriptorCopyAttribute(one, kCTFontFormatAttribute);
+        NSDictionary *traits = (id)CTFontDescriptorCopyAttribute(one, kCTFontTraitsAttribute);
+        MUST(format && [format intValue] == 3 && traits);
+        unsigned looks = CTFontGetSymbolicTraits(CTFontCreateWithFontDescriptor(one, 12, NULL)) & 3;
+        MUST(([traits[(id)kCTFontWeightTrait] doubleValue] > 0.25) == (looks >> 1));
+        seen |= 1u << looks;
+    }
+    MUST([all count] == 4 && seen == 15);
+}
+
 int main(void)
 {
     @autoreleasepool {
+        fonts();
         NSApplication *app = [NSApplication sharedApplication];
         MUST(app == NSApp);
         [app setActivationPolicy:0];

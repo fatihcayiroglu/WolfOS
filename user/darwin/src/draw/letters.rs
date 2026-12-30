@@ -233,6 +233,9 @@ const SYMBOLIC: &str = "NSCTFontSymbolicTrait";
 const WEIGHT: &str = "NSCTFontWeightTrait";
 const WIDTH: &str = "NSCTFontProportionTrait";
 const SLANT: &str = "NSCTFontSlantTrait";
+const FORMAT: &str = "NSCTFontFormatAttribute";
+/// What Core Text calls a file with TrueType outlines, the only kind here.
+const TRUE_TYPE: i64 = 3;
 
 fn look_traits(look: Look) -> i64 {
     i64::from(look.slanted) | i64::from(look.bold) << 1 | i64::from(look.fixed) << 10
@@ -251,6 +254,7 @@ fn telling_of(look: Look) -> Id {
         (text::make(STYLE), text::make(style_name(look))),
         (text::make(SIZE), number::real(look.em)),
         (text::make(TRAITS), traits),
+        (text::make(FORMAT), number::whole(TRUE_TYPE)),
     ]))
 }
 fn make_told(all: Id) -> Id {
@@ -1068,7 +1072,7 @@ const NAMES: &[(&str, &str)] = &[
     ("NSKernAttributeName", "NSKern"), ("kCTKernAttributeName", "NSKern"), ("NSLigatureAttributeName", "NSLigature"), ("NSLinkAttributeName", "NSLink"), ("NSAttachmentAttributeName", "NSAttachment"),
     ("NSShadowAttributeName", "NSShadow"), ("NSToolTipAttributeName", "NSToolTip"), ("NSCursorAttributeName", "NSCursor"),
     ("NSFontNameAttribute", NAME), ("kCTFontNameAttribute", NAME), ("NSFontFamilyAttribute", FAMILY), ("kCTFontFamilyNameAttribute", FAMILY), ("NSFontSizeAttribute", SIZE), ("kCTFontSizeAttribute", SIZE),
-    ("NSFontFaceAttribute", STYLE), ("kCTFontStyleNameAttribute", STYLE), ("NSFontTraitsAttribute", TRAITS), ("kCTFontTraitsAttribute", TRAITS), ("NSFontSymbolicTrait", SYMBOLIC),
+    ("NSFontFaceAttribute", STYLE), ("kCTFontStyleNameAttribute", STYLE), ("kCTFontFormatAttribute", FORMAT), ("NSFontTraitsAttribute", TRAITS), ("kCTFontTraitsAttribute", TRAITS), ("NSFontSymbolicTrait", SYMBOLIC),
     ("kCTFontSymbolicTrait", SYMBOLIC), ("NSFontWeightTrait", WEIGHT), ("kCTFontWeightTrait", WEIGHT), ("NSFontWidthTrait", WIDTH), ("kCTFontWidthTrait", WIDTH), ("NSFontSlantTrait", SLANT),
     ("kCTFontSlantTrait", SLANT), ("kCTFontFamilyNameKey", "CTFontFamilyName"), ("kCTFontSubFamilyNameKey", "CTFontSubFamilyName"), ("kCTFontFullNameKey", "CTFontFullName"),
     ("kCTFontPostScriptNameKey", "CTFontPostScriptName"), ("kCTFontStyleNameKey", "CTFontStyleName"), ("kCTFontPreferredFamilyNameKey", "CTFontPreferredFamilyName"),

@@ -33,6 +33,7 @@ void CGContextDrawLinearGradient(CGContextRef, CGGradientRef, CGPoint, CGPoint, 
 + (NSFont *)systemFontOfSize:(CGFloat)size;
 + (NSFont *)boldSystemFontOfSize:(CGFloat)size;
 - (CGFloat)pointSize;
+- (NSString *)familyName;
 @end
 @interface NSEvent : NSObject
 - (NSPoint)locationInWindow;
