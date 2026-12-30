@@ -419,7 +419,7 @@ pub fn start(start: Start<'_>) -> Result<Rc<Child>, u32> {
 
 /// Which of WolfOS's programs runs a program: there is one for each width.
 /// What is wrong with a file that is neither, that one says.
-fn runner(path: &str) -> Option<&'static str> {
+pub fn runner(path: &str) -> Option<&'static str> {
     let (data, _) = files::open(path, files::How::There, false).ok()?;
     let bytes = data.bytes.borrow();
     if !bytes.starts_with(b"MZ") {

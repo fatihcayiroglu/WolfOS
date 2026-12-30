@@ -54,6 +54,9 @@ RUNS = [
 ]
 # There is no other Ninja, and what it builds is for 64 bits.
 SHORT_RUNS = [(words if words in ("win ninja", "win hello") else words.replace("win ", "win32 ", 1), *rest) for words, *rest in RUNS]
+# Each of the two gives the other what is for that one, and ends as it does.
+RUNS.append(("win32 throw", 0, [0]))
+SHORT_RUNS.append(("win throw", 0, [0]))
 # What gui.exe says by itself, and then of what is done in its window.
 GROUPS = ["drawing", "windows", "menus", "controls", "dialogs", "system", "common", "failed=0", "ready"]
 WRITTEN = "int wolf = 7;"

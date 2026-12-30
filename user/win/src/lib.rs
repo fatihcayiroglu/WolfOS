@@ -170,6 +170,9 @@ fn main(args: Args) -> i32 {
         println!("win: {}: there is no such program", program);
         return 1;
     }
+    if word(1) != "--child" && process::runner(&program) == Some(either("win32", "win")) {
+        return other(&args);
+    }
     *PROGRAM.get() = Some(program);
     // The program's own size of stack is only known after it is loaded, for
     // which there is enough in this one.
@@ -178,6 +181,23 @@ fn main(args: Args) -> i32 {
         None => {
             println!("win: there is not enough memory");
             1
+        }
+    }
+}
+
+/// Let the runner for programs of the other width do it, and end as it does.
+fn other(args: &Args) -> i32 {
+    let runner = either("win32", "win");
+    let words: alloc::vec::Vec<&str> = (1..args.len()).filter_map(|n| args.get(n)).collect();
+    let Ok(child) = wolfos::Child::start(runner, &words) else {
+        println!("win: `{runner}` runs this program, but could not be started");
+        return 1;
+    };
+    loop {
+        match child.wait(1000) {
+            Ok(Some(status)) => return status,
+            Ok(None) => {}
+            Err(_) => return 1,
         }
     }
 }
