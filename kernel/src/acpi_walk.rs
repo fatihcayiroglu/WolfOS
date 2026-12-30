@@ -84,6 +84,9 @@ unsafe fn load_sdt<'a>(physical: u64, hhdm: u64, memmap: &[&Entry]) -> Result<Sd
     parse_sdt(data).map_err(|_| "SDT checksum or structure invalid")
 }
 
+/// The firmware's reserved DMA regions told of in the log, at most.
+const MAX_RESERVED_REPORTS: usize = 16;
+
 fn discover_inner(
     info: RsdpInfo,
     hhdm: u64,
@@ -1319,9 +1322,6 @@ fn probe_host_bridge_ecam(hhdm: u64, memmap: &[&Entry], summary: &McfgSummary) -
 }
 
 #[cfg(not(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke")))]
-/// The firmware's reserved DMA regions told of in the log, at most.
-const MAX_RESERVED_REPORTS: usize = 16;
-
 pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
     discover_inner(info, hhdm, memmap)
 }
