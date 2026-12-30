@@ -2126,6 +2126,10 @@ impl<const FILES: usize> VolumeOf<FILES> {
                     (self.allocate_beside(count, &[], &before).ok_or(Error::NoSpace)?, count)
                 }
             };
+            // Never one that no kernel would mount.
+            if !self.files_apart() {
+                return Err(Error::Corrupt);
+            }
             self.commit(dev, scratch, block, count, clean)
         });
         if done.is_err() {
