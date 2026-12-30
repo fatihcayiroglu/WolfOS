@@ -438,11 +438,7 @@ extern "C" fn set_size(object: Id, name: Sel, to: Size) {
     let kept = of(object);
     let to = if holders::is_document(object) && kept.grows.get() { Size { width: to.width, height: to.height.max(holders::room_of(object).height) } } else { to };
     let before = view::of(object).frame.get().size.width;
-    if let Some(does) = objc::find(objc::class("NSView"), name) {
-        // SAFETY: that is how it is called.
-        let does: extern "C" fn(Id, Sel, Size) = unsafe { core::mem::transmute(does) };
-        does(object, name, to);
-    }
+    view::set_size(object, name, to);
     if before != to.width {
         grow(object);
     }
@@ -510,10 +506,9 @@ fn at_point(view: Id, p: Point) -> usize {
 extern "C" fn draw(object: Id, _: Sel, part: Rect) {
     lay_out(object);
     let kept = of(object);
-    let context = control::paint;
     if !kept.bare.get() {
         let back = kept.back.get();
-        context(|to| to.fill_rect(part, if back.is_null() { Colour::of(look::PAPER) } else { graph::colour_of(back) }));
+        control::paint(|to| to.fill_rect(part, if back.is_null() { Colour::of(look::PAPER) } else { graph::colour_of(back) }));
     }
     let top = kept.inset.get().height;
     let chosen = kept.edit.borrow().chosen;
@@ -533,7 +528,7 @@ extern "C" fn draw(object: Id, _: Sel, part: Rect) {
             let from = spot_in(object, n, range.start.max(at.start));
             // With the end of the line, all that is right of it.
             let to = if range.end > at.end { bounds_of(object).right() } else { spot_in(object, n, range.end) };
-            context(|to_| to_.fill_rect(Rect::new(from, y, to - from, height), Colour::of(look::CHOSEN)));
+            control::paint(|on| on.fill_rect(Rect::new(from, y, to - from, height), Colour::of(look::CHOSEN)));
         }
         let mut from = at.start;
         while from < at.end {
@@ -550,7 +545,7 @@ extern "C" fn draw(object: Id, _: Sel, part: Rect) {
     if chosen.is_empty() && !kept.still.get() && control::has_keys(object) {
         let (n, x) = spot(object, chosen.head);
         let (y, height) = kept.lines.borrow().get(n).map_or((0., 16.), |line| (line.top, line.height));
-        context(|to| to.fill_rect(Rect::new(libm::floor(x), top + y + 1., 1., height - 2.), Colour::of(look::INK)));
+        control::paint(|to| to.fill_rect(Rect::new(libm::floor(x), top + y + 1., 1., height - 2.), Colour::of(look::INK)));
     }
 }
 fn spot_in(view: Id, n: usize, at: usize) -> f64 {

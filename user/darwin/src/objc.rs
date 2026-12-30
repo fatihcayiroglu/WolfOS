@@ -848,11 +848,6 @@ pub fn is_kind(object: Id, wanted: *mut Class) -> bool {
 pub fn responds(object: Id, name: Sel) -> bool {
     !object.is_null() && method_of(class_of(object), name).is_some()
 }
-/// Whether an object has more than what a class of ours does for a message.
-pub fn overrides(object: Id, name: Sel, own: &str) -> bool {
-    let does = |class| method_of(class, name).map(|method| method.does.load(Relaxed));
-    does(class_of(object)) != does(class(own))
-}
 
 /// One more needs it.
 pub fn retain(object: Id) -> Id {

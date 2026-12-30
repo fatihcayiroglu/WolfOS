@@ -366,27 +366,33 @@ extern "C" fn map_count(object: Id) -> usize {
     kept::<Table>(object).count.get()
 }
 /// What goes through one: a list of all there was, how far, and nothing.
-type Enumerator = [usize; 3];
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Enumerator {
+    all: usize,
+    at: usize,
+    count: usize,
+}
 extern "C" fn map_go(object: Id) -> Enumerator {
     let all: Vec<Id> = pairs(object).into_iter().flat_map(|(key, value)| [key, value]).collect();
     let bytes: Vec<u8> = all.iter().flat_map(|&one| (one as usize).to_le_bytes()).collect();
-    [objc::retain(list::data(bytes)) as usize, 0, all.len()]
+    Enumerator { all: objc::retain(list::data(bytes)) as usize, at: 0, count: all.len() }
 }
 extern "C" fn map_next(walk: *mut Enumerator, key: *mut Id, value: *mut Id) -> bool {
-    let [all, at, count] = get(walk);
+    let Enumerator { all, at, count } = get(walk);
     if at >= count {
         return false;
     }
     let word = |n: usize| get(list::pointer(all as Id).cast::<Id>().wrapping_add(n));
     crate::raw::maybe(key, word(at));
     crate::raw::maybe(value, word(at + 1));
-    put(walk, [all, at + 2, count]);
+    put(walk, Enumerator { all, at: at + 2, count });
     true
 }
 extern "C" fn map_end(walk: *mut Enumerator) {
-    let [all, ..] = get(walk);
+    let Enumerator { all, .. } = get(walk);
     objc::release(all as Id);
-    put(walk, [0; 3]);
+    put(walk, Enumerator { all: 0, at: 0, count: 0 });
 }
 
 // What the person chose, as long as the program runs.

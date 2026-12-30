@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-use crate::{block, cxx, cxxlib, dispatch, file, folder, found, load, lookup, math, memory, objc, options, person, process, queue, signal, socket, spawn, stdio, stream, string, system, terminal, thread, time, unwind};
+use crate::{block, cxx, cxxlib, dispatch, file, folder, found, graph, kit, lines, load, lookup, math, memory, objc, options, person, process, queue, signal, socket, spawn, stdio, stream, string, system, terminal, thread, time, unwind};
 
 /// Something at an address of this program.
 struct Place(*const ());
@@ -238,7 +238,7 @@ fn thing(name: &str) -> Option<*const ()> {
 
 /// What Objective-C needs, and what is written in it.
 fn modern(name: &str) -> Option<*const ()> {
-    objc::find_name(name).or_else(|| block::find_name(name)).or_else(|| dispatch::find_name(name)).or_else(|| found::find_name(name))
+    objc::find_name(name).or_else(|| block::find_name(name)).or_else(|| dispatch::find_name(name)).or_else(|| found::find_name(name)).or_else(|| graph::find_name(name)).or_else(|| lines::find_name(name)).or_else(|| kit::find_name(name))
 }
 
 /// Where it is; None for what is not there.

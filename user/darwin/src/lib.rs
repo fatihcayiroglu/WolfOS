@@ -22,6 +22,8 @@ mod fonts;
 mod found;
 mod global;
 mod graph;
+mod kit;
+mod lines;
 mod load;
 mod lookup;
 mod lock;
@@ -46,6 +48,7 @@ mod terminal;
 mod thread;
 mod time;
 mod unwind;
+mod way;
 
 /// Where Linux starts a program: all it is told is on its stack.
 #[unsafe(naked)]

@@ -8,6 +8,7 @@ use core::{
 
 use super::{NOT_FOUND, Range, dates, list, out_of_bounds, put_error};
 use crate::{
+    kit::things,
     block,
     objc::{self, Id, Own, Sel, does, keeping, keeps, kept, send},
     raw::{self, get, maybe, put, room},
@@ -72,6 +73,7 @@ pub const CLASSES: &[Own] = &[
         "lengthOfBytesUsingEncoding:" bytes_length; "maximumLengthOfBytesUsingEncoding:" most_bytes; "getCString:maxLength:encoding:" give;
         "rangeOfComposedCharacterSequenceAtIndex:" composed; "stringByPaddingToLength:withString:startingAtIndex:" padded;
         "writeToFile:atomically:encoding:error:" write; "propertyList" super::none;
+        "drawAtPoint:withAttributes:" things::text_draw_at; "drawInRect:withAttributes:" things::text_draw_in; "sizeWithAttributes:" things::text_size;
     }, class_does: does! {
         "alloc" alloc; "allocWithZone:" alloc; "string" new_empty; "stringWithString:" new_text; "stringWithUTF8String:" new_utf8; "stringWithCString:encoding:" new_utf8;
         "stringWithFormat:" new_format; "localizedStringWithFormat:" new_format; "stringWithCharacters:length:" new_characters; "stringWithContentsOfFile:encoding:error:" read;

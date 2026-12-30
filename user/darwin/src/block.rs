@@ -2,7 +2,6 @@
 //! out. One is on the stack until somebody copies it.
 
 use core::{
-    ptr::null_mut,
     sync::atomic::{AtomicI32, Ordering::AcqRel, Ordering::Relaxed},
 };
 
@@ -243,4 +242,3 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         _ => return None,
     })
 }
-pub const NONE: Id = null_mut();

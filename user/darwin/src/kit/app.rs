@@ -575,7 +575,7 @@ fn push_mouse(kind: usize, window: Id, at: Point, clicks: usize) -> Id {
         _ => 0,
     });
     // Only where it went to last matters.
-    let mut state = state();
+    let state = state();
     if matches!(kind, kind::MOVED | kind::LEFT_DRAGGED)
         && let Some(&last) = state.events.back()
         && event::of(last as Id).kind.get() == kind

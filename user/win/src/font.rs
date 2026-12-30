@@ -159,7 +159,7 @@ impl Fonts {
 }
 
 /// How wide a cell of a font of one width is.
-fn cell(look: Look) -> i32 {
+pub(crate) fn cell(look: Look) -> i32 {
     (i32::from(look.em) * 11 / 20).max(1)
 }
 /// How much wider bold strokes are.
@@ -247,19 +247,4 @@ pub fn letter(look: Look, ch: char) -> Rc<Letter> {
 pub fn height(look: Look) -> (i32, i32) {
     let em = i32::from(look.em);
     ((em * 93 + 50) / 100, (em * 24 + 50) / 100)
-}
-/// Pixels to an em for a line of `height`.
-pub fn em_for_line(height: i32) -> i32 {
-    (1..=height).rev().find(|&em| {
-        let (up, down) = self::height(Look { em: em.min(i32::from(u16::MAX)) as u16, ..Look::default() });
-        up + down <= height
-    }).unwrap_or(1)
-}
-/// How wide small letters are on average, and the widest one is.
-pub fn widths(look: Look) -> (i32, i32) {
-    if look.fixed {
-        return (cell(look), cell(look));
-    }
-    let letters = || ('A'..='Z').chain('a'..='z');
-    ((letters().map(|ch| advance(look, ch)).sum::<i32>() / 26 + 1) / 2, advance(look, 'W').max(advance(look, '@')))
 }

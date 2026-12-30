@@ -10,11 +10,11 @@ use super::{Main, look};
 use crate::{
     fonts::{self, Look},
     found::{Held, one_for_all, table, text},
-    graph::{self, colour_of, new_colour, new_picture},
+    graph::{self, colour_of, new_colour},
     objc::{self, Id, Own, Sel, does, keeping, keeps, kept},
 };
 use wolfos_cocoa::{
-    paint::{Canvas, Colour},
+    paint::Colour,
     path::{Cap, Join, Path, Stroke},
     shape::{Matrix, Point, Rect, Size},
     text::{after, letter, lines},
@@ -420,10 +420,6 @@ extern "C" fn image_from(object: Id, _: Sel, picture: Id, size: Size) -> Id {
     let from = graph::picture_of(picture);
     kept.size.set(if size == Size::default() { Size { width: from.width as f64, height: from.height as f64 } } else { size });
     object
-}
-pub fn new_image(canvas: Canvas) -> Id {
-    let new = objc::create(objc::class("NSImage"), 0);
-    objc::autorelease(image_from(new, core::ptr::null(), new_picture(canvas), Size::default()))
 }
 extern "C" fn image_size(object: Id, _: Sel) -> Size {
     kept::<Image>(object).size.get()

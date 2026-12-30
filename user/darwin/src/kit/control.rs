@@ -393,7 +393,7 @@ extern "C" fn button_init(object: Id, _: Sel, frame: Rect) -> Id {
     of(object).side.set(Side::Middle);
     object
 }
-fn button_with(title: Id, target: Id, action: Sel, kind: usize) -> Id {
+pub fn button_with(title: Id, target: Id, action: Sel, kind: usize) -> Id {
     let new = objc::autorelease(objc::new("NSButton"));
     button_set_title(new, core::ptr::null(), title);
     button(new).kind.set(kind);

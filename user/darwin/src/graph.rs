@@ -44,11 +44,6 @@ keeps!(Gradient);
 #[derive(Default)]
 struct Picture(RefCell<Rc<Canvas>>);
 keeps!(Picture);
-pub fn new_picture(canvas: Canvas) -> Id {
-    let new = objc::create(objc::class("CGImage"), 0);
-    *kept::<Picture>(new).0.borrow_mut() = Rc::new(canvas);
-    objc::autorelease(new)
-}
 pub fn picture_of(object: Id) -> Rc<Canvas> {
     kept::<Picture>(object).0.borrow().clone()
 }
@@ -222,6 +217,11 @@ impl Context {
         self.put(&self.mask(&path, false), &Paint::Picture { from, back });
     }
     /// One letter, standing at a place, up as `way` has it.
+    /// Where text goes on.
+    pub fn text_at(&self) -> Point {
+        let text = self.text.borrow();
+        Point { x: text.tx, y: text.ty }
+    }
     pub fn letter(&self, ch: char, look: Look, size: f64, at: Point, way: &Matrix, colour: Colour) {
         let to = way.then(&Matrix::move_by(at.x, at.y)).then(&self.matrix());
         if to.a == 1. && to.d == -1. && to.b == 0. && to.c == 0. && size == f64::from(look.em) {

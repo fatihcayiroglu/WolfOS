@@ -263,7 +263,7 @@ extern "C" fn set_at(object: Id, _: Sel, to: Point) {
     redraw(object);
     said_frame(object);
 }
-extern "C" fn set_size(object: Id, _: Sel, to: Size) {
+pub extern "C" fn set_size(object: Id, _: Sel, to: Size) {
     let kept = of(object);
     let now = kept.frame.get();
     let to = Size { width: to.width.max(0.), height: to.height.max(0.) };
@@ -278,6 +278,7 @@ extern "C" fn set_size(object: Id, _: Sel, to: Size) {
     }
     redraw(object);
     said_frame(object);
+    super::holders::document_changed(object);
 }
 fn said_frame(object: Id) {
     if of(object).says_frame.get() {

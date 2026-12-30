@@ -273,8 +273,8 @@ pub extern "C" fn set_resists(object: Id, _: Sel, much: f32, way: usize) {
 pub extern "C" fn no_baseline(_: Id, _: Sel) -> f64 {
     0.
 }
-pub extern "C" fn no_insets(_: Id, _: Sel) -> [f64; 4] {
-    [0.; 4]
+pub extern "C" fn no_insets(_: Id, _: Sel) -> Rect {
+    Rect::default()
 }
 pub extern "C" fn fitting(object: Id, _: Sel) -> Size {
     if !has_ties(object) {
