@@ -111,7 +111,7 @@ class Stream:
             if data or flags & FIN:
                 self.send(self.next, ACK)
             if not self.reply and self.request.endswith(b"\r\n\r\n"):
-                self.reply = b"HTTP/1.0 200 OK\r\n\r\n" + self.lan.page
+                self.reply = b"HTTP/1.0 200 OK\r\n\r\n" + self.lan.pages.get(self.request.split()[1].decode(), b"")
         elif data or flags & (SYN | FIN):
             self.send(self.next, ACK)
         self.push()
@@ -138,8 +138,8 @@ class Stream:
 
 
 class Lan:
-    def __init__(self, root: Path, page: bytes):
-        self.page, self.log, self.problems = page, [], []
+    def __init__(self, root: Path, page: bytes, others: dict[str, bytes] | None = None):
+        self.pages, self.log, self.problems = {"/": page, **(others or {})}, [], []
         guest, own = root / "guest.sock", root / "lan.sock"
         self.netdev = ["-netdev", f"dgram,id=n0,local.type=unix,local.path={guest},remote.type=unix,remote.path={own}"]
         self.guest = str(guest)
@@ -275,9 +275,10 @@ class Lan:
         elif key in self.streams:
             self.streams[key].segment(seq, ack, flags, window, data)
 
-    def check(self, unknown: int = 1) -> str | None:
+    def check(self, unknown: int = 1, asked: tuple[str, ...] = ("/",)) -> str | None:
         """What was wrong with what the guest sent, if anything; it asked
-        `unknown` times for a name that does not exist."""
+        `unknown` times for a name that does not exist, and for the pages
+        `asked`, one after the other."""
         if self.problems:
             return "; ".join(self.problems[:5])
         if self.leased != 1:
@@ -287,13 +288,13 @@ class Lan:
         (_, first, one), _, (_, second, two) = self.names[:3]
         if first == second or one == two or min(one, two) < 49152:
             return f"predictable DNS questions: {self.names}"
-        if len(self.streams) != 1:
-            return f"{len(self.streams)} connections for one"
-        stream, = self.streams.values()
-        if stream.request != b"GET / HTTP/1.0\r\nHost: wolfos.test\r\n\r\n":
-            return f"asked for {stream.request}"
-        if not stream.done():
-            return "the connection did not end cleanly on both sides"
+        if len(self.streams) != len(asked):
+            return f"{len(self.streams)} connections for {len(asked)}"
+        for page, stream in zip(asked, self.streams.values()):
+            if stream.request != f"GET {page} HTTP/1.0\r\nHost: wolfos.test\r\n\r\n".encode():
+                return f"asked for {stream.request}"
+            if not stream.done():
+                return "a connection did not end cleanly on both sides"
         if self.lost != 4:
             return f"{self.lost} packets lost, want 4"
         return None

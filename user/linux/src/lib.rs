@@ -18,6 +18,7 @@ use alloc::{string::String, vec::Vec};
 use wolfos::Args;
 
 mod calls;
+mod event;
 mod family;
 mod files;
 mod folder;
@@ -26,8 +27,10 @@ mod linux;
 mod load;
 mod memory;
 mod open;
+mod pipe;
 mod process;
 mod signals;
+mod socket;
 mod thread;
 mod time;
 mod trap;

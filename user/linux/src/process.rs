@@ -386,15 +386,29 @@ impl Linux {
             self.started.retain(|&pid| pid != child.pid());
             if let Some(member) = board.members().find(|m| u64::from(m.pid) == child.pid() && m.stage != Stage::Ended) {
                 board.ended(member.at, signal::KILL);
-                let _ = self.send(None, Why { signal: signal::CHLD, code: 2, value: member.pid.into(), ..Why::default() });
                 family::tell();
             }
         }
+        self.hear_ends(board);
         // Nobody will ask for these.
         let action = self.actions[signal::CHLD as usize];
         if action.handler == 1 || action.flags & signal::flag::NOCLDWAIT != 0 {
             let me = self.myself(board).pid;
             board.members().filter(|m| m.parent == me && m.stage == Stage::Ended).for_each(|m| board.forget(m.at));
+        }
+    }
+
+    /// A child that has ended is a signal, once, and before `wait` tells of it:
+    /// so none comes for one the program knows about.
+    fn hear_ends(&mut self, board: &Board<'_>) {
+        let me = self.myself(board).pid;
+        self.told.retain(|&pid| board.members().any(|m| m.pid == pid && m.parent == me));
+        for child in board.members().filter(|m| m.parent == me && m.stage == Stage::Ended) {
+            if !self.told.contains(&child.pid) {
+                self.told.push(child.pid);
+                let code = if child.status & 0x7f != 0 { 2 } else { 1 };
+                let _ = self.send(None, Why { signal: signal::CHLD, code, value: u64::from(child.pid) | u64::from(wolfos_linuxabi::record::PERSON) << 32, ..Why::default() });
+            }
         }
     }
 
@@ -408,6 +422,8 @@ impl Linux {
         if family::is_time() {
             self.look_after(&board);
             crate::files::make_way(&board);
+        } else {
+            self.hear_ends(&board);
         }
     }
 
@@ -428,9 +444,6 @@ impl Linux {
             }
             self.table.clear();
             board.ended(me.at, end.word());
-            if let Some(parent) = board.members().find(|m| me.parent != NOBODY && m.pid == me.parent) {
-                board.signal(parent.at, bit(signal::CHLD), me.pid);
-            }
             family::tell();
         }
         end.status()
@@ -453,6 +466,8 @@ impl Linux {
         let mut some = false;
         for member in board.members().filter(is) {
             if member.stage == Stage::Ended {
+                // It may have ended just now.
+                self.hear_ends(&board);
                 return Ok((board, Some(member)));
             }
             some = true;

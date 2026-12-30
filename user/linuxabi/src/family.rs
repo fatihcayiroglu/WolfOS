@@ -339,6 +339,13 @@ impl<'a> Board<'a> {
         ((self.get(w + HELD) as usize).min(PIPE), reads, writes)
     }
     pub fn read_pipe(&self, pipe: usize, to: &mut [u8]) -> Moved {
+        self.take_pipe(pipe, to, true)
+    }
+    /// The same bytes will be there again.
+    pub fn peek_pipe(&self, pipe: usize, to: &mut [u8]) -> Moved {
+        self.take_pipe(pipe, to, false)
+    }
+    fn take_pipe(&self, pipe: usize, to: &mut [u8], takes: bool) -> Moved {
         self.alone(|| {
             let (held, _, writes) = self.pipe_state(pipe);
             if held == 0 {
@@ -349,8 +356,10 @@ impl<'a> Board<'a> {
             for (n, byte) in to[..count].iter_mut().enumerate() {
                 *byte = self.pipe_byte(pipe, start + n).load(Relaxed);
             }
-            self.set(w + START, ((start + count) % PIPE) as u32);
-            self.set(w + HELD, (held - count) as u32);
+            if takes {
+                self.set(w + START, ((start + count) % PIPE) as u32);
+                self.set(w + HELD, (held - count) as u32);
+            }
             Moved::Bytes(count)
         })
     }
@@ -628,6 +637,7 @@ mod tests {
         assert_eq!(all[0].write_pipe(pipe, &[7; PIPE]), Moved::Bytes(PIPE - 6));
         assert_eq!(all[0].write_pipe(pipe, &[7]), Moved::Later);
         let mut part = [0; 6];
+        assert_eq!(all[0].peek_pipe(pipe, &mut part), Moved::Bytes(6));
         assert_eq!(all[0].read_pipe(pipe, &mut part), Moved::Bytes(6));
         assert_eq!(&part, b"before");
         // A small write waits for room for all of it.

@@ -36,7 +36,7 @@ started from a file, with words.
 - Host tests: the family grant of the kernel (who gets it, who does not, that
   every frame comes back), the board with several members, and a copy of an
   address space.
-- `tests/linux/family.c` asks 106 questions about processes, pipes, files,
+- `tests/linux/family.c` asks 131 questions about processes, pipes, files,
   signals and groups. It runs on Linux first, and expects what Linux does.
 - `scripts/qemu_desktop_linux_smoke.py`, on one processor and on two: `family`
   static and with the GNU C library; a script in `dash`, whose words have to be

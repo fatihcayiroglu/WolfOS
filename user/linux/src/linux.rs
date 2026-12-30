@@ -48,6 +48,8 @@ pub struct Linux {
     pub mask: u32,
     /// The processes WolfOS started for this one and did not tell the end of.
     pub started: Vec<u64>,
+    /// The children whose end the program had a signal for.
+    pub told: Vec<u32>,
     /// Whose child has this one's memory and has to be waited for.
     pub lent: Option<Lent>,
     /// This one's memory is its parent's, until it has a program of its own.
@@ -89,6 +91,7 @@ impl Linux {
             alarm: None,
             mask: 0o022,
             started: Vec::new(),
+            told: Vec::new(),
             lent: None,
             borrows: false,
             missing: missing.then(BTreeSet::new),

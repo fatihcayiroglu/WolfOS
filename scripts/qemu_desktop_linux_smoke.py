@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Linux programs run on the desktop (WolfLinux, ADR-0541, ADR-0542).
+"""Linux programs run on the desktop (WolfLinux, ADR-0541 to
+ADR-0543).
 
 `check` asks for what Linux programs rely on: once with the C library in it, and
 once with the GNU C library beside it, which its own loader finds and places.
 `family` does the same for processes: how they begin and end, their pipes, files and
-signals. A shell runs a script and says what it says on Linux. GNU make and Ninja
+signals; `net` for sockets within the program, `epoll` and timers. A shell runs a script and says what it says on Linux. GNU make and Ninja
 each build a program with the assembler and the linker, and run it.
 ripgrep and fd search the disk, and jq, which can only run at one address,
 reformats a file, all as they were published. A program that breaks its memory
@@ -27,7 +28,7 @@ from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 from wolffs_image import Volume
 
 SOURCE = Path(__file__).resolve().parent.parent / "tests/linux"
-PROGRAMS = ["check", "dcheck", "family", "dfamily", "into", "crash", *OWN, *(name for name, *_ in PUBLISHED)]
+PROGRAMS = ["check", "dcheck", "family", "dfamily", "net", "dnet", "into", "crash", *OWN, *(name for name, *_ in PUBLISHED)]
 BUILT = b"Built inside WolfOS by GNU as and ld\n"
 RECORD = {"name": "kurt", "count": [1, 2.5, None], "own": {"yes": True}}
 # What is run and how it ends.
@@ -40,6 +41,8 @@ RUNS = [
     ("linux into made jq . record", 0),
     ("linux family", 43),
     ("linux dfamily", 43),
+    ("linux net", 44),
+    ("linux dnet", 44),
     ("linux sh shell.sh", 0),
     ("linux sh build.sh", 0),
     ("linux crash", 139),
@@ -110,18 +113,24 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
         desktop = Desktop(iso, Path(tmp), [*UNIT_DEVICE, *nvme(image), "-smp", str(cpus)])
         try:
             desktop.enter("layout us", "WOLFOS_DESKTOP_LAYOUT name=us\r\n")
-            for words, _ in RUNS:
+            for words, code in RUNS:
                 desktop.deadline = time.monotonic() + 120
-                begun = len(desktop.output)
                 # The next number: those it starts come after it.
                 pid = max(map(int, SPAWN.findall(desktop.text().replace("\r", ""))), default=0) + 1
-                desktop.enter(f"run {words}", f"WOLFOS_APP_EXIT name=linux pid={pid} ")
-                desktop.wait("pmm_no_leak", begun)
+                mark = f"WOLFOS_APP_EXIT name=linux pid={pid} "
+                desktop.enter(f"run {words}", mark)
+                at = desktop.output.index(mark.encode())
+                desktop.wait("\r\n", at)
+                if f" exit={code} " not in (row := desktop.output[at:].split(b"\r\n")[0].decode()):
+                    raise ValueError(f"{cpus} processors: {words}: want {code}: {row}")
             desktop.deadline = time.monotonic() + 30
             desktop.enter("halt", "WOLFOS_DESKTOP_HALT\r\n")
             text = desktop.text()
         except Exception:
             print(desktop.text()[-4000:], file=sys.stderr)
+            # What a program said is only on the screen.
+            if desktop.proc.poll() is None:
+                desktop.qmp.execute("screendump", filename=str(iso.with_suffix(f".linux-{cpus}.failed.ppm").resolve()))
             raise
         finally:
             desktop.stop()

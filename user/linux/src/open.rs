@@ -1,14 +1,17 @@
 //! Open files by their numbers, and the calls about them.
 
-use alloc::{collections::VecDeque, rc::Rc, string::String, vec, vec::Vec};
+use alloc::{rc::Rc, string::String, vec, vec::Vec};
 use core::cell::{Cell, RefCell};
 
 use crate::{
+    event::{Timer, Watch},
     family,
     files::{self, Body, How, What},
     folder::Folder,
     linux::{Answer, Linux, Stop},
+    pipe::{Pipe, Reader, WHOLE, Writer},
     process::{Out, Way},
+    socket::Socket,
     thread::Wait,
 };
 use wolfos_linuxabi::{
@@ -33,95 +36,18 @@ pub mod flag {
     pub const PATH: u64 = 0o10_000_000;
 }
 
-/// Bytes on their way from one end to the other.
-#[derive(Default)]
-pub struct Pipe {
-    bytes: RefCell<VecDeque<u8>>,
-    /// How many have each end open.
-    readers: Cell<usize>,
-    writers: Cell<usize>,
-    /// Which one of the family's it is, once other processes have it too: then
-    /// the bytes are there.
-    shared: Cell<Option<usize>>,
-}
-
-impl Pipe {
-    fn board(&self) -> Option<(Board<'static>, usize)> {
-        self.shared.get().and_then(|n| Some((family::board()?, n)))
-    }
-    /// How many bytes are in it, and whether somebody reads and writes.
-    fn state(&self) -> (usize, bool, bool) {
-        match self.board() {
-            Some((board, n)) => board.pipe_state(n),
-            None => (self.bytes.borrow().len(), self.readers.get() != 0, self.writers.get() != 0),
-        }
-    }
-    /// Have others have it too.
-    fn share(&self, board: &Board<'_>) -> Result<(), u64> {
-        if self.shared.get().is_none() {
-            let mut bytes = self.bytes.borrow_mut();
-            let n = board.pipe(bytes.make_contiguous(), self.readers.get() != 0, self.writers.get() != 0).ok_or(EAGAIN)?;
-            bytes.clear();
-            self.shared.set(Some(n));
-        }
-        Ok(())
-    }
-    /// How much it holds at most.
-    fn room(&self) -> usize {
-        if self.shared.get().is_some() { wolfos_linuxabi::family::PIPE } else { PIPE }
-    }
-    fn read(&self, to: &mut [u8]) -> Moved {
-        if let Some((board, n)) = self.board() {
-            return board.read_pipe(n, to);
-        }
-        let mut bytes = self.bytes.borrow_mut();
-        if bytes.is_empty() {
-            return if self.writers.get() == 0 { Moved::Alone } else { Moved::Later };
-        }
-        let count = bytes.len().min(to.len());
-        to.iter_mut().zip(bytes.drain(..count)).for_each(|(to, b)| *to = b);
-        Moved::Bytes(count)
-    }
-    fn write(&self, from: &[u8]) -> Moved {
-        if let Some((board, n)) = self.board() {
-            return board.write_pipe(n, from);
-        }
-        if self.readers.get() == 0 {
-            return Moved::Alone;
-        }
-        let mut bytes = self.bytes.borrow_mut();
-        let room = PIPE - bytes.len();
-        if room < from.len().min(WHOLE) {
-            return Moved::Later;
-        }
-        let count = room.min(from.len());
-        bytes.extend(&from[..count]);
-        Moved::Bytes(count)
-    }
-    /// One end of it is closed; the last one here is told to the others.
-    fn less(&self, reads: bool) {
-        let count = if reads { &self.readers } else { &self.writers };
-        count.set(count.get() - 1);
-        if count.get() == 0
-            && let Some((board, n)) = self.board()
-        {
-            board.leave_pipe(n, reads, !reads);
-            family::tell();
-        }
-    }
-}
-const PIPE: usize = 64 * 1024;
-/// Writes up to this size are never mixed with others.
-const WHOLE: usize = 4096;
-
 pub enum Kind {
     Device(Device),
     File(Rc<Body>),
     Folder(RefCell<Folder>),
-    Reads(Rc<Pipe>),
-    Writes(Rc<Pipe>),
+    Reads(Reader),
+    Writes(Writer),
     /// `eventfd`: a number, and whether it is taken by ones.
     Count(Cell<u64>, bool),
+    Socket(Rc<Socket>),
+    Timer(Timer),
+    /// `epoll`
+    Watch(Watch),
 }
 
 /// What `open` gave: shared by all numbers that were made from it.
@@ -132,15 +58,12 @@ pub struct Open {
     at: Cell<u64>,
     /// Which of the family's places it is at, once other processes have it too.
     place: Cell<Option<usize>>,
+    /// How often it was read and written, or that was tried.
+    pub used: [Cell<u64>; 2],
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
-        match &self.kind {
-            Kind::Reads(pipe) => pipe.less(true),
-            Kind::Writes(pipe) => pipe.less(false),
-            _ => {}
-        }
         if let (Some(place), Some(board)) = (self.place.get(), family::board()) {
             board.leave_place(place);
         }
@@ -148,13 +71,8 @@ impl Drop for Open {
 }
 
 impl Open {
-    fn new(kind: Kind, full: &str, flags: u64) -> Rc<Self> {
-        match &kind {
-            Kind::Reads(pipe) => pipe.readers.set(pipe.readers.get() + 1),
-            Kind::Writes(pipe) => pipe.writers.set(pipe.writers.get() + 1),
-            _ => {}
-        }
-        Rc::new(Self { kind, full: full.into(), flags: Cell::new(flags), at: Cell::new(0), place: Cell::new(None) })
+    pub fn new(kind: Kind, full: &str, flags: u64) -> Rc<Self> {
+        Rc::new(Self { kind, full: full.into(), flags: Cell::new(flags), at: Cell::new(0), place: Cell::new(None), used: [const { Cell::new(0) }; 2] })
     }
     fn at(&self) -> u64 {
         match (self.place.get(), family::board()) {
@@ -174,12 +92,34 @@ impl Open {
     fn writes(&self) -> bool {
         self.flags.get() & 3 != 0 && self.flags.get() & flag::PATH == 0
     }
+    /// One more try to read, or to write.
+    fn use_(&self, writes: bool) {
+        let used = &self.used[usize::from(writes)];
+        used.set(used.get() + 1);
+    }
+    /// Whether it changes without this process doing anything.
+    pub fn is_outside(&self) -> bool {
+        match &self.kind {
+            Kind::Reads(pipe) => pipe.shared().is_some(),
+            Kind::Writes(pipe) => pipe.shared().is_some(),
+            Kind::Socket(socket) => socket.is_outside(),
+            Kind::Timer(_) => true,
+            Kind::Watch(watch) => watch.is_outside(),
+            _ => false,
+        }
+    }
+    /// It changes when something new came.
+    pub fn came(&self) -> u64 {
+        match &self.kind {
+            Kind::Reads(pipe) => pipe.came(),
+            Kind::Count(..) => self.used[1].get(),
+            Kind::Socket(socket) => socket.came(),
+            Kind::Timer(timer) => timer.rung(),
+            _ => 0,
+        }
+    }
     /// What `poll` says of it.
-    fn ready(&self) -> u16 {
-        const IN: u16 = 1;
-        const OUT: u16 = 4;
-        const ERR: u16 = 8;
-        const HUP: u16 = 16;
+    pub fn ready(&self) -> u16 {
         match &self.kind {
             Kind::Reads(pipe) => match pipe.state() {
                 (held, _, writes) => (if held == 0 { 0 } else { IN }) | if writes { 0 } else { HUP },
@@ -189,6 +129,9 @@ impl Open {
                 (held, ..) => if held + WHOLE <= pipe.room() { OUT } else { 0 },
             },
             Kind::Count(count, _) => if count.get() != 0 { IN | OUT } else { OUT },
+            Kind::Socket(socket) => socket.ready(),
+            Kind::Timer(timer) => if timer.rung() != 0 { IN } else { 0 },
+            Kind::Watch(watch) => if watch.is_ready() { IN } else { 0 },
             // Nobody types into a program here: reading finds the end at once.
             _ => IN | OUT,
         }
@@ -202,8 +145,20 @@ struct Entry {
     closes: bool,
 }
 
+/// What `poll` and `epoll` tell; both have the same bits.
+pub const IN: u16 = 1;
+pub const OUT: u16 = 4;
+pub const ERR: u16 = 8;
+pub const HUP: u16 = 16;
+pub const RDHUP: u16 = 0x2000;
+
 pub struct Table(Vec<Option<Entry>>);
 pub const MOST: usize = 1024;
+
+/// What a kind is called for a process that is a copy.
+const TIMER: u64 = 6;
+const WATCH: u64 = 7;
+const SOCKET: u64 = 8;
 
 impl Table {
     pub fn new() -> Self {
@@ -218,7 +173,7 @@ impl Table {
         self.0.get(number as u32 as usize).and_then(Option::as_ref).ok_or(EBADF)
     }
     /// The lowest free number from `from` on.
-    fn add(&mut self, open: Rc<Open>, closes: bool, from: usize) -> Result<u64, u64> {
+    pub fn add(&mut self, open: Rc<Open>, closes: bool, from: usize) -> Result<u64, u64> {
         let at = (from..MOST).find(|&n| self.0.get(n).is_none_or(Option::is_none)).ok_or(EMFILE)?;
         self.set(at, Some(Entry { open, closes }));
         Ok(at as u64)
@@ -251,7 +206,9 @@ impl Table {
     pub fn share(&self, board: &Board<'_>) -> Result<(), u64> {
         for open in self.opens() {
             match &open.kind {
-                Kind::Reads(pipe) | Kind::Writes(pipe) => pipe.share(board)?,
+                Kind::Reads(pipe) => pipe.share(board)?,
+                Kind::Writes(pipe) => pipe.share(board)?,
+                Kind::Socket(socket) => socket.share(board)?,
                 Kind::File(_) if open.place.get().is_none() => open.place.set(Some(board.place(open.at.get()).ok_or(EAGAIN)?)),
                 _ => {}
             }
@@ -261,10 +218,17 @@ impl Table {
     /// Member `to` has it too from now on.
     pub fn lend(&self, board: &Board<'_>, to: usize) {
         for open in self.opens() {
-            if let Kind::Reads(pipe) | Kind::Writes(pipe) = &open.kind
-                && let Some(n) = pipe.shared.get()
-            {
-                board.lend_pipe(n, to, matches!(open.kind, Kind::Reads(_)), matches!(open.kind, Kind::Writes(_)));
+            let (reads, writes) = match &open.kind {
+                Kind::Reads(pipe) => (pipe.shared(), None),
+                Kind::Writes(pipe) => (None, pipe.shared()),
+                Kind::Socket(socket) => socket.pipes(),
+                _ => (None, None),
+            };
+            if let Some(n) = reads {
+                board.lend_pipe(n, to, true, false);
+            }
+            if let Some(n) = writes {
+                board.lend_pipe(n, to, false, true);
             }
             if let Some(place) = open.place.get() {
                 board.lend_place(place, to);
@@ -280,9 +244,16 @@ impl Table {
                 Kind::Device(_) => (0, 0, 0),
                 Kind::File(body) => (1, which(body), open.place.get().unwrap_or(0) as u64),
                 Kind::Folder(_) => (2, 0, 0),
-                Kind::Reads(pipe) => (3, pipe.shared.get().unwrap_or(0) as u64, 0),
-                Kind::Writes(pipe) => (4, pipe.shared.get().unwrap_or(0) as u64, 0),
+                Kind::Reads(pipe) => (3, pipe.shared().unwrap_or(0) as u64, 0),
+                Kind::Writes(pipe) => (4, pipe.shared().unwrap_or(0) as u64, 0),
                 Kind::Count(count, ones) => (5, count.get(), u64::from(*ones)),
+                Kind::Socket(socket) => match socket.pipes() {
+                    (reads, writes) => (SOCKET + socket.what(), reads.map_or(0, |n| n as u64 + 1), writes.map_or(0, |n| n as u64 + 1)),
+                },
+                Kind::Timer(timer) => match timer.numbers() {
+                    (next, every) => (TIMER, next, every),
+                },
+                Kind::Watch(_) => (WATCH, 0, 0),
             };
             out.text(&open.full)?;
             for number in [kind, a, b, open.flags.get(), open.at.get()] {
@@ -294,16 +265,21 @@ impl Table {
             let at = entry.as_ref().and_then(|e| Some((opens.iter().position(|open| Rc::ptr_eq(open, &e.open))?, e.closes)));
             out.number(at.map_or(0, |(at, closes)| (at as u64 + 1) << 1 | u64::from(closes)))?;
         }
+        for open in &opens {
+            if let Kind::Watch(watch) = &open.kind {
+                watch.show(out, |other| opens.iter().position(|open| Rc::ptr_eq(open, other)))?;
+            }
+        }
         Ok(())
     }
     pub fn shown(way: &mut impl Way, body: impl Fn(u64) -> Option<Rc<Body>>) -> Result<Self, u64> {
         let (mut opens, mut pipes) = (Vec::new(), Vec::<Rc<Pipe>>::new());
         let mut pipe = |n: u64| {
-            let n = Some(n as usize);
-            if let Some(pipe) = pipes.iter().find(|pipe| pipe.shared.get() == n) {
+            let n = n as usize;
+            if let Some(pipe) = pipes.iter().find(|pipe| pipe.shared() == Some(n)) {
                 return pipe.clone();
             }
-            let pipe = Rc::new(Pipe { shared: Cell::new(n), ..Pipe::default() });
+            let pipe = Pipe::of_family(n);
             pipes.push(pipe.clone());
             pipe
         };
@@ -314,9 +290,15 @@ impl Table {
                 (0, Some(Place::Device(device))) => Kind::Device(device),
                 (1, _) => Kind::File(body(a).ok_or(EINVAL)?),
                 (2, _) => Kind::Folder(RefCell::default()),
-                (3, _) => Kind::Reads(pipe(a)),
-                (4, _) => Kind::Writes(pipe(a)),
+                (3, _) => Kind::Reads(Reader::new(pipe(a))),
+                (4, _) => Kind::Writes(Writer::new(pipe(a))),
                 (5, _) => Kind::Count(Cell::new(a), b != 0),
+                (TIMER, _) => Kind::Timer(Timer::of(a, b)),
+                (WATCH, _) => Kind::Watch(Watch::default()),
+                (SOCKET.., _) => {
+                    let (reads, writes) = (a.checked_sub(1).map(|n| Reader::new(pipe(n))), b.checked_sub(1).map(|n| Writer::new(pipe(n))));
+                    Kind::Socket(Rc::new(Socket::copied(kind - SOCKET, reads, writes)))
+                }
                 _ => return Err(EINVAL),
             };
             let open = Open::new(kind, &full, flags);
@@ -334,6 +316,11 @@ impl Table {
         for _ in 0..count {
             let at = way.number(0)?;
             entries.push(((at >> 1) as usize).checked_sub(1).and_then(|n| opens.get(n)).map(|open| Entry { open: open.clone(), closes: at & 1 != 0 }));
+        }
+        for open in &opens {
+            if let Kind::Watch(watch) = &open.kind {
+                watch.shown(way, &opens)?;
+            }
         }
         Ok(Self(entries))
     }
@@ -374,7 +361,7 @@ fn say(bytes: &[u8]) {
 
 const HERE: i32 = -100;
 /// How much one call reads or writes.
-const PART: u64 = 1 << 20;
+pub const PART: u64 = 1 << 20;
 
 impl Linux {
     /// A path the program gave with the folder it is in.
@@ -442,6 +429,7 @@ impl Linux {
         if !open.reads() {
             return Err(EBADF.into());
         }
+        open.use_(false);
         match &open.kind {
             Kind::Device(Device::Terminal | Device::Null) => Ok(0),
             Kind::Device(Device::Zero | Device::Full) => {
@@ -487,6 +475,18 @@ impl Linux {
                 self.news();
                 Ok(8)
             }
+            Kind::Socket(socket) => self.receive(open, socket, to, 0).map(|(count, _)| count),
+            Kind::Timer(timer) => {
+                let to = to.first_chunk_mut::<8>().ok_or(EINVAL)?;
+                match timer.take() {
+                    0 => self.not_yet(open),
+                    count => {
+                        *to = count.to_le_bytes();
+                        Ok(8)
+                    }
+                }
+            }
+            Kind::Watch(_) => Err(EINVAL.into()),
             Kind::Writes(_) => Err(EBADF.into()),
         }
     }
@@ -495,6 +495,7 @@ impl Linux {
         if !open.writes() {
             return Err(EBADF.into());
         }
+        open.use_(true);
         match &open.kind {
             Kind::Device(Device::Terminal) => {
                 say(from);
@@ -539,28 +540,29 @@ impl Linux {
                     _ => self.not_yet(open),
                 }
             }
+            Kind::Socket(socket) => self.transmit(open, socket, from, 0),
+            Kind::Timer(_) | Kind::Watch(_) => Err(EINVAL.into()),
             Kind::Folder(_) | Kind::Reads(_) => Err(EBADF.into()),
         }
     }
 
     /// Nothing can be done with it now: wait for another thread, if the
     /// program does.
-    fn not_yet(&mut self, open: &Open) -> Answer {
+    pub fn not_yet(&mut self, open: &Open) -> Answer {
         if open.flags.get() & flag::NONBLOCK != 0 {
             return Err(EAGAIN.into());
         }
         self.me().woken = false;
-        let outside = matches!(&open.kind, Kind::Reads(pipe) | Kind::Writes(pipe) if pipe.shared.get().is_some());
-        Err(Stop::Wait(Wait { until: self.until(None), outside }))
+        Err(Stop::Wait(Wait { until: self.until(None), outside: open.is_outside() }))
     }
-    fn pipe_news(&mut self, pipe: &Pipe) {
+    pub fn pipe_news(&mut self, pipe: &Pipe) {
         self.news();
-        if pipe.shared.get().is_some() {
+        if pipe.shared().is_some() {
             family::tell();
         }
     }
     /// Something changed that a thread may wait for.
-    fn news(&mut self) {
+    pub fn news(&mut self) {
         let id = self.running;
         // Who waits for a futex is only woken by name.
         self.threads.iter_mut().filter(|t| t.id != id && t.call.is_some_and(|c| c.number != 202)).for_each(|t| t.woken = true);
@@ -644,7 +646,8 @@ impl Linux {
         Ok(match &open.kind {
             Kind::File(body) => About { size: body.size(), date: body.date(), ..files::about(&open.full).unwrap_or(About { number: path::number(&open.full), mode: record::FILE | 0o600, ..About::default() }) },
             Kind::Reads(_) | Kind::Writes(_) => About { number: 1, mode: record::PIPE | 0o600, ..About::default() },
-            Kind::Count(..) => About { number: 2, mode: 0o600, ..About::default() },
+            Kind::Count(..) | Kind::Timer(_) | Kind::Watch(_) => About { number: 2, mode: 0o600, ..About::default() },
+            Kind::Socket(_) => About { number: 3, mode: record::SOCKET | 0o777, ..About::default() },
             _ => files::about(&open.full)?,
         })
     }
@@ -683,8 +686,8 @@ impl Linux {
         }
         let pipe = Rc::new(Pipe::default());
         let (closes, keeps) = (flags & flag::CLOEXEC != 0, flags & flag::NONBLOCK);
-        let first = self.table.add(Open::new(Kind::Reads(pipe.clone()), "", keeps), closes, 0)?;
-        let done = self.table.add(Open::new(Kind::Writes(pipe), "", keeps | flag::WRONLY), closes, 0).and_then(|second| self.put(at, [first as u32, second as u32]));
+        let first = self.table.add(Open::new(Kind::Reads(Reader::new(pipe.clone())), "", keeps), closes, 0)?;
+        let done = self.table.add(Open::new(Kind::Writes(Writer::new(pipe)), "", keeps | flag::WRONLY), closes, 0).and_then(|second| self.put(at, [first as u32, second as u32]));
         if let Err(errno) = done {
             self.table.set(first as usize, None);
             return Err(errno.into());
@@ -748,7 +751,11 @@ impl Linux {
             }
             6 | 7 | 37 | 38 => Ok(0),
             // GETPIPE_SZ
-            1032 => if let Kind::Reads(pipe) | Kind::Writes(pipe) = &open.kind { Ok(pipe.room() as u64) } else { Err(EBADF.into()) },
+            1032 => match &open.kind {
+                Kind::Reads(pipe) => Ok(pipe.room() as u64),
+                Kind::Writes(pipe) => Ok(pipe.room() as u64),
+                _ => Err(EBADF.into()),
+            },
             _ => Err(EINVAL.into()),
         }
     }
@@ -775,6 +782,7 @@ impl Linux {
                 let count = match &open.kind {
                     Kind::Reads(pipe) => pipe.state().0 as u64,
                     Kind::File(body) => body.size().saturating_sub(open.at()),
+                    Kind::Socket(socket) => socket.held() as u64,
                     _ => return Err(ENOTTY.into()),
                 };
                 self.put(value, count as u32)?;
@@ -789,7 +797,7 @@ impl Linux {
         if count > MOST as u64 {
             return Err(EINVAL.into());
         }
-        let mut ready = 0;
+        let (mut ready, mut outside) = (0, false);
         for n in 0..count {
             let at = list + n * 8;
             let number = self.get::<i32>(at)?;
@@ -797,7 +805,10 @@ impl Linux {
             // Asked for or not, it is told of errors and ends.
             let is = match self.table.get(number as u64) {
                 _ if number < 0 => 0,
-                Ok(open) => open.ready() & (want | 0x18),
+                Ok(open) => {
+                    outside |= open.is_outside();
+                    open.ready() & (want | ERR | HUP)
+                }
                 Err(_) => 0x20,
             };
             self.put(at + 6, is)?;
@@ -806,16 +817,16 @@ impl Linux {
         if ready != 0 {
             return Ok(ready);
         }
-        self.waits_for_files(span)
+        self.waits_for_files(span, outside)
     }
 
-    fn waits_for_files(&mut self, span: Option<u64>) -> Answer {
+    pub fn waits_for_files(&mut self, span: Option<u64>, outside: bool) -> Answer {
         let until = self.until(span);
         if wolfos::ticks() >= until {
             return Ok(0);
         }
         self.me().woken = false;
-        Err(Stop::Wait(Wait { until, outside: family::board().is_some() }))
+        Err(Stop::Wait(Wait { until, outside }))
     }
 
     /// `select` and `pselect6`: sets of 1024 bits to read, to write, and of
@@ -831,13 +842,15 @@ impl Linux {
                 *word = self.get(at + n as u64 * 8)?;
             }
         }
-        let mut ready = 0;
+        let (mut ready, mut outside) = (0, false);
         for n in 0..count as usize {
             let bit = 1u64 << (n % 64);
             if wanted.iter().all(|set| set[n / 64] & bit == 0) {
                 continue;
             }
-            let is = self.table.get(n as u64)?.ready();
+            let open = self.table.get(n as u64)?;
+            outside |= open.is_outside();
+            let is = open.ready();
             // An end can be read, and an error written, without waiting.
             for (which, mask) in [(0, 0x11), (1, 0x0c)] {
                 if wanted[which][n / 64] & bit != 0 && is & mask != 0 {
@@ -847,7 +860,7 @@ impl Linux {
             }
         }
         if ready == 0 && !matches!(self.me().wait, Some(wait) if wolfos::ticks() >= wait.until) && span != Some(0) {
-            return self.waits_for_files(span);
+            return self.waits_for_files(span, outside);
         }
         for (set, &at) in found.iter().zip(&sets).filter(|(_, at)| **at != 0) {
             for (n, word) in set[..words].iter().enumerate() {

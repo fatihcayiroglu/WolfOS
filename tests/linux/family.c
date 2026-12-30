@@ -243,6 +243,17 @@ static void signals(void)
     errno = 0;
     ASK(kill(child, 0) == -1 && errno == ESRCH);
     sigaction(SIGCHLD, &before, NULL);
+    /* No signal comes for one that was asked for already. */
+    rang = 0;
+    for (int n = 0; n < 12; n++) {
+        child = fork();
+        if (child == 0) _exit(0);
+        ASK(left(ended(child)) == 0);
+        sigaction(SIGCHLD, &action, &before);
+        usleep(1000);
+        sigaction(SIGCHLD, &before, NULL);
+    }
+    ASK(rang == 0);
     /* Ended by one it does not handle, though it never asks for anything. */
     child = fork();
     if (child == 0) for (volatile int n = 0;; n++) {}
