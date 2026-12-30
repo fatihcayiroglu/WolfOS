@@ -1449,13 +1449,16 @@ static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
 #[unsafe(link_section = ".requests")]
 static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 
+#[cfg(not(feature = "x2apic-handover"))]
 #[used]
 #[unsafe(link_section = ".requests")]
-static MP_REQUEST: MpRequest = MpRequest::new(if cfg!(feature = "x2apic-handover") {
-    limine::mp::MP_FLAG_X2APIC
-} else {
-    0
-});
+static MP_REQUEST: MpRequest = MpRequest::new(0);
+/// Every processor in x2APIC mode, as newer firmware hands them over
+/// (ADR-0601): the bootloader stands in for such firmware.
+#[cfg(feature = "x2apic-handover")]
+#[used]
+#[unsafe(link_section = ".requests")]
+static MP_REQUEST: MpRequest = MpRequest::new(limine::mp::MP_FLAG_X2APIC);
 
 /// Its entry points are physical addresses in this base revision.
 #[cfg(wolfos_desktop)]
