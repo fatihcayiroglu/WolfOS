@@ -1,5 +1,14 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (4) — WolfLinux
+
+- `b0f357a`: 0541 WolfLinux, ilk aşama. `user/linuxabi` (saf, 16 test), `user/linux` (program), çekirdekte `FS_BASE` (97) ve yükleyici programlar
+  için 4 MiB'tan başlayan alçak pencere (`user_heap::Low`). `make desktop-linux-smoke` 1 ve 2 işlemcide geçti (check, dcheck/glibc, rg, fd, jq);
+  `qemu_desktop_windows_smoke.py` de bu ağaçta geçti. Tam `make test` bu commit'te henüz koşmadı.
+- ac21e98'de yerel kapı sürüyor (protected-desktop geçti); geçerse 0534..0540 için PR açılır.
+- Sırada: WolfLinux ikinci aşama: fork/exec/wait, süreçler arası boru, soketler, epoll.
+- Boş: ADR 0542, sistem çağrısı 98.
+
 ## Güncelleme 2026-12-30 (3) — ses gerilemesi, ölçülü açılış, WolfStart'ın yazması
 
 - Main `6587f2c` P0 koşusu 52640573414 yeşil. Yerel `wolfbridge` `ac21e98` (hepsi yedekte): 0534..0540.
