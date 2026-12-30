@@ -154,6 +154,7 @@ classes! {
     13 "St14overflow_error" 7 "";
     14 "St15underflow_error" 7 "";
     15 "NSt3__117bad_function_callE" 0 "std::bad_function_call";
+    16 "NSt3__112system_errorE" 7 "";
 }
 
 // Those that are thrown here, by their numbers.
@@ -169,8 +170,9 @@ pub const OUT_OF_RANGE: usize = 9;
 pub const INVALID: usize = 10;
 const UNDERFLOW: usize = 14;
 pub const BAD_FUNCTION: usize = 15;
+const SYSTEM: usize = 16;
 
-/// One of them. `text` is there only from `LOGIC` to `UNDERFLOW`; before it is how
+/// One of them. `text` is there only for those `has_text` knows; before it is how
 /// many share it.
 #[repr(C)]
 pub struct Said {
@@ -178,7 +180,7 @@ pub struct Said {
     text: *const u8,
 }
 fn has_text(class: usize) -> bool {
-    (LOGIC..=UNDERFLOW).contains(&class)
+    (LOGIC..=UNDERFLOW).contains(&class) || class == SYSTEM
 }
 fn table(class: usize) -> *const *const () {
     (&raw const TABLES[class]).cast::<*const ()>().wrapping_add(2)
@@ -254,7 +256,15 @@ extern "C" fn nothing(_: *mut u8) {}
 
 /// Throw one of them from where the program called.
 pub fn throw_own(class: usize, says: &str, caller: *const Caller) -> ! {
-    let at: *mut Said = allocate(size_of::<Said>()).cast();
+    throw_said(allocate(size_of::<Said>()).cast(), class, says, caller)
+}
+/// `std::system_error`, which has its number behind.
+pub fn throw_code(code: crate::cxxthread::Code, says: &str, caller: *const Caller) -> ! {
+    let at: *mut Said = allocate(size_of::<Said>() + size_of_val(&code)).cast();
+    put(at.wrapping_add(1).cast(), code);
+    throw_said(at, SYSTEM, says, caller)
+}
+fn throw_said(at: *mut Said, class: usize, says: &str, caller: *const Caller) -> ! {
     put(at, Said { table: table(class), text: if has_text(class) { keep(says.as_bytes()) } else { null() } });
     extern "C" fn end(at: *mut u8) {
         finish(at.cast());

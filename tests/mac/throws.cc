@@ -89,6 +89,70 @@ public:
 };
 extern basic_ostream<char, char_traits<char>> cout;
 int stoi(const string &, unsigned long *, int);
+class mutex {
+    pthread_mutex_t own = PTHREAD_MUTEX_INITIALIZER;
+public:
+    ~mutex();
+    void lock();
+    bool try_lock() noexcept;
+    void unlock() noexcept;
+};
+class recursive_mutex {
+    pthread_mutex_t own;
+public:
+    recursive_mutex();
+    ~recursive_mutex();
+    void lock();
+    void unlock() noexcept;
+};
+template <class M> class unique_lock {
+    M *of;
+    bool is;
+public:
+    explicit unique_lock(M &m) : of(&m), is(true) { m.lock(); }
+    ~unique_lock() { if (is) of->unlock(); }
+};
+template <long N, long D> class ratio;
+namespace chrono {
+template <class R, class P> struct duration { R count; };
+struct system_clock { static long now() noexcept; };
+template <class C, class D> struct time_point { D since; };
+}
+typedef chrono::duration<long long, ratio<1, 1000000000>> nanoseconds;
+class condition_variable {
+    pthread_cond_t own = PTHREAD_COND_INITIALIZER;
+public:
+    ~condition_variable();
+    void notify_all() noexcept;
+    void wait(unique_lock<mutex> &) noexcept;
+    void __do_timed_wait(unique_lock<mutex> &, chrono::time_point<chrono::system_clock, nanoseconds>) noexcept;
+};
+class __thread_struct {
+    void *own;
+public:
+    __thread_struct();
+    ~__thread_struct();
+};
+unsigned long &__thread_local_data();
+class thread {
+public:
+    pthread_t own;
+    ~thread();
+    void join();
+    static unsigned hardware_concurrency() noexcept;
+};
+class error_category {
+public:
+    virtual ~error_category() noexcept;
+    virtual const char *name() const noexcept = 0;
+};
+class system_error : public runtime_error {
+public:
+    int value;
+    const error_category *of;
+    ~system_error() noexcept override;
+};
+[[noreturn]] void __throw_system_error(int, const char *);
 }
 }
 
@@ -344,6 +408,59 @@ static void texts(void)
     MUST(seen == 2);
 }
 
+static std::mutex door;
+static std::condition_variable bell;
+static int rung, begun;
+static void *ringer(void *own)
+{
+    /* As `std::thread` begins: it keeps what is the thread's own. */
+    MUST(pthread_setspecific(std::__thread_local_data(), own) == 0);
+    for (int n = 0; n < 1000; n++) {
+        std::unique_lock<std::mutex> in(door);
+        rung++;
+    }
+    std::unique_lock<std::mutex> in(door);
+    begun++;
+    bell.notify_all();
+    return nullptr;
+}
+static void locks(void)
+{
+    std::thread all[3];
+    for (auto &one : all) MUST(pthread_create(&one.own, nullptr, ringer, new std::__thread_struct) == 0);
+    {
+        std::unique_lock<std::mutex> in(door);
+        while (begun < 3) bell.wait(in);
+        MUST(rung == 3000);
+        std::chrono::time_point<std::chrono::system_clock, std::nanoseconds> until;
+        until.since.count = std::chrono::system_clock::now() * 1000 + 20000000;
+        while (std::chrono::system_clock::now() * 1000 < until.since.count) bell.__do_timed_wait(in, until);
+    }
+    for (auto &one : all) one.join();
+    MUST(door.try_lock());
+    door.unlock();
+    std::recursive_mutex twice;
+    twice.lock();
+    twice.lock();
+    twice.unlock();
+    twice.unlock();
+    MUST(std::thread::hardware_concurrency() >= 1);
+    int seen = 0;
+    try {
+        /* One that was waited for already. */
+        all[0].join();
+    } catch (const std::system_error &error) {
+        seen = error.value == EINVAL && same(error.of->name(), "system") && same(error.what(), "thread::join failed: Invalid argument");
+    }
+    MUST(seen == 1);
+    try {
+        std::__throw_system_error(ENOENT, "wolf");
+    } catch (const std::runtime_error &error) {
+        seen += same(error.what(), "wolf: No such file or directory");
+    }
+    MUST(seen == 2);
+}
+
 static void nothing_may(void) noexcept { deep(1, 4); }
 
 int main(int count, char **)
@@ -353,6 +470,7 @@ int main(int count, char **)
     library();
     threads();
     texts();
+    locks();
     /* The end of one that nobody takes, in a process of its own. */
     int both[2], status;
     char said[200] = "";

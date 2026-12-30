@@ -109,6 +109,10 @@ fn add(at: *mut Text, count: usize, caller: *const Caller, fill: impl FnOnce(&mu
     at
 }
 
+/// A new text, where none was before.
+pub fn make(at: *mut Text, bytes: &[u8], caller: *const Caller) {
+    begin(at, bytes, caller);
+}
 extern "C" fn init(at: *mut Text, from: *const u8, count: usize, caller: *const Caller) {
     begin(at, raw::bytes(from, count), caller);
 }
