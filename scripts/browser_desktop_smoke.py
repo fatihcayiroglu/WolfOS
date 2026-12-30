@@ -55,6 +55,7 @@ class Site:
 
     def __init__(self, root: Path, certificate: str | None, host: str = "127.0.0.1"):
         self.cookies: dict[str, list[str]] = {}
+        self.headers: dict[str, list[tuple[str, str]]] = {}
         self.pages: dict[str, tuple[str, bytes]] = {}
         self.seen: list[tuple[str, str, dict[str, str], bytes]] = []
         site = self
@@ -71,10 +72,12 @@ class Site:
                 self.send_header("Content-Length", str(len(page)))
                 for cookie in ["who=you; Path=/", *site.cookies.get(self.path, [])]:
                     self.send_header("Set-Cookie", cookie)
+                for name, value in site.headers.get(self.path, []):
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(page)
 
-            do_GET = do_POST = answer
+            do_GET = do_POST = do_PUT = do_OPTIONS = answer
 
             def log_message(self, *_):
                 pass

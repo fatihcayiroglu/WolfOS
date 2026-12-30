@@ -76,6 +76,15 @@ impl TabNavigation {
         self.cursor.is_some_and(|i| i + 1 < self.history.len())
     }
 
+    /// The page that is shown calls its place something else.
+    pub fn rename(&mut self, target: &str) {
+        if !target.is_empty() && target.len() <= MAX_TARGET_BYTES && !target.chars().any(char::is_control)
+            && let Some(here) = self.cursor.and_then(|i| self.history.get_mut(i))
+        {
+            *here = String::from(target);
+        }
+    }
+
     /// Targets are opaque strings, not validated URLs or security origins.
     /// Bound storage and refuse control characters before replacing a request.
     pub fn begin(&mut self, target: &str) -> Result<Ticket, NavigationError> {
@@ -154,6 +163,21 @@ mod tests {
         let ticket = tab.begin(target).unwrap();
         assert_eq!(tab.target(ticket), Ok(target));
         tab.finish(ticket, true).unwrap();
+    }
+
+    #[test]
+    fn a_place_gets_another_name() {
+        let mut tab = TabNavigation::new().unwrap();
+        tab.rename("https://a.example/");
+        assert_eq!(tab.current(), None);
+        visit(&mut tab, "https://a.example/");
+        visit(&mut tab, "https://a.example/b");
+        tab.rename("https://a.example/c");
+        tab.rename("a\nb");
+        assert_eq!((tab.current(), tab.history_len()), (Some("https://a.example/c"), 2));
+        let back = tab.back().unwrap();
+        tab.finish(back, true).unwrap();
+        assert_eq!(tab.current(), Some("https://a.example/"));
     }
 
     #[test]

@@ -1,0 +1,13 @@
+[package]
+name = "wolfos-script"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "WolfBrowser's scripts without the machine: JavaScript read, compiled and run within limits (ADR-0559)"
+
+[lib]
+doctest = false
+
+[dependencies]
+libm = "0.2.16"

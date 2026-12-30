@@ -44,7 +44,7 @@ pub trait Nic {
         true
     }
     /// The address, if frames go over another device from now on.
-    #[cfg(net_stack)]
+    #[cfg(protected_desktop)]
     fn moved(&mut self) -> Option<Mac> {
         None
     }

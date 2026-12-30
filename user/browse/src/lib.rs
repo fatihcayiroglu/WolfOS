@@ -3,10 +3,11 @@
 //!     browse [--ca FILE] [ADDRESS|FILE]
 //!
 //! It shows pages of the web: text, links, tables, pictures and forms, over
-//! TLS as `get` speaks it. It runs no scripts and tells servers nothing about
-//! the person but what they send. A site's cookies go back to that site alone
-//! and are forgotten with the window (ADR-0552). Bookmarks and saved files are in
-//! `data/browse`; what was visited is kept nowhere.
+//! TLS as `get` speaks it. A site's scripts run only once the person allows them
+//! with Ctrl+J, for that site (ADR-0559). It tells servers nothing about the
+//! person but what they send. A site's cookies go back to that site alone
+//! and are forgotten with the window (ADR-0552). Bookmarks, saved files and
+//! whose scripts run are in `data/browse`; what was visited is kept nowhere.
 //!
 //! Ctrl+L or F6 writes an address, Alt+Left and Alt+Right go back and on,
 //! F5 loads again, Escape stops. Tab goes through links and fields, Enter
@@ -33,6 +34,7 @@ extern crate wolfos;
 pub mod font;
 #[path = "../../win/src/global.rs"]
 pub mod global;
+mod live;
 mod load;
 #[path = "../../wolfbrowser/navigation.rs"]
 pub mod navigation;
@@ -43,7 +45,7 @@ mod picture;
 pub mod tabs;
 
 use wolfos::access::{Access, Role, CHECKED, DISABLED, LIVE, SELECTED};
-use alloc::{collections::{BTreeMap, VecDeque}, format, rc::Rc, string::String, vec::Vec};
+use alloc::{boxed::Box, collections::{BTreeMap, VecDeque}, format, rc::Rc, string::String, vec::Vec};
 use wolfos::look::{Look, Theme};
 use wolfos::{ask, net, Event, Gfx, NewFile, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_LOOK, EV_POINTER, EV_RESIZE, EV_SCALE, EV_WHEEL};
 use wolfos_model::{bmp, deflate, jpeg, png};
@@ -53,12 +55,15 @@ use wolfos_page::field::{Edit, Field};
 use wolfos_page::form::{self, Filled, Kind, Press};
 use wolfos_page::html::{Document, Id};
 use wolfos_page::layout::{self, Around, Layout, Show, Turned};
+use wolfos_page::policy::Policy;
+use wolfos_page::scripts::{Scripts, Wish};
 use wolfos_page::style::{styles, Base, Style};
 use wolfos_page::{data, text};
 use wolfos_web::cookies::{same_site, Asked};
 use wolfos_web::http::{clean, Address};
 use wolfos_web::tls::Trust;
 
+use live::{Allowed, Clock, Store};
 use load::{For, Net, Waits, STOPPED};
 use navigation::TabNavigation;
 use paint::{Hand, Measure, Painted, Place, Shrunk, Strip};
@@ -94,6 +99,8 @@ const ZOOMS: [i32; 11] = [50, 67, 80, 90, 100, 110, 125, 150, 200, 300, 400];
 const START: &str = "start:";
 /// On that page alone: have all cookies forgotten.
 const FORGET: &str = "start:forget";
+/// The same for the scripts of the site behind it: run them no more.
+const NO_SCRIPTS: &str = "start:no-scripts:";
 /// What the pages of tabs that are not shown may weigh together. One that is over
 /// it is brought again when it is looked at.
 const MOST_BEHIND: usize = 9 << 20;
@@ -113,18 +120,22 @@ const TURKISH: &[(&str, &str)] = &[
     ("stopped", "durduruldu"), ("saved as", "kaydedildi:"), ("bookmark kept", "yer imi eklendi"), ("bookmark removed", "yer imi kaldırıldı"),
     ("could not be saved", "kaydedilemedi"), ("there is no room", "yer yok"), ("not found on this page", "bu sayfada bulunamadı"),
     ("this address leads nowhere here", "bu adres burada bir yere götürmüyor"), ("the page is longer than what is shown", "sayfa gösterilenden uzun"),
-    ("without its styles", "biçemleri olmadan"), ("scripts are not run", "betikler çalıştırılmaz"),
+    ("without its styles", "biçemleri olmadan"), ("scripts are not run", "betikler çalıştırılmaz"), ("en", "tr"),
+    ("Scripts", "Betikler"), ("the page has scripts, Ctrl+J runs them", "sayfanın betikleri var, Ctrl+J çalıştırır"),
+    ("the page's scripts were ended", "sayfanın betikleri sonlandırıldı"), ("the page leads on and on", "sayfa durmadan başka yere götürüyor"),
+    ("the page wanted to save another file", "sayfa bir dosya daha kaydetmek istedi"), ("the page wanted to open another", "sayfa bir sekme daha açmak istedi"), ("The page says:", "Sayfa diyor ki:"),
+    ("No site's scripts run. Ctrl+J runs those of the site that is shown.", "Hiçbir sitenin betikleri çalışmıyor. Ctrl+J gösterilen sitenin betiklerini çalıştırır."),
+    ("The scripts of these sites run:", "Bu sitelerin betikleri çalışıyor:"), ("run no more", "artık çalıştırma"),
     ("the form would be readable on the way", "form yolda okunabilir olurdu"), ("others can read this page on the way", "bu sayfa yolda başkalarınca okunabilir"),
     ("Answer the question above first", "Önce yukarıdaki soruyu yanıtlayın"), ("you did not allow the network", "ağa izin vermediniz"),
     ("The page did not come", "Sayfa gelmedi"), ("Bookmarks", "Yer imleri"),
     ("Write an address above, or press Ctrl+L.", "Yukarıya bir adres yazın ya da Ctrl+L'ye basın."),
     ("No bookmarks yet. Ctrl+D keeps the page that is shown.", "Henüz yer imi yok. Ctrl+D gösterilen sayfayı ekler."),
-    ("WolfBrowser runs no scripts. What you visit is kept nowhere.", "WolfBrowser betik çalıştırmaz. Gezdikleriniz hiçbir yere yazılmaz."),
+    ("What you visit is kept nowhere.", "Gezdikleriniz hiçbir yere yazılmaz."),
     ("Cookies", "Çerezler"), ("No site has kept cookies.", "Hiçbir site çerez bırakmadı."),
     ("These sites have kept cookies, which only they get back, until this window is closed:", "Bu siteler çerez bıraktı; çerezler yalnızca onlara gider ve bu pencere kapanınca silinir:"),
     ("Forget them now", "Şimdi sil"), ("cookies forgotten", "çerezler silindi"), ("New tab", "Yeni sekme"), ("Close tab", "Sekmeyi kapat"), ("Tab", "Sekme"),
     ("opened in a tab behind", "arkada bir sekmede açıldı"), ("there are too many tabs", "çok fazla sekme var"), ("no tab was closed", "kapatılmış sekme yok"),
-    ("Pages that need scripts may be empty.", "Betik gerektiren sayfalar boş görünebilir."),
     ("the server did not prove its name", "sunucu adını kanıtlayamadı"), ("the answer is not HTTP", "yanıt HTTP değil"),
     ("the answer was cut off", "yanıt yarıda kesildi"), ("the address is not one", "adres geçersiz"),
     ("moved to where this will not follow", "izlenmeyecek bir yere taşınmış"), ("moved too often", "çok kez taşınmış"),
@@ -215,8 +226,11 @@ struct Page {
     /// What its own addresses are told from.
     base: From,
     document: Document,
-    /// The sheets as they came, in order.
-    sheets: Vec<String>,
+    /// The sheets in order, and those that were brought.
+    sheets: Vec<Sheet>,
+    named: BTreeMap<String, Option<String>>,
+    /// All of them, read for a window like this.
+    css: Option<(Media, Css)>,
     styles: Vec<Style>,
     layout: Layout,
     pictures: Pictures,
@@ -224,6 +238,21 @@ struct Page {
     turned: Turned,
     /// The links and fields, in the order they are seen, and where.
     stops: Vec<(Id, i32, i32)>,
+    /// Whether its scripts are to run, what its site says of that, and they.
+    live: bool,
+    rules: Policy,
+    scripts: Option<Box<Scripts>>,
+    /// They changed it since it was laid out.
+    dirty: bool,
+    title: String,
+    asks: live::Asks,
+    wishes: VecDeque<Wish>,
+}
+
+#[derive(PartialEq)]
+enum Sheet {
+    Own(String),
+    Named(String),
 }
 
 impl Around for Page {
@@ -242,13 +271,14 @@ enum On {
     Forward,
     Reload,
     Address,
+    Scripts,
     Star,
     Home,
     Find,
     /// The page: a link or field of it, or it alone.
     Page(Option<Id>),
 }
-const BAR: [On; 6] = [On::Back, On::Forward, On::Reload, On::Address, On::Star, On::Home];
+const BAR: [On; 7] = [On::Back, On::Forward, On::Reload, On::Address, On::Scripts, On::Star, On::Home];
 
 /// A tab that is not shown.
 #[derive(Default)]
@@ -262,6 +292,7 @@ struct Behind {
     history: Option<TabNavigation>,
     left_at: VecDeque<(String, i32)>,
     scroll: (i32, i32),
+    kept: Store,
 }
 
 /// Only closing the window ends it.
@@ -303,6 +334,23 @@ struct Browser {
     shrunk: Shrunk,
     /// The bar at the side is held.
     held: bool,
+    clock: Clock,
+    allowed_sites: Allowed,
+    /// What scripts keep for their sites, and in this tab.
+    kept: Store,
+    tab_kept: Store,
+    /// How often the page led on since the person did something.
+    led: u32,
+    /// Timers wait until then.
+    rests_until: f64,
+    /// Of a page with scripts: the part the button went down on, the field that
+    /// was written in, where the pointer went, what it is over, and whether what
+    /// is seen has moved.
+    down_on: Option<Id>,
+    wrote: Option<Id>,
+    moves: Option<(i32, i32)>,
+    hovers: Option<Id>,
+    scrolled: bool,
     stale: bool,
     stale_page: bool,
 }
@@ -341,39 +389,88 @@ fn bookmarks() -> Vec<(String, String)> {
 impl Page {
     fn empty() -> Self {
         Self {
-            from: From::Here, base: From::Here, document: Document::parse(""), sheets: Vec::new(), styles: Vec::new(), layout: Layout::default(),
+            from: From::Here, base: From::Here, document: Document::parse(""), sheets: Vec::new(), named: BTreeMap::new(), css: None, styles: Vec::new(), layout: Layout::default(),
             pictures: Pictures { of: BTreeMap::new(), all: BTreeMap::new(), bytes: 0, wanted: VecDeque::new() },
-            filled: Filled::default(), turned: Turned::new(), stops: Vec::new(),
+            filled: Filled::default(), turned: Turned::new(), stops: Vec::new(), live: false, rules: Policy::default(), scripts: None, dirty: false, title: String::new(),
+            asks: VecDeque::new(), wishes: VecDeque::new(),
         }
     }
 
     fn new(from: From, html: &str) -> Self {
-        let document = Document::parse(html);
+        Self::with(from, html, false)
+    }
+
+    /// A page whose scripts are to run, or not.
+    fn with(from: From, html: &str, live: bool) -> Self {
+        let document = if live { Document::parse_live(html) } else { Document::parse(html) };
         let base = document.first("base").and_then(|base| from.join(document.attribute(base, "href")?)).unwrap_or_else(|| from.clone());
-        let mut page = Self { from, base, document, ..Self::empty() };
-        for (id, element) in page.document.elements().filter(|(_, element)| element.name == "img") {
+        let mut page = Self { from, base, document, live, ..Self::empty() };
+        page.title = page.document.title();
+        page.gather_pictures();
+        page
+    }
+
+    /// See which pictures it has now.
+    fn gather_pictures(&mut self) {
+        self.pictures.of.clear();
+        for (id, element) in self.document.elements().filter(|(_, element)| element.name == "img") {
             let Some(source) = element.attribute("src").filter(|source| !source.is_empty()) else { continue };
-            let name = if data::read(source.get(..5).unwrap_or("")).is_some() || source.get(..5).is_some_and(|start| start.eq_ignore_ascii_case("data:")) {
+            let name = if source.get(..5).is_some_and(|start| start.eq_ignore_ascii_case("data:")) {
                 String::from(source)
             } else {
-                match page.base.join(source).filter(|to| page.from.may_use(to)) {
+                match self.base.join(source).filter(|to| self.from.may_use(to)) {
                     Some(to) => to.text(),
                     None => continue,
                 }
             };
-            page.pictures.of.insert(id, name.clone());
-            if !page.pictures.wanted.contains(&name) {
-                page.pictures.wanted.push_back(name);
+            self.pictures.of.insert(id, name.clone());
+            if !self.pictures.all.contains_key(&name) && !self.pictures.wanted.contains(&name) {
+                self.pictures.wanted.push_back(name);
             }
         }
-        page
+    }
+
+    /// See which sheets it has now, for such a window; how many cannot come.
+    fn gather_sheets(&mut self, media: Media) -> usize {
+        let (wants, mut lost, mut sheets) = (Css::new(media), 0, Vec::new());
+        for (id, element) in self.document.elements() {
+            if element.attribute("media").is_some_and(|media| !wants.wants(media)) {
+                continue;
+            }
+            match &*element.name {
+                "style" => sheets.push(Sheet::Own(self.document.text(id))),
+                "link" if element.attribute("disabled").is_none() && element.attribute("rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|word| word.eq_ignore_ascii_case("stylesheet"))
+                    && !rel.to_ascii_lowercase().contains("alternate")) =>
+                {
+                    match element.attribute("href").and_then(|to| self.base.join(to)).filter(|to| self.from.may_use(to)) {
+                        Some(to) => sheets.push(Sheet::Named(to.text())),
+                        None => lost += 1,
+                    }
+                }
+                _ => {}
+            }
+        }
+        if sheets != self.sheets {
+            (self.sheets, self.css) = (sheets, None);
+        }
+        lost
     }
 
     /// How all looks, in a window `width` wide.
     fn dress(&mut self, media: Media, base: &Base) {
-        let mut css = Css::new(media);
-        self.sheets.iter().for_each(|sheet| css.add(sheet));
-        self.styles = styles(&self.document, &css, base);
+        if self.css.as_ref().is_none_or(|(old, _)| *old != media) {
+            let mut css = Css::new(media);
+            for sheet in &self.sheets {
+                match sheet {
+                    Sheet::Own(text) => css.add(text),
+                    Sheet::Named(name) => if let Some(Some(text)) = self.named.get(name) { css.add(text) },
+                }
+            }
+            self.css = Some((media, css));
+        }
+        if let Some((_, css)) = &self.css {
+            self.styles = styles(&self.document, css, base);
+        }
     }
 
     fn lay(&mut self, width: i32, scale: i32) {
@@ -391,11 +488,15 @@ impl Page {
             }
         }
         self.stops = stops;
+        if let Some(scripts) = &mut self.scripts {
+            scripts.laid();
+        }
     }
 
     /// About how many bytes it takes.
     fn weight(&self) -> usize {
-        self.document.len() * 400 + self.layout.pieces.len() * 100 + self.sheets.iter().map(String::len).sum::<usize>() + self.pictures.bytes
+        self.document.len() * 400 + self.layout.pieces.len() * 100 + self.named.values().flatten().map(String::len).sum::<usize>() * 3 + self.pictures.bytes
+            + self.scripts.as_ref().map_or(0, |scripts| scripts.weight())
     }
 
     /// Whether a person writes in a part of the page.
@@ -452,9 +553,13 @@ impl Browser {
         }
     }
 
-    fn dress(&mut self) {
+    fn media(&self) -> Media {
         let (width, height) = self.room();
-        let media = Media { width, height, dark: self.look.theme == Theme::Dark };
+        Media { width, height, dark: self.look.theme == Theme::Dark }
+    }
+
+    fn dress(&mut self) {
+        let media = self.media();
         let base = self.base();
         self.page.dress(media, &base);
         self.lay();
@@ -474,6 +579,7 @@ impl Browser {
         let to = (x.clamp(0, (self.page.layout.width - w).max(0)), y.clamp(0, (self.page.layout.height - h).max(0)));
         self.stale_page |= to != self.scroll;
         self.stale |= to != self.scroll;
+        self.scrolled |= to != self.scroll;
         self.scroll = to;
     }
 
@@ -521,6 +627,7 @@ impl Browser {
 
     /// The page at `to`. What is no page is kept as a file.
     fn bring(&mut self, to: &From, form: Option<&str>, asked: Asked) -> Result<Came, &'static str> {
+        let mut rules = Policy::default();
         let (from, kind, bytes, over, status) = match to {
             From::Here => return Ok(Came::Page(Page::new(From::Here, &self.start_page()))),
             From::File(path) => {
@@ -543,6 +650,10 @@ impl Browser {
                     if answer.status != 200 {
                         return Err("failed");
                     }
+                    // One for what the person did, and no more by itself.
+                    if self.led > 1 {
+                        return Err("the page wanted to save another file");
+                    }
                     self.say("getting it");
                     let _ = self.draw();
                     let (name, size) = self.net.save(&mut answer, &address)?;
@@ -550,6 +661,7 @@ impl Browser {
                     return Ok(Came::Saved(name, size));
                 }
                 let status = answer.status;
+                answer.headers("content-security-policy").for_each(|told| rules.add(told));
                 let (bytes, over) = self.net.body(&mut answer, MOST_PAGE)?;
                 answer.close();
                 (From::Web(address), kind, bytes, over, status)
@@ -566,7 +678,10 @@ impl Browser {
             let words = text::decode(&bytes, Some(&kind));
             drop(bytes);
             let html = matches!(&*plain, "text/html" | "application/xhtml+xml") || (plain.is_empty() && words.trim_start().starts_with('<'));
-            if html { Page::new(from, &words) } else { Page::new(from, &format!("<body><pre style='white-space:pre-wrap'>{}", escaped(&words))) }
+            if html {
+                let live = self.runs_scripts(&from);
+                Page { rules, ..Page::with(from, &words, live) }
+            } else { Page::new(from, &format!("<body><pre style='white-space:pre-wrap'>{}", escaped(&words))) }
         };
         if over || page.document.cut {
             self.say("the page is longer than what is shown");
@@ -577,45 +692,22 @@ impl Browser {
 
     /// The page's sheets, its own and those it names.
     fn sheets(&mut self, page: &mut Page) {
-        let media = { let (width, height) = self.room(); Media { width, height, dark: self.look.theme == Theme::Dark } };
-        let (wants, mut left, mut lost) = (Css::new(media), MOST_SHEETS, 0);
-        let mut named: Vec<Result<String, From>> = Vec::new();
-        for (id, element) in page.document.elements() {
-            if element.attribute("media").is_some_and(|media| !wants.wants(media)) {
+        let mut lost = page.gather_sheets(self.media());
+        let missing: Vec<String> = page.sheets.iter().filter_map(|sheet| if let Sheet::Named(name) = sheet { Some(name) } else { None }).filter(|name| !page.named.contains_key(*name)).cloned().collect();
+        for name in missing {
+            if page.named.contains_key(&name) {
                 continue;
             }
-            match &*element.name {
-                "style" => named.push(Ok(page.document.text(id))),
-                "link" if element.attribute("rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|word| word.eq_ignore_ascii_case("stylesheet"))
-                    && !rel.to_ascii_lowercase().contains("alternate")) =>
-                {
-                    let to = element.attribute("href").and_then(|to| page.base.join(to)).filter(|to| page.from.may_use(to));
-                    match to {
-                        Some(to) if left > 0 => {
-                            left -= 1;
-                            named.push(Err(to));
-                        }
-                        _ => lost += 1,
-                    }
-                }
-                _ => {}
-            }
-        }
-        for sheet in named {
-            let from = match sheet {
-                Ok(sheet) => {
-                    page.sheets.push(sheet);
-                    continue;
-                }
-                Err(from) => from,
+            let came = match From::parse(&name) {
+                Some(from) if page.named.len() < MOST_SHEETS => self.part(&page.from, &from, MOST_SHEET),
+                _ => Err("failed"),
             };
-            match self.part(&page.from, &from, MOST_SHEET) {
-                Ok(bytes) => page.sheets.push(text::decode(&bytes, Some("text/css; charset=utf-8"))),
-                Err(STOPPED) => {
-                    lost += 1;
-                    break;
-                }
-                Err(_) => lost += 1,
+            lost += usize::from(came.is_err());
+            let stopped = came == Err(STOPPED);
+            page.named.insert(name, came.ok().map(|bytes| text::decode(&bytes, Some("text/css; charset=utf-8"))));
+            page.css = None;
+            if stopped {
+                break;
             }
         }
         if lost > 0 {
@@ -686,7 +778,7 @@ impl Browser {
         };
         let Ok(ticket) = ticket else { return self.say("this address leads nowhere here") };
         let target = String::from(self.tab.target(ticket).unwrap_or(to));
-        let done = self.open(&target, form, false, asked);
+        let done = step.is_some_and(|on| self.travel(on)) || self.open(&target, form, false, asked);
         let _ = self.tab.finish(ticket, done);
     }
 
@@ -708,7 +800,9 @@ impl Browser {
         };
         // A place in the page that is shown.
         if to == self.page.from && to != From::Here && form.is_none() && !again && self.address == to.text() {
-            return self.to_name(name) || name.is_empty();
+            let there = self.to_name(name) || name.is_empty();
+            let address = String::from(target);
+            return self.with(|scripts, shown| scripts.renamed(shown, &address)).is_some() || there;
         }
         self.remember();
         (self.address, self.field) = (to.text(), Field::new(&to.text()));
@@ -730,6 +824,10 @@ impl Browser {
                     self.to_name(name);
                 } else if let Some(y) = at {
                     self.scroll_to((0, y));
+                }
+                self.start_scripts(name);
+                if !self.page.live && self.page.from != From::Here && self.said == self.own("ready") && self.page.document.first("script").is_some() {
+                    self.say("the page has scripts, Ctrl+J runs them");
                 }
                 true
             }
@@ -758,7 +856,7 @@ impl Browser {
     fn show(&mut self, page: Page) {
         // What was shown goes first: two may be too much.
         self.page = page;
-        (self.chosen, self.drags, self.pressed) = (None, false, None);
+        self.forget_places();
         self.shrunk.clear();
         self.scroll = (0, 0);
         if self.page.from != From::Here {
@@ -767,6 +865,12 @@ impl Browser {
         self.name();
         self.dress();
         println!("browse: shown, {} by {}", self.page.layout.width, self.page.layout.height);
+    }
+
+    /// What was pointed at was of another page.
+    fn forget_places(&mut self) {
+        (self.chosen, self.drags, self.pressed) = (None, false, None);
+        (self.down_on, self.wrote, self.moves, self.hovers, self.scrolled) = (None, None, None, None, false);
     }
 
     /// Call the window as the page.
@@ -805,7 +909,17 @@ impl Browser {
             html += &format!("<p>{} <b>{}</b><p><a href=\"{FORGET}\">{}</a>", self.own("These sites have kept cookies, which only they get back, until this window is closed:"),
                 escaped(&sites.join(", ")), self.own("Forget them now"));
         }
-        html += &format!("<hr><p>{} {}", self.own("WolfBrowser runs no scripts. What you visit is kept nowhere."), self.own("Pages that need scripts may be empty."));
+        html += &format!("<h2>{}</h2>", self.own("Scripts"));
+        if self.allowed_sites.sites().next().is_none() {
+            html += &format!("<p>{}", self.own("No site's scripts run. Ctrl+J runs those of the site that is shown."));
+        } else {
+            html += &format!("<p>{}<ul>", self.own("The scripts of these sites run:"));
+            for site in self.allowed_sites.sites() {
+                html += &format!("<li>{0} <a href=\"{NO_SCRIPTS}{0}\">{1}</a>", escaped(site), self.own("run no more"));
+            }
+            html += "</ul>";
+        }
+        html += &format!("<hr><p>{}", self.own("What you visit is kept nowhere."));
         html
     }
 
@@ -848,10 +962,17 @@ impl Browser {
         }
     }
 
-    /// Use a link or a field; a link `behind` in another tab.
+    /// Use a link or a field; a link `behind` in another tab. Scripts of the page
+    /// are told first and may keep it from happening.
     fn press(&mut self, id: Id, behind: bool) {
+        if !self.click(id, (0, 0)) {
+            self.press_plain(id, behind);
+        }
+    }
+
+    fn press_plain(&mut self, id: Id, behind: bool) {
         match (self.page.control(id), self.page.document.name(id)) {
-            (Some(Kind::Button(Press::Send)), _) => self.send(id),
+            (Some(Kind::Button(Press::Send)), _) if !self.page.is_live() => self.send(id),
             (Some(Kind::Button(Press::Reset)), _) => {
                 self.page.filled.reset(&self.page.document, form::form_of(&self.page.document, id));
                 self.stale_page = true;
@@ -863,10 +984,21 @@ impl Browser {
             (Some(Kind::List), _) => {
                 self.page.filled.step(&self.page.document, id, 1);
                 self.stale_page = true;
+                self.happens(id, &["input", "change"]);
             }
             (Some(_), _) => {}
             (None, "summary") => {
                 if let Some(details) = self.page.document.parent(id) {
+                    if self.page.is_live() {
+                        // Scripts see it on the element.
+                        if self.page.document.attribute(details, "open").is_some() {
+                            self.page.document.remove_attribute(details, "open");
+                        } else {
+                            self.page.document.set_attribute(details, "open", "");
+                        }
+                        self.page.dirty = true;
+                        return self.happens(details, &["toggle"]);
+                    }
                     if !self.page.turned.remove(&details) {
                         self.page.turned.insert(details);
                     }
@@ -888,6 +1020,13 @@ impl Browser {
     fn follow(&mut self, to: &str, words: &str, behind: bool, beside: bool) {
         if self.page.from == From::Here && to == FORGET {
             return self.forget();
+        }
+        if self.page.from == From::Here && let Some(site) = to.strip_prefix(NO_SCRIPTS) {
+            if self.allowed_sites.has(site) && !self.allowed_sites.turn(site) {
+                self.say("could not be saved");
+            }
+            self.open(START, None, true, Asked::Own);
+            return;
         }
         let (whole, name) = to.split_once('#').map_or((to, None), |(whole, name)| (whole, Some(name)));
         let next = if whole.trim().is_empty() && to.contains('#') { Some(self.page.from.clone()) } else { self.page.base.join(whole) };
@@ -916,6 +1055,7 @@ impl Browser {
 
     fn forget(&mut self) {
         self.net.jar.borrow_mut().forget();
+        self.forget_kept();
         if self.page.from == From::Here && self.address == START {
             self.open(START, None, true, Asked::Own);
         }
@@ -946,6 +1086,7 @@ impl Browser {
             history: TabNavigation::new().ok().map(|new| core::mem::replace(&mut self.tab, new)),
             left_at: core::mem::take(&mut self.left_at),
             scroll: core::mem::take(&mut self.scroll),
+            kept: core::mem::take(&mut self.tab_kept),
         };
     }
 
@@ -956,10 +1097,11 @@ impl Browser {
             self.tab = history;
         }
         self.left_at = tab.left_at;
+        self.tab_kept = tab.kept;
         (self.address, self.field) = (tab.address.clone(), Field::new(&tab.address));
         self.on = On::Page(None);
         (self.over, self.found, self.held) = (None, None, false);
-        (self.chosen, self.drags, self.pressed) = (None, false, None);
+        self.forget_places();
         self.shrunk.clear();
         self.stale = true;
         match (tab.page, tab.wanted) {
@@ -1043,7 +1185,16 @@ impl Browser {
     }
 
     fn send(&mut self, by: Id) {
-        let Some(sent) = form::send(&self.page.document, &self.page.filled, by) else { return };
+        self.whole();
+        if self.with(|scripts, shown| scripts.submit(shown, by)).is_some() {
+            return;
+        }
+        if let Some(sent) = form::send(&self.page.document, &self.page.filled, by) {
+            self.send_to(sent);
+        }
+    }
+
+    fn send_to(&mut self, sent: form::Sent) {
         let to = if sent.to.is_empty() { Some(self.page.from.clone()) } else { self.page.base.join(&sent.to) };
         let secret = |from: &From| !matches!(from, From::Web(address) if !address.secure);
         match to {
@@ -1060,8 +1211,17 @@ impl Browser {
         if on != self.on && matches!(self.on, On::Page(_)) {
             self.stale_page = true;
         }
-        self.on = on;
+        let old = core::mem::replace(&mut self.on, on);
         self.stale = true;
+        if old != on && matches!((old, on), (On::Page(_), _) | (_, On::Page(_))) {
+            self.whole();
+            let now = if let On::Page(id) = on { id } else { None };
+            self.with(|scripts, shown| scripts.focus(shown, now));
+            // A script may have it elsewhere by now.
+            if self.on != on {
+                return;
+            }
+        }
         match on {
             On::Address => self.field = Field::chosen(&self.address),
             On::Page(Some(id)) => {
@@ -1107,6 +1267,7 @@ impl Browser {
                 let address = self.address.clone();
                 self.open(&address, None, true, Asked::Own);
             }
+            On::Scripts => self.turn_scripts(),
             On::Star => self.star(),
             On::Home => self.go(START),
             On::Address => {
@@ -1311,6 +1472,8 @@ impl Browser {
         if let On::Page(Some(id)) = self.on {
             self.page.filled.write(id, self.field.text().into());
             self.stale_page = true;
+            self.wrote = Some(id);
+            self.happens(id, &["input"]);
         }
     }
 
@@ -1321,6 +1484,7 @@ impl Browser {
             return;
         }
         if !event.down {
+            self.told_key(&event);
             return;
         }
         let (control, shift, alt) = (self.keys & 1 != 0, self.keys & 2 != 0, self.keys & 4 != 0);
@@ -1345,6 +1509,7 @@ impl Browser {
             0x15 if control => return self.act(On::Reload),
             0x3e => return self.act(On::Reload),
             0x07 if control => return self.star(),
+            0x0d if control => return self.act(On::Scripts),
             0x09 if control => {
                 self.find.get_or_insert_default().all();
                 return self.focus(On::Find);
@@ -1355,8 +1520,9 @@ impl Browser {
             0x27 | 0x62 if control => return self.zoom(0),
             0x50 if alt => return self.act(On::Back),
             0x4f if alt => return self.act(On::Forward),
-            0x2b => return self.step(shift),
+            0x2b => return if self.told_key(&event) { self.step(shift) },
             0x29 => {
+                self.told_key(&event);
                 if self.find.take().is_some() {
                     self.found = None;
                     self.stale_page = true;
@@ -1373,6 +1539,9 @@ impl Browser {
             0x49 if shift => return self.paste(),
             _ if control && !matches!(event.code, 0x28 | 0x58) => return,
             _ => {}
+        }
+        if !self.told_key(&event) {
+            return;
         }
         // Enter: a line sends its form, more lines take it.
         if matches!(event.code, 0x28 | 0x58) {
@@ -1397,7 +1566,7 @@ impl Browser {
                     self.page.filled.step(&self.page.document, id, if event.code == 0x51 { 1 } else { -1 });
                     self.stale_page = true;
                     self.stale = true;
-                    return;
+                    return self.happens(id, &["input", "change"]);
                 }
                 (Some(_), 0x2c) => return self.press(id, false),
                 _ => {}
@@ -1407,7 +1576,7 @@ impl Browser {
             return self.reach(event.code);
         }
         match (self.on, event.code) {
-            (On::Back | On::Forward | On::Reload | On::Star | On::Home, 0x2c) => self.act(self.on),
+            (On::Back | On::Forward | On::Reload | On::Scripts | On::Star | On::Home, 0x2c) => self.act(self.on),
             (On::Address | On::Find, _) => {}
             (_, 0x51) => self.scroll_by(0, row),
             (_, 0x52) => self.scroll_by(0, -row),
@@ -1442,9 +1611,10 @@ impl Browser {
             On::Back => (2, BUTTON),
             On::Forward => (28, BUTTON),
             On::Reload => (RELOAD.0.into(), BUTTON),
+            On::Scripts => (width - 3 * BUTTON - 6, BUTTON),
             On::Star => (width - 2 * BUTTON - 4, BUTTON),
             On::Home => (width - BUTTON - 2, BUTTON),
-            _ => (ADDRESS, (width - ADDRESS - 2 * BUTTON - 10).max(20)),
+            _ => (ADDRESS, (width - ADDRESS - 3 * BUTTON - 12).max(20)),
         }
     }
 
@@ -1457,6 +1627,9 @@ impl Browser {
 
     fn event(&mut self, event: Event) -> Result<(), Closed> {
         let (x, y) = (i32::from(event.x), i32::from(event.y));
+        if matches!(event.kind, EV_BUTTON | EV_KEY) {
+            self.led = 0;
+        }
         match event.kind {
             EV_CLOSE => return Err(Closed),
             EV_LOOK => {
@@ -1465,7 +1638,7 @@ impl Browser {
                     self.look = look;
                     if self.page.from == From::Here && self.address == START {
                         self.page = Page::new(From::Here, &self.start_page());
-                        self.page.sheets = self.page.document.first("style").map(|style| self.page.document.text(style)).into_iter().collect();
+                        self.page.gather_sheets(self.media());
                     }
                     self.said = self.own("ready").into();
                     self.dress();
@@ -1480,6 +1653,7 @@ impl Browser {
                 self.strip = None;
                 self.shrunk.clear();
                 self.dress();
+                self.with(|scripts, shown| scripts.window(shown, "resize"));
             }
             EV_WHEEL => {
                 let by = i32::from(event.wheel()) * 60 * 100 / self.zoom;
@@ -1495,9 +1669,10 @@ impl Browser {
                 if over != self.over {
                     (self.over, self.stale) = (over, true);
                 }
+                self.moves = Some((x, y));
             }
             EV_BUTTON if event.code == 0 => {
-                if !event.down {
+                if !event.down && !(self.down_on.is_some() && self.button(false, x, y)) {
                     self.drags = false;
                     // A link is followed where it was let go, unless its words were chosen.
                     let link = self.pressed.take().filter(|link| self.stop_at(x, y) == Some(*link));
@@ -1525,7 +1700,7 @@ impl Browser {
                     }
                 } else if event.down && y >= self.size.1 - BOTTOM && self.find.is_some() {
                     self.focus(On::Find);
-                } else if event.down {
+                } else if event.down && !self.button(true, x, y) {
                     let stop = self.stop_at(x, y);
                     self.focus(On::Page(stop));
                     match stop {
@@ -1661,10 +1836,11 @@ impl Browser {
             access.cursor(part, at.min(200) as usize);
             on_part = if writes { Some(part) } else { on_part };
         }
-        for (on, sign, name, state) in [(On::Star, if self.is_kept() { "*" } else { "+" }, "Bookmark", self.is_kept()), (On::Home, "=", "Start page", false)] {
+        let live = self.runs_scripts(&self.page.from);
+        for (on, sign, name, state) in [(On::Scripts, "js", "Scripts", live), (On::Star, if self.is_kept() { "*" } else { "+" }, "Bookmark", self.is_kept()), (On::Home, "=", "Start page", false)] {
             let (x, wide) = Self::bar(on, w);
             list.rect(x as i16, TABS as i16 + 4, wide as u16, 20, if state { colours.accent } else if self.look.theme == Theme::Strong { colours.ground } else { colours.button });
-            list.text((x + (wide - LETTER) / 2) as i16, TABS as i16 + 10, if state { colours.on_accent } else { colours.text }, 1, sign);
+            list.text((x + (wide - width(sign)) / 2) as i16, TABS as i16 + 10, if state { colours.on_accent } else { colours.text }, 1, sign);
             let part = access.add(Role::Button, self.own(name), "", (x, TABS + 4, wide, 20));
             if let Some(part) = part {
                 access.state(part, if state { CHECKED } else { 0 });
@@ -1776,9 +1952,16 @@ impl Browser {
     fn run(&mut self, first: &str) -> Result<(), Closed> {
         self.go(first);
         loop {
+            // What scripts did and want comes before the person sees it.
+            self.grant();
+            if core::mem::take(&mut self.scrolled) {
+                self.with(|scripts, shown| scripts.window(shown, "scroll"));
+            }
+            self.moved();
+            self.freshen();
             self.draw().map_err(|_| Closed)?;
             let queued = self.net.waits.events.borrow_mut().pop_front();
-            let waits = if self.page.pictures.wanted.is_empty() { 1000 } else { 0 };
+            let waits = if !self.page.wishes.is_empty() || !self.page.pictures.wanted.is_empty() { 0 } else { self.next().unwrap_or(1000).min(1000) };
             let event = match queued {
                 Some(event) => Some(event),
                 None => self.net.waits.window.event(waits).map_err(|_| Closed)?,
@@ -1788,10 +1971,13 @@ impl Browser {
                     self.event(event)?;
                     // Of many moves only the last is drawn.
                     while let Ok(Some(event)) = self.net.waits.window.event(0) {
+                        self.grant();
                         self.event(event)?;
                     }
                 }
-                None if waits == 0 => self.picture(),
+                // A page's scripts before its pictures.
+                None if self.go_on() => {}
+                None if !self.page.pictures.wanted.is_empty() => self.picture(),
                 None => {}
             }
         }
@@ -1840,12 +2026,14 @@ fn main(args: wolfos::Args) -> i32 {
         None => START.into(),
     };
     let mut browser = Browser {
-        net: Net { waits: Rc::new(Waits::new(window, RELOAD)), config, jar: Default::default() }, size: (SIZE.0 as i32, SIZE.1 as i32), percent: 100, look: Look::default(), zoom: 100, keys: 0,
+        net: Net { waits: Rc::new(Waits::new(window, RELOAD)), config, jar: Rc::default() }, size: (SIZE.0 as i32, SIZE.1 as i32), percent: 100, look: Look::default(), zoom: 100, keys: 0,
         tabs: Tabs::new(Behind::default()), closed: Vec::new(), page: Page::empty(), tab, address: String::new(), bookmarks: bookmarks(), left_at: VecDeque::new(), scroll: (0, 0), on: On::Page(None), field: Field::default(), chosen: None, drags: false, pressed: None, click: (0, 0, 0),
-        find: None, found: None, over: None, said: String::new(), strip: None, shrunk: Shrunk::default(), held: false, stale: true, stale_page: false,
+        find: None, found: None, over: None, said: String::new(), strip: None, shrunk: Shrunk::default(), held: false, stale: true, stale_page: false, clock: Clock::new(), allowed_sites: Allowed::read(), kept: Store::default(), tab_kept: Store::default(), led: 0, rests_until: 0.0,
+        down_on: None, wrote: None, moves: None, hovers: None, scrolled: false,
     };
     let _ = browser.run(&first);
     0
 }
 
-entry!(main);
+// Scripts nest: the stack of a program that shows pages is larger.
+entry!(main, 128);
