@@ -49,7 +49,7 @@ kernel should not learn the ones of Linux.
 ## Limits
 
 - Other processes came with ADR-0542, sockets with ADR-0543,
-  terminal input with ADR-0551. No windows.
+  terminal input with ADR-0551, windows with ADR-0558.
 - 32 MiB of memory and 64 MiB of addresses. Programs linked to other places, or
   that need more, are refused or get ENOMEM.
 - Every system call is a fault and costs more than on Linux.

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Put the Linux programs WolfLinux is tested with into a folder (ADR-0541).
 
-`check`, `family`, `net`, `into`, `crash` and `call` are built here from tests/linux,
+`check`, `family`, `net`, `into`, `crash`, `call` and `window` are built here from tests/linux,
 by GCC as every program for Linux is; the first three twice, with the C library inside them
 and beside them. They are also run here, on Linux itself, and so is `shell.sh`:
 what is expected of them is what Linux does. The shell, make, the assembler, the
 linker and the like are this machine's own, with the libraries they name.
-ripgrep, fd, jq and Ninja are the files their projects published, taken only if
+ripgrep, fd, jq and Ninja are the files their projects published, and Weston's
+simple-shm and the library it speaks Wayland by are Ubuntu's, taken only if
 every byte is as it was when they were first looked at. They only ever run
 inside WolfOS.
 """
@@ -39,6 +40,16 @@ PUBLISHED = [
      "6f98805688d19672bd699fbbfa2c2cf0fc054ac3df1f0e6a47664d963d530255", "ninja"),
 ]
 LOADER = "/lib64/ld-linux-x86-64.so.2"
+# From Ubuntu's packages: a name in our folder, where from, SHA-256, and the file in the package.
+POOL = "https://archive.ubuntu.com/ubuntu/pool"
+PACKAGED = [
+    ("simple-shm", f"{POOL}/universe/w/weston/weston_13.0.0-4build3_amd64.deb",
+     "bcf6f344c6d5bede9f3f601be1015b0550fa31dd8c7b3e51ac0fe34702dac73c", "./usr/bin/weston-simple-shm"),
+    ("lib/libwayland-client.so.0", f"{POOL}/main/w/wayland/libwayland-client0_1.22.0-2.1build1_amd64.deb",
+     "6af0aed41d75149bea22fa468f01eb058ffe3e35ef07ff2f13fb88a90387881d", "./usr/lib/x86_64-linux-gnu/libwayland-client.so.0.22.0"),
+    ("lib/libffi.so.8", f"{POOL}/main/libf/libffi/libffi8_3.4.6-1build1_amd64.deb",
+     "637e6a7744de08cd331a41f4efd0d24e6ea9064843dea9d1c6ca87bdb5f038a2", "./usr/lib/x86_64-linux-gnu/libffi.so.8.1.4"),
+]
 # This machine's own, and what they are called there.
 OWN = {"sh": "dash", "cat": "cat", "wc": "wc", "head": "head", "rm": "rm", "make": "make", "as": "as", "ld": "ld"}
 # Its programs are asked for their ends on Linux.
@@ -58,7 +69,7 @@ def libraries(program: Path) -> list[str]:
 
 
 def build(out: Path) -> None:
-    for name in (*ENDS, "typed", "into", "crash"):
+    for name in (*ENDS, "typed", "into", "crash", "window"):
         compile_(name, out / name, "-static-pie", "-fPIE", "-s")
     for name in ENDS:
         compile_(name, out / f"d{name}", "-pie", "-fPIE", "-s")
@@ -93,8 +104,9 @@ def bring_libraries(out: Path) -> None:
     done = {Path(LOADER).name}
     while left:
         library = left.pop()
-        found = subprocess.run(["gcc", f"-print-file-name={library}"], check=True, capture_output=True, text=True).stdout.strip()
-        (folder / library).write_bytes(Path(found).read_bytes())
+        if library not in {Path(name).name for name, *_ in PACKAGED}:
+            found = subprocess.run(["gcc", f"-print-file-name={library}"], check=True, capture_output=True, text=True).stdout.strip()
+            (folder / library).write_bytes(Path(found).read_bytes())
         done.add(library)
         left |= set(libraries(folder / library)) - done
 
@@ -112,6 +124,19 @@ def inside(content: bytes, name: str | None) -> bytes:
         return member.read()
 
 
+def packaged(package: bytes, name: str) -> bytes:
+    """A file in one of Ubuntu's packages."""
+    with tempfile.NamedTemporaryFile(suffix=".deb") as file:
+        file.write(package)
+        file.flush()
+        content = subprocess.run(["dpkg-deb", "--fsys-tarfile", file.name], check=True, capture_output=True).stdout
+    with tarfile.open(fileobj=io.BytesIO(content), mode="r:") as archive:
+        member = archive.extractfile(name)
+        if member is None:
+            raise ValueError(f"{name} is not a file in the package")
+        return member.read()
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(f"usage: {sys.argv[0]} FOLDER", file=sys.stderr)
@@ -122,6 +147,9 @@ def main() -> int:
         build(out)
         for name, url, sha256, part in PUBLISHED:
             (out / name).write_bytes(inside(checked(fetch(url), sha256, None), part))
+        (out / "lib").mkdir(exist_ok=True)
+        for name, url, sha256, part in PACKAGED:
+            (out / name).write_bytes(packaged(checked(fetch(url), sha256, None), part))
         bring_libraries(out)
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as error:
         print(f"FAIL: {error}", file=sys.stderr)

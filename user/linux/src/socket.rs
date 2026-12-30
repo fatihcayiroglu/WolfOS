@@ -15,7 +15,7 @@ use core::cell::{Cell, RefCell};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::{
-    files,
+    desk, files,
     global::Global,
     linux::{Answer, Linux, Stop},
     open::{ERR, HUP, IN, Kind, OUT, Open, PART, RDHUP, flag},
@@ -39,6 +39,9 @@ mod message {
     pub const DONT_WAIT: u64 = 0x40;
     pub const WAIT_ALL: u64 = 0x100;
     pub const NO_SIGNAL: u64 = 0x4000;
+    pub const CLOSES: u64 = 0x4000_0000;
+    /// What there was no room for.
+    pub const LESS: u32 = 8;
 }
 
 /// How much of a stream is kept here before the program asks for it.
@@ -799,7 +802,17 @@ impl Linux {
             Address::Unix(name) if socket.kind == net::UNIX && !name.is_empty() => {}
             _ => return Err(EINVAL.into()),
         }
-        let there = bound(to, false).ok_or(if matches!(to, Address::Unix(name) if name[0] != 0) { ENOENT } else { ECONNREFUSED })?;
+        let found = bound(to, false);
+        if found.is_none() && matches!(to, Address::Unix(name) if name == desk::SOCKET) {
+            let [one, State::Near(Some(reads), Some(writes))] = ends() else { return Err(ECONNREFUSED.into()) };
+            if !self.called(reads, writes) {
+                return Err(ECONNREFUSED.into());
+            }
+            *socket.other.borrow_mut() = to.clone();
+            *socket.state.borrow_mut() = one;
+            return Ok(State::New);
+        }
+        let there = found.ok_or(if matches!(to, Address::Unix(name) if name[0] != 0) { ENOENT } else { ECONNREFUSED })?;
         if there.callers.borrow().len() >= CALLERS {
             return Err(ECONNREFUSED.into());
         }
@@ -885,7 +898,12 @@ impl Linux {
         if flags & message::OUT_OF_BAND != 0 {
             return Err(EOPNOTSUPP.into());
         }
-        match socket.put(from)? {
+        let moved = socket.put(from)?;
+        self.transmitted(open, socket, moved, flags)
+    }
+    /// What became of what was to be sent.
+    fn transmitted(&mut self, open: &Open, socket: &Rc<Socket>, moved: Moved, flags: u64) -> Answer {
+        match moved {
             Moved::Bytes(count) => {
                 if let State::Near(_, Some(pipe)) = &*socket.state.borrow() {
                     self.pipe_news(pipe);
@@ -961,9 +979,10 @@ impl Linux {
     pub fn send_message(&mut self, number: u64, at: u64, flags: u64) -> Answer {
         let (open, socket) = self.socket_at(number)?;
         open.used[1].set(open.used[1].get() + 1);
-        let ([to, size, _, _, _, more], pieces) = self.header(at)?;
-        // Open files for another process, and choices for one letter.
-        if more != 0 {
+        let ([to, size, _, _, control, more], pieces) = self.header(at)?;
+        let files = self.files_sent(control, more)?;
+        // They go to who is in this process, as the file is only here.
+        if !files.is_empty() && !matches!(&*socket.state.borrow(), State::Near(_, Some(pipe)) if pipe.is_read_here()) {
             return Err(EOPNOTSUPP.into());
         }
         let mut whole = Vec::new();
@@ -971,12 +990,40 @@ impl Linux {
             let room = PART - whole.len() as u64;
             whole.extend_from_slice(self.bytes(at, length.min(room))?);
         }
-        self.send_bytes(&open, &socket, &whole, flags, to, size & 0xffff_ffff)
+        if files.is_empty() {
+            return self.send_bytes(&open, &socket, &whole, flags, to, size & 0xffff_ffff);
+        }
+        let moved = match &*socket.state.borrow() {
+            State::Near(_, Some(pipe)) => pipe.write_with(&whole, files),
+            _ => Moved::Alone,
+        };
+        self.transmitted(&open, &socket, moved, flags)
+    }
+    /// The open files that go with a message; nothing else does.
+    fn files_sent(&mut self, at: u64, length: u64) -> Result<Vec<Rc<Open>>, u64> {
+        let mut files = Vec::new();
+        let mut from = 0;
+        while from + 16 <= length.min(4096) {
+            let (size, kind) = (self.get::<u64>(at + from)?, self.get::<[u32; 2]>(at + from + 8)?);
+            if size < 16 || size > length - from {
+                return Err(EINVAL);
+            }
+            // SOL_SOCKET, SCM_RIGHTS
+            if kind != [1, 1] {
+                return Err(EOPNOTSUPP);
+            }
+            for n in (16..size - size % 4).step_by(4) {
+                let number = self.get::<u32>(at + from + n)?;
+                files.push(self.table.get(number.into())?);
+            }
+            from += size.next_multiple_of(8);
+        }
+        if files.len() > 253 { Err(EINVAL) } else { Ok(files) }
     }
     pub fn receive_message(&mut self, number: u64, at: u64, flags: u64) -> Answer {
         let (open, socket) = self.socket_at(number)?;
         open.used[0].set(open.used[0].get() + 1);
-        let ([from, ..], pieces) = self.header(at)?;
+        let ([from, _, _, _, control, control_room], pieces) = self.header(at)?;
         let room = pieces.iter().fold(0u64, |all, piece| all.saturating_add(piece[1])).min(PART);
         let mut whole = vec![0; room as usize];
         // Asked for before anything is taken that could not be told then.
@@ -994,8 +1041,22 @@ impl Linux {
             self.tell(&whose.map_or(Address::Nobody, |(_, who)| Address::Net(who)), &socket, from, at + 8)?;
         }
         let cut = whose.is_some_and(|(all, _)| all as u64 > count);
-        self.put(at + 40, 0u64)?;
-        self.put(at + 48, if cut { message::TRUNCATED as u32 } else { 0 })?;
+        let files = match &*socket.state.borrow() {
+            State::Near(Some(pipe), _) if flags & message::PEEK == 0 => pipe.rights(),
+            _ => Vec::new(),
+        };
+        let fit = (control_room.saturating_sub(16) / 4).min(files.len() as u64);
+        let less = if fit < files.len() as u64 { message::LESS } else { 0 };
+        for (n, file) in (0..fit).zip(files) {
+            let number = self.table.add(file, flags & message::CLOSES != 0, 0)?;
+            self.put(control + 16 + n * 4, number as u32)?;
+        }
+        if fit != 0 {
+            self.put(control, 16 + fit * 4)?;
+            self.put(control + 8, [1u32, 1])?;
+        }
+        self.put(at + 40, if fit == 0 { 0 } else { (16 + fit * 4).next_multiple_of(8).min(control_room) })?;
+        self.put(at + 48, less | if cut { message::TRUNCATED as u32 } else { 0 })?;
         Ok(match whose {
             Some((all, _)) if flags & message::TRUNCATED != 0 => all as u64,
             _ => count,

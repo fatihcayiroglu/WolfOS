@@ -44,8 +44,13 @@ impl Linux {
             7 => self.poll(a, b, if (c as i32) < 0 { None } else { Some(c * 1_000_000) }),
             8 => self.seek(a, b as i64, c),
             9 => self.map(args),
-            10 => Ok(self.space.protect(a, b, c as u8 & 7).map(|()| 0)?),
-            11 => Ok(self.space.unmap(a, b).map(|()| 0)?),
+            10 => {
+                if c & 7 == 0 {
+                    self.let_go(a, b)?;
+                }
+                Ok(self.space.protect(a, b, c as u8 & 7).map(|()| 0)?)
+            }
+            11 => self.unmap(a, b),
             12 => self.grow(a),
             13 => self.action(args),
             14 => self.block(args),
@@ -70,7 +75,7 @@ impl Linux {
             26 => if a % PAGE == 0 { Ok(0) } else { Err(EINVAL.into()) },
             28 => match c {
                 // DONTNEED; FREE may do the same
-                4 | 8 if b != 0 => Ok(self.space.forget(a, b).map(|()| 0)?),
+                4 | 8 if b != 0 && !self.has_shared(a, b) => Ok(self.space.forget(a, b).map(|()| 0)?),
                 0..=4 | 8..=25 => Ok(0),
                 _ => Err(EINVAL.into()),
             },
@@ -361,6 +366,7 @@ impl Linux {
                 Ok(room.len() as u64)
             }
             // MEMBARRIER_CMD_QUERY and the private ones: threads take turns
+            319 => self.memory_file(a, b),
             324 => match a {
                 0 => Ok(8 | 16),
                 8 | 16 => Ok(0),
@@ -604,6 +610,9 @@ impl Linux {
         // MAYMOVE; to a place of the caller's nobody asks.
         if flags & !1 != 0 {
             return Err(EINVAL.into());
+        }
+        if let Some(done) = self.move_shared(at, old, new, flags & 1 != 0) {
+            return done;
         }
         Ok(self.space.resize(at, old, new, flags & 1 != 0)?)
     }

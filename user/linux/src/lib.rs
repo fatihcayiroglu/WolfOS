@@ -20,6 +20,7 @@ use alloc::{string::String, vec::Vec};
 use wolfos::Args;
 
 mod calls;
+mod desk;
 mod event;
 mod family;
 mod files;
@@ -32,6 +33,7 @@ mod memory;
 mod open;
 mod pipe;
 mod process;
+mod shared;
 mod signals;
 mod socket;
 mod terminal;
@@ -42,7 +44,7 @@ mod trap;
 use linux::{LINUX, Linux};
 
 /// What a program finds around it when the terminal starts it.
-const SURROUNDINGS: [&str; 7] = ["PATH=/bin:/usr/bin", "HOME=/home", "PWD=/", "USER=wolf", "LANG=C.UTF-8", "TERM=linux", "TMPDIR=/tmp"];
+const SURROUNDINGS: [&str; 9] = ["PATH=/bin:/usr/bin", "HOME=/home", "PWD=/", "USER=wolf", "LANG=C.UTF-8", "TERM=linux", "TMPDIR=/tmp", "XDG_RUNTIME_DIR=/tmp", "WAYLAND_DISPLAY=wayland-0"];
 
 fn main(args: Args) -> i32 {
     let mut words: Vec<String> = (1..args.len()).filter_map(|n| args.get(n)).map(String::from).collect();
