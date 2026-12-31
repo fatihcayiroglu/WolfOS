@@ -14,19 +14,27 @@ use crate::{
     say, thread,
 };
 
+pub mod address;
 pub mod archive;
 pub mod bundle;
+pub mod calendar;
 pub mod dates;
+pub mod decimal;
 pub mod files;
 pub mod invoke;
 pub mod list;
 pub mod more;
 pub mod undo;
+pub mod units;
+pub mod xml;
 pub mod work;
 pub mod task;
 pub mod note;
 pub mod number;
+pub mod pattern;
+pub mod reading;
 pub mod run;
+pub mod sets;
 pub mod styled;
 pub mod table;
 pub mod text;
@@ -588,6 +596,19 @@ text::with_words! { log log_words 1 "rsi"; }
 extern "C" fn log_words(form: Id, words: *mut crate::stdio::Rest) {
     say(&format!("{}: {}", program_name(), text_of(text::format(form, words))));
 }
+const PAGE: usize = 4096;
+extern "C" fn page_size() -> usize {
+    PAGE
+}
+extern "C" fn page_up(bytes: usize) -> usize {
+    bytes.next_multiple_of(PAGE)
+}
+extern "C" fn page_down(bytes: usize) -> usize {
+    bytes & !(PAGE - 1)
+}
+extern "C" fn page_copy(from: *const u8, to: *mut u8, count: usize) {
+    crate::raw::room(to, count).copy_from_slice(crate::raw::bytes(from, count));
+}
 extern "C" fn class_from_text(name: Id) -> *mut Class {
     objc::class(&text_of(name))
 }
@@ -625,8 +646,9 @@ extern "C" fn cf_show(a: Id) {
     say(&described(a));
 }
 /// A type's number is its class.
+const KINDS: [&str; 10] = ["NSString", "NSNumber", "NSArray", "NSDictionary", "NSSet", "NSData", "NSDate", "NSAttributedString", "NSError", "NSCharacterSet"];
 extern "C" fn cf_type(a: Id) -> usize {
-    for name in ["NSString", "NSNumber", "NSArray", "NSDictionary", "NSSet", "NSData", "NSDate", "NSAttributedString"] {
+    for name in KINDS {
         let class = objc::class(name);
         if objc::is_kind(a, class) {
             return class as usize;
@@ -635,8 +657,7 @@ extern "C" fn cf_type(a: Id) -> usize {
     objc::class_of(a) as usize
 }
 pub fn type_of<const N: usize>() -> usize {
-    const NAMES: [&str; 8] = ["NSString", "NSNumber", "NSArray", "NSDictionary", "NSSet", "NSData", "NSDate", "NSAttributedString"];
-    objc::class(NAMES[N]) as usize
+    objc::class(KINDS[N]) as usize
 }
 extern "C" fn cf_type_id<const N: usize>() -> usize {
     type_of::<N>()
@@ -655,7 +676,7 @@ const NAMED: &[&str] = &[
     "NSGenericException", "NSRangeException", "NSInvalidArgumentException", "NSInternalInconsistencyException", "NSMallocException", "NSObjectInaccessibleException",
     "NSCocoaErrorDomain", "NSPOSIXErrorDomain", "NSOSStatusErrorDomain", "NSMachErrorDomain", "NSLocalizedDescription", "NSLocalizedDescriptionKey", "NSUnderlyingErrorKey",
     "NSFileSize", "NSFileType", "NSFilePosixPermissions", "NSFileModificationDate", "NSFileTypeDirectory", "NSFileTypeSymbolicLink", "NSFileTypeRegular", "NSFileSystemSize",
-    "NSFileSystemFreeSize", "NSKeyValueChangeNewKey", "NSKeyValueChangeOldKey", "NSKeyValueChangeKindKey",
+    "NSFileSystemFreeSize", "NSKeyValueChangeNewKey", "NSKeyValueChangeOldKey", "NSKeyValueChangeKindKey", "NSKeyValueChangeIndexesKey", "NSKeyValueChangeNotificationIsPriorKey", "NSHelpAnchorErrorKey",
     "NSUndoManagerCheckpointNotification", "NSUndoManagerDidOpenUndoGroupNotification", "NSUndoManagerWillCloseUndoGroupNotification", "NSUndoManagerDidCloseUndoGroupNotification",
     "NSUndoManagerWillUndoChangeNotification", "NSUndoManagerDidUndoChangeNotification", "NSUndoManagerWillRedoChangeNotification", "NSUndoManagerDidRedoChangeNotification",
 ];
@@ -663,6 +684,11 @@ const NAMED: &[&str] = &[
 pub fn find_name(name: &str) -> Option<*const ()> {
     Some(match name {
         "_NSLog" => log as *const (),
+        "_NSLogv" => log_words as *const (),
+        "_NSPageSize" => page_size as *const (),
+        "_NSRoundUpToMultipleOfPageSize" => page_up as *const (),
+        "_NSRoundDownToMultipleOfPageSize" => page_down as *const (),
+        "_NSCopyMemoryPages" => page_copy as *const (),
         "_NSClassFromString" => class_from_text as *const (),
         "_NSStringFromClass" => text_from_class as *const (),
         "_NSSelectorFromString" => name_from_text as *const (),
@@ -686,6 +712,8 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_CFDataGetTypeID" => cf_type_id::<5> as *const (),
         "_CFDateGetTypeID" => cf_type_id::<6> as *const (),
         "_CFAttributedStringGetTypeID" => cf_type_id::<7> as *const (),
+        "_CFErrorGetTypeID" => cf_type_id::<8> as *const (),
+        "_CFCharacterSetGetTypeID" => cf_type_id::<9> as *const (),
         "_NSFoundationVersionNumber" => value(1677.104f64),
         "_kCFAllocatorDefault" | "_kCFAllocatorSystemDefault" | "_kCFAllocatorMalloc" => value(null_mut::<u8>()),
         // Whoever gives this wants the bytes left alone.
@@ -699,7 +727,9 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_NSStringEncodingErrorKey" => constant("NSStringEncoding"),
         _ => {
             let own = name.strip_prefix('_')?;
-            if NAMED.contains(&own) {
+            // What can be asked of a file or a language has a name that says it.
+            let is_question = own.starts_with("NSURL") && own.ends_with("Key") || own.starts_with("NSLocale");
+            if is_question || NAMED.contains(&own) {
                 return Some(constant(own));
             }
             return text::find_name(name)
@@ -709,9 +739,12 @@ pub fn find_name(name: &str) -> Option<*const ()> {
                 .or_else(|| more::find_name(name))
                 .or_else(|| task::find_name(name))
                 .or_else(|| files::find_name(name))
+                .or_else(|| address::find_name(name))
+                .or_else(|| decimal::find_name(name))
                 .or_else(|| table::find_name(name))
                 .or_else(|| number::find_name(name))
                 .or_else(|| dates::find_name(name))
+                .or_else(|| calendar::find_name(name))
                 .or_else(|| run::find_name(name))
                 .or_else(|| styled::find_name(name))
                 .or_else(|| crate::draw::find_name(name))

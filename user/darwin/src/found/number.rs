@@ -12,6 +12,7 @@ use crate::{
     raw::{self, get, put},
 };
 use wolfos_cocoa::shape::{Point, Rect};
+use wolfos_macho::decimal::Decimal;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Number {
@@ -20,6 +21,8 @@ pub enum Number {
     Whole(i64, u8),
     Unsigned(u64),
     Real(f64, u8),
+    /// An `NSDecimalNumber`; none is not a number.
+    Decimal(Option<Decimal>),
 }
 #[derive(Default)]
 struct Kept(Cell<Option<Number>>);
@@ -69,6 +72,15 @@ makes! {
     new_float init_float f32: |v: f32| Number::Real(v.into(), b'f');
     new_double init_double f64: |v: f64| Number::Real(v, b'd');
 }
+/// What a decimal one is without its part after the point, if there is room for that.
+fn whole_of(value: Option<Decimal>) -> Option<i128> {
+    let value = value.filter(|value| value.power >= 0)?;
+    let whole = i128::try_from(value.digits.checked_mul(10u128.checked_pow(value.power as u32)?)?).ok()?;
+    Some(if value.minus { -whole } else { whole })
+}
+fn real_of(value: Option<Decimal>) -> f64 {
+    value.map_or(f64::NAN, Decimal::real)
+}
 macro_rules! gives {
     ($($name:ident $kind:ty;)*) => {$(
         extern "C" fn $name(object: Id, _: Sel) -> $kind {
@@ -77,6 +89,7 @@ macro_rules! gives {
                 Number::Whole(value, _) => value as $kind,
                 Number::Unsigned(value) => value as $kind,
                 Number::Real(value, _) => value as $kind,
+                Number::Decimal(value) => whole_of(value).map_or(real_of(value) as $kind, |whole| whole as $kind),
             }
         }
     )*};
@@ -133,6 +146,9 @@ pub fn real(value: f64) -> Id {
 pub fn truth(value: bool) -> Id {
     make(Number::Truth(value))
 }
+pub fn set(object: Id, number: Number) {
+    kept::<Kept>(object).0.set(Some(number));
+}
 pub fn number(object: Id) -> Number {
     kept::<Kept>(object).0.get().unwrap_or(Number::Whole(0, b'i'))
 }
@@ -142,6 +158,7 @@ extern "C" fn as_truth(object: Id, _: Sel) -> bool {
         Number::Whole(value, _) => value != 0,
         Number::Unsigned(value) => value != 0,
         Number::Real(value, _) => value != 0.,
+        Number::Decimal(value) => value.is_none_or(|value| value.digits != 0),
     }
 }
 /// As short as it can be to be the same number again, as `%0.16g` and Apple's do.
@@ -171,6 +188,7 @@ extern "C" fn shown(object: Id, _: Sel) -> Id {
             if short.abs() >= 1e-4 && short.abs() < 1e7 || short == 0. { format!("{short}") } else { written(value) }
         }
         Number::Real(value, _) => written(value),
+        Number::Decimal(value) => super::decimal::written(value),
     })
 }
 fn order(a: Number, b: Number) -> core::cmp::Ordering {
@@ -179,8 +197,16 @@ fn order(a: Number, b: Number) -> core::cmp::Ordering {
         Number::Whole(value, _) => Some(value.into()),
         Number::Unsigned(value) => Some(value.into()),
         Number::Real(..) => None,
+        Number::Decimal(value) => whole_of(value),
     };
-    let real = |n| if let Number::Real(value, _) = n { value } else { whole(n).unwrap_or(0) as f64 };
+    if let (Number::Decimal(Some(a)), Number::Decimal(Some(b))) = (a, b) {
+        return a.cmp(b);
+    }
+    let real = |n| match n {
+        Number::Real(value, _) => value,
+        Number::Decimal(value) => real_of(value),
+        _ => whole(n).unwrap_or(0) as f64,
+    };
     match (whole(a), whole(b)) {
         (Some(a), Some(b)) => a.cmp(&b),
         _ => real(a).total_cmp(&real(b)),
@@ -204,7 +230,7 @@ extern "C" fn kind(object: Id, _: Sel) -> *const u8 {
         Number::Whole(..) => c"q",
         Number::Unsigned(_) => c"Q",
         Number::Real(_, b'f') => c"f",
-        Number::Real(..) => c"d",
+        Number::Real(..) | Number::Decimal(_) => c"d",
     }.as_ptr().cast()
 }
 extern "C" fn give(object: Id, name: Sel, to: *mut u8) {
@@ -239,7 +265,7 @@ fn size(kind: &mut &[u8]) -> (usize, usize) {
             *kind = &kind[from..];
             let (mut whole, mut most) = (0usize, 1);
             while !matches!(kind.first(), Some(b'}') | None) {
-                let (bytes, lies) = size(kind);
+                let (bytes, lies) = if kind[0] == b'b' { bits(kind) } else { size(kind) };
                 whole = whole.next_multiple_of(lies) + bytes;
                 most = most.max(lies);
             }
@@ -256,6 +282,16 @@ fn size(kind: &mut &[u8]) -> (usize, usize) {
         }
         _ => (8, 8),
     }
+}
+/// Fields of so many bits each, one after the other: they are in whole numbers of 32 bits.
+fn bits(kind: &mut &[u8]) -> (usize, usize) {
+    let mut all = 0usize;
+    while let Some(rest) = kind.strip_prefix(b"b") {
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        all += core::str::from_utf8(&rest[..digits]).ok().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+        *kind = &rest[digits..];
+    }
+    (all.div_ceil(32) * 4, 4)
 }
 fn fill(object: Id, bytes: &[u8], kind: &[u8]) -> Id {
     let kept = kept::<Value>(object);
@@ -468,7 +504,7 @@ extern "C" fn cf_truth(object: Id) -> bool {
     send!(object, "boolValue"; bool)
 }
 extern "C" fn cf_is_real(object: Id) -> bool {
-    matches!(number(object), Number::Real(..))
+    matches!(number(object), Number::Real(..) | Number::Decimal(_))
 }
 extern "C" fn cf_order(a: Id, b: Id, _: Id) -> isize {
     if alike(a, b) { 0 } else { order(number(a), number(b)) as isize }

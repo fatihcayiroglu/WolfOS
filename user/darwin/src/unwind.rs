@@ -12,7 +12,11 @@ use core::{
     sync::atomic::{AtomicPtr, Ordering::*},
 };
 
-use crate::{parts::tables, raw};
+use crate::{
+    memory::malloc,
+    parts::{dladdr, tables},
+    raw,
+};
 use wolfos_macho::unwind::{self, Function, RBP, RBX, RIP, RSP, Registers};
 
 const FOREIGN: i32 = 1;
@@ -103,6 +107,7 @@ from_caller! {
     raise rsi raise_from;
     resume rsi resume_from;
     backtrace rdx backtrace_from;
+    calls rdx calls_from;
 }
 
 /// The function `r` goes on in, if anything is known of it.
@@ -215,6 +220,42 @@ extern "C" fn backtrace_from(what: extern "C" fn(*const Context, *mut u8) -> i32
     END_OF_STACK
 }
 
+/// `backtrace`: where each function that is not done yet goes on.
+extern "C" fn calls_from(to: *mut usize, most: i32, caller: *const Caller) -> i32 {
+    let mut now = context(registers(caller));
+    let mut count = 0;
+    while let Some(here) = now.filter(|_| count < most) {
+        raw::put(to.wrapping_add(count as usize), here.r[RIP] as usize);
+        count += 1;
+        now = up(&here);
+    }
+    count
+}
+/// A text for each: whose code it is, and how far in that.
+pub extern "C" fn calls_shown(all: *const usize, count: i32) -> *mut *const u8 {
+    let lines: alloc::vec::Vec<alloc::string::String> = (0..count.max(0) as usize).map(|n| {
+        let at = raw::get(all.wrapping_add(n));
+        let mut about = [core::ptr::null::<u8>(); 4];
+        let (name, base): (alloc::string::String, usize) = if dladdr(at, &mut about) == 0 { ("???".into(), at) } else {
+            (alloc::string::String::from_utf8_lossy(raw::text(about[0])).rsplit('/').next().unwrap_or("").into(), about[1] as usize)
+        };
+        alloc::format!("{n:<3} {name:<35} {at:#018x} {base:#x} + {}", at - base)
+    }).collect();
+    // One room for all, which the program gives back.
+    let table = lines.len() * 8;
+    let room = malloc(table + lines.iter().map(|line| line.len() + 1).sum::<usize>());
+    if room.is_null() {
+        return room.cast();
+    }
+    let mut to = room.wrapping_add(table);
+    for (n, line) in lines.iter().enumerate() {
+        raw::put(room.cast::<*const u8>().wrapping_add(n), to.cast_const());
+        raw::room(to, line.len()).copy_from_slice(line.as_bytes());
+        raw::put(to.wrapping_add(line.len()), 0u8);
+        to = to.wrapping_add(line.len() + 1);
+    }
+    room.cast()
+}
 pub extern "C" fn delete(thrown: *mut Thrown) {
     if let Some(end) = thrown_at(thrown).end {
         end(FOREIGN, thrown);

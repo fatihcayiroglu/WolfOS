@@ -546,6 +546,9 @@ struct Storage {
     managers: RefCell<Vec<Held>>,
     depth: Cell<usize>,
     delegate: Known,
+    /// What was changed since its views were told last: looks (1) or letters (2), where, and
+    /// how much longer it is.
+    edits: Cell<(usize, Range, isize)>,
 }
 keeps!(Storage);
 #[derive(Default)]
@@ -589,7 +592,7 @@ pub const CLASSES: &[Own] = &[
     }, class_does: does! { "fieldEditor" found::none; "scrollableTextView" new_scrolled; } },
     Own { name: "NSTextStorage", parent: "NSMutableAttributedString", keeps: keeping::<Storage>(), does: does! {
         "addLayoutManager:" add_manager; "removeLayoutManager:" remove_manager; "layoutManagers" managers; "delegate" storage_delegate; "setDelegate:" storage_set_delegate; "beginEditing" storage_begin; "endEditing" storage_end;
-        "edited:range:changeInLength:" storage_edited; "font" storage_font; "setFont:" storage_set_font; "setForegroundColor:" storage_set_ink;
+        "edited:range:changeInLength:" storage_edited; "processEditing" storage_process; "editedMask" storage_mask; "editedRange" storage_range; "changeInLength" storage_longer; "font" storage_font; "setFont:" storage_set_font; "setForegroundColor:" storage_set_ink;
     }, class_does: &[] },
     Own { name: "NSTextContainer", parent: "NSObject", keeps: keeping::<Container>(), does: does! {
         "initWithContainerSize:" container_init; "initWithSize:" container_init; "containerSize" container_size; "setContainerSize:" container_set_size; "size" container_size; "setSize:" container_set_size;
@@ -1097,16 +1100,61 @@ extern "C" fn storage_end(object: Id, _: Sel) {
     let own = kept::<Storage>(object);
     own.depth.set(own.depth.get().saturating_sub(1));
     if own.depth.get() == 0 {
-        note::say("NSTextStorageDidProcessEditingNotification", object);
-        app::tell(own.delegate.get(), "textStorageDidProcessEditing:", note_of(object));
-        stored(object);
+        processed(object);
     }
+}
+/// Those who want to colour it do so now; what they change is not told again.
+fn processed(object: Id) {
+    let own = kept::<Storage>(object);
+    own.depth.set(own.depth.get() + 1);
+    send!(object, "processEditing"; ());
+    own.depth.set(own.depth.get() - 1);
+    own.edits.set(Default::default());
+    stored(object);
+}
+extern "C" fn storage_process(object: Id, _: Sel) {
+    let own = kept::<Storage>(object);
+    let delegate = own.delegate.get();
+    for (old, new, is_done) in [
+        (sel!("textStorageWillProcessEditing:"), sel!("textStorage:willProcessEditing:range:changeInLength:"), false),
+        (sel!("textStorageDidProcessEditing:"), sel!("textStorage:didProcessEditing:range:changeInLength:"), true),
+    ] {
+        if is_done {
+            note::say("NSTextStorageDidProcessEditingNotification", object);
+        }
+        let (what, range, longer) = own.edits.get();
+        if !delegate.is_null() && objc::responds(delegate, new) {
+            // SAFETY: it says that it takes these.
+            let does: extern "C" fn(Id, Sel, Id, usize, Range, isize) = unsafe { core::mem::transmute(objc::msg_send as *const ()) };
+            does(delegate, new, object, what, range, longer);
+        } else if !delegate.is_null() && objc::responds(delegate, old) {
+            objc::set(delegate, old, note_of(object));
+        }
+    }
+}
+extern "C" fn storage_mask(object: Id, _: Sel) -> usize {
+    kept::<Storage>(object).edits.get().0
+}
+extern "C" fn storage_range(object: Id, _: Sel) -> Range {
+    let (what, range, _) = kept::<Storage>(object).edits.get();
+    if what == 0 { Range { at: crate::found::NOT_FOUND, count: 0 } } else { range }
+}
+extern "C" fn storage_longer(object: Id, _: Sel) -> isize {
+    kept::<Storage>(object).edits.get().2
 }
 fn note_of(object: Id) -> Id {
     send!(objc::class("NSNotification").cast(), "notificationWithName:object:", text::make("NSTextStorageDidProcessEditingNotification"), object)
 }
-extern "C" fn storage_edited(object: Id, _: Sel, _: usize, _: Range, _: isize) {
-    stored(object);
+extern "C" fn storage_edited(object: Id, _: Sel, what: usize, range: Range, longer: isize) {
+    let own = kept::<Storage>(object);
+    let (before, old, sum) = own.edits.get();
+    // Where it was before, as it is now.
+    let end = range.end().saturating_add_signed(longer);
+    let (at, end) = if before == 0 { (range.at, end) } else { (old.at.min(range.at), end.max(if old.end() > range.at { old.end().saturating_add_signed(longer) } else { old.end() })) };
+    own.edits.set((before | what, Range { at, count: end.saturating_sub(at) }, sum + longer));
+    if own.depth.get() == 0 {
+        processed(object);
+    }
 }
 extern "C" fn storage_font(object: Id, _: Sel) -> Id {
     styled::parts(object).1.first().map_or(null_mut(), |part| table::get_value(part.1, "NSFont"))
