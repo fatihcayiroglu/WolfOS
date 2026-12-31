@@ -23,7 +23,6 @@ use super::{
     window,
 };
 use crate::{
-    block,
     draw::{
         self,
         letters::{self, Laid},
@@ -294,6 +293,17 @@ pub fn work(object: Id, what: Do) -> bool {
             if !may {
                 return false;
             }
+            let undoer = undoer(object);
+            if !undoer.is_null() {
+                let back = matches!(what, Do::Undo);
+                done = if back { send!(undoer, "canUndo"; bool) } else { send!(undoer, "canRedo"; bool) };
+                match (done, back) {
+                    (true, true) => send!(undoer, "undo"; ()),
+                    (true, false) => send!(undoer, "redo"; ()),
+                    _ => {}
+                }
+                return done;
+            }
             done = if matches!(what, Do::Undo) { it.edit.borrow_mut().undo() } else { it.edit.borrow_mut().redo() };
             if done {
                 wrote(object);
@@ -329,11 +339,59 @@ pub fn write(object: Id, range: core::ops::Range<usize>, new: &[u16], typed: boo
     if !it.writes.get() || !may_write(object, &range, new) {
         return false;
     }
+    let made = it.edit.borrow().made();
     it.edit.borrow_mut().change(range, new, typed);
+    if it.edit.borrow().made() != made {
+        note_change(object);
+    }
     it.wish.set(None);
     wrote(object);
     moved(object);
     true
+}
+/// Whom the way back of this text is kept by; null if it is by the text itself.
+fn undoer(object: Id) -> Id {
+    if is_field(object) || !kept::<Text>(object).undoes.get() { null_mut() } else { send!(object, "undoManager") }
+}
+fn note_change(object: Id) {
+    let undoer = undoer(object);
+    if undoer.is_null() {
+        return;
+    }
+    let own = kept::<Text>(object);
+    let known = own.undoer.get();
+    if known != undoer {
+        if !known.is_null() {
+            send!(known, "removeAllActionsWithTarget:", object; ());
+        }
+        own.undoer.set(undoer);
+    }
+    send!(undoer, "registerUndoWithTarget:selector:object:", object, sel!("wolfWay:"), null_mut::<u8>(); ());
+}
+/// Told by who keeps the way back: one step back, or on again.
+extern "C" fn way(object: Id, _: Sel, _: Id) {
+    let undoer = kept::<Text>(object).undoer.get();
+    let back = send!(undoer, "isUndoing"; bool);
+    let done = if back { writer(object).edit.borrow_mut().undo() } else { writer(object).edit.borrow_mut().redo() };
+    if done {
+        note_change(object);
+        wrote(object);
+        moved(object);
+    }
+}
+extern "C" fn undo_manager(object: Id, _: Sel) -> Id {
+    let who = kept::<Text>(object).delegate.get();
+    if objc::responds(who, sel!("undoManagerForTextView:")) {
+        let its = send!(who, "undoManagerForTextView:", object);
+        if !its.is_null() {
+            return its;
+        }
+    }
+    let window = view(object).window.get();
+    if window.is_null() { window } else { send!(window, "undoManager") }
+}
+extern "C" fn part(object: Id, _: Sel) {
+    writer(object).edit.borrow_mut().part();
 }
 fn may_write(object: Id, range: &core::ops::Range<usize>, new: &[u16]) -> bool {
     if is_field(object) {
@@ -475,6 +533,8 @@ struct Text {
     as_field: Cell<bool>,
     align: Cell<usize>,
     undoes: Cell<bool>,
+    /// Who keeps the way back.
+    undoer: Held,
     /// The text is being changed by the view itself.
     busy: Cell<bool>,
 }
@@ -524,8 +584,8 @@ pub const CLASSES: &[Own] = &[
         "setAutomaticSpellingCorrectionEnabled:" ignored; "setAutomaticTextReplacementEnabled:" ignored; "setAutomaticTextCompletionEnabled:" ignored; "setContinuousSpellCheckingEnabled:" ignored; "setGrammarCheckingEnabled:" ignored;
         "setSmartInsertDeleteEnabled:" ignored; "setDisplaysLinkToolTips:" ignored; "setIncrementalSearchingEnabled:" ignored; "setUsesFindBar:" ignored; "setUsesFindPanel:" ignored; "setUsesInspectorBar:" ignored; "setUsesRuler:" ignored;
         "setRulerVisible:" ignored; "setAcceptsGlyphInfo:" ignored; "setEnabledTextCheckingTypes:" set_count; "setSelectionGranularity:" set_count; "setBaseWritingDirection:" set_count; "textContainerOrigin" origin;
-        "setSelectedRange:affinity:stillSelecting:" choose_so; "setNeedsDisplayInRect:avoidAdditionalLayout:" needs; "breakUndoCoalescing" block::nothing; "setLayoutOrientation:" set_count; "characterIndexForInsertionAtPoint:" at_point;
-        "setAutomaticallyAdjustsFontSize:" ignored; "undoManager" found::none;
+        "setSelectedRange:affinity:stillSelecting:" choose_so; "setNeedsDisplayInRect:avoidAdditionalLayout:" needs; "breakUndoCoalescing" part; "performFindPanelAction:" find_action; "performTextFinderAction:" find_action; "centerSelectionInVisibleArea:" show_chosen; "wolfWay:" way; "setLayoutOrientation:" set_count; "characterIndexForInsertionAtPoint:" at_point;
+        "setAutomaticallyAdjustsFontSize:" ignored; "undoManager" undo_manager;
     }, class_does: does! { "fieldEditor" found::none; "scrollableTextView" new_scrolled; } },
     Own { name: "NSTextStorage", parent: "NSMutableAttributedString", keeps: keeping::<Storage>(), does: does! {
         "addLayoutManager:" add_manager; "removeLayoutManager:" remove_manager; "layoutManagers" managers; "delegate" storage_delegate; "setDelegate:" storage_set_delegate; "beginEditing" storage_begin; "endEditing" storage_end;
@@ -538,7 +598,9 @@ pub const CLASSES: &[Own] = &[
     }, class_does: &[] },
     Own { name: "NSLayoutManager", parent: "NSObject", keeps: keeping::<Manager>(), does: does! {
         "textStorage" manager_storage; "addTextContainer:" manager_add; "textContainers" manager_all; "ensureLayoutForTextContainer:" view::say_no; "usedRectForTextContainer:" used; "glyphRangeForTextContainer:" all_letters;
-        "numberOfGlyphs" letter_count; "drawGlyphsForGlyphRange:atPoint:" draw_letters; "drawBackgroundForGlyphRange:atPoint:" draw_no; "setAllowsNonContiguousLayout:" ignored; "allowsNonContiguousLayout" view::no;
+        "numberOfGlyphs" letter_count; "glyphAtIndex:" glyph_at; "glyphAtIndex:isValidIndex:" glyph_at_if; "isValidGlyphIndex:" is_glyph; "getGlyphs:range:" glyphs_in; "characterIndexForGlyphAtIndex:" same_index;
+        "glyphIndexForCharacterAtIndex:" same_index; "lineFragmentRectForGlyphAtIndex:effectiveRange:" line_box::<false>; "lineFragmentUsedRectForGlyphAtIndex:effectiveRange:" line_box::<true>; "locationForGlyphAtIndex:" glyph_place;
+        "drawGlyphsForGlyphRange:atPoint:" draw_letters; "drawBackgroundForGlyphRange:atPoint:" draw_no; "setAllowsNonContiguousLayout:" ignored; "allowsNonContiguousLayout" view::no;
         "setUsesFontLeading:" ignored; "usesFontLeading" view::yes; "boundingRectForGlyphRange:inTextContainer:" range_box; "characterRangeForGlyphRange:actualGlyphRange:" same_range; "glyphRangeForCharacterRange:actualCharacterRange:" same_range;
         "defaultLineHeightForFont:" line_height; "characterIndexForPoint:inTextContainer:fractionOfDistanceBetweenInsertionPoints:" point_index; "setBackgroundLayoutEnabled:" ignored; "setTypesetterBehavior:" set_count;
         "setDefaultAttachmentScaling:" set_count; "setShowsInvisibleCharacters:" ignored; "invalidateDisplayForCharacterRange:" invalidate;
@@ -593,6 +655,9 @@ extern "C" fn init_with(object: Id, name: Sel, r: Rect, container: Id) -> Id {
 }
 extern "C" fn end(object: Id, name: Sel) {
     let own = it(object);
+    if !own.undoer.get().is_null() {
+        send!(own.undoer.get(), "removeAllActionsWithTarget:", object; ());
+    }
     if !own.storage().is_null() {
         kept::<Storage>(own.storage()).views.borrow_mut().retain(|&one| one != object as usize);
     }
@@ -862,6 +927,8 @@ pub extern "C" fn may_do(object: Id, _: Sel, item: Id) -> bool {
         it.writes.get() && desk::has_text()
     } else if what == sel!("delete:") {
         chosen && it.writes.get()
+    } else if (what == sel!("undo:") || what == sel!("redo:")) && !undoer(object).is_null() {
+        found::undo::in_menu(undoer(object), item, what == sel!("undo:"))
     } else if what == sel!("undo:") {
         it.edit.borrow().may_undo()
     } else if what == sel!("redo:") {
@@ -930,6 +997,58 @@ extern "C" fn set_size(object: Id, name: Sel, size: Size) {
 }
 extern "C" fn placed(object: Id, name: Sel) {
     fit(object, name);
+}
+/// What is looked for, in all of the program: what the clipboard for that has.
+fn sought() -> Id {
+    send!(objc::class("NSPasteboard").cast(), "pasteboardWithName:", text::make("Apple CFPasteboard find"))
+}
+/// The next place of what is looked for, or the one before, going round at the end.
+fn find_next(object: Id, back: bool) {
+    let what = send!(sought(), "stringForType:", text::make("public.utf8-plain-text"));
+    let (all, now) = (send!(object, "string"), chosen(object, core::ptr::null()));
+    let count = text::units(all).len();
+    let near = if back { Range { at: 0, count: now.at } } else { Range { at: now.end(), count: count - now.end() } };
+    // In any case, small or capital, and from the end.
+    let how = 1 | if back { 4 } else { 0 };
+    let place = |range: Range| if what.is_null() { None } else { text::place(all, what, how, range) };
+    match place(near).or_else(|| place(Range { at: 0, count })) {
+        Some(range) => {
+            choose(object, sel!("setSelectedRange:"), range);
+            show_range(object, core::ptr::null(), range);
+        }
+        None => {}
+    }
+}
+extern "C" fn show_chosen(object: Id, name: Sel, _: Id) {
+    show_range(object, name, chosen(object, name));
+}
+/// By the sender's tag: ask what to look for (1), the next (2) and the last (3) place,
+/// and look for what is chosen (7).
+extern "C" fn find_action(object: Id, _: Sel, sender: Id) {
+    match if sender.is_null() { 1 } else { send!(sender, "tag"; isize) } {
+        1 => {
+            let field = objc::autorelease(send!(send!(objc::class("NSTextField").cast(), "alloc"), "initWithFrame:", Rect::new(0., 0., 260., 22.)));
+            let old = send!(sought(), "stringForType:", text::make("public.utf8-plain-text"));
+            if !old.is_null() {
+                send!(field, "setStringValue:", old; ());
+            }
+            super::panel::ask_for(send!(object, "window"), "Find", field, &["Next", "Cancel"], move |answer| {
+                if answer == 1000 {
+                    look_for(send!(field, "stringValue"));
+                    find_next(object, false);
+                }
+            });
+        }
+        2 => find_next(object, false),
+        3 => find_next(object, true),
+        7 => look_for(send!(send!(object, "string"), "substringWithRange:", chosen(object, core::ptr::null()))),
+        _ => {}
+    }
+}
+fn look_for(what: Id) {
+    let board = sought();
+    send!(board, "clearContents"; isize);
+    send!(board, "setString:forType:", what, text::make("public.utf8-plain-text"); bool);
 }
 extern "C" fn show_range(object: Id, _: Sel, range: Range) {
     let (laid, from) = (laid(object), text_room(object).0);
@@ -1082,6 +1201,54 @@ extern "C" fn used(object: Id, _: Sel, container: Id) -> Rect {
 }
 extern "C" fn letter_count(object: Id, _: Sel) -> usize {
     styled::units(kept::<Manager>(object).storage.get()).len()
+}
+/// The letter that stands for a character; its number is the character's own place.
+fn glyph(object: Id, at: usize) -> Option<u32> {
+    if at >= letter_count(object, core::ptr::null()) {
+        return None;
+    }
+    let (laid, _) = laid_in(object, first_container(object));
+    let glyph = laid.block.letters.iter().find(|one| one.at == at).map(|one| one.glyph);
+    // What only goes with the letter before it, or ends a line, is a glyph without a shape.
+    Some(glyph.map_or(0x00ff_ffff, |glyph| draw::FONTS.take().number(glyph).into()))
+}
+extern "C" fn glyph_at(object: Id, name: Sel, at: usize) -> u32 {
+    glyph(object, at).unwrap_or_else(|| found::out_of_bounds(object, name, at, letter_count(object, name)))
+}
+extern "C" fn glyph_at_if(object: Id, _: Sel, at: usize, is: *mut bool) -> u32 {
+    let found = glyph(object, at);
+    if !is.is_null() {
+        crate::raw::put(is, found.is_some());
+    }
+    found.unwrap_or(0)
+}
+extern "C" fn is_glyph(object: Id, name: Sel, at: usize) -> bool {
+    at < letter_count(object, name)
+}
+extern "C" fn glyphs_in(object: Id, _: Sel, to: *mut u32, range: Range) -> usize {
+    let all = (range.at..range.end()).map_while(|at| glyph(object, at));
+    all.enumerate().map(|(n, one)| crate::raw::put(to.wrapping_add(n), one)).count()
+}
+extern "C" fn same_index(_: Id, _: Sel, at: usize) -> usize {
+    at
+}
+/// A whole line, or only as wide as what is in it.
+extern "C" fn line_box<const USED: bool>(object: Id, _: Sel, at: usize, range: *mut Range) -> Rect {
+    let container = first_container(object);
+    let (laid, pad) = laid_in(object, container);
+    let n = laid.block.line_of(at);
+    let Some(line) = laid.block.lines.get(n) else { return Rect::default() };
+    if !range.is_null() {
+        crate::raw::put(range, Range { at: line.at, count: line.count });
+    }
+    let all = if container.is_null() { 0. } else { box_(container).size.get().width };
+    if USED || all <= 0. { Rect::new(laid.indent(n), line.top, line.width + 2. * pad, line.height()) } else { Rect::new(0., line.top, all, line.height()) }
+}
+/// From the corner of its line.
+extern "C" fn glyph_place(object: Id, _: Sel, at: usize) -> Point {
+    let (laid, pad) = laid_in(object, first_container(object));
+    let line = laid.block.lines.get(laid.block.line_of(at)).map_or(0., |line| line.ascent);
+    Point { x: laid.place(at).at.x + pad, y: line }
 }
 extern "C" fn all_letters(object: Id, name: Sel, _: Id) -> Range {
     Range { at: 0, count: letter_count(object, name) }

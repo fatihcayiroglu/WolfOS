@@ -35,6 +35,8 @@ pub struct Edit {
     to: usize,
     back: Vec<Change>,
     forth: Vec<Change>,
+    /// How many changes there were that go back by themselves.
+    made: usize,
 }
 /// How many changes can be taken back.
 const MOST: usize = 500;
@@ -54,7 +56,7 @@ impl Edit {
     /// Another text, with nothing to take back.
     pub fn set(&mut self, text: Vec<u16>) {
         let end = text.len();
-        *self = Self { text, from: end, to: end, ..Self::default() };
+        *self = Self { text, from: end, to: end, made: self.made, ..Self::default() };
     }
     pub fn chosen(&self) -> Range<usize> {
         self.from.min(self.to)..self.from.max(self.to)
@@ -172,6 +174,7 @@ impl Edit {
             if self.back.len() == MOST {
                 self.back.remove(0);
             }
+            self.made += 1;
             self.back.push(Change { at: range.start, old, new: new.len(), chosen: (self.from, self.to), typed });
         }
         self.from = range.start + new.len();
@@ -186,6 +189,16 @@ impl Edit {
             range = self.to.min(to)..self.to.max(to);
         }
         (!range.is_empty()).then(|| self.change(range, &[], false))
+    }
+    /// Grows with each change that is not only more of the last one.
+    pub fn made(&self) -> usize {
+        self.made
+    }
+    /// What is typed from now on goes back by itself.
+    pub fn part(&mut self) {
+        if let Some(last) = self.back.last_mut() {
+            last.typed = false;
+        }
     }
     pub fn may_undo(&self) -> bool {
         !self.back.is_empty()

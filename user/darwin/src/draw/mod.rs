@@ -10,7 +10,7 @@ use core::{
 
 use wolfos_cocoa::{
     letters::Fonts,
-    paint::{Area, Canvas, Clip, Colour, Colours, Paint, Way, cover},
+    paint::{Area, Canvas, Clip, Colour, Colours, Mask, Paint, Way, cover},
     path::{Cap, Join, Path, Step, Stroke},
     shape::{Matrix, Point, Rect, Size},
 };
@@ -75,6 +75,8 @@ struct State {
     font: Option<(wolfos_cocoa::letters::Look, usize)>,
     /// How letters are drawn: filled, by a line, both, or not at all.
     mode: i32,
+    /// What is thrown by all that is painted: how far, how soft, and its colour.
+    shade: Option<(Size, f64, Colour)>,
 }
 /// Where it is painted.
 pub struct Context {
@@ -85,17 +87,20 @@ pub struct Context {
     text: Cell<Matrix>,
     /// A picture in the program's own memory, that gets what was painted.
     given: Cell<(usize, usize, u32)>,
+    /// What is under the layers that are being painted.
+    under: RefCell<Vec<Rc<RefCell<Canvas>>>>,
 }
 impl Default for Context {
     fn default() -> Self {
         let (black, line) = (Colour::new(0., 0., 0., 1.), Stroke::default());
         Self {
             canvas: RefCell::default(),
-            now: RefCell::new(State { by: Matrix::SAME, clip: Clip::default(), fill: black, stroke: black, line, dash: (0., Vec::new()), alpha: 1., font: None, mode: 0 }),
+            now: RefCell::new(State { by: Matrix::SAME, clip: Clip::default(), fill: black, stroke: black, line, dash: (0., Vec::new()), alpha: 1., font: None, mode: 0, shade: None }),
             before: RefCell::default(),
             path: RefCell::default(),
             text: Cell::new(Matrix::SAME),
             given: Cell::default(),
+            under: RefCell::default(),
         }
     }
 }
@@ -724,8 +729,57 @@ impl Context {
     }
     fn paint(&self, path: &Path, odd: bool, paint: &Paint) {
         let now = self.now.borrow();
-        let mask = cover(path, odd, now.clip.area);
-        self.canvas.borrow().borrow_mut().fill(&mask, &now.clip, paint, (now.alpha * 255. + 0.5) as u32);
+        let mask = cover(path, odd, self.reach(&now));
+        self.put(&now, &mask, paint, now.alpha);
+    }
+    /// Where something can be painted that is seen, or whose shade is.
+    fn reach(&self, now: &State) -> Area {
+        if now.shade.is_some() { self.canvas.borrow().borrow().area() } else { now.clip.area }
+    }
+    /// All that is painted comes here.
+    fn put(&self, now: &State, mask: &Mask, paint: &Paint, alpha: f64) {
+        let (canvas, alpha) = (self.canvas.borrow(), (alpha * 255. + 0.5) as u32);
+        let mut canvas = canvas.borrow_mut();
+        if let Some((by, far, colour)) = now.shade
+            && let Some(mut alone) = Canvas::new(canvas.width, canvas.height)
+        {
+            alone.fill(mask, &Clip::new(alone.area()), paint, alpha);
+            if let Some((area, shade)) = alone.shade(mask.area, colour, far) {
+                // Up is up, whatever moves the rest.
+                let (x, y) = (libm::round(by.width) as i32, libm::round(-by.height) as i32);
+                let area = Area::new(area.left + x, area.top + y, area.right + x, area.bottom + y);
+                let back = Matrix::move_by((-area.left).into(), (-area.top).into());
+                canvas.fill(&Mask::all(area.common(&now.clip.area)), &now.clip, &Paint::Picture { from: &shade, back }, 255);
+            }
+        }
+        canvas.fill(mask, &now.clip, paint, alpha);
+    }
+    /// What is painted from here on is put on the rest as one.
+    fn begin_layer(&self) {
+        self.save();
+        let (width, height) = {
+            let canvas = self.canvas.borrow();
+            let canvas = canvas.borrow();
+            (canvas.width, canvas.height)
+        };
+        let new = Canvas::new(width, height).map_or_else(|| self.canvas.borrow().clone(), |new| Rc::new(RefCell::new(new)));
+        self.under.borrow_mut().push(self.canvas.replace(new));
+        let mut now = self.now.borrow_mut();
+        (now.alpha, now.shade) = (1., None);
+    }
+    fn end_layer(&self) {
+        let Some(under) = self.under.borrow_mut().pop() else { return };
+        let layer = self.canvas.replace(under.clone());
+        self.restore();
+        // Without room for one it was painted on the rest itself.
+        if !Rc::ptr_eq(&layer, &under) {
+            let now = self.now.borrow();
+            let layer = layer.borrow();
+            self.put(&now, &Mask::all(self.reach(&now)), &Paint::Picture { from: &layer, back: Matrix::SAME }, now.alpha);
+        }
+    }
+    pub fn set_shade(&self, by: Size, far: f64, colour: Option<Colour>) {
+        self.now.borrow_mut().shade = colour.map(|colour| (by, far, colour));
     }
     pub fn fill(&self, path: &Path, odd: bool) {
         let (path, colour) = {
@@ -750,8 +804,7 @@ impl Context {
     pub fn colours(&self, colours: &Colours, way: Way, on: (bool, bool)) {
         let now = self.now.borrow();
         let Some(back) = now.by.back() else { return };
-        let mask = wolfos_cocoa::paint::Mask::all(now.clip.area);
-        self.canvas.borrow().borrow_mut().fill(&mask, &now.clip, &Paint::Colours { colours, way, on, back }, (now.alpha * 255. + 0.5) as u32);
+        self.put(&now, &Mask::all(now.clip.area), &Paint::Colours { colours, way, on, back }, now.alpha);
     }
     /// A picture as large as `to`; its first row is the upper one, or the lower
     /// if that is how the program's rows go.
@@ -765,8 +818,8 @@ impl Context {
         let Some(back) = own.then(&now.by).back() else { return };
         let mut path = Path::default();
         path.rect(to);
-        let mask = cover(&path.moved(&now.by), false, now.clip.area);
-        self.canvas.borrow().borrow_mut().fill(&mask, &now.clip, &Paint::Picture { from, back }, (now.alpha * alpha * 255. + 0.5) as u32);
+        let mask = cover(&path.moved(&now.by), false, self.reach(&now));
+        self.put(&now, &mask, &Paint::Picture { from, back }, now.alpha * alpha);
     }
     /// What was painted until now.
     pub fn seen(&self) -> Canvas {
@@ -860,6 +913,11 @@ contexts! {
     }
     draw_image(it, r: Rect, image: Id) { if let Some(from) = canvas_of(image) { it.picture(&from, straight(r), false, 1.); } }
     flush(it) { it.give(); }
+    set_shadow(it, by: Size, far: f64) { it.set_shade(by, far, Some(Colour::new(0., 0., 0., 1. / 3.))); }
+    set_shadow_colour(it, by: Size, far: f64, colour: Id) { it.set_shade(by, far, (!colour.is_null()).then(|| colour_of(colour))); }
+    begin_layer(it, _more: Id) { it.begin_layer(); }
+    begin_layer_in(it, r: Rect, _more: Id) { it.begin_layer(); let mut path = Path::default(); path.rect(r); it.clip_to(&path, false); }
+    end_layer(it) { it.end_layer(); }
     set_text_matrix(it, by: Matrix) { it.text.set(by); }
     set_text_place(it, x: f64, y: f64) { it.text.set(Matrix { tx: x, ty: y, ..it.text.get() }); }
     set_text_mode(it, mode: i32) { it.now.borrow_mut().mode = mode; }
@@ -869,7 +927,6 @@ contexts! {
 /// What is asked for and has no effect here: how finely things are drawn, and
 /// ways of putting colours over each other but the usual one.
 extern "C" fn hint(_: Id, _: usize) {}
-extern "C" fn set_shadow(_: Id, _: Size, _: f64) {}
 extern "C" fn set_space(_: Id, _: Id) {}
 extern "C" fn get_matrix(object: Id) -> Matrix {
     context(object).map_or(Matrix::SAME, Context::matrix)
@@ -1009,7 +1066,9 @@ pub fn find_name(name: &str) -> Option<*const ()> {
             "CGContextGetClipBoundingBox" get_clip; "CGContextCopyPath" copy_path; "CGContextIsPathEmpty" has_no_path; "CGContextGetPathCurrentPoint" path_place;
             "CGContextSetShouldAntialias" | "CGContextSetAllowsAntialiasing" | "CGContextSetInterpolationQuality" | "CGContextSetBlendMode" | "CGContextSetShouldSmoothFonts" | "CGContextSetFlatness"
             | "CGContextSetShouldSubpixelPositionFonts" | "CGContextSetShouldSubpixelQuantizeFonts" | "CGContextSetRenderingIntent" hint;
-            "CGContextSetShadow" set_shadow; "CGContextRelease" context_release; "CGMainDisplayID" main_screen; "CGDisplayBounds" screen_bounds;
+            "CGContextSetShadow" set_shadow; "CGContextSetShadowWithColor" set_shadow_colour; "CGContextBeginTransparencyLayer" begin_layer; "CGContextBeginTransparencyLayerWithRect" begin_layer_in;
+            "CGContextEndTransparencyLayer" end_layer; "CGContextShowGlyphsAtPositions" letters::show_at; "CGContextShowGlyphsWithAdvances" letters::show_along; "CGContextShowGlyphs" letters::show_glyphs;
+            "CGContextRelease" context_release; "CGMainDisplayID" main_screen; "CGDisplayBounds" screen_bounds;
             "CGPathRetain" | "CGColorRetain" | "CGColorSpaceRetain" | "CGGradientRetain" | "CGImageRetain" | "CGContextRetain" | "CGDataProviderRetain" retain;
             "CGPathRelease" | "CGColorRelease" | "CGColorSpaceRelease" | "CGGradientRelease" | "CGImageRelease" | "CGDataProviderRelease" release;
         },

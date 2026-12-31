@@ -109,7 +109,7 @@ pub const CLASSES: &[Own] = &[
         "target" item_target; "setTarget:" item_set_target; "isEnabled" item_enabled; "setEnabled:" item_set_enabled; "isHidden" item_hidden; "setHidden:" item_set_hidden; "isSeparatorItem" item_is_line; "state" item_state;
         "setState:" item_set_state; "tag" item_tag; "setTag:" item_set_tag; "submenu" item_sub; "setSubmenu:" item_set_sub; "hasSubmenu" item_has_sub; "menu" item_menu; "setMenu:" item_set_menu; "parentItem" item_parent;
         "keyEquivalent" item_key; "setKeyEquivalent:" item_set_key; "keyEquivalentModifierMask" item_keys; "setKeyEquivalentModifierMask:" item_set_keys; "representedObject" item_object; "setRepresentedObject:" item_set_object;
-        "image" item_image; "setImage:" item_set_image; "toolTip" item_tip; "setToolTip:" item_set_tip; "identifier" item_name; "setIdentifier:" item_set_name; "indentationLevel" item_indent; "setIndentationLevel:" item_set_indent;
+        "image" item_image; "setImage:" item_set_image; "toolTip" item_tip; "setToolTip:" item_set_tip; "identifier" item_name; "setIdentifier:" item_set_name; "userInterfaceItemIdentifier" item_name; "setUserInterfaceItemIdentifier:" item_set_name; "indentationLevel" item_indent; "setIndentationLevel:" item_set_indent;
         "isAlternate" super::view::no; "setAlternate:" ignored; "isHighlighted" super::view::no; "view" item_view; "setView:" item_set_view; "copyWithZone:" copy_item; "setOnStateImage:" super::view::say_no;
         "setOffStateImage:" super::view::say_no; "setMixedStateImage:" super::view::say_no; "setAllowsKeyEquivalentWhenHidden:" ignored; "isHiddenOrHasHiddenAncestor" item_hidden;
     }, class_does: does! { "separatorItem" new_line; } },
@@ -285,6 +285,7 @@ extern "C" fn copy_menu(object: Id, _: Sel, _: usize) -> Id {
 extern "C" fn update(object: Id, _: Sel) {
     let it = menu(object);
     app::tell(it.delegate.get(), "menuNeedsUpdate:", object);
+    super::document::in_menu(object);
     // A pop-up button does what its items without an action are for.
     let has_owner = !objc::get_bound(object, choose as *const () as usize).is_null();
     for one in items(object) {

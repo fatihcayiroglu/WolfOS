@@ -71,6 +71,8 @@ pub struct Method {
     name: Sel,
     types: *const u8,
     does: AtomicPtr<()>,
+    /// The same as `types` for one of ours, piece by piece.
+    own: Shape,
 }
 
 /// What is known of a class. `RUNTIME` is locked whenever it is changed.
@@ -143,8 +145,55 @@ static RUNTIME: Shared<Runtime> = Shared::new(Runtime {
 
 // Our own classes.
 
-/// A message one of our classes knows, and what it does.
-pub struct Does(pub &'static str, pub Imp);
+/// A message one of our classes knows, what it does, and what that takes and gives.
+pub struct Does(pub &'static str, pub Imp, pub Shape);
+/// How the runtime writes what a method gives, `@`, `:`, and what else it takes.
+pub type Shape = &'static [&'static str];
+/// What a method can take or give.
+pub trait Kind {
+    const SAID: &'static str;
+}
+macro_rules! kinds {
+    ($($kind:ty: $said:literal;)*) => { $(impl Kind for $kind { const SAID: &'static str = $said; })* };
+}
+kinds! {
+    (): "v"; bool: "B"; i8: "c"; u8: "C"; i16: "s"; u16: "S"; i32: "i"; u32: "I"; i64: "q"; u64: "Q"; isize: "q"; usize: "Q"; f32: "f"; f64: "d"; char: "I";
+    wolfos_cocoa::shape::Point: "{CGPoint=dd}"; wolfos_cocoa::shape::Size: "{CGSize=dd}"; wolfos_cocoa::shape::Rect: "{CGRect={CGPoint=dd}{CGSize=dd}}";
+    wolfos_cocoa::shape::Matrix: "{CGAffineTransform=dddddd}"; crate::found::Range: "{_NSRange=QQ}";
+}
+// A name is written so; what else is only looked at is taken for one, which does no harm.
+impl<T> Kind for *const T {
+    const SAID: &'static str = ":";
+}
+impl<T> Kind for *mut T {
+    const SAID: &'static str = "@";
+}
+impl<T> Kind for &T {
+    const SAID: &'static str = "@";
+}
+impl<T> Kind for Option<T> {
+    const SAID: &'static str = "@?";
+}
+/// `M` only tells one count of words from another.
+pub trait Method_<M> {
+    const SHAPE: Shape;
+}
+macro_rules! shapes {
+    ($(($($more:ident)*))*) => { $(impl<F, O, N, R: Kind, $($more: Kind),*> Method_<(O, N, R, $($more),*)> for F where F: Fn(O, N, $($more),*) -> R {
+        const SHAPE: Shape = &[R::SAID, "@", ":", $($more::SAID),*];
+    })* };
+}
+shapes! { () (A) (A B) (A B C) (A B C D) (A B C D E) (A B C D E G) (A B C D E G H) (A B C D E G H I) (A B C D E G H I J) (A B C D E G H I J K) (A B C D E G H I J K L) }
+// Those that take as many words as they are given.
+impl<F: Fn()> Method_<()> for F {
+    const SHAPE: Shape = &["@", "@", ":", "@"];
+}
+impl<A, B, C, R> Kind for extern "C" fn(A, B, C) -> R {
+    const SAID: &'static str = "^?";
+}
+pub const fn shape<M, F: Method_<M>>(_: &F) -> Shape {
+    F::SHAPE
+}
 // SAFETY: it is only an address.
 unsafe impl Sync for Does {}
 
@@ -178,7 +227,7 @@ pub(crate) use keeps;
 /// The messages of a class: `"name:" what_it_does`.
 macro_rules! does {
     ($($name:literal $what:path;)*) => {
-        &[$($crate::objc::Does($name, $what as *const ())),*]
+        &[$($crate::objc::Does($name, $what as *const (), $crate::objc::shape(&$what))),*]
     };
 }
 pub(crate) use does;
@@ -309,6 +358,26 @@ macro_rules! send {
     ($object:expr, $name:literal $(, $arg:expr)*) => { $crate::objc::send!($object, $name $(, $arg)*; $crate::objc::Id) };
 }
 pub(crate) use send;
+/// Give an object something by the name of what sets it.
+pub fn set<T>(object: Id, name: Sel, value: T) {
+    // SAFETY: what sets one thing takes that one, and gives nothing.
+    let does: extern "C" fn(Id, Sel, T) = unsafe { core::mem::transmute(msg_send as *const ()) };
+    does(object, name, value);
+}
+/// Ask an object for another by the name of what gives it.
+pub fn ask(object: Id, name: Sel) -> Id {
+    // SAFETY: what gives an object takes nothing.
+    let does: extern "C" fn(Id, Sel) -> Id = unsafe { core::mem::transmute(msg_send as *const ()) };
+    does(object, name)
+}
+/// Begin a view as a class of ours does, whatever the program's own says to that.
+pub fn begin_as(class: *mut Class, object: Id, area: wolfos_cocoa::shape::Rect) -> Id {
+    let name = sel!("initWithFrame:");
+    let Some(does) = find(class, name) else { return object };
+    // SAFETY: all of them take an area, and give the object.
+    let does: extern "C" fn(Id, Sel, wolfos_cocoa::shape::Rect) -> Id = unsafe { core::mem::transmute(does) };
+    does(object, name, area)
+}
 /// A name as messages have it.
 macro_rules! sel {
     ($name:literal) => {{
@@ -357,12 +426,15 @@ extern "C" fn unknown() {
         "movups [rsp + 64], xmm0", "movups [rsp + 80], xmm1", "movups [rsp + 96], xmm2", "movups [rsp + 112], xmm3",
         "movups [rsp + 128], xmm4", "movups [rsp + 144], xmm5", "movups [rsp + 160], xmm6", "movups [rsp + 176], xmm7",
         "mov rdi, rsp", "call {other}",
-        "test eax, eax", "jz 2f",
+        "test eax, eax", "jz 2f", "cmp eax, 3", "jae 4f",
         // Another object is in the place of the first now.
         "mov rdi, [rsp]", "mov rsi, [rsp + 8]", "mov rdx, [rsp + 16]", "mov rcx, [rsp + 24]", "mov r8, [rsp + 32]", "mov r9, [rsp + 40]", "mov r11, rax", "mov rax, [rsp + 48]",
         "movups xmm0, [rsp + 64]", "movups xmm1, [rsp + 80]", "movups xmm2, [rsp + 96]", "movups xmm3, [rsp + 112]",
         "movups xmm4, [rsp + 128]", "movups xmm5, [rsp + 144]", "movups xmm6, [rsp + 160]", "movups xmm7, [rsp + 176]",
         ".cfi_remember_state", "leave", ".cfi_def_cfa rsp, 8", ".cfi_restore rbp", "cmp r11d, 2", "je 3f", "jmp {send}", "3: jmp {send_struct}",
+        // It was taken: what it gave is there.
+        "4:", ".cfi_restore_state", ".cfi_remember_state", "mov rdx, [rsp + 8]", "movups xmm0, [rsp + 64]", "movups xmm1, [rsp + 80]", "mov rax, [rsp]", "je 5f", "fld tbyte ptr [rsp + 64]",
+        "5:", "leave", ".cfi_def_cfa rsp, 8", ".cfi_restore rbp", "ret",
         "2:", ".cfi_restore_state", "mov rdi, [rsp]", "mov rsi, [rsp + 8]", "mov rdx, [rsp + 16]", "leave", ".cfi_def_cfa rsp, 8", ".cfi_restore rbp", "jmp {throw}", ".cfi_endproc",
         other = sym other_target, send = sym msg_send, send_struct = sym msg_send_struct, throw = sym throw_unknown,
     )
@@ -372,15 +444,19 @@ fn told(words: *const usize) -> (usize, Id, Sel) {
     let last = LAST_UNKNOWN.load(Relaxed) as usize;
     if get(words.wrapping_add(1)) == last { (0, get(words) as Id, last as Sel) } else { (1, get(words.wrapping_add(1)) as Id, get(words.wrapping_add(2)) as Sel) }
 }
-/// 0 nobody takes it, 1 somebody, 2 the same for one that comes back in memory.
+/// 0 nobody takes it, 1 another object does, 2 the same for one that comes back in
+/// memory, 3 and 4 it was taken (`found::invoke`).
 extern "C" fn other_target(words: *mut usize) -> i32 {
     let (at, object, name) = told(words);
-    if name == sel!("forwardingTargetForSelector:") || !responds(object, sel!("forwardingTargetForSelector:")) {
+    if let Some(class) = class_name(class_of(object)).strip_prefix(GONE).filter(|_| stays()) {
+        crate::found::raise("NSInternalInconsistencyException", &format!("*** -[{class} {}]: message sent to deallocated instance {object:p}", shown(name)));
+    }
+    if name == sel!("forwardingTargetForSelector:") {
         return 0;
     }
-    let other = send!(object, "forwardingTargetForSelector:", name);
+    let other = if find(class_of(object), sel!("forwardingTargetForSelector:")).is_some() { send!(object, "forwardingTargetForSelector:", name) } else { null_mut() };
     if other.is_null() || other == object {
-        return 0;
+        return crate::found::invoke::pass_on(words.cast(), object, name);
     }
     put(words.wrapping_add(at), other as usize);
     at as i32 + 1
@@ -577,10 +653,10 @@ fn read_methods(list: *const u32, to: &mut BTreeMap<usize, &'static Method>) {
                 at.cast::<u8>().wrapping_offset(get(at.cast::<i32>()) as isize)
             };
             let named = if each & 0x4000_0000 != 0 { near(0) } else { get(near(0).cast::<*const u8>()) };
-            Method { name: name(raw::text(named)), types: near(1), does: AtomicPtr::new(near(2).cast_mut().cast()) }
+            Method { name: name(raw::text(named)), types: near(1), does: AtomicPtr::new(near(2).cast_mut().cast()), own: &[] }
         } else {
             let words: [usize; 3] = get(first.wrapping_add(n * 6).cast());
-            Method { name: name(raw::text(words[0] as *const u8)), types: words[1] as *const u8, does: AtomicPtr::new(words[2] as *mut ()) }
+            Method { name: name(raw::text(words[0] as *const u8)), types: words[1] as *const u8, does: AtomicPtr::new(words[2] as *mut ()), own: &[] }
         };
         // The first of a name counts.
         to.entry(method.name as usize).or_insert_with(|| Box::leak(Box::new(method)));
@@ -656,7 +732,7 @@ fn put_methods(class: *mut Class, new: BTreeMap<usize, &'static Method>, over: b
 
 fn own_methods(does: &'static [Does]) -> BTreeMap<usize, &'static Method> {
     does.iter().map(|one| {
-        let method: &'static Method = Box::leak(Box::new(Method { name: name(one.0.as_bytes()), types: null(), does: AtomicPtr::new(one.1.cast_mut()) }));
+        let method: &'static Method = Box::leak(Box::new(Method { name: name(one.0.as_bytes()), types: null(), does: AtomicPtr::new(one.1.cast_mut()), own: one.2 }));
         (method.name as usize, method)
     }).collect()
 }
@@ -685,7 +761,9 @@ fn begin() {
         RUNTIME.take().classes.insert(own.name.as_bytes().to_vec(), class as usize);
     }
     for (name, does) in crate::classes::added() {
-        put_methods(listed(name.as_bytes()), own_methods(does), true);
+        // With a plus before the name it is what the class itself can do.
+        let class = listed(name.trim_start_matches('+').as_bytes());
+        put_methods(if name.starts_with('+') { get(class).meta } else { class }, own_methods(does), true);
     }
 }
 fn listed(name: &[u8]) -> *mut Class {
@@ -873,9 +951,34 @@ pub extern "C" fn plain_autorelease(object: Id, _: Sel) -> Id {
 }
 /// `[NSObject dealloc]`
 pub extern "C" fn plain_dealloc(object: Id, _: Sel) {
+    let class = class_of(object);
     destruct(object);
-    memory::free(object.wrapping_sub(BEFORE));
+    if !stays() {
+        return memory::free(object.wrapping_sub(BEFORE));
+    }
+    let name = format!("{GONE}{}", class_name(class));
+    let gone = ABSENT.take().get(&name).copied();
+    let gone = gone.unwrap_or_else(|| {
+        let new = make(null_mut(), name.as_bytes(), None) as usize;
+        ABSENT.take().insert(name, new);
+        new
+    });
+    put(object.cast(), gone);
 }
+/// `NSZombieEnabled`: who looks for an error in a program has what is let go of stay, so
+/// that a message to it says what it was.
+fn stays() -> bool {
+    static ASKED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    match ASKED.load(Relaxed) {
+        0 => {
+            let is = matches!(crate::process::variable(b"NSZombieEnabled").map(|it| it.first()), Some(Some(b'Y' | b'y' | b'1')));
+            ASKED.store(1 + u8::from(is), Relaxed);
+            is
+        }
+        known => known == 2,
+    }
+}
+const GONE: &str = "_NSZombie_";
 extern "C" fn destruct(object: Id) -> Id {
     let mut class = class_of(object);
     while !class.is_null() {
@@ -955,6 +1058,9 @@ extern "C" fn retain_block(block: Id) -> Id {
 }
 extern "C" fn alloc(class: Id) -> Id {
     if class.is_null() { class } else { send!(class, "alloc") }
+}
+extern "C" fn alloc_in(class: Id) -> Id {
+    if class.is_null() { class } else { send!(class, "allocWithZone:", null_mut::<u8>()) }
 }
 extern "C" fn alloc_init(class: Id) -> Id {
     send!(alloc(class), "init")
@@ -1223,6 +1329,7 @@ pub fn nobody_takes(object: Id) {
         what(object);
     }
     say(&format!("nobody took what the program threw: {}", crate::found::described(object)));
+    crate::unwind::who_threw().into_iter().for_each(crate::signal::say_from);
 }
 
 // What a program asks the runtime.
@@ -1284,7 +1391,7 @@ extern "C" fn class_conforms_c(class: *mut Class, protocol: *const Protocol) -> 
 }
 fn new_method(name: Sel, does: Imp, types: *const u8) -> BTreeMap<usize, &'static Method> {
     let types = if types.is_null() { types } else { c_text(&String::from_utf8_lossy(raw::text(types))) };
-    let one: &'static Method = Box::leak(Box::new(Method { name, types, does: AtomicPtr::new(does.cast_mut()) }));
+    let one: &'static Method = Box::leak(Box::new(Method { name, types, does: AtomicPtr::new(does.cast_mut()), own: &[] }));
     [(name as usize, one)].into()
 }
 extern "C" fn add_method(class: *mut Class, name: Sel, does: Imp, types: *const u8) -> bool {
@@ -1314,7 +1421,19 @@ extern "C" fn method_name(method: &Method) -> Sel {
     method.name
 }
 extern "C" fn method_types(method: &Method) -> *const u8 {
-    method.types
+    if method.own.is_empty() {
+        return method.types;
+    }
+    // Written out when somebody asks, once for each way of writing.
+    static KNOWN: Shared<BTreeMap<String, usize>> = Shared::new(BTreeMap::new());
+    let whole = method.own.concat();
+    let mut known = KNOWN.take();
+    if let Some(&at) = known.get(&whole) {
+        return at as *const u8;
+    }
+    let at = c_text(&whole);
+    known.insert(whole, at as usize);
+    at
 }
 extern "C" fn method_set(method: &Method, does: Imp) -> Imp {
     let old = method.does.swap(does.cast_mut(), AcqRel);
@@ -1339,6 +1458,13 @@ fn given_list(all: &[usize], count: *mut u32) -> *mut usize {
         }
     }
     at
+}
+/// The names of the classes that a file of the program has.
+extern "C" fn copy_class_names(path: *const u8, count: *mut u32) -> *mut usize {
+    let path = raw::text(path);
+    let all: Vec<usize> = RUNTIME.take().classes.values().copied()
+        .filter(|&class| crate::parts::at(class).is_some_and(|part| part.path.strip_suffix(&[0]).unwrap_or(&part.path) == path)).map(|class| known(class as *mut Class).name as usize).collect();
+    given_list(&all, count)
 }
 extern "C" fn copy_methods(class: *mut Class, count: *mut u32) -> *mut usize {
     let all: Vec<usize> = known(class).methods.get().into_iter().flatten().map(|(_, method)| &raw const **method as usize).collect();
@@ -1368,6 +1494,9 @@ pub fn variable(mut class: *mut Class, name: &[u8]) -> Option<Variable> {
 }
 impl Method {
     fn kind(&self, skip: usize) -> u8 {
+        if let Some(one) = self.own.get(skip) {
+            return one.as_bytes()[0];
+        }
         // One letter each, between them where it lies; not for what is made of parts.
         let mut kinds = if self.types.is_null() { &[][..] } else { raw::text(self.types) }.iter().filter(|b| !b.is_ascii_digit() && !b"rnNoORV".contains(b));
         kinds.nth(skip).copied().unwrap_or(0)
@@ -1378,6 +1507,23 @@ impl Method {
     }
     pub fn takes(&self) -> u8 {
         self.kind(3)
+    }
+    /// The same in full, for what is made of parts.
+    pub fn said(&self) -> String {
+        self.own.first().map_or_else(|| String::from_utf8_lossy(raw::text(self.types)).trim_start_matches(|c| "rnNoORV".contains(c)).into(), |own| (*own).into())
+    }
+    pub fn said_taken(&self) -> String {
+        self.own.get(3).map_or_else(|| {
+            let all = String::from_utf8_lossy(raw::text(self.types));
+            all.split_once(':').and_then(|(_, rest)| rest.find('{').map(|at| rest[at..].into())).unwrap_or_default()
+        }, |own| (*own).into())
+    }
+    /// All of it as the runtime writes it, or null.
+    pub fn written(&self) -> *const u8 {
+        method_types(self)
+    }
+    pub fn what(&self) -> Imp {
+        self.does.load(Relaxed)
     }
 }
 impl Variable {
@@ -1430,6 +1576,122 @@ extern "C" fn property_name(one: &Property) -> *const u8 {
 extern "C" fn property_attributes(one: &Property) -> *const u8 {
     one.attributes
 }
+/// One attribute of a property: a letter or a name, and what it is.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Attribute {
+    name: *const u8,
+    value: *const u8,
+}
+/// `T@"NSString",&,N,V_name` piece by piece, in one part of memory that the
+/// program frees.
+extern "C" fn property_attributes_list(one: &Property, count: *mut u32) -> *mut Attribute {
+    let text = raw::text(one.attributes);
+    let (mut pieces, mut from, mut quoted) = (Vec::new(), 0, false);
+    for (at, &byte) in text.iter().chain(b",").enumerate() {
+        if byte == b'"' {
+            quoted = !quoted;
+        } else if byte == b',' && !quoted {
+            let piece = &text[from..at];
+            from = at + 1;
+            if let Some((&first, rest)) = piece.split_first() {
+                // A longer name stands between quotes.
+                let (name, value) = if first == b'"' { rest.split_at(rest.iter().position(|&b| b == b'"').unwrap_or(rest.len())) } else { (&piece[..1], rest) };
+                pieces.push((name, value.strip_prefix(b"\"").unwrap_or(value)));
+            }
+        }
+    }
+    maybe(count, pieces.len() as u32);
+    if pieces.is_empty() {
+        return null_mut();
+    }
+    let head = (pieces.len() + 1) * size_of::<Attribute>();
+    let whole = head + pieces.iter().map(|(name, value)| name.len() + value.len() + 2).sum::<usize>();
+    let start = memory::malloc(whole);
+    if start.is_null() {
+        return null_mut();
+    }
+    raw::room(start, whole).fill(0);
+    let mut at = start.wrapping_add(head);
+    let mut write = |text: &[u8]| {
+        raw::room(at, text.len()).copy_from_slice(text);
+        let here = at.cast_const();
+        at = at.wrapping_add(text.len() + 1);
+        here
+    };
+    for (n, (name, value)) in pieces.into_iter().enumerate() {
+        let one = Attribute { name: write(name), value: write(value) };
+        put(start.cast::<Attribute>().wrapping_add(n), one);
+    }
+    start.cast()
+}
+extern "C" fn add_property(class: *mut Class, name: *const u8, all: *const Attribute, count: u32) -> bool {
+    let name = String::from_utf8_lossy(raw::text(name)).into_owned();
+    if class.is_null() || known(class).properties.get().is_some_and(|all| all.contains_key(&name)) {
+        return false;
+    }
+    let mut said = String::new();
+    for n in 0..count as usize {
+        let one = get(all.wrapping_add(n));
+        if one.name.is_null() {
+            continue;
+        }
+        let of = String::from_utf8_lossy(raw::text(one.name));
+        let value = if one.value.is_null() { String::new() } else { String::from_utf8_lossy(raw::text(one.value)).into_owned() };
+        if !said.is_empty() {
+            said.push(',');
+        }
+        said += &if of.len() > 1 { format!("\"{of}\"{value}") } else { format!("{of}{value}") };
+    }
+    let new: &'static Property = Box::leak(Box::new(Property { name: c_text(&name), attributes: c_text(&said) }));
+    let mut all = known(class).properties.get().cloned().unwrap_or_default();
+    all.insert(name, new);
+    known(class).properties.set(Some(Box::leak(Box::new(all))));
+    true
+}
+extern "C" fn add_protocol(class: *mut Class, protocol: *const Protocol) -> bool {
+    if class.is_null() || protocol.is_null() || class_conforms(class, protocol) {
+        return false;
+    }
+    let mut all = known(class).protocols.get().unwrap_or(&[]).to_vec();
+    all.push(protocol);
+    known(class).protocols.set(Some(all.leak()));
+    true
+}
+/// What a protocol asks for under a name: the name and how it is written, or
+/// nothing.
+#[repr(C)]
+struct Asked(Sel, *const u8);
+extern "C" fn protocol_method(protocol: *const Protocol, name: Sel, required: bool, of_objects: bool) -> Asked {
+    if protocol.is_null() || name.is_null() {
+        return Asked(null(), null());
+    }
+    // SAFETY: the program's, which stay.
+    let one = unsafe { &*protocol };
+    let mut all = BTreeMap::new();
+    read_methods(match (required, of_objects) {
+        (true, true) => one.methods,
+        (true, false) => one.class_methods,
+        (false, true) => one.optional,
+        (false, false) => one.optional_class,
+    }, &mut all);
+    if let Some(method) = all.get(&(name as usize)) {
+        return Asked(name, method.types);
+    }
+    protocols(one.protocols).into_iter().map(|before| protocol_method(before, name, required, of_objects)).find(|found| !found.0.is_null()).unwrap_or(Asked(null(), null()))
+}
+extern "C" fn get_meta(name: *const u8) -> *mut Class {
+    let class = listed(raw::text(name));
+    if class.is_null() { class } else { get(class).meta }
+}
+/// What is behind the variables of an object that was made with more room.
+extern "C" fn behind_variables(object: Id) -> Id {
+    if object.is_null() { object } else { object.wrapping_add(known(class_of(object)).size.get().next_multiple_of(8)) }
+}
+/// How the collector was to look at the variables: there is none any more.
+extern "C" fn variables_drawn(_: *mut Class) -> *const u8 {
+    null()
+}
 extern "C" fn allocate_pair(parent: *mut Class, name: *const u8, _: usize) -> *mut Class {
     begin();
     if listed(raw::text(name)).is_null() { make(parent, raw::text(name), None) } else { null_mut() }
@@ -1443,6 +1705,29 @@ pub fn new_class(parent: *mut Class, name: &str) -> *mut Class {
     let class = make(parent, name.as_bytes(), None);
     register_pair(class);
     class
+}
+/// Classes that programs name but which are not here, each with its name.
+static ABSENT: Shared<BTreeMap<String, usize>> = Shared::new(BTreeMap::new());
+/// Something in the place of such a class, so that a program that names it runs until it
+/// needs it: none can be made. Nobody finds it by its name.
+pub fn absent(name: &str) -> *mut Class {
+    if let Some(&there) = ABSENT.take().get(name) {
+        return there as *mut Class;
+    }
+    extern "C" fn none(class: *mut Class, _: Sel) -> Id {
+        let mut at = class;
+        while !at.is_null() && !ABSENT.take().values().any(|&there| there == at as usize) {
+            at = get(at).parent;
+        }
+        let name = if at.is_null() { class } else { at };
+        crate::found::raise("NSObjectInaccessibleException", &format!("the class {} is not there", class_name(name)))
+    }
+    let new = make(class("NSObject"), name.as_bytes(), None);
+    for way in ["alloc", "allocWithZone:", "new"] {
+        put_methods(get(new).meta, new_method(self::name(way.as_bytes()), none as *const (), c_text("@@:")), true);
+    }
+    ABSENT.take().insert(name.into(), new as usize);
+    new
 }
 pub fn add(class: *mut Class, name: Sel, does: Imp, types: &'static str) {
     put_methods(class, new_method(name, does, c_text(types)), true);
@@ -1486,7 +1771,8 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_objc_retainAutorelease" | "_objc_retainAutoreleaseReturnValue" => retain_autorelease as *const (),
         "_objc_storeStrong" => store_strong as *const (),
         "_objc_retainBlock" => retain_block as *const (),
-        "_objc_alloc" | "_objc_allocWithZone" => alloc as *const (),
+        "_objc_alloc" => alloc as *const (),
+        "_objc_allocWithZone" => alloc_in as *const (),
         "_objc_alloc_init" => alloc_init as *const (),
         "_objc_opt_new" => opt_new as *const (),
         "_objc_opt_self" => opt_self as *const (),
@@ -1526,6 +1812,7 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_objc_getClass" | "_objc_lookUpClass" | "_objc_getRequiredClass" => get_class as *const (),
         "_objc_getProtocol" => get_protocol as *const (),
         "_protocol_getName" => protocol_name as *const (),
+        "_objc_copyClassNamesForImage" => copy_class_names as *const (),
         "_objc_allocateClassPair" => allocate_pair as *const (),
         "_objc_registerClassPair" => register_pair as *const (),
         "_objc_constructInstance" | "_class_createInstance" => class_create as *const (),
@@ -1555,6 +1842,13 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_class_getInstanceVariable" => class_variable as *const (),
         "_class_getProperty" => class_property as *const (),
         "_property_getName" => property_name as *const (),
+        "_property_copyAttributeList" => property_attributes_list as *const (),
+        "_class_addProperty" => add_property as *const (),
+        "_class_addProtocol" => add_protocol as *const (),
+        "_class_getIvarLayout" | "_class_getWeakIvarLayout" => variables_drawn as *const (),
+        "_protocol_getMethodDescription" => protocol_method as *const (),
+        "_objc_getMetaClass" => get_meta as *const (),
+        "_object_getIndexedIvars" => behind_variables as *const (),
         "_property_getAttributes" => property_attributes as *const (),
         "_ivar_getName" => variable_name as *const (),
         "_ivar_getTypeEncoding" => variable_types as *const (),

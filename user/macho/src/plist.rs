@@ -1,7 +1,7 @@
 //! Property lists, in which macOS keeps what an application is called and what of it
 //! starts it (`Info.plist`): as XML, and in Apple's binary form (ADR-0569).
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -14,6 +14,8 @@ pub enum Value {
     Data(Vec<u8>),
     List(Vec<Value>),
     Table(Vec<(String, Value)>),
+    /// The number of an object in an archive (ADR-0581).
+    Nth(u64),
 }
 
 /// How deep one may be in another, and how many there may be: a list is somebody
@@ -29,6 +31,17 @@ impl Value {
     }
     pub fn text(&self) -> Option<&str> {
         if let Self::Text(text) = self { Some(text) } else { None }
+    }
+    /// The number of an object, as either form of a list has it.
+    pub fn nth(&self) -> Option<u64> {
+        match self {
+            Self::Nth(n) => Some(*n),
+            Self::Table(all) if all.len() == 1 => match self.get("CF$UID")? {
+                Self::Whole(n) => u64::try_from(*n).ok(),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 }
 
@@ -87,6 +100,7 @@ fn put(value: &Value, depth: usize, out: &mut String) {
             }
             line(out, depth, "</data>");
         }
+        Value::Nth(n) => put(&Value::Table([("CF$UID".into(), Value::Whole(*n as i64))].into()), depth, out),
         Value::List(all) if all.is_empty() => line(out, depth, "<array/>"),
         Value::List(all) => {
             line(out, depth, "<array>");
@@ -103,6 +117,111 @@ fn put(value: &Value, depth: usize, out: &mut String) {
             line(out, depth, "</dict>");
         }
     }
+}
+
+/// The list in Apple's binary form. Texts that are the same are there once.
+pub fn write_binary(value: &Value) -> Vec<u8> {
+    let mut whole = Pieces::default();
+    whole.count(value);
+    let size = bytes_for(whole.left);
+    let top = whole.put(value, size);
+    let mut out = Vec::from(b"bplist00");
+    let begins: Vec<usize> = whole.pieces.iter().scan(8, |at, piece| Some(core::mem::replace(at, *at + piece.len()))).collect();
+    out.extend(whole.pieces.concat());
+    let (table, wide) = (out.len(), bytes_for(out.len()));
+    begins.iter().for_each(|&at| out.extend(&(at as u64).to_be_bytes()[8 - wide..]));
+    out.extend([0, 0, 0, 0, 0, 0, wide as u8, size as u8]);
+    [begins.len(), top, table].iter().for_each(|&n| out.extend((n as u64).to_be_bytes()));
+    out
+}
+fn bytes_for(most: usize) -> usize {
+    match most {
+        0..=0xff => 1,
+        0x100..=0xffff => 2,
+        0x1_0000..=0xffff_ffff => 4,
+        _ => 8,
+    }
+}
+#[derive(Default)]
+struct Pieces {
+    pieces: Vec<Vec<u8>>,
+    texts: BTreeMap<String, usize>,
+    /// Not more than so many there will be.
+    left: usize,
+}
+impl Pieces {
+    fn count(&mut self, value: &Value) {
+        self.left += 1;
+        match value {
+            Value::List(all) => all.iter().for_each(|one| self.count(one)),
+            Value::Table(all) => all.iter().for_each(|(_, one)| {
+                self.left += 1;
+                self.count(one);
+            }),
+            _ => {}
+        }
+    }
+    fn add(&mut self, piece: Vec<u8>) -> usize {
+        self.pieces.push(piece);
+        self.pieces.len() - 1
+    }
+    fn text(&mut self, text: &str) -> usize {
+        if let Some(&n) = self.texts.get(text) {
+            return n;
+        }
+        let mut piece;
+        if text.is_ascii() {
+            piece = begin(5, text.len());
+            piece.extend(text.bytes());
+        } else {
+            piece = begin(6, text.encode_utf16().count());
+            piece.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        }
+        let n = self.add(piece);
+        self.texts.insert(text.into(), n);
+        n
+    }
+    fn put(&mut self, value: &Value, size: usize) -> usize {
+        let number = |kind: u8, n: u64| {
+            let wide = bytes_for(n as usize);
+            [&[kind | wide.ilog2() as u8][..], &n.to_be_bytes()[8 - wide..]].concat()
+        };
+        let real = |kind: u8, n: f64| [&[kind][..], &n.to_be_bytes()].concat();
+        let piece = match value {
+            Value::Text(text) => return self.text(text),
+            Value::Whole(n) => number(0x10, *n as u64),
+            Value::Nth(n) => {
+                let wide = bytes_for(*n as usize);
+                [&[0x80 | (wide - 1) as u8][..], &n.to_be_bytes()[8 - wide..]].concat()
+            }
+            Value::Real(n) => real(0x23, *n),
+            Value::Date(n) => real(0x33, *n),
+            Value::Is(is) => [if *is { 9 } else { 8 }].into(),
+            Value::Data(bytes) => [begin(4, bytes.len()), bytes.clone()].concat(),
+            Value::List(_) | Value::Table(_) => {
+                let (mut piece, all) = match value {
+                    Value::List(all) => (begin(10, all.len()), all.iter().map(|one| self.put(one, size)).collect()),
+                    Value::Table(all) => {
+                        let mut parts: Vec<usize> = all.iter().map(|(key, _)| self.text(key)).collect();
+                        parts.extend(all.iter().map(|(_, one)| self.put(one, size)));
+                        (begin(13, all.len()), parts)
+                    }
+                    _ => Default::default(),
+                };
+                all.iter().for_each(|&n: &usize| piece.extend(&(n as u64).to_be_bytes()[8 - size..]));
+                piece
+            }
+        };
+        self.add(piece)
+    }
+}
+/// What stands before `count` bytes, letters or objects.
+fn begin(kind: u8, count: usize) -> Vec<u8> {
+    if count < 15 {
+        return [kind << 4 | count as u8].into();
+    }
+    let wide = bytes_for(count);
+    [&[kind << 4 | 15, 0x10 | wide.ilog2() as u8][..], &(count as u64).to_be_bytes()[8 - wide..]].concat()
 }
 
 /// The words of a program in some language (`.strings`): `"key" = "value";`, in UTF-8
@@ -424,6 +543,7 @@ impl<'a> Binary<'a> {
                 };
                 if mark >> 4 == 2 { Value::Real(real) } else { Value::Date(real) }
             }
+            8 => Value::Nth(bytes(usize::from(mark & 15) + 1).filter(|all| all.len() <= 8)?.iter().fold(0, |all, &b| all << 8 | u64::from(b))),
             4..=6 => {
                 let (count, from) = self.length(at)?;
                 let size = if mark >> 4 == 6 { count.checked_mul(2)? } else { count };
@@ -460,6 +580,28 @@ impl<'a> Binary<'a> {
 mod tests {
     use super::*;
     use alloc::{format, vec};
+
+    #[test]
+    fn a_binary_list_is_read_as_it_was_written() {
+        let long: String = "wolf ".repeat(60);
+        let many = (0..400).map(|n| Value::Whole(n * 1000)).collect();
+        let all = Value::Table(vec![
+            ("objects".into(), Value::List(vec![Value::Text("$null".into()), Value::Nth(1), Value::Nth(70_000), Value::Real(1.5), Value::Whole(-3), Value::Date(86401.), Value::Is(true)])),
+            ("gr\u{fc}n".into(), Value::Text("gr\u{fc}n \u{1f43a}".into())),
+            (long.clone(), Value::Data(long.bytes().collect())),
+            ("many".into(), Value::List(many)),
+        ]);
+        let bytes = write_binary(&all);
+        assert_eq!(read(&bytes), Some(all.clone()));
+        // Said once more as XML, a number of an object is a table.
+        assert_eq!(read(write(&Value::Nth(7)).as_bytes()).unwrap().nth(), Some(7));
+        assert_eq!((Value::Nth(7).nth(), Value::Whole(7).nth()), (Some(7), None));
+        for at in 0..bytes.len() {
+            let mut bad = bytes.clone();
+            bad[at] ^= 0x55;
+            let _ = read(&bad);
+        }
+    }
 
     const INFO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

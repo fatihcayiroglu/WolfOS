@@ -476,6 +476,10 @@ pub extern "C" fn dispatch(context: *mut Context, record: *mut Record) -> ! {
         if record.code == ACCESS_VIOLATION {
             let how = match record.information[0] { 0 => "read", 1 => "written", _ => "run" };
             println!("win: {:#x} can not be {how}", record.information[1]);
+            let top = get(context).esp;
+            if record.information[0] == 8 && stack.holds(top, 4) {
+                println!("win: it was called before {:#x}", load::place(get(top as *const Word)));
+            }
         }
     }
     crate::process::end(record.code)

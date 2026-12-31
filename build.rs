@@ -101,6 +101,32 @@ fn windows_app(path: &std::path::Path) {
     println!("cargo:rerun-if-changed=model/src/fit.rs");
     link_library(path, "win", &cargo_app("win"), &[]);
     short_windows_app(path);
+    windows_library(path, "plus", "x86_64", &[]);
+    // Assembly of ours says nothing of handlers for exceptions, and has none.
+    windows_library(path, "plus32", "i686", &["-C", "target-cpu=pentium4", "-C", "link-arg=/safeseh:no"]);
+}
+
+/// `gdiplus.dll`, a library of Windows' own kind that `win` loads when a program
+/// asks for it (ADR-0575): the crate in `user/plus`, linked by Rust's own linker.
+fn windows_library(path: &std::path::Path, name: &str, machine: &str, flags: &[&str]) {
+    for file in ["user/plus", "user/cocoa/src", "model/src"] {
+        println!("cargo:rerun-if-changed={file}");
+    }
+    let cargo = env::var("CARGO").expect("Cargo names itself");
+    let directory = env::current_dir().unwrap().join("target/programs");
+    let target = format!("{machine}-pc-windows-msvc");
+    let mut build = Command::new(&cargo);
+    build.args(["rustc", "--locked", "--release", "-p", "wolfos-plus", "--lib", "--crate-type", "cdylib", "--target", &target,
+        "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"])
+        .arg("--target-dir").arg(&directory)
+        .args(["--", "-C", "linker=rust-lld", "-C", "linker-flavor=lld-link", "-C", "link-arg=/nodefaultlib", "-C", "link-arg=/entry:DllMain",
+            "-C", "link-arg=/debug:none", "-C", "link-arg=/Brepro"])
+        .args(flags)
+        .env_remove("CARGO_ENCODED_RUSTFLAGS").env_remove("RUSTFLAGS").env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER").env_remove("CARGO_BUILD_TARGET");
+    let status = build.status().unwrap_or_else(|e| panic!("run cargo for {name}: {e}"));
+    assert!(status.success(), "cargo rustc wolfos-plus for {machine} returned {status}");
+    fs::copy(directory.join(format!("{target}/release/wolfos_plus.dll")), path.join(format!("wolfos-part-{name}.dll"))).expect("keep a library");
 }
 
 /// `win32`, which runs programs of 32-bit Windows (ADR-0545): a program like
@@ -515,13 +541,14 @@ fn nm_symbol(output: &str, name: &str) -> u64 {
     matches[0]
 }
 
-/// Pack every application for the kernel, and look that it comes back (ADR-0562).
+/// Pack every application for the kernel, and the parts some of them ask for, and
+/// look that each comes back (ADR-0562, ADR-0575).
 fn pack_apps() {
     for source in ["build/pack.rs", "model/src/packed.rs"] {
         println!("cargo:rerun-if-changed={source}");
     }
     let mut all: Vec<_> = fs::read_dir(env::var_os("OUT_DIR").unwrap()).expect("OUT_DIR").map(|entry| entry.expect("a file of OUT_DIR").path()).collect();
-    all.retain(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("wolfos-app-") && name.ends_with(".elf")));
+    all.retain(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("wolfos-app-") && name.ends_with(".elf") || name.starts_with("wolfos-part-") && name.ends_with(".dll")));
     // The largest first: each processor takes the next one.
     all.sort_by_cached_key(|path| std::cmp::Reverse(fs::metadata(path).expect("an application").len()));
     let next = std::sync::atomic::AtomicUsize::new(0);

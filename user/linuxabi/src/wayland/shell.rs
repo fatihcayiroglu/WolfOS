@@ -325,7 +325,7 @@ impl<D: Desk> Server<D> {
     /// A surface was shown anew: have a window for it, as large as it is.
     pub(super) fn shell_commit(&mut self, id: u32) -> Done {
         let Some(surface) = self.surfaces.get(&id) else { return Ok(()) };
-        if matches!(surface.role, Role::None | Role::Cursor | Role::Within(_)) {
+        if matches!(surface.role, Role::None | Role::Cursor | Role::Icon | Role::Within(_)) {
             return Ok(());
         }
         if !surface.is_shown() {
@@ -426,6 +426,7 @@ impl<D: Desk> Server<D> {
 
     /// The window goes; the program may have another for the same surface.
     fn close(&mut self, id: u32) {
+        self.drag_without(id);
         if self.focus.and_then(|focus| self.root(focus)) == Some(id) {
             self.focus = None;
         }

@@ -63,7 +63,9 @@ RUNS = [
 ]
 TYPED = {"linux typed": terminal_keys.type_in, "mac typed": terminal_keys.type_in, "linux sh": terminal_keys.type_shell,
          "linux window": linux_windows.use_window, "linux simple-shm": linux_windows.use_published,
-         "mac windows": mac_windows.use_window, "mac controlgallery": mac_windows.use_gallery, "mac histogram": mac_windows.use_histogram}
+         "mac windows": mac_windows.use_window, "mac controlgallery": mac_windows.use_gallery, "mac histogram": mac_windows.use_histogram,
+         "mac shared/controlgallery": mac_windows.use_gallery, "mac shared/histogram": mac_windows.use_histogram,
+         "open data/mac/hut.app": mac_windows.use_hut, "open data/mac/paper.app": mac_windows.use_paper}
 EXIT = re.compile(r"^WOLFOS_APP_EXIT name=(?:linux|mac) pid=(\d+) exit=(-?\d+) .*\bframes_freed=[1-9]\d* pmm_no_leak=(\d)$", re.M)
 CHILD = re.compile(r"^WOLFOS_APP_CHILD pid=(\d+) parent=\d+$", re.M)
 SPAWN = re.compile(r"^WOLFOS_APP_SPAWN name=\S+ pid=(\d+) ", re.M)
@@ -114,7 +116,7 @@ def drive(desktop: Desktop, runs: list[tuple[str, int]], picture: Path, where: s
             opened = words.startswith("open ")
             mark = f"WOLFOS_APP_EXIT name={Path((runs[0][0] if opened else words).split()[0]).stem} pid={pid} "
             if words in TYPED:
-                TYPED[words](desktop, f"run {words}", words.split()[0])
+                TYPED[words](desktop, words if opened else f"run {words}", Path((runs[0][0] if opened else words).split()[0]).stem)
                 continue
             desktop.enter(words if opened else f"run {words}", mark)
             at = desktop.output.index(mark.encode())

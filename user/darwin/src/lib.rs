@@ -28,7 +28,9 @@ mod math;
 mod memory;
 mod names;
 mod objc;
+mod old;
 mod options;
+mod parts;
 mod person;
 mod process;
 mod queue;
@@ -45,6 +47,7 @@ mod system;
 mod terminal;
 mod thread;
 mod time;
+mod tree;
 mod unwind;
 
 /// Where Linux starts a program: all it is told is on its stack.

@@ -712,6 +712,11 @@ pub extern "win64" fn open_clipboard(window: Word) -> u32 {
     (c.open, c.opener) = (true, window);
     1
 }
+/// The window that has it open, 0 for none of them, if it is open.
+pub fn clipboard_opener() -> Option<Word> {
+    let c = CLIPBOARD.get();
+    c.open.then_some(c.opener)
+}
 pub extern "win64" fn close_clipboard() -> u32 {
     let (was, viewers, chain) = {
         let mut c = CLIPBOARD.get();

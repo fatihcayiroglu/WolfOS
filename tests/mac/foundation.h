@@ -81,6 +81,7 @@ __attribute__((objc_root_class)) @interface NSObject <NSObject> { Class isa; }
 - (NSString *)stringByAppendingString:(NSString *)other;
 - (NSString *)stringByAppendingPathComponent:(NSString *)other;
 - (NSString *)lastPathComponent;
++ (instancetype)stringWithContentsOfFile:(NSString *)path encoding:(NSUInteger)how error:(NSError **)error;
 - (NSString *)stringByReplacingOccurrencesOfString:(NSString *)a withString:(NSString *)b;
 - (NSArray *)componentsSeparatedByString:(NSString *)other;
 - (NSInteger)integerValue;
@@ -156,6 +157,14 @@ __attribute__((objc_root_class)) @interface NSObject <NSObject> { Class isa; }
 + (NSBundle *)mainBundle;
 + (NSBundle *)bundleWithPath:(NSString *)path;
 + (NSBundle *)bundleWithIdentifier:(NSString *)name;
++ (NSBundle *)bundleForClass:(Class)one;
++ (NSArray *)allBundles;
++ (NSArray *)allFrameworks;
+- (BOOL)load;
+- (BOOL)isLoaded;
+- (Class)principalClass;
+- (Class)classNamed:(NSString *)name;
+- (NSString *)builtInPlugInsPath;
 - (NSString *)bundlePath;
 - (NSString *)resourcePath;
 - (NSString *)executablePath;
@@ -188,6 +197,7 @@ __attribute__((objc_root_class)) @interface NSObject <NSObject> { Class isa; }
 @end
 extern NSString *const NSFileSize, *const NSFileType, *const NSFileTypeDirectory, *const NSFileSystemSize, *const NSFileSystemFreeSize;
 @interface NSException : NSObject
++ (NSException *)exceptionWithName:(NSString *)name reason:(NSString *)why userInfo:(NSDictionary *)more;
 + (void)raise:(NSString *)name format:(NSString *)form, ...;
 - (NSString *)name;
 - (NSString *)reason;
@@ -230,6 +240,39 @@ extern NSString *const NSFileSize, *const NSFileType, *const NSFileTypeDirectory
 @interface NSMutableAttributedString : NSAttributedString
 - (void)addAttribute:(NSString *)name value:(id)value range:(NSRange)range;
 - (void)replaceCharactersInRange:(NSRange)range withString:(NSString *)text;
+@end
+
+@interface NSCoder : NSObject
+- (void)encodeObject:(id)o forKey:(NSString *)key;
+- (void)encodeInt:(int)n forKey:(NSString *)key;
+- (void)encodeInteger:(NSInteger)n forKey:(NSString *)key;
+- (void)encodeDouble:(double)n forKey:(NSString *)key;
+- (void)encodeBool:(BOOL)n forKey:(NSString *)key;
+- (void)encodeRect:(NSRect)r forKey:(NSString *)key;
+- (void)encodeBytes:(const uint8_t *)bytes length:(NSUInteger)count forKey:(NSString *)key;
+- (id)decodeObjectForKey:(NSString *)key;
+- (id)decodeObjectOfClass:(Class)one forKey:(NSString *)key;
+- (int)decodeIntForKey:(NSString *)key;
+- (NSInteger)decodeIntegerForKey:(NSString *)key;
+- (double)decodeDoubleForKey:(NSString *)key;
+- (BOOL)decodeBoolForKey:(NSString *)key;
+- (NSRect)decodeRectForKey:(NSString *)key;
+- (const uint8_t *)decodeBytesForKey:(NSString *)key returnedLength:(NSUInteger *)count;
+- (BOOL)containsValueForKey:(NSString *)key;
+@end
+@protocol NSCoding
+- (instancetype)initWithCoder:(NSCoder *)coder;
+- (void)encodeWithCoder:(NSCoder *)coder;
+@end
+@interface NSKeyedArchiver : NSCoder
++ (NSData *)archivedDataWithRootObject:(id)o;
++ (NSData *)archivedDataWithRootObject:(id)o requiringSecureCoding:(BOOL)is error:(NSError **)error;
++ (BOOL)archiveRootObject:(id)o toFile:(NSString *)path;
+@end
+@interface NSKeyedUnarchiver : NSCoder
++ (id)unarchiveObjectWithData:(NSData *)data;
++ (id)unarchiveObjectWithFile:(NSString *)path;
++ (id)unarchivedObjectOfClass:(Class)one fromData:(NSData *)data error:(NSError **)error;
 @end
 
 /* The runtime and what is done by others */

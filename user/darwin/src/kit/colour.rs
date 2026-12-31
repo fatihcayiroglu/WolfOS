@@ -5,6 +5,7 @@ use alloc::{rc::Rc, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
     ptr::null_mut,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
 use wolfos_cocoa::{
@@ -12,6 +13,8 @@ use wolfos_cocoa::{
     path::{Cap, Join, Path, Stroke},
     shape::{Matrix, Point, Rect, Size},
 };
+
+use wolfos_winpe::format::Arguments;
 
 use crate::{
     draw::{self, context},
@@ -64,6 +67,13 @@ keeps!(Graphics);
 #[derive(Default)]
 struct Run(RefCell<Colours>);
 keeps!(Run);
+#[derive(Default)]
+struct Shade {
+    by: Cell<Size>,
+    far: Cell<f64>,
+    colour: Held,
+}
+keeps!(Shade);
 
 pub const CLASSES: &[Own] = &[
     Own { name: "NSColor", parent: "NSObject", keeps: keeping::<Ink>(), does: does! {
@@ -97,8 +107,8 @@ pub const CLASSES: &[Own] = &[
         "genericGamma22GrayColorSpace" space;
     } },
     Own { name: "NSImage", parent: "NSObject", keeps: keeping::<Picture>(), does: does! {
-        "initWithSize:" image_sized; "initWithData:" image_data; "initWithContentsOfFile:" image_file; "initByReferencingFile:" image_file; "initWithCGImage:size:" image_cg; "size" image_size; "setSize:" image_set_size;
-        "addRepresentation:" image_add; "representations" image_parts; "lockFocus" image_lock; "unlockFocus" image_unlock; "isValid" image_is_valid; "setTemplate:" image_set_mask; "isTemplate" image_is_mask;
+        "setCacheMode:" image_no_cache; "initWithSize:" image_sized; "initWithData:" image_data; "initWithContentsOfFile:" image_file; "initByReferencingFile:" image_file; "initWithCGImage:size:" image_cg; "size" image_size; "setSize:" image_set_size;
+        "addRepresentation:" image_add; "representations" image_parts; "lockFocus" image_lock; "lockFocusFlipped:" image_lock_flipped; "unlockFocus" image_unlock; "isValid" image_is_valid; "setTemplate:" image_set_mask; "isTemplate" image_is_mask;
         "drawInRect:" image_draw; "drawInRect:fromRect:operation:fraction:" image_draw_part; "drawInRect:fromRect:operation:fraction:respectFlipped:hints:" image_draw_part_too;
         "drawAtPoint:fromRect:operation:fraction:" image_draw_at; "setName:" image_set_name; "name" image_name; "CGImageForProposedRect:context:hints:" image_as_cg; "copyWithZone:" image_copy;
         "setFlipped:" crate::block::nothing;
@@ -126,7 +136,7 @@ pub const CLASSES: &[Own] = &[
         "containsPoint:" path_has; "currentPoint" path_here; "transformUsingAffineTransform:" path_by; "copyWithZone:" path_copy; "elementCount" path_count;
     }, class_does: does! {
         "bezierPath" path_new; "bezierPathWithRect:" path_of_rect; "bezierPathWithOvalInRect:" path_of_oval; "bezierPathWithRoundedRect:xRadius:yRadius:" path_of_round; "fillRect:" fill_rect;
-        "strokeRect:" stroke_rect; "strokeLineFromPoint:toPoint:" stroke_line; "clipRect:" clip_rect; "defaultLineWidth" one_wide;
+        "strokeRect:" stroke_rect; "strokeLineFromPoint:toPoint:" stroke_line; "clipRect:" clip_rect; "defaultLineWidth" usual_width; "setDefaultLineWidth:" set_usual_width;
     } },
     Own { name: "NSAffineTransform", parent: "NSObject", keeps: keeping::<Moves>(), does: does! {
         "translateXBy:yBy:" moves_by; "scaleBy:" moves_scale; "scaleXBy:yBy:" moves_scales; "rotateByDegrees:" moves_turn; "rotateByRadians:" moves_turn_round; "invert" moves_back; "concat" moves_concat; "set" moves_concat;
@@ -134,7 +144,11 @@ pub const CLASSES: &[Own] = &[
         "transformBezierPath:" moves_path;
     }, class_does: does! { "transform" moves_new; } },
     Own { name: "NSGradient", parent: "NSObject", keeps: keeping::<Run>(), does: does! {
-        "initWithStartingColor:endingColor:" run_two; "initWithColors:" run_many; "drawInRect:angle:" run_rect; "drawInBezierPath:angle:" run_path; "drawFromPoint:toPoint:options:" run_line;
+        "initWithStartingColor:endingColor:" run_two; "initWithColors:" run_many; "initWithColorsAndLocations:" run_with_places; "initWithColors:atLocations:colorSpace:" run_at; "drawInRect:angle:" run_rect; "drawInBezierPath:angle:" run_path; "drawFromPoint:toPoint:options:" run_line;
+    }, class_does: &[] },
+    Own { name: "NSShadow", parent: "NSObject", keeps: keeping::<Shade>(), does: does! {
+        "shadowOffset" shade_by; "setShadowOffset:" shade_set_by; "shadowBlurRadius" shade_far; "setShadowBlurRadius:" shade_set_far; "shadowColor" shade_colour; "setShadowColor:" shade_set_colour; "set" shade_set;
+        "copyWithZone:" shade_copy;
     }, class_does: &[] },
     Own { name: "NSCursor", parent: "NSObject", keeps: None, does: does! { "set" crate::block::nothing; "push" crate::block::nothing; "pop" crate::block::nothing; "initWithImage:hotSpot:" cursor_with; }, class_does: does! {
         "arrowCursor" cursor; "IBeamCursor" cursor; "pointingHandCursor" cursor; "crosshairCursor" cursor; "resizeLeftRightCursor" cursor; "resizeUpDownCursor" cursor; "openHandCursor" cursor; "closedHandCursor" cursor;
@@ -468,6 +482,8 @@ fn pixels(object: Id) -> Option<Rc<Canvas>> {
     let own = it.canvas.borrow().clone();
     own.or_else(|| it.parts.borrow().iter().filter_map(|&one| pixels(one)).max_by_key(|one| one.width))
 }
+/// None is drawn ahead.
+extern "C" fn image_no_cache(_: Id, _: Sel, _: usize) {}
 extern "C" fn image_sized(object: Id, _: Sel, size: Size) -> Id {
     picture(object).size.set(size);
     object
@@ -538,6 +554,9 @@ extern "C" fn image_name(object: Id, _: Sel) -> Id {
 /// Out of the program's own folder.
 /// The dots that lines under words are made of.
 fn dot(name: &str) -> Option<Id> {
+    if name.starts_with("NSStopProgress") {
+        return Some(cross());
+    }
     let colour = match name {
         "NSSpellingDot" => 0xffe0_3a30,
         "NSGrammarDot" => 0xff2e_a04a,
@@ -549,6 +568,45 @@ fn dot(name: &str) -> Option<Id> {
         row[..3].fill(colour);
     }
     Some(part(objc::autorelease(objc::create(objc::class("NSImage"), 0)), Rc::new(canvas)))
+}
+/// What stops something: a cross that has the colour of what is around it.
+fn cross() -> Id {
+    drawn(Size { width: 14., height: 14. }, true, |context| {
+        context.set_line(Stroke { width: 2., ..Stroke::default() }, (0., Vec::new()));
+        for path in [lines(&[(3., 3.), (11., 11.)]), lines(&[(3., 11.), (11., 3.)])] {
+            context.stroke(&path);
+        }
+    })
+}
+/// What stands for a file, or for a folder.
+pub fn sheet(folder: bool) -> Id {
+    drawn(Size { width: 32., height: 32. }, false, |context| {
+        let shapes = if folder {
+            [lines(&[(2., 6.), (2., 27.), (12., 27.), (15., 24.), (30., 24.), (30., 6.)]), lines(&[(2., 6.), (2., 21.), (30., 21.), (30., 6.)])]
+        } else {
+            [lines(&[(6., 2.), (6., 30.), (19., 30.), (26., 23.), (26., 2.)]), lines(&[(19., 30.), (19., 23.), (26., 23.)])]
+        };
+        for (mut path, colour) in shapes.into_iter().zip(if folder { [0x6ea8dc, 0x8cc0ee] } else { [0xffffff, 0xdfe3e8] }) {
+            path.close();
+            context.set_fill(Colour::of(colour));
+            context.fill(&path, false);
+            context.set_stroke(Colour::of(look::EDGE));
+            context.stroke(&path);
+        }
+    })
+}
+fn drawn(size: Size, is_mask: bool, what: impl FnOnce(&draw::Context)) -> Id {
+    let new = objc::autorelease(objc::create(objc::class("NSImage"), 0));
+    let it = picture(new);
+    it.size.set(size);
+    it.is_mask.set(is_mask);
+    if paint_in(new, false) {
+        if let Some((context, _)) = draw::current() {
+            what(context);
+        }
+        paint_done(new);
+    }
+    new
 }
 extern "C" fn image_named(_: Id, _: Sel, name: Id) -> Id {
     if let Some(known) = dot(&text::shown(name)) {
@@ -590,8 +648,11 @@ fn paint_done(object: Id) {
     draw::pop_current();
     objc::autorelease(now);
 }
-extern "C" fn image_lock(object: Id, _: Sel) {
-    if !paint_in(object, false) {
+extern "C" fn image_lock(object: Id, name: Sel) {
+    image_lock_flipped(object, name, false);
+}
+extern "C" fn image_lock_flipped(object: Id, _: Sel, flipped: bool) {
+    if !paint_in(object, flipped) {
         crate::found::raise("NSImageCacheException", "there is no room for the picture");
     }
 }
@@ -719,7 +780,9 @@ fn shape(object: Id) -> &'static Shape {
     kept::<Shape>(object)
 }
 extern "C" fn path_new(_: Id, _: Sel) -> Id {
-    objc::autorelease(objc::new("NSBezierPath"))
+    let new = objc::new("NSBezierPath");
+    shape(new).line.set(usual_line());
+    objc::autorelease(new)
 }
 fn path_with(path: Path) -> Id {
     let new = path_new(null_mut(), core::ptr::null());
@@ -858,18 +921,26 @@ extern "C" fn fill_rect(_: Id, _: Sel, r: Rect) {
     }
 }
 extern "C" fn stroke_rect(_: Id, _: Sel, r: Rect) {
-    stroke_as(&rect(r), Stroke::default(), (0., Vec::new()));
+    stroke_as(&rect(r), usual_line(), (0., Vec::new()));
 }
 extern "C" fn stroke_line(_: Id, _: Sel, from: Point, to: Point) {
-    stroke_as(&lines(&[(from.x, from.y), (to.x, to.y)]), Stroke::default(), (0., Vec::new()));
+    stroke_as(&lines(&[(from.x, from.y), (to.x, to.y)]), usual_line(), (0., Vec::new()));
 }
 extern "C" fn clip_rect(_: Id, _: Sel, r: Rect) {
     if let Some((context, _)) = draw::current() {
         context.clip_to(&rect(r), false);
     }
 }
-extern "C" fn one_wide(_: Id, _: Sel) -> f64 {
-    1.
+/// How wide the lines of a new path are; its bits.
+static USUAL_WIDTH: AtomicU64 = AtomicU64::new(1f64.to_bits());
+extern "C" fn usual_width(_: Id, _: Sel) -> f64 {
+    f64::from_bits(USUAL_WIDTH.load(Relaxed))
+}
+extern "C" fn set_usual_width(_: Id, _: Sel, to: f64) {
+    USUAL_WIDTH.store(to.to_bits(), Relaxed);
+}
+fn usual_line() -> Stroke {
+    Stroke { width: usual_width(null_mut(), core::ptr::null()), ..Stroke::default() }
 }
 
 struct Moves(Cell<Matrix>);
@@ -951,6 +1022,62 @@ extern "C" fn run_many(object: Id, _: Sel, all: Id) -> Id {
     *kept::<Run>(object).0.borrow_mut() = even(list::items(all).into_iter().map(colour).collect());
     object
 }
+extern "C" fn run_at(object: Id, _: Sel, all: Id, places: *const f64, _: Id) -> Id {
+    let all = list::items(all).into_iter().enumerate().map(|(n, one)| (crate::raw::get(places.wrapping_add(n)), colour(one)));
+    *kept::<Run>(object).0.borrow_mut() = Colours(all.collect());
+    object
+}
+text::with_words! { run_with_places run_with_places_words 0 "rdi"; }
+/// Colours and where each is, up to the first that is none.
+extern "C" fn run_with_places_words(words: &mut crate::stdio::Rest) -> Id {
+    let (object, _) = (words.next() as Id, words.next());
+    let mut all = Vec::new();
+    loop {
+        let one = words.next() as Id;
+        if one.is_null() {
+            break;
+        }
+        all.push((words.real(false), colour(one)));
+    }
+    *kept::<Run>(object).0.borrow_mut() = Colours(all);
+    object
+}
+
+extern "C" fn shade_by(object: Id, _: Sel) -> Size {
+    kept::<Shade>(object).by.get()
+}
+extern "C" fn shade_set_by(object: Id, _: Sel, by: Size) {
+    kept::<Shade>(object).by.set(by);
+}
+extern "C" fn shade_far(object: Id, _: Sel) -> f64 {
+    kept::<Shade>(object).far.get()
+}
+extern "C" fn shade_set_far(object: Id, _: Sel, far: f64) {
+    kept::<Shade>(object).far.set(far);
+}
+/// Black, of which a third is seen, if it was told none.
+extern "C" fn shade_colour(object: Id, _: Sel) -> Id {
+    let own = kept::<Shade>(object).colour.get();
+    if own.is_null() { make(Colour::new(0., 0., 0., 1. / 3.)) } else { own }
+}
+extern "C" fn shade_set_colour(object: Id, _: Sel, new: Id) {
+    kept::<Shade>(object).colour.set(new);
+}
+extern "C" fn shade_set(object: Id, name: Sel) {
+    if let Some((context, _)) = draw::current() {
+        let it = kept::<Shade>(object);
+        context.set_shade(it.by.get(), it.far.get(), Some(colour(shade_colour(object, name))));
+    }
+}
+extern "C" fn shade_copy(object: Id, name: Sel, _: usize) -> Id {
+    let new = objc::new("NSShadow");
+    let (from, to) = (kept::<Shade>(object), kept::<Shade>(new));
+    to.by.set(from.by.get());
+    to.far.set(from.far.get());
+    to.colour.set(shade_colour(object, name));
+    new
+}
+
 fn run_in(object: Id, path: &Path, r: Rect, angle: f64) {
     let Some((context, _)) = draw::current() else { return };
     let (sin, cos) = (libm::sin(angle.to_radians()), libm::cos(angle.to_radians()));
@@ -985,6 +1112,25 @@ extern "C" fn rects_fill(all: *const Rect, count: isize) {
         rect_fill(get(all.wrapping_add(n)));
     }
 }
+/// The same with a colour for each; how they go over what is there is as usual.
+extern "C" fn rects_fill_colours(all: *const Rect, colours: *const Id, count: isize) {
+    for n in 0..count.max(0) as usize {
+        fill(&rect(crate::raw::get(all.wrapping_add(n))), colour(crate::raw::get(colours.wrapping_add(n))));
+    }
+}
+extern "C" fn rects_fill_greys(all: *const Rect, greys: *const f64, count: isize) {
+    for n in 0..count.max(0) as usize {
+        let white = crate::raw::get(greys.wrapping_add(n));
+        fill(&rect(crate::raw::get(all.wrapping_add(n))), Colour::new(white, white, white, 1.));
+    }
+}
+/// What is painted from here on has the light around it that what has the keys has.
+extern "C" fn ring(_: usize) {
+    if let Some((context, _)) = draw::current() {
+        let Colour { red, green, blue, .. } = Colour::of(look::ACCENT);
+        context.set_shade(Size::default(), 4., Some(Colour::new(red, green, blue, 0.8)));
+    }
+}
 extern "C" fn rect_frame_wide(r: Rect, wide: f64) {
     let mut path = rect(r);
     path.rect(r.within(wide, wide));
@@ -1004,8 +1150,12 @@ pub fn find_name(name: &str) -> Option<*const ()> {
     if name.ends_with("ColorSpace") && name.starts_with("NS") {
         return Some(constant(name));
     }
+    if let Some(name) = name.strip_prefix("NSImageName") {
+        return Some(constant(&alloc::format!("NS{name}")));
+    }
     Some(draw::names! { name;
-        "NSRectFill" | "NSRectFillUsingOperation" rect_fill; "NSRectFillList" rects_fill; "NSFrameRect" rect_frame; "NSFrameRectWithWidth" rect_frame_wide; "NSEraseRect" rect_erase;
+        "NSRectFill" | "NSRectFillUsingOperation" rect_fill; "NSRectFillList" | "NSRectFillListUsingOperation" rects_fill;
+        "NSRectFillListWithColors" | "NSRectFillListWithColorsUsingOperation" rects_fill_colours; "NSRectFillListWithGrays" rects_fill_greys; "NSSetFocusRingStyle" ring; "NSFrameRect" rect_frame; "NSFrameRectWithWidth" rect_frame_wide; "NSEraseRect" rect_erase;
         "NSRectClip" rect_clip;
     })
 }

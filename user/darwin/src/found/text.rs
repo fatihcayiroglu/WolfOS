@@ -61,13 +61,16 @@ pub const CLASSES: &[Own] = &[
         "initWithData:encoding:" init_data; "initWithCharacters:length:" init_characters; "initWithFormat:" init_format; "initWithFormat:arguments:" init_format_words;
         "initWithBytesNoCopy:length:encoding:freeWhenDone:" init_bytes_taken; "copyWithZone:" copy; "mutableCopyWithZone:" mutable_copy;
         "stringByAppendingString:" append; "stringByAppendingFormat:" append_format; "substringFromIndex:" from; "substringToIndex:" to; "substringWithRange:" within;
-        "rangeOfString:" find; "rangeOfString:options:" find; "rangeOfString:options:range:" find_in; "containsString:" contains; "localizedCaseInsensitiveContainsString:" contains_loosely;
+        "rangeOfString:" find; "rangeOfString:options:" find; "rangeOfString:options:range:" find_in; "rangeOfCharacterFromSet:" find_of; "rangeOfCharacterFromSet:options:" find_of_as; "rangeOfCharacterFromSet:options:range:" find_of_in;
+        "componentsSeparatedByCharactersInSet:" split_at; "getBytes:maxLength:usedLength:encoding:options:range:remainingRange:" give_bytes;
+        "precomposedStringWithCanonicalMapping" composed_whole; "decomposedStringWithCanonicalMapping" taken_apart;
+        "precomposedStringWithCompatibilityMapping" plain_whole; "decomposedStringWithCompatibilityMapping" plain_apart; "containsString:" contains; "localizedCaseInsensitiveContainsString:" contains_loosely;
         "hasPrefix:" has_prefix; "hasSuffix:" has_suffix; "componentsSeparatedByString:" split; "uppercaseString" upper; "lowercaseString" lower; "capitalizedString" capitalized;
         "localizedUppercaseString" upper; "localizedLowercaseString" lower;
         "intValue" int_value; "integerValue" long_value; "longLongValue" long_value; "doubleValue" double_value; "floatValue" float_value; "boolValue" bool_value;
         "stringByReplacingOccurrencesOfString:withString:" replaced; "stringByReplacingCharactersInRange:withString:" replaced_in; "stringByTrimmingCharactersInSet:" trimmed;
         "lastPathComponent" last_part; "pathExtension" extension; "stringByDeletingLastPathComponent" folder; "stringByDeletingPathExtension" without_extension;
-        "stringByAppendingPathComponent:" with_part; "stringByAppendingPathExtension:" with_extension; "stringByExpandingTildeInPath" block_home; "stringByStandardizingPath" block::same;
+        "stringByAppendingPathComponent:" with_part; "stringByAppendingPathExtension:" with_extension; "stringByExpandingTildeInPath" block_home; "stringByStandardizingPath" standard;
         "isAbsolutePath" is_absolute; "fileSystemRepresentation" utf8; "pathComponents" parts; "dataUsingEncoding:" data; "dataUsingEncoding:allowLossyConversion:" data;
         "lengthOfBytesUsingEncoding:" bytes_length; "maximumLengthOfBytesUsingEncoding:" most_bytes; "getCString:maxLength:encoding:" give;
         "rangeOfComposedCharacterSequenceAtIndex:" composed; "stringByPaddingToLength:withString:startingAtIndex:" padded;
@@ -75,7 +78,7 @@ pub const CLASSES: &[Own] = &[
     }, class_does: does! {
         "alloc" alloc; "allocWithZone:" alloc; "string" new_empty; "stringWithString:" new_text; "stringWithUTF8String:" new_utf8; "stringWithCString:encoding:" new_utf8;
         "stringWithFormat:" new_format; "localizedStringWithFormat:" new_format; "stringWithCharacters:length:" new_characters; "stringWithContentsOfFile:encoding:error:" read;
-        "pathWithComponents:" joined_path; "defaultCStringEncoding" encoding;
+        "pathWithComponents:" joined_path; "defaultCStringEncoding" encoding; "localizedNameOfStringEncoding:" super::more::encoding_name; "availableStringEncodings" encodings;
     } },
     Own { name: "NSMutableString", parent: "NSString", keeps: None, does: does! {
         "appendString:" add; "appendFormat:" add_format; "setString:" set; "insertString:atIndex:" insert; "deleteCharactersInRange:" delete;
@@ -85,10 +88,22 @@ pub const CLASSES: &[Own] = &[
     Own { name: "__NSCFConstantString", parent: "NSString", keeps: None, does: does! {
         "retain" block::same; "release" block::nothing; "autorelease" block::same; "retainCount" block::many; "copyWithZone:" block::same; "copy" block::same;
     }, class_does: &[] },
-    Own { name: "NSCharacterSet", parent: "NSObject", keeps: keeping::<Set>(), does: does! { "characterIsMember:" is_member; "invertedSet" inverted; "copyWithZone:" super::copy_is_itself; }, class_does: does! {
+    Own { name: "NSCharacterSet", parent: "NSObject", keeps: keeping::<Set>(), does: does! { 
+        "characterIsMember:" is_member; "longCharacterIsMember:" is_long_member; "invertedSet" inverted; "copyWithZone:" set_copy; "mutableCopyWithZone:" set_mutable_copy; "isSupersetOfSet:" has_all_of; "bitmapRepresentation" set_bits;
+    }, class_does: does! {
         "whitespaceCharacterSet" set_white; "whitespaceAndNewlineCharacterSet" set_white_lines; "newlineCharacterSet" set_lines; "decimalDigitCharacterSet" set_digits;
         "letterCharacterSet" set_letters; "alphanumericCharacterSet" set_both; "punctuationCharacterSet" set_marks; "characterSetWithCharactersInString:" set_of;
-        "uppercaseLetterCharacterSet" set_upper; "lowercaseLetterCharacterSet" set_lower;
+        "uppercaseLetterCharacterSet" set_upper; "lowercaseLetterCharacterSet" set_lower; "characterSetWithRange:" set_of_range; "controlCharacterSet" set_controls; "symbolCharacterSet" set_symbols; "illegalCharacterSet" set_illegal;
+        "characterSet" set_empty;
+    } },
+    Own { name: "NSMutableCharacterSet", parent: "NSCharacterSet", keeps: None, does: does! {
+        "addCharactersInRange:" set_add_range; "removeCharactersInRange:" set_remove_range; "addCharactersInString:" set_add_text; "removeCharactersInString:" set_remove_text;
+        "formUnionWithCharacterSet:" set_unite; "formIntersectionWithCharacterSet:" set_meet; "invert" set_invert;
+    }, class_does: does! {
+        "whitespaceCharacterSet" set_to_change; "whitespaceAndNewlineCharacterSet" set_to_change; "newlineCharacterSet" set_to_change; "decimalDigitCharacterSet" set_to_change; "letterCharacterSet" set_to_change;
+        "alphanumericCharacterSet" set_to_change; "punctuationCharacterSet" set_to_change; "uppercaseLetterCharacterSet" set_to_change; "lowercaseLetterCharacterSet" set_to_change; "controlCharacterSet" set_to_change;
+        "symbolCharacterSet" set_to_change; "illegalCharacterSet" set_to_change; "characterSet" set_to_change;
+        "characterSetWithCharactersInString:" set_to_change_of; "characterSetWithRange:" set_to_change_of_range;
     } },
 ];
 
@@ -438,6 +453,9 @@ const NOWHERE: Range = Range { at: NOT_FOUND, count: 0 };
 extern "C" fn find_in(object: Id, _: Sel, what: Id, how: usize, range: Range) -> Range {
     position(&units(object), &units(what), how, range).unwrap_or(NOWHERE)
 }
+pub fn place(object: Id, what: Id, how: usize, range: Range) -> Option<Range> {
+    position(&units(object), &units(what), how, range)
+}
 /// Without options the last word is whatever was there, so the name tells.
 extern "C" fn find(object: Id, name: Sel, what: Id, how: usize) -> Range {
     let how = if raw::text(name).ends_with(b"options:") { how } else { 0 };
@@ -626,6 +644,9 @@ extern "C" fn block_home(object: Id, _: Sel) -> Id {
         _ => make(cut(&path)),
     }
 }
+extern "C" fn standard(object: Id, name: Sel) -> Id {
+    make(&wolfos_macho::places::plain(&shown(block_home(object, name))))
+}
 extern "C" fn is_absolute(object: Id, _: Sel) -> bool {
     shown(object).starts_with(['/', '~'])
 }
@@ -680,16 +701,41 @@ struct Set {
     has: Cell<fn(char) -> bool>,
     or: RefCell<Vec<char>>,
     not: Cell<bool>,
+    /// What was done to it since, one after the other.
+    steps: RefCell<Vec<Step>>,
+}
+#[derive(Clone)]
+enum Step {
+    /// These are in it now, or no more.
+    Letters(Vec<core::ops::Range<u32>>, bool),
+    With(Id),
+    Within(Id),
+    Not,
+}
+impl Drop for Set {
+    fn drop(&mut self) {
+        for step in self.steps.get_mut() {
+            if let Step::With(set) | Step::Within(set) = step {
+                objc::release(*set);
+            }
+        }
+    }
 }
 impl Default for Set {
     fn default() -> Self {
-        Self { has: Cell::new(|_| false), or: RefCell::default(), not: Cell::new(false) }
+        Self { has: Cell::new(|_| false), or: RefCell::default(), not: Cell::new(false), steps: RefCell::default() }
     }
 }
 keeps!(Set);
 fn in_set(set: Id, letter: char) -> bool {
     let set = kept::<Set>(set);
-    (set.has.get()(letter) || set.or.borrow().contains(&letter)) != set.not.get()
+    let first = (set.has.get()(letter) || set.or.borrow().contains(&letter)) != set.not.get();
+    set.steps.borrow().iter().fold(first, |is, step| match step {
+        Step::Letters(all, now) => if all.iter().any(|range| range.contains(&(letter as u32))) { *now } else { is },
+        Step::With(other) => is || in_set(*other, letter),
+        Step::Within(other) => is && in_set(*other, letter),
+        Step::Not => !is,
+    })
 }
 fn new_set(has: fn(char) -> bool, or: Vec<char>, not: bool) -> Id {
     let new = objc::create(objc::class("NSCharacterSet"), 0);
@@ -699,12 +745,105 @@ fn new_set(has: fn(char) -> bool, or: Vec<char>, not: bool) -> Id {
     kept.not.set(not);
     objc::autorelease(new)
 }
+/// One with all of these.
+pub fn set_of_ranges(ranges: &[Range]) -> Id {
+    let new = new_set(|_| false, Vec::new(), false);
+    kept::<Set>(new).steps.borrow_mut().push(Step::Letters(ranges.iter().map(|range| range.at as u32..(range.at + range.count) as u32).collect(), true));
+    new
+}
 extern "C" fn is_member(set: Id, _: Sel, unit: u16) -> bool {
     char::from_u32(unit.into()).is_some_and(|letter| in_set(set, letter))
 }
 extern "C" fn inverted(set: Id, _: Sel) -> Id {
-    let kept = kept::<Set>(set);
-    new_set(kept.has.get(), kept.or.borrow().clone(), !kept.not.get())
+    let new = set_copy(set, core::ptr::null(), 0);
+    kept::<Set>(new).steps.borrow_mut().push(Step::Not);
+    objc::autorelease(new)
+}
+fn copy_set(set: Id, class: &str) -> Id {
+    let (new, from) = (objc::create(objc::class(class), 0), kept::<Set>(set));
+    let to = kept::<Set>(new);
+    to.has.set(from.has.get());
+    to.or.borrow_mut().clone_from(&from.or.borrow());
+    to.not.set(from.not.get());
+    for step in &*from.steps.borrow() {
+        if let Step::With(set) | Step::Within(set) = step {
+            objc::retain(*set);
+        }
+        to.steps.borrow_mut().push(step.clone());
+    }
+    new
+}
+// The same by the class of those that can be changed.
+extern "C" fn set_to_change(_: Id, name: Sel) -> Id {
+    objc::autorelease(copy_set(objc::ask(objc::class("NSCharacterSet").cast(), name), "NSMutableCharacterSet"))
+}
+extern "C" fn set_to_change_of(_: Id, _: Sel, text: Id) -> Id {
+    objc::autorelease(copy_set(send!(objc::class("NSCharacterSet").cast(), "characterSetWithCharactersInString:", text), "NSMutableCharacterSet"))
+}
+extern "C" fn set_to_change_of_range(_: Id, _: Sel, range: Range) -> Id {
+    objc::autorelease(copy_set(send!(objc::class("NSCharacterSet").cast(), "characterSetWithRange:", range), "NSMutableCharacterSet"))
+}
+extern "C" fn set_copy(set: Id, _: Sel, _: usize) -> Id {
+    copy_set(set, "NSCharacterSet")
+}
+extern "C" fn set_mutable_copy(set: Id, _: Sel, _: usize) -> Id {
+    copy_set(set, "NSMutableCharacterSet")
+}
+extern "C" fn is_long_member(set: Id, _: Sel, letter: u32) -> bool {
+    char::from_u32(letter).is_some_and(|letter| in_set(set, letter))
+}
+extern "C" fn has_all_of(set: Id, _: Sel, other: Id) -> bool {
+    ('\0'..=char::MAX).all(|letter| !in_set(other, letter) || in_set(set, letter))
+}
+/// A bit for each of the first plane.
+extern "C" fn set_bits(set: Id, _: Sel) -> Id {
+    let mut bits = alloc::vec![0u8; 8192];
+    for letter in ('\0'..='\u{ffff}').filter(|&letter| in_set(set, letter)) {
+        bits[letter as usize / 8] |= 1 << (letter as u32 % 8);
+    }
+    list::data(bits)
+}
+fn step(set: Id, step: Step) {
+    kept::<Set>(set).steps.borrow_mut().push(step);
+}
+fn letters_in(range: Range) -> Step {
+    let at = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    Step::Letters([at(range.at)..at(range.end())].into(), true)
+}
+fn letters_of(text: Id, now: bool) -> Step {
+    Step::Letters(shown(text).chars().map(|letter| letter as u32..letter as u32 + 1).collect(), now)
+}
+extern "C" fn set_of_range(_: Id, _: Sel, range: Range) -> Id {
+    let new = new_set(|_| false, Vec::new(), false);
+    step(new, letters_in(range));
+    new
+}
+extern "C" fn set_add_range(set: Id, _: Sel, range: Range) {
+    step(set, letters_in(range));
+}
+extern "C" fn set_remove_range(set: Id, _: Sel, range: Range) {
+    if let Step::Letters(all, _) = letters_in(range) {
+        step(set, Step::Letters(all, false));
+    }
+}
+extern "C" fn set_add_text(set: Id, _: Sel, text: Id) {
+    step(set, letters_of(text, true));
+}
+extern "C" fn set_remove_text(set: Id, _: Sel, text: Id) {
+    step(set, letters_of(text, false));
+}
+// The other as it is now: it may change later.
+extern "C" fn set_unite(set: Id, name: Sel, other: Id) {
+    step(set, Step::With(set_copy(other, name, 0)));
+}
+extern "C" fn set_meet(set: Id, name: Sel, other: Id) {
+    step(set, Step::Within(set_copy(other, name, 0)));
+}
+extern "C" fn set_invert(set: Id, _: Sel) {
+    step(set, Step::Not);
+}
+extern "C" fn set_empty(class: Id, _: Sel) -> Id {
+    objc::autorelease(send!(send!(class, "alloc"), "init"))
 }
 macro_rules! sets {
     ($($name:ident $has:expr;)*) => {$(
@@ -723,9 +862,73 @@ sets! {
     set_marks |c| c.is_ascii_punctuation() && !"$+<=>^`|~".contains(c) || matches!(c, '\u{2010}'..='\u{2027}');
     set_upper char::is_uppercase;
     set_lower char::is_lowercase;
+    set_controls |c| c.is_control() || matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}');
+    set_symbols |c| "$+<=>^`|~¢£¤¥¦¨©¬®¯°±´¸×÷".contains(c) || matches!(c, '\u{20a0}'..='\u{20bf}' | '\u{2100}'..='\u{214f}' | '\u{2190}'..='\u{23ff}' | '\u{2500}'..='\u{27bf}');
+    set_illegal |c| matches!(c as u32 & 0xffff, 0xfffe | 0xffff) || matches!(c, '\u{fdd0}'..='\u{fdef}');
 }
 extern "C" fn set_of(_: Id, _: Sel, text: Id) -> Id {
     new_set(|_| false, shown(text).chars().collect(), false)
+}
+fn letters_with(units: &[u16], from: usize) -> Vec<(usize, char)> {
+    let mut at = from;
+    char::decode_utf16(units.iter().copied()).map(|letter| {
+        let letter = letter.unwrap_or('\u{fffd}');
+        let here = at;
+        at += letter.len_utf16();
+        (here, letter)
+    }).collect()
+}
+extern "C" fn find_of(object: Id, name: Sel, set: Id) -> Range {
+    find_of_as(object, name, set, 0)
+}
+extern "C" fn find_of_as(object: Id, name: Sel, set: Id, how: usize) -> Range {
+    find_of_in(object, name, set, how, Range { at: 0, count: units(object).len() })
+}
+extern "C" fn find_of_in(object: Id, name: Sel, set: Id, how: usize, range: Range) -> Range {
+    let all = letters_with(&checked(object, name, range)[range.all()], range.at);
+    let is = |one: &&(usize, char)| in_set(set, one.1);
+    // 4: from the end.
+    let found = if how & 4 != 0 { all.iter().rev().find(is) } else { all.iter().find(is) };
+    found.map_or(Range { at: super::NOT_FOUND, count: 0 }, |one| Range { at: one.0, count: one.1.len_utf16() })
+}
+extern "C" fn split_at(object: Id, _: Sel, set: Id) -> Id {
+    let all: Vec<Id> = shown(object).split(|letter| in_set(set, letter)).map(make).collect();
+    list::make(&all)
+}
+/// As many whole letters as fit.
+#[allow(clippy::too_many_arguments)] // Apple's method has as many.
+extern "C" fn give_bytes(object: Id, name: Sel, to: *mut u8, most: usize, used: *mut usize, encoding: usize, _: usize, range: Range, left: *mut Range) -> bool {
+    let all = checked(object, name, range);
+    let (mut count, mut end) = (0, range.at);
+    for (at, letter) in letters_with(&all[range.all()], range.at) {
+        let next = at + letter.len_utf16();
+        let Some(bytes) = write_bytes(&all[at..next], encoding as u32).filter(|bytes| count + bytes.len() <= most) else { break };
+        if !to.is_null() {
+            raw::room(to.wrapping_add(count), bytes.len()).copy_from_slice(&bytes);
+        }
+        count += bytes.len();
+        end = next;
+    }
+    raw::maybe(used, count);
+    raw::maybe(left, Range { at: end, count: range.end() - end });
+    end > range.at || range.count == 0
+}
+extern "C" fn composed_whole(object: Id, _: Sel) -> Id {
+    make(&wolfos_cocoa::letters::normal(&shown(object), true))
+}
+extern "C" fn plain_whole(object: Id, _: Sel) -> Id {
+    make(&wolfos_cocoa::letters::normal(&wolfos_cocoa::letters::plain(&shown(object)), true))
+}
+extern "C" fn plain_apart(object: Id, _: Sel) -> Id {
+    make(&wolfos_cocoa::letters::normal(&wolfos_cocoa::letters::plain(&shown(object)), false))
+}
+extern "C" fn taken_apart(object: Id, _: Sel) -> Id {
+    make(&wolfos_cocoa::letters::normal(&shown(object), false))
+}
+/// Those that `read_bytes` knows, and a zero.
+extern "C" fn encodings(_: Id, _: Sel) -> *const usize {
+    static ALL: [usize; 8] = [1, 4, 5, 12, 10, 0x9400_0100, 0x9000_0100, 0];
+    ALL.as_ptr()
 }
 extern "C" fn trimmed(object: Id, _: Sel, set: Id) -> Id {
     make(shown(object).trim_matches(|letter| in_set(set, letter)))

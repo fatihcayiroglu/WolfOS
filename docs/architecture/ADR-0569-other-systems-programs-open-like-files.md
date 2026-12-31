@@ -41,7 +41,7 @@ second run what it kept in the first; the package is there only after the person
 ## Limits
 
 - A program for ARM processors is not started, also not from an application for both.
-- Frameworks inside an application are not loaded yet.
+- Frameworks inside an application are loaded since ADR-0580.
 - WolfDarwin says to programs that the person's language is English.
 - WolfPkg packages still hold one program for WolfOS each. AppImage, DEB, RPM and Flatpak are
   not opened yet.

@@ -68,6 +68,7 @@ const MOST_HEADERS: usize = 64;
 /// How much of the beginning of a file `parse` may want.
 pub const HEAD: usize = 64 * 1024;
 const LOAD: u32 = 1;
+const DYNAMIC: u32 = 2;
 const INTERP: u32 = 3;
 const PHDR: u32 = 6;
 
@@ -158,6 +159,39 @@ pub fn parse(head: &[u8], length: u64) -> Result<Image, Wrong> {
     Ok(image)
 }
 
+/// The versions of its functions that a library has, as `GLIBC_2.38`; `file` is all of it.
+pub fn versions(file: &[u8]) -> Vec<&str> {
+    let named = || {
+        // 64 bits, little endian, x86-64. It is not started, so it need not have a place to start at.
+        if file.get(..6)? != b"\x7fELF\x02\x01" || short(file, 18)? != 62 {
+            return None;
+        }
+        let table = usize::try_from(word(file, 32)?).ok()?;
+        let count = usize::from(short(file, 56)?);
+        let headers = || file.get(table..).into_iter().flat_map(|rest| rest.chunks_exact(PROGRAM_HEADER)).take(count);
+        let place = |at: u64| {
+            headers().filter(|header| half(header, 0) == Some(LOAD)).find_map(|header| {
+                let within = at.checked_sub(word(header, 16)?).filter(|&within| Some(within) < word(header, 32))?;
+                usize::try_from(word(header, 8)?.checked_add(within)?).ok()
+            })
+        };
+        let dynamic = headers().find(|header| half(header, 0) == Some(DYNAMIC))?;
+        let part = file.get(usize::try_from(word(dynamic, 8)?).ok()?..)?;
+        let part = part.get(..usize::try_from(word(dynamic, 32)?).ok()?)?;
+        let told = |kind: u64| part.chunks_exact(16).find(|entry| word(entry, 0) == Some(kind)).and_then(|entry| word(entry, 8));
+        let (texts, mut at, count) = (place(told(5)?)?, place(told(0x6fff_fffc)?)?, told(0x6fff_fffd)?);
+        let mut all = Vec::new();
+        for _ in 0..count.min(4096) {
+            let name = at.checked_add(half(file, at.checked_add(12)?)? as usize)?;
+            let name = file.get(texts.checked_add(half(file, name)? as usize)?..)?;
+            all.push(core::str::from_utf8(name.split(|&b| b == 0).next()?).ok()?);
+            at = at.checked_add(half(file, at.checked_add(16)?)? as usize)?;
+        }
+        Some(all)
+    };
+    named().unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +274,32 @@ mod tests {
                 let _ = parse(&changed, bytes.len() as u64);
             }
         }
+    }
+    /// A library has no place to start at, and tells of its functions all the same.
+    #[test]
+    fn versions_of_a_library() {
+        let mut library = file(3, &[[1, 4, 0, 0, 0x400, 0x400, 4096], [1, 6, 0x1e00, 0x2e00, 0x100, 0x9000, 4096], [2, 6, 0x1e00, 0x2e00, 64, 64, 8]]);
+        library[24..32].fill(0);
+        for (n, word) in [5u64, 0x300, 0x6fff_fffc, 0x200, 0x6fff_fffd, 2, 0, 0].into_iter().enumerate() {
+            library[0x1e00 + n * 8..][..8].copy_from_slice(&word.to_le_bytes());
+        }
+        // Each names what is in the texts, and how far it is to the next.
+        for (at, words) in [(0x200, [0u32, 0, 0, 20, 28]), (0x21c, [0, 0, 0, 20, 0])] {
+            for (n, word) in words.into_iter().enumerate() {
+                library[at + n * 4..][..4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        library[0x214..0x218].copy_from_slice(&1u32.to_le_bytes());
+        library[0x230..0x234].copy_from_slice(&11u32.to_le_bytes());
+        library[0x301..0x315].copy_from_slice(b"libm.so.6\0GLIBC_2.2\0");
+        assert_eq!(parse(&library, library.len() as u64), Err(Wrong::Damaged));
+        assert_eq!(versions(&library), ["libm.so.6", "GLIBC_2.2"]);
+        // Cut short or changed anywhere, it is only not known.
+        for end in 0..0x320 {
+            versions(&library[..end]);
+        }
+        assert!(versions(&library[..0x1e10]).is_empty());
+        library[18] = 183;
+        assert!(versions(&library).is_empty());
     }
 }

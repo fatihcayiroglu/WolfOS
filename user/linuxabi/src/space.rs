@@ -1,12 +1,12 @@
 //! A Linux program's memory: which addresses it has, what for, and which of
 //! their pages there are yet.
 //!
-//! WolfOS gives a process few pages and a small window for them. Linux'
-//! programs ask for much more than they use, so a page is made when it is
-//! first used: by the program, which faults, or by a call that is to read or
-//! write there. No page is ever written and executed at once.
+//! WolfOS gives a process few pages, and wide windows of addresses for them
+//! (ADR-0574). Linux' programs ask for much more than they use, so a page is
+//! made when it is first used: by the program, which faults, or by a call that
+//! is to read or write there. No page is ever written and executed at once.
 
-use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 
 use crate::{PAGE, errno::*, up};
 
@@ -56,13 +56,58 @@ pub enum Fault {
 
 pub struct Space<P: Pages> {
     pub pages: P,
-    from: u64,
-    to: u64,
+    /// The addresses that are the program's: from, to. What it gives no place is put
+    /// in the first that has room.
+    windows: Vec<(u64, u64)>,
+    /// Nothing without a place is put above this, while there is room below.
+    high: u64,
     regions: BTreeMap<u64, Region<P::Source>>,
-    /// Which pages from `from` on there are.
-    there: Vec<bool>,
+    there: There,
     /// What was in pages that nobody may use for now.
     kept: BTreeMap<u64, Box<[u8]>>,
+}
+
+/// Which pages there are, by their numbers: a bit for each, for every 512 that have any.
+#[derive(Default)]
+struct There(BTreeMap<u64, [u64; 8]>);
+
+impl There {
+    fn holds(&self, page: u64) -> bool {
+        self.next(page, page + 1, true) == page
+    }
+    /// The first page from `page` on that is there, or that is not; `end` if none is before it.
+    fn next(&self, mut page: u64, end: u64, is: bool) -> u64 {
+        while page < end {
+            let Some(bits) = self.0.get(&(page / 512)) else {
+                if !is {
+                    return page;
+                }
+                page = self.0.range(page / 512..).next().map_or(end, |(&part, _)| part * 512);
+                continue;
+            };
+            let word = bits[(page % 512 / 64) as usize];
+            let left = if is { word } else { !word } >> (page % 64);
+            if left != 0 {
+                return end.min(page + u64::from(left.trailing_zeros()));
+            }
+            page = (page / 64 + 1) * 64;
+        }
+        end
+    }
+    fn set(&mut self, first: u64, count: u64, is: bool) {
+        let (mut page, end) = (first, first + count);
+        while page < end {
+            let stop = end.min((page / 64 + 1) * 64);
+            let mask = (u64::MAX >> (64 - (stop - page))) << (page % 64);
+            let bits = self.0.entry(page / 512).or_default();
+            let word = &mut bits[(page % 512 / 64) as usize];
+            *word = if is { *word | mask } else { *word & !mask };
+            if *bits == [0; 8] {
+                self.0.remove(&(page / 512));
+            }
+            page = stop;
+        }
+    }
 }
 
 /// What the processor can do of what is asked; EACCES for memory that is
@@ -75,14 +120,18 @@ fn allowed(prot: u8) -> Result<u8, u64> {
 }
 
 impl<P: Pages> Space<P> {
-    /// The addresses from `from` to `to` are the program's.
-    pub fn new(pages: P, from: u64, to: u64) -> Self {
-        let count = (to - from) / PAGE;
-        Self { pages, from, to, regions: BTreeMap::new(), there: vec![false; count as usize], kept: BTreeMap::new() }
+    /// These addresses are the program's, from and to; and see `high`.
+    pub fn new(pages: P, windows: Vec<(u64, u64)>, high: u64) -> Self {
+        Self { pages, windows, high, regions: BTreeMap::new(), there: There::default(), kept: BTreeMap::new() }
     }
-
-    fn index(&self, at: u64) -> usize {
-        ((at - self.from) / PAGE) as usize
+    /// Nothing is there any more.
+    pub fn clear(&mut self, high: u64) {
+        let all: Vec<(u64, u64)> = self.regions.iter().map(|(&at, region)| (at, region.end)).collect();
+        for (at, end) in all {
+            self.drop_pages(at, end);
+        }
+        self.regions.clear();
+        self.high = high;
     }
 
     /// A whole number of pages at a page, inside; EINVAL.
@@ -91,22 +140,29 @@ impl<P: Pages> Space<P> {
         if at % PAGE != 0 || length == 0 {
             return Err(EINVAL);
         }
-        if at < self.from || end > self.to { Err(ENOMEM) } else { Ok((at, end)) }
+        if self.windows.iter().any(|&(from, to)| from <= at && end <= to) { Ok((at, end)) } else { Err(ENOMEM) }
     }
 
-    /// Room for `length` bytes with a page free on each side, as high as there
+    /// Room for `length` bytes below `limit` with a page free on each side, as high as there
     /// is.
-    fn room(&self, length: u64) -> Option<u64> {
+    pub fn room(&self, length: u64, limit: u64) -> Option<u64> {
         let length = up(length)?.checked_add(PAGE)?;
-        let mut top = self.to;
-        for (&at, region) in self.regions.iter().rev() {
+        let within = |limit: u64| self.windows.iter().find_map(|&(from, to)| self.room_in(from, to.min(limit), length));
+        within(limit.min(self.high)).or_else(|| within(limit))
+    }
+    fn room_in(&self, from: u64, to: u64, length: u64) -> Option<u64> {
+        if to <= from {
+            return None;
+        }
+        let mut top = to;
+        for (&at, region) in self.regions.range(from..to).rev() {
             if top.checked_sub(region.end).is_some_and(|free| free >= length + PAGE) {
                 break;
             }
             top = at;
         }
-        let low = self.regions.range(..top).next_back().map_or(self.from, |(_, r)| r.end);
-        (top - low >= length + if low == self.from { 0 } else { PAGE }).then(|| top - length)
+        let low = self.regions.range(from..top).next_back().map_or(from, |(_, r)| r.end);
+        (top - low >= length + if low == from { 0 } else { PAGE }).then(|| top - length)
     }
 
     /// Give the program `length` bytes, at `at` if it says so, where nothing of
@@ -121,7 +177,7 @@ impl<P: Pages> Space<P> {
                 self.unmap(at, length)?;
                 at
             }
-            None => self.room(length).ok_or(ENOMEM)?,
+            None => self.room(length, u64::MAX).ok_or(ENOMEM)?,
         };
         let (at, end) = self.range(at, length)?;
         self.regions.insert(at, Region { end, prot, source });
@@ -146,17 +202,15 @@ impl<P: Pages> Space<P> {
 
     /// Do `f` for each run of pages between `at` and `end` that are there.
     fn runs(&mut self, at: u64, end: u64, mut f: impl FnMut(&mut Self, u64, u64)) {
-        let mut at = at;
-        while at < end {
-            let is = self.there[self.index(at)];
-            let mut next = at + PAGE;
-            while next < end && self.there[self.index(next)] == is {
-                next += PAGE;
+        let (mut page, end) = (at / PAGE, end / PAGE);
+        loop {
+            page = self.there.next(page, end, true);
+            if page == end {
+                return;
             }
-            if is {
-                f(self, at, (next - at) / PAGE);
-            }
-            at = next;
+            let next = self.there.next(page, end, false);
+            f(self, page * PAGE, next - page);
+            page = next;
         }
     }
 
@@ -164,8 +218,7 @@ impl<P: Pages> Space<P> {
     fn drop_pages(&mut self, at: u64, end: u64) {
         self.runs(at, end, |space, at, count| {
             space.pages.unmap(at, count);
-            let first = space.index(at);
-            space.there[first..first + count as usize].fill(false);
+            space.there.set(at / PAGE, count, false);
         });
         let gone: Vec<u64> = self.kept.range(at..end).map(|(&at, _)| at).collect();
         for at in gone {
@@ -226,8 +279,7 @@ impl<P: Pages> Space<P> {
                 space.kept.insert(page, bytes);
             }
             space.pages.unmap(at, count);
-            let first = space.index(at);
-            space.there[first..first + count as usize].fill(false);
+            space.there.set(at / PAGE, count, false);
         });
         Ok(())
     }
@@ -252,13 +304,15 @@ impl<P: Pages> Space<P> {
     pub fn present(&self) -> Vec<(u64, u64)> {
         let mut all = Vec::new();
         for (&start, region) in &self.regions {
-            let mut at = start;
-            while at < region.end {
-                let count = (0..(region.end - at) / PAGE).take_while(|n| self.there[self.index(at + n * PAGE)]).count() as u64;
-                if count != 0 {
-                    all.push((at, count));
+            let (mut page, end) = (start / PAGE, region.end / PAGE);
+            loop {
+                page = self.there.next(page, end, true);
+                if page == end {
+                    break;
                 }
-                at += count.max(1) * PAGE;
+                let next = self.there.next(page, end, false);
+                all.push((page * PAGE, next - page));
+                page = next;
             }
         }
         all
@@ -275,14 +329,13 @@ impl<P: Pages> Space<P> {
     pub fn adopt(&mut self, at: u64, count: u64, fill: impl FnOnce(&mut P) -> bool) -> Result<(), u64> {
         let (at, end) = self.range(at, count.checked_mul(PAGE).ok_or(EINVAL)?)?;
         let prot = self.regions.range(..=at).next_back().filter(|(_, r)| r.end >= end).map(|(_, r)| r.prot).ok_or(EINVAL)?;
-        let pages = self.index(at)..self.index(end);
-        if self.there[pages.clone()].iter().any(|&is| is) {
+        if self.there.next(at / PAGE, end / PAGE, true) != end / PAGE {
             return Err(EINVAL);
         }
         if !self.pages.map(at, count) {
             return Err(ENOMEM);
         }
-        self.there[pages].fill(true);
+        self.there.set(at / PAGE, count, true);
         if !fill(&mut self.pages) {
             return Err(EIO);
         }
@@ -304,9 +357,6 @@ impl<P: Pages> Space<P> {
         }
         let end = at.checked_add(length).ok_or((at, Fault::Nothing))?;
         let mut page = at & !(PAGE - 1);
-        if page < self.from || end > self.to {
-            return Err((at, Fault::Nothing));
-        }
         while page < end {
             let Some((&start, region)) = self.regions.range(..=page).next_back().filter(|(_, r)| r.end > page) else {
                 return Err((page.max(at), Fault::Nothing));
@@ -314,16 +364,14 @@ impl<P: Pages> Space<P> {
             if region.prot & want != want || region.prot == 0 {
                 return Err((page.max(at), Fault::Forbidden));
             }
-            let until = region.end.min(up(end).unwrap_or(self.to));
-            if self.there[self.index(page)] {
-                page += PAGE;
+            let until = region.end.min(up(end).unwrap_or(u64::MAX));
+            if self.there.holds(page / PAGE) {
+                page = self.there.next(page / PAGE, until / PAGE, false) * PAGE;
                 continue;
             }
             // Not only what is needed now: the next is mostly needed too.
-            let mut stop = (page + TOGETHER * PAGE).min(region.end).max(until);
-            if let Some(n) = (1..(stop - page) / PAGE).find(|n| self.there[self.index(page + n * PAGE)]) {
-                stop = page + n * PAGE;
-            }
+            let stop = (page + TOGETHER * PAGE).min(region.end).max(until);
+            let stop = self.there.next(page / PAGE, stop / PAGE, true) * PAGE;
             let (prot, source) = (region.prot, region.source.as_ref().map(|(s, offset)| (s.clone(), offset + (page - start))));
             let mut count = (stop - page) / PAGE;
             if !self.pages.map(page, count) {
@@ -332,13 +380,12 @@ impl<P: Pages> Space<P> {
                     return Err((page.max(at), Fault::Full));
                 }
             }
-            let first = self.index(page);
-            self.there[first..first + count as usize].fill(true);
+            self.there.set(page / PAGE, count, true);
             if let Some((source, offset)) = source
                 && !self.pages.fill(&source, offset, page, count * PAGE)
             {
                 self.pages.unmap(page, count);
-                self.there[first..first + count as usize].fill(false);
+                self.there.set(page / PAGE, count, false);
                 return Err((page.max(at), Fault::File));
             }
             for at in (0..count).map(|n| page + n * PAGE) {
@@ -376,7 +423,7 @@ impl<P: Pages> Space<P> {
             return Err(EINVAL);
         }
         // One page behind it stays free, as with everything.
-        if self.is_free(end, wanted - end + PAGE) || wanted == self.to && self.is_free(end, wanted - end) {
+        if self.is_free(end, wanted - end + PAGE) || self.windows.iter().any(|&(_, to)| to == wanted) && self.is_free(end, wanted - end) {
             self.cut(at);
             if let Some(region) = self.regions.get_mut(&at) {
                 region.end = wanted;
@@ -388,7 +435,8 @@ impl<P: Pages> Space<P> {
         }
         let to = self.map(None, new, READ | WRITE, None)?;
         let mut done = Ok(());
-        let pages: Vec<u64> = (0..(end - at) / PAGE).map(|n| at + n * PAGE).filter(|&p| self.there[self.index(p)]).collect();
+        let mut pages = Vec::new();
+        self.runs(at, end, |_, at, count| pages.extend((0..count).map(|n| at + n * PAGE)));
         // One by one, so that both are there only for as long.
         for page in pages {
             let bytes = self.pages.take(page);
@@ -417,6 +465,7 @@ impl<P: Pages> Space<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     use std::collections::HashMap;
 
     /// Pages as WolfOS has them: nothing twice, nothing that is not there.
@@ -474,7 +523,7 @@ mod tests {
     const FROM: u64 = 0x10_0000;
     const TO: u64 = FROM + 256 * PAGE;
     fn space(most: usize) -> Space<Machine> {
-        Space::new(Machine { most, ..Machine::default() }, FROM, TO)
+        Space::new(Machine { most, ..Machine::default() }, vec![(FROM, TO)], u64::MAX)
     }
 
     #[test]
@@ -615,6 +664,40 @@ mod tests {
         s.touch(moved + 8 * PAGE, 1, WRITE).unwrap();
         assert_eq!(s.resize(moved, 9 * PAGE, PAGE, false), Ok(moved));
         assert_eq!(s.touch(moved + PAGE, 1, READ), Err((moved + PAGE, Fault::Nothing)));
+    }
+
+    /// Addresses by the hundred gigabytes cost nothing until they are used.
+    #[test]
+    fn wide_windows_are_used_first_and_below_the_place_chance_gave() {
+        const WIDE: (u64, u64) = (1 << 40, 3 << 39);
+        const HIGH: u64 = WIDE.1 - (5 << 30);
+        let mut s = Space::new(Machine { most: 100, ..Machine::default() }, vec![WIDE, (FROM, TO)], HIGH);
+        let arena = s.map(None, 128 << 20, 0, None).unwrap();
+        assert_eq!(arena, HIGH - (128 << 20) - PAGE);
+        s.protect(arena + (64 << 20), 40 * PAGE, READ | WRITE).unwrap();
+        s.touch(arena + (64 << 20) + 39 * PAGE, 1, WRITE).unwrap();
+        s.pages.put(arena + (64 << 20) + 39 * PAGE, 3);
+        // More than is below that place goes above it too, but not more than there is.
+        let most = s.map(None, 508 << 30, READ, None);
+        assert_eq!(most, Err(ENOMEM));
+        s.unmap(arena, 128 << 20).unwrap();
+        assert!(s.pages.pages.is_empty() && s.there.0.is_empty());
+        let all = s.map(None, 508 << 30, READ | WRITE, None).unwrap();
+        assert_eq!(all, WIDE.1 - (508 << 30) - PAGE);
+        for at in [0, 200 << 30, (508 << 30) - PAGE] {
+            s.touch(all + at, 1, WRITE).unwrap();
+        }
+        assert_eq!(s.present().len(), 3);
+        // Then the other window, which one may also ask for.
+        assert_eq!(s.map(None, 8 << 30, READ, None), Err(ENOMEM));
+        assert_eq!(s.room(5 * PAGE, 1 << 31), Some(TO - 6 * PAGE));
+        assert_eq!(s.room(5 * PAGE, FROM + 40 * PAGE), Some(FROM + 34 * PAGE));
+        assert_eq!(s.room(5 * PAGE, FROM), None);
+        // Nothing is across two windows, or outside of them.
+        assert_eq!(s.map(Some(TO - PAGE), 2 * PAGE, READ, None), Err(ENOMEM));
+        assert!(!s.is_free(TO + PAGE, PAGE) && s.is_free(FROM, 256 * PAGE));
+        s.clear(u64::MAX);
+        assert!(s.pages.pages.is_empty() && s.there.0.is_empty() && s.regions().next().is_none());
     }
 
     /// Against a plain list of what each page should be.

@@ -7,16 +7,23 @@ use alloc::{format, string::String, vec::Vec};
 use core::{cell::Cell, ptr::null_mut};
 
 use crate::{
-    block, load,
+    block,
     objc::{self, Class, Id, Imp, Own, Protocol, Sel, does, keeping, keeps, kept, sel, send},
+    parts,
     raw::{self, get, put},
     say, thread,
 };
 
+pub mod archive;
 pub mod bundle;
 pub mod dates;
 pub mod files;
+pub mod invoke;
 pub mod list;
+pub mod more;
+pub mod undo;
+pub mod work;
+pub mod task;
 pub mod note;
 pub mod number;
 pub mod run;
@@ -48,23 +55,25 @@ pub const CLASSES: &[Own] = &[
         does: does! {
             "init" block::same; "dealloc" objc::plain_dealloc; "retain" objc::plain_retain; "release" objc::plain_release; "autorelease" objc::plain_autorelease;
             "retainCount" objc::plain_count; "class" class; "superclass" parent; "self" block::same; "zone" zone;
-            "copy" copy; "mutableCopy" mutable_copy; "isEqual:" same_one; "hash" hash;
+            "copy" copy; "mutableCopy" mutable_copy; "isEqual:" same_one; "hash" hash; "isEqualTo:" same_order::<{ 1 << 1 }>; "isLessThan:" same_order::<1>; "isLessThanOrEqualTo:" same_order::<3>; "isGreaterThan:" same_order::<4>;
+            "isGreaterThanOrEqualTo:" same_order::<6>; "isNotEqualTo:" same_order::<5>;
             "description" description; "debugDescription" debug_description; "isKindOfClass:" is_kind; "isMemberOfClass:" is_member;
             "conformsToProtocol:" conforms; "respondsToSelector:" responds; "methodForSelector:" does_for; "isProxy" no;
             "performSelector:" perform; "performSelector:withObject:" perform; "performSelector:withObject:withObject:" perform;
             "performSelector:withObject:afterDelay:" run::perform_later; "performSelector:withObject:afterDelay:inModes:" run::perform_later;
-            "performSelectorOnMainThread:withObject:waitUntilDone:" run::perform_on_main;
+            "performSelectorOnMainThread:withObject:waitUntilDone:" run::perform_on_main; "performSelectorOnMainThread:withObject:waitUntilDone:modes:" run::perform_on_main;
+            "performSelectorInBackground:withObject:" run::perform_behind;
             "doesNotRecognizeSelector:" not_known; "valueForKey:" value_for; "setValue:forKey:" set_value_for; "valueForKeyPath:" value_for_path;
             "setValue:forKeyPath:" set_value_for; "valueForUndefinedKey:" no_value; "setValue:forUndefinedKey:" no_place;
             "willChangeValueForKey:" note::will_change; "didChangeValueForKey:" note::did_change;
             "addObserver:forKeyPath:options:context:" note::watch; "removeObserver:forKeyPath:" note::unwatch; "removeObserver:forKeyPath:context:" note::unwatch;
         },
         class_does: does! {
-            "alloc" alloc; "allocWithZone:" alloc; "new" new; "class" block::same; "superclass" class_parent; "initialize" block::nothing;
+            "alloc" alloc; "allocWithZone:" alloc_in; "new" new; "class" block::same; "superclass" class_parent; "initialize" block::nothing;
             "instancesRespondToSelector:" instances_respond; "instanceMethodForSelector:" instances_do; "resolveInstanceMethod:" no; "resolveClassMethod:" no;
             "conformsToProtocol:" class_conforms; "isSubclassOfClass:" is_below; "description" class_description; "hash" hash;
             "cancelPreviousPerformRequestsWithTarget:" run::cancel_all; "cancelPreviousPerformRequestsWithTarget:selector:object:" run::cancel;
-            "automaticallyNotifiesObserversForKey:" yes;
+            "automaticallyNotifiesObserversForKey:" yes; "exposeBinding:" ignore;
         },
     },
     Own { name: "Protocol", parent: "NSObject", keeps: None, does: does! { "retain" block::same; "release" block::nothing; "retainCount" block::many; }, class_does: &[] },
@@ -76,7 +85,8 @@ pub const CLASSES: &[Own] = &[
         "callStackSymbols" empty_list; "callStackReturnAddresses" empty_list;
     }, class_does: does! { "exceptionWithName:reason:userInfo:" thrown_new; "raise:format:" thrown_raise_format; } },
     Own { name: "NSError", parent: "NSObject", keeps: keeping::<Wrong>(), does: does! {
-        "initWithDomain:code:userInfo:" wrong_init; "domain" wrong_domain; "code" wrong_code; "userInfo" wrong_info; "localizedDescription" wrong_says; "description" wrong_says;
+        "initWithDomain:code:userInfo:" wrong_init; "domain" wrong_domain; "code" wrong_code; "userInfo" wrong_info; "localizedDescription" wrong_says; "localizedFailureReason" wrong_part::<0>; "localizedRecoverySuggestion" wrong_part::<1>; "localizedRecoveryOptions" wrong_part::<2>; "recoveryAttempter" wrong_part::<3>;
+        "copyWithZone:" copy_is_itself; "description" wrong_says;
     }, class_does: does! { "errorWithDomain:code:userInfo:" wrong_new; } },
     Own { name: "NSProcessInfo", parent: "NSObject", keeps: None, does: does! {
         "processName" process_name; "processIdentifier" process_number; "arguments" arguments; "environment" surroundings; "systemUptime" uptime;
@@ -102,6 +112,8 @@ extern "C" fn zone(_: Id, _: Sel) -> Id {
 extern "C" fn no(_: Id, _: Sel) -> bool {
     false
 }
+/// What nobody here looks at.
+extern "C" fn ignore(_: Id, _: Sel, _: Id) {}
 extern "C" fn yes(_: Id, _: Sel) -> bool {
     true
 }
@@ -111,7 +123,11 @@ pub extern "C" fn none(_: Id, _: Sel) -> Id {
 extern "C" fn empty_list(_: Id, _: Sel) -> Id {
     list::make(&[])
 }
-extern "C" fn alloc(class: *mut Class, _: Sel) -> Id {
+/// A class whose objects are another's says so in `allocWithZone:`.
+extern "C" fn alloc(class: Id, _: Sel) -> Id {
+    send!(class, "allocWithZone:", null_mut::<u8>())
+}
+extern "C" fn alloc_in(class: *mut Class, _: Sel, _: *mut u8) -> Id {
     objc::create(class, 0)
 }
 extern "C" fn new(class: Id, _: Sel) -> Id {
@@ -126,6 +142,14 @@ extern "C" fn mutable_copy(object: Id, _: Sel) -> Id {
 /// What does not change is its own copy.
 pub extern "C" fn copy_is_itself(object: Id, _: Sel, _: usize) -> Id {
     objc::retain(object)
+}
+/// How two compare: one bit for each answer that is meant, of less, the same and more.
+extern "C" fn same_order<const MEANT: u8>(object: Id, _: Sel, other: Id) -> bool {
+    // Not all have an order, but all are alike or not.
+    if MEANT == 2 || MEANT == 5 {
+        return alike(object, other) == (MEANT == 2);
+    }
+    MEANT >> (send!(object, "compare:", other; isize).clamp(-1, 1) + 1) & 1 != 0
 }
 extern "C" fn same_one(object: Id, _: Sel, other: Id) -> bool {
     object == other
@@ -159,7 +183,7 @@ extern "C" fn is_kind(object: Id, _: Sel, class: *mut Class) -> bool {
 extern "C" fn is_member(object: Id, _: Sel, class: *mut Class) -> bool {
     objc::class_of(object) == class
 }
-extern "C" fn is_below(class: *mut Class, _: Sel, other: *mut Class) -> bool {
+pub extern "C" fn is_below(class: *mut Class, _: Sel, other: *mut Class) -> bool {
     let mut at = class;
     while !at.is_null() && at != other {
         at = get(at).parent;
@@ -200,6 +224,31 @@ fn capital(key: &str) -> String {
     let mut letters = key.chars();
     letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
+/// What a method gives that is made of numbers.
+fn parts_of(object: Id, name: Sel) -> Option<Id> {
+    use wolfos_cocoa::shape::{Point, Rect, Size};
+    let method = objc::method_of(objc::class_of(object), name)?;
+    let said = method.said();
+    let class: Id = objc::class("NSValue").cast();
+    macro_rules! ask {
+        ($kind:ty, $make:literal) => {{
+            // SAFETY: so the method says it is called.
+            let send: extern "C" fn(Id, Sel) -> $kind = unsafe { core::mem::transmute(method.what()) };
+            send!(class, $make, send(object, name))
+        }};
+    }
+    Some(if said.starts_with("{CGRect=") || said.starts_with("{_NSRect=") {
+        ask!(Rect, "valueWithRect:")
+    } else if said.starts_with("{CGPoint=") || said.starts_with("{_NSPoint=") {
+        ask!(Point, "valueWithPoint:")
+    } else if said.starts_with("{CGSize=") || said.starts_with("{_NSSize=") {
+        ask!(Size, "valueWithSize:")
+    } else if said.starts_with("{_NSRange=") {
+        ask!(Range, "valueWithRange:")
+    } else {
+        return None;
+    })
+}
 /// What a method gives, by how the runtime says it is written, as an object.
 fn boxed(object: Id, name: Sel) -> Option<Id> {
     let method = objc::method_of(objc::class_of(object), name)?;
@@ -223,7 +272,9 @@ fn boxed(object: Id, name: Sel) -> Option<Id> {
         b'Q' | b'L' => number::unsigned(ask!(u64)),
         b'f' => number::real(ask!(f32).into()),
         b'd' => number::real(ask!(f64)),
-        b'v' | b'{' => return None,
+        // Of parts there is an object only for these.
+        b'{' => return parts_of(object, name),
+        b'v' | b':' | b'*' => return None,
         _ => ask!(Id),
     })
 }
@@ -251,7 +302,28 @@ extern "C" fn set_value_for(object: Id, _: Sel, value: Id, key: Id) {
     }
     let setter = objc::name(format!("set{}:", capital(&name)).as_bytes());
     let Some(method) = objc::method_of(objc::class_of(object), setter) else {
-        return send!(object, "setValue:forUndefinedKey:", value, key; ());
+        // Without one, a variable of that name.
+        let names = [format!("_{name}"), format!("_is{}", capital(&name)), name.clone(), format!("is{}", capital(&name))];
+        let Some(one) = names.iter().find_map(|name| objc::variable(objc::class_of(object), name.as_bytes())) else {
+            return send!(object, "setValue:forUndefinedKey:", value, key; ());
+        };
+        let at = object.wrapping_add(one.place());
+        match one.types().first() {
+            Some(b'@') => {
+                objc::retain(value);
+                let old = get(at.cast::<Id>());
+                put(at.cast(), value);
+                objc::release(old);
+            }
+            Some(b'c' | b'B' | b'C') => put(at.cast(), send!(value, "longLongValue"; i64) as i8),
+            Some(b's' | b'S') => put(at.cast(), send!(value, "longLongValue"; i64) as i16),
+            Some(b'i' | b'I') => put(at.cast(), send!(value, "longLongValue"; i64) as i32),
+            Some(b'l' | b'L' | b'q' | b'Q') => put(at.cast(), send!(value, "longLongValue"; i64)),
+            Some(b'f') => put(at.cast(), send!(value, "floatValue"; f32)),
+            Some(b'd') => put(at.cast(), send!(value, "doubleValue"; f64)),
+            _ => send!(object, "setValue:forUndefinedKey:", value, key; ()),
+        }
+        return;
     };
     macro_rules! tell {
         ($kind:ty, $value:expr) => {{
@@ -264,6 +336,19 @@ extern "C" fn set_value_for(object: Id, _: Sel, value: Id, key: Id) {
         b'f' => tell!(f32, send!(value, "floatValue"; f32)),
         b'd' => tell!(f64, send!(value, "doubleValue"; f64)),
         b'@' | b'#' | 0 => tell!(Id, value),
+        b'{' => {
+            use wolfos_cocoa::shape::{Point, Rect, Size};
+            let taken = method.said_taken();
+            if taken.starts_with("{CGRect=") || taken.starts_with("{_NSRect=") {
+                tell!(Rect, number::as_four_reals(value, core::ptr::null()));
+            } else if taken.starts_with("{CGPoint=") || taken.starts_with("{_NSPoint=") {
+                tell!(Point, send!(value, "pointValue"; Point));
+            } else if taken.starts_with("{CGSize=") || taken.starts_with("{_NSSize=") {
+                tell!(Size, send!(value, "sizeValue"; Size));
+            } else if taken.starts_with("{_NSRange=") {
+                tell!(Range, send!(value, "rangeValue"; Range));
+            }
+        }
         _ => tell!(i64, send!(value, "longLongValue"; i64)),
     }
 }
@@ -400,6 +485,11 @@ extern "C" fn wrong_code(object: Id, _: Sel) -> i64 {
 extern "C" fn wrong_info(object: Id, _: Sel) -> Id {
     kept::<Wrong>(object).info.get()
 }
+const WRONG_PARTS: [&str; 4] = ["NSLocalizedFailureReason", "NSLocalizedRecoverySuggestion", "NSLocalizedRecoveryOptions", "NSRecoveryAttempter"];
+extern "C" fn wrong_part<const N: usize>(object: Id, _: Sel) -> Id {
+    let info = kept::<Wrong>(object).info.get();
+    if info.is_null() { info } else { send!(info, "objectForKey:", text_id(WRONG_PARTS[N])) }
+}
 extern "C" fn wrong_says(object: Id, _: Sel) -> Id {
     let kept = kept::<Wrong>(object);
     let said = if kept.info.get().is_null() { null_mut() } else { send!(kept.info.get(), "objectForKey:", text_id("NSLocalizedDescription")) };
@@ -409,8 +499,7 @@ extern "C" fn wrong_says(object: Id, _: Sel) -> Id {
 // The process.
 
 fn path() -> String {
-    let path = &load::PROGRAM.get().path;
-    String::from_utf8_lossy(&path[..path.len() - 1]).into_owned()
+    parts::program().path()
 }
 /// One of a class for all.
 pub fn only(class: &str, place: &core::sync::atomic::AtomicPtr<u8>) -> Id {
@@ -475,6 +564,9 @@ const SYSTEM: Version = Version(10, 15, 7);
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 struct Version(i64, i64, i64);
+impl objc::Kind for Version {
+    const SAID: &'static str = "{NSOperatingSystemVersion=qqq}";
+}
 extern "C" fn system_name(_: Id, _: Sel) -> Id {
     text_id("Version 10.15.7 (Build 19H15)")
 }
@@ -564,6 +656,8 @@ const NAMED: &[&str] = &[
     "NSCocoaErrorDomain", "NSPOSIXErrorDomain", "NSOSStatusErrorDomain", "NSMachErrorDomain", "NSLocalizedDescription", "NSLocalizedDescriptionKey", "NSUnderlyingErrorKey",
     "NSFileSize", "NSFileType", "NSFilePosixPermissions", "NSFileModificationDate", "NSFileTypeDirectory", "NSFileTypeSymbolicLink", "NSFileTypeRegular", "NSFileSystemSize",
     "NSFileSystemFreeSize", "NSKeyValueChangeNewKey", "NSKeyValueChangeOldKey", "NSKeyValueChangeKindKey",
+    "NSUndoManagerCheckpointNotification", "NSUndoManagerDidOpenUndoGroupNotification", "NSUndoManagerWillCloseUndoGroupNotification", "NSUndoManagerDidCloseUndoGroupNotification",
+    "NSUndoManagerWillUndoChangeNotification", "NSUndoManagerDidUndoChangeNotification", "NSUndoManagerWillRedoChangeNotification", "NSUndoManagerDidRedoChangeNotification",
 ];
 
 pub fn find_name(name: &str) -> Option<*const ()> {
@@ -575,7 +669,9 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_NSStringFromSelector" => text_from_name as *const (),
         "_CFRetain" => cf_retain as *const (),
         "_CFRelease" => cf_release as *const (),
-        "_CFAutorelease" | "_CFMakeCollectable" => cf_autorelease as *const (),
+        "_CFAutorelease" => cf_autorelease as *const (),
+        // Nothing collects.
+        "_CFMakeCollectable" => crate::block::same as *const (),
         "_CFEqual" => cf_equal as *const (),
         "_CFHash" => cf_hash as *const (),
         "_CFGetRetainCount" => cf_count as *const (),
@@ -594,6 +690,13 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_kCFAllocatorDefault" | "_kCFAllocatorSystemDefault" | "_kCFAllocatorMalloc" => value(null_mut::<u8>()),
         // Whoever gives this wants the bytes left alone.
         "_kCFAllocatorNull" => value(&raw const NULL_ALLOCATOR),
+        "_NSLocalizedFailureReasonErrorKey" => constant(WRONG_PARTS[0]),
+        "_NSLocalizedRecoverySuggestionErrorKey" => constant(WRONG_PARTS[1]),
+        "_NSLocalizedRecoveryOptionsErrorKey" => constant(WRONG_PARTS[2]),
+        "_NSRecoveryAttempterErrorKey" => constant(WRONG_PARTS[3]),
+        "_NSFilePathErrorKey" => constant("NSFilePath"),
+        "_NSURLErrorKey" => constant("NSURL"),
+        "_NSStringEncodingErrorKey" => constant("NSStringEncoding"),
         _ => {
             let own = name.strip_prefix('_')?;
             if NAMED.contains(&own) {
@@ -602,6 +705,10 @@ pub fn find_name(name: &str) -> Option<*const ()> {
             return text::find_name(name)
                 .or_else(|| bundle::find_name(name))
                 .or_else(|| list::find_name(name))
+                .or_else(|| invoke::find_name(name))
+                .or_else(|| more::find_name(name))
+                .or_else(|| task::find_name(name))
+                .or_else(|| files::find_name(name))
                 .or_else(|| table::find_name(name))
                 .or_else(|| number::find_name(name))
                 .or_else(|| dates::find_name(name))

@@ -73,10 +73,10 @@ those three libraries and expects their classes to be there with what they do.
   a processor of that kind for WolfOS to run on, or a translator, which does not exist.
 - There was no Mac to compare with. What is not published about AppKit, such as the exact
   sizes of its controls, is our own choice.
-- Windows are drawn from code: there are no nib files or storyboards, no SwiftUI, no Swift
+- Windows come from code or nib files (ADR-0581): there are no storyboards, no SwiftUI, no Swift
   library, no CoreAnimation layers, no OpenGL or Metal, no web view, no printing, no
   drag and drop, no input methods, and nothing of sound or pictures beyond PNG, JPEG and BMP.
 - Letters are of WolfOS's one family, whose bold, slanted and fixed forms are made from
   it. Scripts whose letters join are not joined.
 - Four windows of at most 1024x768 for all programs. A larger one is made to fit.
-- A program is one file: bundles with libraries of their own are not loaded.
+- A program was one file; libraries of its own came with ADR-0580.

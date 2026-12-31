@@ -47,9 +47,8 @@ is refused without what it needs, installed, upgraded beside a changed setting, 
 ## Limits
 
 - Nothing is fetched: missing packages are named, not found. That needs signed package lists.
-- No scripts, triggers, alternatives, diversions or `ldconfig`; packages that rely on them are
+- No scripts, triggers, alternatives or diversions (libraries are listed since ADR-0577); packages that rely on them are
   installed but may not run.
 - Packages for `amd64` and `all` only.
-- RPM is not opened: its archive is another one, and what Fedora's packages need is named by files
-  and by libraries' symbols. Flatpak is not: it needs `bwrap`'s namespaces and OSTree.
+- RPM and Flatpak: ADR-0577.
 - QEMU evidence only.

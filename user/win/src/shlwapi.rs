@@ -3,7 +3,7 @@
 use alloc::{string::String, vec::Vec};
 
 use crate::Word;
-use crate::files;
+use crate::{com, files, ole};
 use crate::message::give_text;
 use crate::raw::{get, put};
 use crate::text::{bytes, narrow, units, wide};
@@ -153,6 +153,33 @@ pub extern "win64" fn find_text_a(at: *const u8, part: *const u8) -> *const u8 {
 }
 pub extern "win64" fn find_text_same_a(at: *const u8, part: *const u8) -> *const u8 {
     at_a(at, position(&bytes(at).to_ascii_lowercase(), &bytes(part).to_ascii_lowercase()))
+}
+/// `StrRStrI`: the last place that begins before `end`.
+pub extern "win64" fn find_text_last_same_w(at: *const u16, end: *const u16, part: *const u16) -> *const u16 {
+    let lower = |at: *const u16| units(at).into_iter().map(small).collect::<Vec<_>>();
+    let (text, part) = (lower(at), lower(part));
+    let before = if end.is_null() { text.len() } else { (end as usize).saturating_sub(at as usize) / 2 };
+    at_w(at, (0..before).rev().find(|&n| !part.is_empty() && text.get(n..).is_some_and(|rest| rest.starts_with(&part))))
+}
+/// `QISearch`: an object that has several tables, each at a distance from it.
+/// The list has pairs of an interface and that distance, IUnknown is the first.
+pub extern "win64" fn interface(this: Word, list: *const [Word; 2], wanted: *const u128, to: *mut Word) -> u32 {
+    let unknown = com::UNKNOWN;
+    let wanted = get(wanted);
+    for n in 0.. {
+        let [id, away] = get(list.wrapping_add(n));
+        if id == 0 {
+            break;
+        }
+        if wanted == unknown || wanted == get(id as *const u128) {
+            let at = this.wrapping_add(away as u32 as i32 as Word);
+            ole::add_ref(at);
+            put(to, at);
+            return 0;
+        }
+    }
+    put(to, 0);
+    com::NO_INTERFACE
 }
 fn trimmed<T: PartialEq + Copy>(text: &[T], away: &[T]) -> Option<Vec<T>> {
     let first = text.iter().position(|u| !away.contains(u)).unwrap_or(text.len());
@@ -367,6 +394,90 @@ pub extern "win64" fn unexpand_w(from: *const u16, to: *mut u16, room: u32) -> u
     }
     give_text(&units, to, room as usize);
     1
+}
+// The same for programs whose texts are bytes.
+
+pub extern "win64" fn file_name_a(at: *const u8) -> *const u8 {
+    let text = bytes(at);
+    // A `\` or `:` parts names only if something follows it.
+    let end = text.iter().enumerate().rposition(|(n, b)| b"\\:/".contains(b) && text.get(n + 1).is_some_and(|b| !b"\\/".contains(b)));
+    at.wrapping_add(end.map_or(0, |n| n + 1))
+}
+pub extern "win64" fn remove_file_a(at: *mut u8) -> u32 {
+    let text = bytes(at);
+    // Where each letter of it stands does not depend on which one it is.
+    let plain: String = text.iter().map(|b| if b.is_ascii() { char::from(*b) } else { 'x' }).collect();
+    let end = path::folder(&plain);
+    put(at.wrapping_add(end), 0);
+    (end != text.len()).into()
+}
+pub extern "win64" fn add_backslash_a(at: *mut u8) -> *mut u8 {
+    let count = bytes(at).len();
+    if count != 0 && get(at.wrapping_add(count - 1)) == b'\\' {
+        return at.wrapping_add(count);
+    }
+    if count + 2 > PATH {
+        return core::ptr::null_mut();
+    }
+    put(at.wrapping_add(count), b'\\');
+    put(at.wrapping_add(count + 1), 0);
+    at.wrapping_add(count + 1)
+}
+/// Where the words for a program begin, after its name and one blank.
+fn words_at(text: &[u16]) -> Option<usize> {
+    let mut quoted = false;
+    text.iter().position(|&u| {
+        quoted ^= u == b'"'.into();
+        !quoted && u == b' '.into()
+    })
+}
+pub extern "win64" fn remove_words_w(at: *mut u16) {
+    if let Some(end) = words_at(&units(at)) {
+        put(at.wrapping_add(end), 0);
+    }
+}
+/// `StrSpn` and `StrCSpn`: how many of its first letters are among these, or are not.
+fn first<T: PartialEq>(text: &[T], among: &[T], is_in: bool) -> i32 {
+    text.iter().take_while(|unit| among.contains(unit) == is_in).count() as i32
+}
+pub extern "win64" fn first_in_w(at: *const u16, among: *const u16) -> i32 {
+    first(&units(at), &units(among), true)
+}
+pub extern "win64" fn first_in_a(at: *const u8, among: *const u8) -> i32 {
+    first(&bytes(at), &bytes(among), true)
+}
+pub extern "win64" fn first_not_in_w(at: *const u16, among: *const u16) -> i32 {
+    first(&units(at), &units(among), false)
+}
+pub extern "win64" fn first_not_in_a(at: *const u8, among: *const u8) -> i32 {
+    first(&bytes(at), &bytes(among), false)
+}
+/// `StrIsIntlEqual`: whether so many letters are the same, large or small if asked.
+pub extern "win64" fn is_same_w(exact: u32, a: *const u16, b: *const u16, count: i32) -> u32 {
+    (order(units(a), units(b), count, exact == 0) == 0).into()
+}
+pub extern "win64" fn is_same_a(exact: u32, a: *const u8, b: *const u8, count: i32) -> u32 {
+    (order(from_bytes(a), from_bytes(b), count, exact == 0) == 0).into()
+}
+pub extern "win64" fn find_last_a(at: *const u8, end: *const u8, byte: u16) -> *const u8 {
+    let text = bytes(at);
+    let count = if end.is_null() { text.len() } else { (end as usize - at as usize).min(text.len()) };
+    at_a(at, text[..count].iter().rposition(|&b| u16::from(b) == byte))
+}
+/// `SHStrDup`: a copy that is freed as COM frees.
+pub extern "win64" fn twice_for_com_w(from: *const u16, to: *mut Word) -> u32 {
+    put(to, 0);
+    if from.is_null() {
+        return 0x8007_0057;
+    }
+    let text = units(from);
+    let at = ole::take(2 * text.len() as Word + 2);
+    if at == 0 {
+        return 0x8007_000e;
+    }
+    crate::raw::give(at as *mut u16, &text);
+    put(to, at);
+    0
 }
 // Addresses of the web.
 

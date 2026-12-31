@@ -1,6 +1,7 @@
 //! Blocks: functions with the variables they were made with, as clang lays them
 //! out. One is on the stack until somebody copies it.
 
+use alloc::boxed::Box;
 use core::{
     sync::atomic::{AtomicI32, Ordering::AcqRel, Ordering::Relaxed},
 };
@@ -189,6 +190,35 @@ extern "C" fn dispose(held: Id, what: i32) {
         COMMON => part(held.cast()),
         _ => {}
     }
+}
+
+/// One of this library's own, for a program that goes on with something: what it is given
+/// are up to three words.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Mine {
+    block: Block,
+    what: *mut Box<dyn Fn(usize, usize, usize)>,
+}
+extern "C" fn mine_does(block: *const Mine, a: usize, b: usize, c: usize) {
+    // SAFETY: `new_three` put it there, and `mine_end` takes it when nobody has the block.
+    unsafe { (*get(block).what)(a, b, c) }
+}
+extern "C" fn mine_copy(_: Id, _: Id) {}
+extern "C" fn mine_end(block: Id) {
+    // SAFETY: as above.
+    drop(unsafe { Box::from_raw(get(block.cast::<Mine>()).what) });
+}
+static MINE: About = About { more: 0, size: size_of::<Mine>(), copy: mine_copy, end: mine_end };
+pub fn new_three(what: impl Fn(usize, usize, usize) + 'static) -> Id {
+    let class = objc::class("__NSMallocBlock__");
+    let new = objc::create(class, size_of::<Mine>());
+    let block = Block { class: class.cast(), flags: HOLDS, more: 0, does: mine_does as *const () as usize, about: &raw const MINE };
+    put(new.cast(), Mine { block, what: Box::into_raw(Box::new(Box::new(what))) });
+    objc::autorelease(new)
+}
+pub fn new(what: impl Fn(usize) + 'static) -> Id {
+    new_three(move |a, _, _| what(a))
 }
 
 /// What a block does, to be called with the block first.
