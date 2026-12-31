@@ -162,6 +162,12 @@ extern "C" fn start(object: Id, _: Sel, _: usize) -> Id {
     object
 }
 pub fn pairs(object: Id) -> Vec<(Id, Id)> {
+    if objc::answers_itself(object, sel!("objectForKey:"), value as *const ()) {
+        // The program's own kind of dictionary.
+        let walk = send!(object, "keyEnumerator");
+        let keys = (0..send!(object, "count"; usize)).map(|_| send!(walk, "nextObject")).take_while(|key| !key.is_null());
+        return keys.map(|key| (key, send!(object, "objectForKey:", key))).collect();
+    }
     if object.is_null() { Vec::new() } else { kept::<Table>(object).pairs() }
 }
 fn fill(object: Id, all: impl IntoIterator<Item = (Id, Id)>) -> Id {
@@ -262,8 +268,8 @@ extern "C" fn keys_sorted(object: Id, name: Sel, how: Sel) -> Id {
     let all: Vec<Id> = all.into_iter().map(|pair| pair.0).collect();
     list::make(&all)
 }
-extern "C" fn is_equal(object: Id, name: Sel, other: Id) -> bool {
-    objc::is_kind(other, objc::class("NSDictionary")) && count(object, name) == count(other, name) && pairs(object).into_iter().all(|(key, one)| alike(one, value(other, name, key)))
+extern "C" fn is_equal(object: Id, _: Sel, other: Id) -> bool {
+    objc::is_kind(other, objc::class("NSDictionary")) && send!(object, "count"; usize) == send!(other, "count"; usize) && pairs(object).into_iter().all(|(key, one)| alike(one, send!(other, "objectForKey:", key)))
 }
 extern "C" fn copy(object: Id, _: Sel, _: usize) -> Id {
     objc::retain(make(&pairs(object)))

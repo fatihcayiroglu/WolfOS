@@ -587,7 +587,7 @@ pub fn find(name: &str) -> Option<*const ()> {
         "_fmaxl" => fmaxl as *const (),
         "_fminl" => fminl as *const (),
         "_ldexpl" | "_scalbnl" => ldexpl as *const (),
-        "_strtold" => strtold as *const (),
+        "_strtold" | "_strtold_l" => strtold as *const (),
         "___floatuntixf" => from_wide as *const (),
         _ => return None,
     })

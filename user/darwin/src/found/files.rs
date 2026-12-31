@@ -3,6 +3,7 @@
 use alloc::{format, string::String, vec::Vec};
 use core::{cell::Cell, ptr::null_mut};
 
+pub use super::address::{make, path_of};
 use super::{Held, dates, list, number, one_for_all, put_error, table, text};
 use crate::{
     objc::{self, Id, Own, Sel, does, keeping, keeps, kept, send},
@@ -10,12 +11,6 @@ use crate::{
     sys::sys,
 };
 
-#[derive(Default)]
-struct Url {
-    /// All of it as it is written.
-    written: Held,
-}
-keeps!(Url);
 #[derive(Default)]
 struct Order {
     key: Held,
@@ -25,12 +20,6 @@ struct Order {
 keeps!(Order);
 
 pub const CLASSES: &[Own] = &[
-    Own { name: "NSURL", parent: "NSObject", keeps: keeping::<Url>(), does: does! {
-        "initWithString:" init; "initFileURLWithPath:" init_file; "absoluteString" written; "relativeString" written; "description" written; "path" path; "filePathURL" crate::block::same; "relativePath" path; "scheme" scheme; "host" host; "query" query;
-        "lastPathComponent" last; "pathExtension" ending; "isFileURL" is_file; "fileSystemRepresentation" bytes; "URLByAppendingPathComponent:" with; "URLByAppendingPathComponent:isDirectory:" with_kind;
-        "URLByDeletingLastPathComponent" without; "standardizedURL" crate::block::same; "absoluteURL" crate::block::same; "isEqual:" is_equal; "hash" hash; "copyWithZone:" super::copy_is_itself;
-        "startAccessingSecurityScopedResource" there; "stopAccessingSecurityScopedResource" crate::block::nothing; "getResourceValue:forKey:error:" resource; "resourceValuesForKeys:error:" resources;
-    }, class_does: does! { "URLWithString:" new; "fileURLWithPath:" new_file; "fileURLWithPath:isDirectory:" new_file_kind; } },
     Own { name: "NSFileManager", parent: "NSObject", keeps: None, does: does! {
         "fileExistsAtPath:" exists; "fileExistsAtPath:isDirectory:" exists_as; "isReadableFileAtPath:" can::<4>; "isWritableFileAtPath:" can::<2>; "isExecutableFileAtPath:" can::<1>; "contentsOfDirectoryAtPath:error:" inside;
         "contentsAtPath:" contents; "createFileAtPath:contents:attributes:" create; "createDirectoryAtPath:withIntermediateDirectories:attributes:error:" create_folder; "removeItemAtPath:error:" remove;
@@ -46,121 +35,12 @@ pub const CLASSES: &[Own] = &[
     }, class_does: does! { "sortDescriptorWithKey:ascending:" order_new; "sortDescriptorWithKey:ascending:selector:" order_new_by; } },
 ];
 
-fn url(object: Id) -> String {
-    text::shown(kept::<Url>(object).written.get())
-}
-fn is_plain(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"/-_.~!$&'()*+,;=:@".contains(&byte)
-}
-fn of_path(path: &str) -> String {
-    let whole = if path.starts_with('/') { String::from(path) } else { format!("{}/{path}", current()) };
-    let mut out = String::from("file://");
-    for byte in whole.bytes() {
-        if is_plain(byte) { out.push(byte.into()) } else { out.push_str(&format!("%{byte:02X}")) }
-    }
-    out
-}
-fn current() -> String {
+pub fn current() -> String {
     let mut room = [0u8; 4096];
     let count = sys!(79, room.as_mut_ptr(), room.len()).unwrap_or(1) as usize;
     String::from_utf8_lossy(&room[..count.saturating_sub(1)]).into_owned()
 }
-/// What a URL's path is, without its signs for letters.
-fn path_in(written: &str) -> String {
-    let rest = written.split_once("://").map_or(written, |two| two.1.find('/').map_or("", |at| &two.1[at..]));
-    let rest = rest.split(['?', '#']).next().unwrap_or_default().as_bytes();
-    let mut out = Vec::new();
-    let mut n = 0;
-    while n < rest.len() {
-        let code = (rest[n] == b'%').then(|| rest.get(n + 1..n + 3)).flatten().and_then(|two| u8::from_str_radix(core::str::from_utf8(two).ok()?, 16).ok());
-        out.push(code.unwrap_or(rest[n]));
-        n += if code.is_some() { 3 } else { 1 };
-    }
-    let mut path = String::from_utf8_lossy(&out).into_owned();
-    while path.len() > 1 && path.ends_with('/') {
-        path.pop();
-    }
-    path
-}
-pub fn path_of(object: Id) -> String {
-    if object.is_null() { String::new() } else { path_in(&url(object)) }
-}
-extern "C" fn init(object: Id, _: Sel, from: Id) -> Id {
-    if from.is_null() || text::shown(from).contains([' ', '\n']) {
-        objc::release(object);
-        return null_mut();
-    }
-    kept::<Url>(object).written.set_copy(from);
-    object
-}
-extern "C" fn init_file(object: Id, _: Sel, path: Id) -> Id {
-    kept::<Url>(object).written.set(text::make(&of_path(&text::shown(path))));
-    object
-}
-extern "C" fn new(_: Id, name: Sel, from: Id) -> Id {
-    objc::autorelease(init(objc::create(objc::class("NSURL"), 0), name, from))
-}
-extern "C" fn new_file(_: Id, name: Sel, path: Id) -> Id {
-    objc::autorelease(init_file(objc::create(objc::class("NSURL"), 0), name, path))
-}
-extern "C" fn new_file_kind(class: Id, name: Sel, path: Id, _: bool) -> Id {
-    new_file(class, name, path)
-}
-pub fn make(path: &str) -> Id {
-    new_file(null_mut(), core::ptr::null(), text::make(path))
-}
-extern "C" fn written(object: Id, _: Sel) -> Id {
-    kept::<Url>(object).written.get()
-}
-extern "C" fn path(object: Id, _: Sel) -> Id {
-    text::make(&path_of(object))
-}
-extern "C" fn scheme(object: Id, _: Sel) -> Id {
-    url(object).split_once(':').map_or(null_mut(), |two| text::make(two.0))
-}
-extern "C" fn host(object: Id, _: Sel) -> Id {
-    let all = url(object);
-    let host = all.split_once("://").map_or("", |two| two.1.split(['/', '?', '#', ':']).next().unwrap_or_default());
-    if host.is_empty() { null_mut() } else { text::make(host) }
-}
-extern "C" fn query(object: Id, _: Sel) -> Id {
-    url(object).split_once('?').map_or(null_mut(), |two| text::make(two.1.split('#').next().unwrap_or_default()))
-}
-extern "C" fn last(object: Id, _: Sel) -> Id {
-    text::make(path_of(object).rsplit('/').next().unwrap_or_default())
-}
-extern "C" fn ending(object: Id, _: Sel) -> Id {
-    let path = path_of(object);
-    let name = path.rsplit('/').next().unwrap_or_default();
-    text::make(name.rsplit_once('.').map_or("", |two| two.1))
-}
-extern "C" fn is_file(object: Id, _: Sel) -> bool {
-    url(object).starts_with("file:")
-}
-extern "C" fn there(_: Id, _: Sel) -> bool {
-    true
-}
-extern "C" fn bytes(object: Id, _: Sel) -> *const u8 {
-    send!(path(object, core::ptr::null()), "UTF8String"; *const u8)
-}
-extern "C" fn with(object: Id, _: Sel, name: Id) -> Id {
-    let all = path_of(object);
-    make(&format!("{}/{}", all.trim_end_matches('/'), text::shown(name)))
-}
-extern "C" fn with_kind(object: Id, name: Sel, part: Id, _: bool) -> Id {
-    with(object, name, part)
-}
-extern "C" fn without(object: Id, _: Sel) -> Id {
-    let all = path_of(object);
-    make(all.rsplit_once('/').map_or("/", |two| if two.0.is_empty() { "/" } else { two.0 }))
-}
-extern "C" fn is_equal(object: Id, _: Sel, other: Id) -> bool {
-    objc::is_kind(other, objc::class("NSURL")) && url(object) == url(other)
-}
-extern "C" fn hash(object: Id, _: Sel) -> usize {
-    send!(kept::<Url>(object).written.get(), "hash"; usize)
-}
-extern "C" fn resource(object: Id, _: Sel, to: *mut Id, key: Id, wrong: *mut Id) -> bool {
+pub extern "C" fn resource(object: Id, _: Sel, to: *mut Id, key: Id, wrong: *mut Id) -> bool {
     let path = path_of(object);
     // What it is itself, and not what a link goes to.
     let Some((mode, size, time)) = told(&path, true) else {
@@ -179,7 +59,7 @@ extern "C" fn resource(object: Id, _: Sel, to: *mut Id, key: Id, wrong: *mut Id)
         "NSURLIsExecutableKey" => number::truth(ask(21, &path, 1, 0).is_ok()),
         "NSURLFileSizeKey" if what == 0x8000 => number::unsigned(size),
         "NSURLContentModificationDateKey" => super::dates::make(time as f64 - super::dates::FROM),
-        "NSURLNameKey" | "NSURLLocalizedNameKey" => last(object, core::ptr::null()),
+        "NSURLNameKey" | "NSURLLocalizedNameKey" => send!(object, "lastPathComponent"),
         // It has no such thing, or none that is known.
         _ => null_mut(),
     };
@@ -188,7 +68,7 @@ extern "C" fn resource(object: Id, _: Sel, to: *mut Id, key: Id, wrong: *mut Id)
     }
     true
 }
-extern "C" fn resources(object: Id, name: Sel, keys: Id, wrong: *mut Id) -> Id {
+pub extern "C" fn resources(object: Id, name: Sel, keys: Id, wrong: *mut Id) -> Id {
     let mut all = Vec::new();
     for key in list::items(keys) {
         let mut value = null_mut();

@@ -56,6 +56,8 @@ pub struct Thread {
     pub thrown: Cell<u32>,
     /// The objects that wait for a pool to end.
     pub pool: RefCell<Vec<*mut u8>>,
+    /// The queue of `dispatch` that it works for.
+    pub queue: Cell<*mut u8>,
 }
 
 impl Thread {
@@ -80,6 +82,7 @@ impl Thread {
             caught: Cell::new(null_mut()),
             thrown: Cell::new(0),
             pool: RefCell::new(Vec::new()),
+            queue: Cell::new(null_mut()),
         }
     }
 }
@@ -661,6 +664,14 @@ pub extern "C" fn dispatch_time(from: u64, by: i64) -> u64 {
     match from {
         u64::MAX => u64::MAX,
         0 => time::now(1).saturating_add_signed(by).max(1),
+        // One of the clock on the wall is below 0, and comes later the further it is from it.
+        from if (from as i64) < 0 => from.wrapping_sub(by as u64).max(1 << 63),
         from => from.saturating_add_signed(by).max(1),
     }
+}
+/// The same by the clock on the wall, from a time of it.
+pub extern "C" fn dispatch_walltime(from: *const [i64; 2], by: i64) -> u64 {
+    let from = if from.is_null() { time::now(0) as i64 } else { let [seconds, more] = get(from); seconds * 1_000_000_000 + more };
+    // -1 is never.
+    from.saturating_add(by).max(2).wrapping_neg() as u64
 }

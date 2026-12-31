@@ -503,6 +503,7 @@ macro_rules! open {
         }
     };
 }
+pub(crate) use open;
 open!(printf vprintf 1 "rsi");
 open!(fprintf vfprintf 2 "rdx");
 open!(dprintf vdprintf 2 "rdx");
