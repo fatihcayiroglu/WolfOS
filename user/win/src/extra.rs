@@ -103,6 +103,10 @@ pub extern "win64" fn resource_languages(module: Word, kind: Word, name: Word, c
     let call: extern "win64" fn(Word, Word, Word, u16, Word) -> u32 = unsafe { core::mem::transmute(call) };
     call(module, kind, name, 0x409, with)
 }
+/// `SetThreadUILanguage`: the one there is.
+pub extern "win64" fn same_language(_language: u16) -> u16 {
+    0x409
+}
 pub extern "win64" fn languages_a(call: Word, _flags: u32) -> u32 {
     // SAFETY: as above.
     let call: extern "win64" fn(*const u8) -> u32 = unsafe { core::mem::transmute(call) };

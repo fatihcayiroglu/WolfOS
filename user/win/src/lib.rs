@@ -60,6 +60,7 @@ mod lock;
 #[cfg_attr(target_pointer_width = "32", path = "short/machine.rs")]
 mod machine;
 mod math;
+mod mdi;
 mod memory;
 mod menu;
 mod message;
@@ -67,6 +68,7 @@ mod native;
 mod nt;
 mod object;
 mod ole;
+mod older;
 mod pages;
 mod part;
 mod pool;

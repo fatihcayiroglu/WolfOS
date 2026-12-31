@@ -1,11 +1,11 @@
 //! A piece of memory read and written like a file: the one object of OLE32
 //! that programs make without a class (IStream, ADR-0518).
 
-use alloc::{boxed::Box, rc::Rc, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, string::String, vec::Vec};
 use core::cell::Cell;
 
 use crate::Word;
-use crate::memory;
+use crate::{files, memory};
 use crate::raw::{bytes, get, maybe, put, room};
 
 const NO_INTERFACE: u32 = 0x8000_4002;
@@ -20,15 +20,27 @@ struct Memory {
     handle: Cell<Word>,
     length: Cell<u64>,
     frees: bool,
+    /// The file it is the bytes of, if it may be written, and whether they are new.
+    file: Option<String>,
+    changed: Cell<bool>,
 }
 impl Drop for Memory {
     fn drop(&mut self) {
+        // Nobody is left who could hear of a mistake; `Commit` tells it.
+        let _ = self.save();
         if self.frees {
             memory::local_free(self.handle.get());
         }
     }
 }
 impl Memory {
+    /// What is new goes into the file.
+    fn save(&self) -> Result<(), u32> {
+        let Some(file) = self.file.as_ref().filter(|_| self.changed.get()) else { return Ok(()) };
+        files::replace(file, bytes(self.place(0), self.length.get() as usize))?;
+        self.changed.set(false);
+        Ok(())
+    }
     /// Where a place in it is now.
     fn place(&self, at: u64) -> *mut u8 {
         (memory::local_lock(self.handle.get()) as *mut u8).wrapping_add(at as usize)
@@ -47,6 +59,7 @@ impl Memory {
             self.handle.set(new);
         }
         self.length.set(to);
+        self.changed.set(true);
         true
     }
 }
@@ -129,6 +142,7 @@ extern "win64" fn write(this: This, from: *const u8, count: u32, done: *mut u32)
     if end > s.memory.length.get() && !s.memory.grow(end) {
         return NO_MEMORY;
     }
+    s.memory.changed.set(true);
     let to = s.memory.place(s.at.get());
     room(to, count as usize).copy_from_slice(bytes(from, count as usize));
     s.at.set(end);
@@ -172,8 +186,11 @@ extern "win64" fn copy_to(this: This, other: Word, count: u64, were: *mut u64, a
     maybe(are, done.into());
     answer
 }
-extern "win64" fn commit(_this: This, _flags: u32) -> u32 {
-    0
+extern "win64" fn commit(this: This, _flags: u32) -> u32 {
+    me(this).memory.save().map_or_else(as_answer, |()| 0)
+}
+fn as_answer(error: u32) -> u32 {
+    0x8007_0000 | error
 }
 /// Nothing is held back that could be taken back.
 extern "win64" fn revert(_this: This) -> u32 {
@@ -216,8 +233,45 @@ pub extern "win64" fn create(handle: Word, frees: u32, to: *mut Word) -> u32 {
         put(to, 0);
         return NO_MEMORY;
     }
-    put(to, made(Rc::new(Memory { handle: Cell::new(own), length: Cell::new(memory::local_size(own).into()), frees: frees != 0 }), 0));
+    put(to, made(Rc::new(Memory { handle: Cell::new(own), length: Cell::new(memory::local_size(own).into()), frees: frees != 0, file: None, changed: Cell::new(false) }), 0));
     0
+}
+/// `SHCreateStreamOnFileEx`. How: read 0, write 1, both 2, and 0x1000 for a new one in
+/// place of what is there.
+pub extern "win64" fn of_file(name: *const u16, how: u32, _attributes: u32, makes: u32, _like: Word, to: *mut Word) -> u32 {
+    put(to, 0);
+    let path = files::full(&crate::text::wide(name));
+    let (writes, is_new) = (how & 3 != 0, how & 0x1000 != 0);
+    let is_there = files::exists(&path);
+    if is_there && makes != 0 && !is_new {
+        // ERROR_FILE_EXISTS
+        return as_answer(80);
+    }
+    let all = if is_new || makes != 0 {
+        if !writes {
+            return as_answer(5);
+        }
+        if let Err(error) = files::replace(&path, &[]) {
+            return as_answer(error);
+        }
+        Vec::new()
+    } else {
+        match files::whole(&path) {
+            Some(all) => all,
+            None => return as_answer(files::info(&path).err().unwrap_or(5)),
+        }
+    };
+    let handle = memory::local_alloc(0x42, all.len() as Word);
+    if handle == 0 {
+        return NO_MEMORY;
+    }
+    let memory = Memory { handle: Cell::new(handle), length: Cell::new(all.len() as u64), frees: true, file: writes.then_some(path), changed: Cell::new(false) };
+    room(memory.place(0), all.len()).copy_from_slice(&all);
+    put(to, made(Rc::new(memory), 0));
+    0
+}
+pub extern "win64" fn of_file_w(name: *const u16, how: u32, to: *mut Word) -> u32 {
+    of_file(name, how, 0, 0, 0, to)
 }
 pub extern "win64" fn handle_of(stream: Word, to: *mut Word) -> u32 {
     if stream == 0 || get(stream as *const Word) != &raw const TABLE as Word {

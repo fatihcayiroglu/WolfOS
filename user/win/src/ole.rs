@@ -37,6 +37,19 @@ macro_rules! method {
         call(object $(, $value)*)
     }};
 }
+/// Call a function of an object by its number, with two or three words.
+pub fn call_2(object: Word, n: usize, a: Word, b: Word) -> u32 {
+    let at: Word = get(get(object as *const *const Word).wrapping_add(n));
+    // SAFETY: as above.
+    let call: extern "win64" fn(Word, Word, Word) -> u32 = unsafe { mem::transmute(at) };
+    call(object, a, b)
+}
+pub fn call_3(object: Word, n: usize, a: Word, b: Word, c: Word) -> u32 {
+    let at: Word = get(get(object as *const *const Word).wrapping_add(n));
+    // SAFETY: as above.
+    let call: extern "win64" fn(Word, Word, Word, Word) -> u32 = unsafe { mem::transmute(at) };
+    call(object, a, b, c)
+}
 pub fn add_ref(object: Word) {
     method!(object, 1, ());
 }

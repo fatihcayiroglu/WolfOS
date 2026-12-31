@@ -276,6 +276,15 @@ pub extern "win64" fn add_folder(path: *const u16) -> Word {
     folders.push((cookie, path));
     cookie
 }
+/// `SetDllDirectory`: one more folder, before those; none for null.
+pub extern "win64" fn set_folder(path: *const u16) -> u32 {
+    let mut folders = FOLDERS.get();
+    folders.retain(|(cookie, _)| *cookie != 0);
+    if let Some(path) = crate::text::maybe_wide(path).filter(|path| !path.is_empty()) {
+        folders.insert(0, (0, files::full(&path)));
+    }
+    1
+}
 pub extern "win64" fn remove_folder(cookie: Word) -> u32 {
     let mut folders = FOLDERS.get();
     let at = folders.iter().position(|folder| folder.0 == cookie);
