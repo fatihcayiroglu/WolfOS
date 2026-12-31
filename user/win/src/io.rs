@@ -8,7 +8,7 @@ use crate::files::{self, How, Info, error::*};
 use crate::object::{self, End, INVALID, Kind, Object, Overlapped, PENDING, Packet, Waiting, Way};
 use crate::text::{maybe_narrow, maybe_wide, narrow, wide};
 use crate::thread::{self, set_error};
-use crate::{console, sync, time};
+use crate::{calls, console, sync, time};
 
 const READ: u32 = 0x8000_0000;
 const WRITE: u32 = 0x4000_0000;
@@ -735,7 +735,7 @@ pub extern "win64" fn find_next_a(handle: Word, to: *mut u8) -> u32 {
 
 // Pipes.
 
-fn pipe_name(path: &str) -> Option<&str> {
+pub fn pipe_name(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("\\\\.\\pipe\\").or(path.strip_prefix("\\\\?\\pipe\\"));
     rest.or_else(|| path.get(..9).filter(|start| start.eq_ignore_ascii_case("\\\\.\\pipe\\")).map(|_| &path[9..]))
 }
@@ -769,6 +769,7 @@ fn named_pipe(path: &str, open: u32, mode: u32, attributes: *const u32) -> Resul
     if let Some(way) = &end.goes {
         way.begun.set(false);
     }
+    *end.name.borrow_mut() = Some(String::from(name));
     *end.waits.borrow_mut() = Some(Waiting { name: String::from(name), overlapped: None });
     Ok(object::add(Object::new(Kind::Pipe(end)), passed_on(attributes)))
 }
@@ -882,14 +883,22 @@ pub extern "win64" fn create_port(file: Word, port: Word, key: Word, _threads: u
     handle
 }
 
-fn packet(port: Word, milliseconds: u32) -> Result<Packet, u32> {
+fn packet(port: Word, milliseconds: u32, alertable: bool) -> Result<Packet, u32> {
     let port = object::get(port).ok_or(INVALID_HANDLE)?;
     let Kind::Port(packets) = &port.kind else { return Err(INVALID_HANDLE) };
-    thread::wait(thread::after(milliseconds), || packets.borrow_mut().pop_front()).ok_or(WAIT_TIMEOUT)
+    let next = || match packets.borrow_mut().pop_front() {
+        Some(packet) => Some(Some(packet)),
+        None => (alertable && calls::any()).then_some(None),
+    };
+    let next = thread::wait(thread::after(milliseconds), next).ok_or(WAIT_TIMEOUT)?;
+    next.ok_or_else(|| {
+        calls::make();
+        calls::CALLED
+    })
 }
 
 pub extern "win64" fn port_status(port: Word, bytes: *mut u32, key: *mut Word, overlapped: *mut *mut Overlapped, milliseconds: u32) -> u32 {
-    match packet(port, milliseconds) {
+    match packet(port, milliseconds, false) {
         Ok(packet) => {
             // SAFETY: the program's.
             unsafe {
@@ -908,10 +917,10 @@ pub extern "win64" fn port_status(port: Word, bytes: *mut u32, key: *mut Word, o
 }
 
 /// `GetQueuedCompletionStatusEx`: entries of four words.
-pub extern "win64" fn port_status_ex(port: Word, to: *mut [Word; 4], room: u32, count: *mut u32, milliseconds: u32, _alertable: u32) -> u32 {
+pub extern "win64" fn port_status_ex(port: Word, to: *mut [Word; 4], room: u32, count: *mut u32, milliseconds: u32, alertable: u32) -> u32 {
     let mut n = 0;
     while n < room {
-        match packet(port, if n == 0 { milliseconds } else { 0 }) {
+        match packet(port, if n == 0 { milliseconds } else { 0 }, alertable != 0 && n == 0) {
             // SAFETY: the program says that there is so much room.
             Ok(p) => unsafe { to.add(n as usize).write([p.key, p.overlapped as Word, p.status.into(), p.bytes.into()]) },
             Err(code) if n == 0 => {

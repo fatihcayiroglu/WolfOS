@@ -10,7 +10,7 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use crate::Word;
 use crate::global::Global;
 use crate::machine::{self, CLOCK, State, Trap, VECTORS, teb as at};
-use crate::{WORD, console, fault, load, message, window};
+use crate::{WORD, calls, console, fault, fiber, load, message, window};
 use wolfos::sys;
 
 /// Where a thread goes on.
@@ -147,6 +147,63 @@ pub fn give_storage(index: usize, tls: load::Storage, only: Option<u32>) -> bool
     })
 }
 
+/// Pages at a stack's low end that nobody can use until it is full (ADR-0574):
+/// room for the program to hear of that, and to do something about it.
+const LAST: Word = 16;
+/// Half of them are always there for a handler: `SetThreadStackGuarantee`.
+const GUARANTEE: u32 = (LAST * PAGE / 2) as u32;
+
+/// Pages for a stack, `LAST` more than `pages`: where, and how many.
+pub fn new_stack(pages: Word) -> Option<(Word, Word)> {
+    let pages = pages + LAST;
+    let stack = wolfos::map(pages.into(), true).ok()?;
+    if wolfos::call(wolfos::sys::MEM_PROTECT, stack as u64, LAST.into(), 0) < 0 {
+        let _ = wolfos::unmap(stack, pages.into());
+        return None;
+    }
+    Some((stack as Word, pages))
+}
+/// Where a stack from `new_stack` ends as long as it is not full.
+pub fn stack_end(stack: Word) -> Word {
+    stack + LAST * PAGE
+}
+/// The running thread's stack, if its last pages are still kept.
+fn kept_stack() -> Option<Word> {
+    // SAFETY: the running thread's TEB.
+    let end = unsafe { teb_word(at::STACK_END).read() };
+    stack_at(end).map(|(stack, _)| stack).filter(|&stack| stack_end(stack) == end)
+}
+/// The program came to the last pages of its stack: they are there now.
+/// Whether it did.
+pub fn stack_is_full(address: Word) -> bool {
+    let Some(stack) = kept_stack().filter(|&stack| (stack..stack_end(stack)).contains(&address)) else { return false };
+    if wolfos::call(wolfos::sys::MEM_PROTECT, stack as u64, LAST.into(), 3) < 0 {
+        return false;
+    }
+    // SAFETY: the running thread's TEB.
+    unsafe { teb_word(at::STACK_END).write(stack) };
+    true
+}
+/// `_resetstkoflw`: the stack is not full any more, and its last pages are kept
+/// for the next time.
+pub extern "efiapi" fn reset_stack() -> i32 {
+    // SAFETY: the running thread's TEB.
+    let end = unsafe { teb_word(at::STACK_END).read() };
+    let here = (&raw const end) as Word;
+    let Some((stack, _)) = stack_at(end).filter(|&(stack, _)| stack == end && here > stack_end(stack) + PAGE) else { return 0 };
+    if wolfos::call(wolfos::sys::MEM_PROTECT, stack as u64, LAST.into(), 0) < 0 {
+        return 0;
+    }
+    // SAFETY: as above.
+    unsafe { teb_word(at::STACK_END).write(stack_end(stack)) };
+    1
+}
+/// `SetThreadStackGuarantee(bytes)`: every stack has as many already.
+pub extern "win64" fn guarantee(bytes: *mut u32) -> u32 {
+    let wanted = crate::raw::get(bytes.cast_const());
+    crate::io::answer(if wanted > GUARANTEE { Err(crate::files::error::INVALID_PARAMETER) } else { Ok(crate::raw::put(bytes, GUARANTEE)) })
+}
+
 /// Make the running code the first thread, on a stack of `bytes`, which `main`
 /// goes on on.
 pub fn first(bytes: Word, main: extern "C" fn(usize) -> !) -> Option<core::convert::Infallible> {
@@ -167,13 +224,13 @@ pub fn first(bytes: Word, main: extern "C" fn(usize) -> !) -> Option<core::conve
 pub fn create(bytes: Word, start: Word, parameter: Word) -> Option<u32> {
     reap();
     let pages = bytes.clamp(16 * PAGE, 4 << 20).div_ceil(PAGE);
-    let stack = wolfos::map(pages.into(), true).ok()?;
+    let (stack, pages) = new_stack(pages)?;
     let mut threads = THREADS.get();
     // Windows' ids are multiples of 4, and never the process's.
     threads.last += 4;
     let id = wolfos::pid() as u32 * 0x1000 + threads.last;
-    let teb = new_teb(id, (stack as Word, stack as Word + pages * PAGE))?;
-    let top = stack as Word + pages * PAGE;
+    let teb = new_teb(id, (stack_end(stack), stack + pages * PAGE))?;
+    let top = stack + pages * PAGE;
     fault::first_frame(teb);
     let state = machine::fresh(begin as *const () as Word, (top - 8 & !15) - 8);
     threads.all.push(Box::new(Thread {
@@ -182,7 +239,7 @@ pub fn create(bytes: Word, start: Word, parameter: Word) -> Option<u32> {
         kept: Kept::Anywhere(Box::new(state)),
         vectors: vectors(),
         teb,
-        stack: (stack, pages),
+        stack: (stack as *mut u8, pages),
         exit: 259,
         suspended: 1,
         start: (start, parameter),
@@ -199,6 +256,7 @@ extern "C" fn begin() -> ! {
     load::tell_thread(true);
     // SAFETY: the program said that this is a function of this kind.
     let run: extern "win64" fn(Word) -> u32 = unsafe { core::mem::transmute(start) };
+    calls::make();
     let code = run(parameter);
     crate::kernel::fls_over();
     end(code)
@@ -241,6 +299,7 @@ pub fn end(code: u32) -> ! {
     message::thread_ended(id());
     load::tell_thread(false);
     crate::sync::thread_ended(id());
+    calls::thread_ended(id());
     let left = {
         let mut threads = THREADS.get();
         let current = threads.current;
@@ -269,6 +328,7 @@ pub fn terminate(id: u32, code: u32) -> bool {
     window::thread_ended(id);
     message::thread_ended(id);
     crate::sync::thread_ended(id);
+    calls::thread_ended(id);
     changed();
     done.is_some()
 }
@@ -299,6 +359,36 @@ pub fn forget(id: u32) {
     let current = threads.all[threads.current].id;
     threads.all.retain(|t| t.id != id || t.now != Now::Ended || t.id == current);
     threads.current = threads.all.iter().position(|t| t.id == current).unwrap_or(0);
+}
+
+/// The threads that have not ended.
+pub fn ids() -> Vec<u32> {
+    THREADS.get().all.iter().filter(|t| t.now != Now::Ended).map(|t| t.id).collect()
+}
+
+impl Thread {
+    /// Its registers while it does not run, and where its vectors are. One that
+    /// waits is where it asked us to.
+    fn registers(&mut self) -> (State, *mut u8) {
+        let vectors = aligned(&mut self.vectors);
+        match &self.kept {
+            Kept::Anywhere(state) => (**state, vectors),
+            Kept::Stopped(rsp) => (machine::stopped(*rsp, vectors), vectors),
+        }
+    }
+}
+/// `f` of another thread's registers; whether they are to be what it left.
+pub fn registers(id: u32, f: impl FnOnce(&mut State, *mut u8) -> bool) -> bool {
+    if id == self::id() || ended(id) {
+        return false;
+    }
+    let done = with(id, |thread| {
+        let (mut state, vectors) = thread.registers();
+        if f(&mut state, vectors) {
+            thread.kept = Kept::Anywhere(Box::new(state));
+        }
+    });
+    done.is_some()
 }
 
 /// Something changed that a thread may wait for: all that wait ask again.
@@ -485,7 +575,7 @@ pub fn alone() {
 /// The stack an address is in, and how many of its pages come from there.
 pub fn stack_at(at: Word) -> Option<(Word, Word)> {
     let threads = THREADS.get();
-    let stack = threads.all.iter().map(|t| (t.stack.0 as Word, t.stack.1));
+    let stack = threads.all.iter().map(|t| (t.stack.0 as Word, t.stack.1)).chain(fiber::stacks());
     stack.filter(|(_, pages)| *pages != 0).find(|&(from, pages)| (from..from + pages * PAGE).contains(&at)).map(|(from, pages)| {
         (from, pages - (at - from) / PAGE)
     })

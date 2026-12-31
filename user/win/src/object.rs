@@ -50,6 +50,7 @@ pub enum Kind {
     Job,
     Socket(Box<crate::socket::Socket>),
     Watch(Watch),
+    Snapshot(crate::snapshot::Snapshot),
 }
 
 /// A folder that is looked at once a second, to say when it is another.
@@ -232,6 +233,8 @@ pub struct End {
     pub goes: Option<Rc<Way>>,
     /// The end the program made by name, until someone opens the other.
     pub waits: RefCell<Option<Waiting>>,
+    /// The name it was made with.
+    pub name: RefCell<Option<String>>,
 }
 
 /// A named pipe nobody has opened yet.
@@ -251,7 +254,7 @@ impl End {
             way.writers.set(way.writers.get() + 1);
             way.begun.set(true);
         }
-        Self { comes, goes, waits: RefCell::new(None) }
+        Self { comes, goes, waits: RefCell::new(None), name: RefCell::new(None) }
     }
 }
 
@@ -405,6 +408,11 @@ pub fn waiting_pipe(name: &str) -> Option<Rc<Object>> {
         Kind::Pipe(end) => end.waits.borrow().as_ref().is_some_and(|w| files::same_name(&w.name, name)),
         _ => false,
     }).cloned()
+}
+
+/// Is there a pipe of this name, though nobody waits at it now?
+pub fn has_pipe(name: &str) -> bool {
+    HANDLES.get().0.iter().flatten().any(|h| matches!(&h.object.kind, Kind::Pipe(end) if end.name.borrow().as_deref().is_some_and(|n| files::same_name(n, name))))
 }
 
 /// Close every handle: the program ends.

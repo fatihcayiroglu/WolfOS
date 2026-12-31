@@ -25,6 +25,7 @@ macro_rules! as_large {
 }
 
 mod ask;
+mod calls;
 #[cfg_attr(target_pointer_width = "32", path = "short/catch.rs")]
 mod catch;
 mod com;
@@ -38,9 +39,11 @@ mod dialog;
 mod dsound;
 mod dx;
 mod edit;
+mod facts;
 #[cfg_attr(target_pointer_width = "32", path = "short/fault.rs")]
 mod fault;
 mod files;
+mod fiber;
 mod font;
 mod gdi;
 mod global;
@@ -48,6 +51,7 @@ mod io;
 mod kernel;
 mod library;
 mod load;
+mod lock;
 #[cfg_attr(target_pointer_width = "32", path = "short/machine.rs")]
 mod machine;
 mod math;
@@ -65,8 +69,10 @@ mod registry;
 mod scroll;
 mod shell;
 mod shlwapi;
+mod sid;
 mod sign;
 mod socket;
+mod snapshot;
 mod sound;
 mod stdio;
 mod stream;
@@ -78,6 +84,7 @@ mod thread;
 mod time;
 mod user;
 mod version;
+mod wide;
 mod wasapi;
 mod window;
 #[cfg(target_pointer_width = "32")]

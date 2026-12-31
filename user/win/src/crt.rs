@@ -70,7 +70,7 @@ pub fn answer(done: Result<(), u32>) -> i32 {
         }
     }
 }
-fn error_words(number: i32) -> &'static str {
+pub fn error_words(number: i32) -> &'static str {
     match number {
         0 => "No error",
         1 => "Operation not permitted",
@@ -125,7 +125,7 @@ pub struct Shared<T>(core::cell::UnsafeCell<T>);
 // SAFETY: only one thread runs at a time.
 unsafe impl<T> Sync for Shared<T> {}
 impl<T: Copy> Shared<T> {
-    const fn new(value: T) -> Self {
+    pub const fn new(value: T) -> Self {
         Self(core::cell::UnsafeCell::new(value))
     }
     pub const fn at(&self) -> *mut T {
@@ -229,12 +229,12 @@ fn list(texts: &[String], wide: bool) -> Word {
     }
     list
 }
-fn new_narrow(text: &str) -> Word {
+pub fn new_narrow(text: &str) -> Word {
     let at = memory::take(text.len() + 1, 0);
     raw::give(at as *mut u8, text.as_bytes());
     at
 }
-fn new_wide(text: &str) -> Word {
+pub fn new_wide(text: &str) -> Word {
     let units: Vec<u16> = text.encode_utf16().collect();
     let at = memory::take((units.len() + 1) * 2, 0);
     raw::give(at as *mut u16, &units);
@@ -997,16 +997,18 @@ pub extern "efiapi" fn bsearch(key: *const u8, base: *const u8, count: usize, by
 // The environment and other programs.
 
 pub extern "efiapi" fn getenv(name: *const u8) -> Word {
-    static FOUND: Global<Vec<(String, String, Word)>> = Global::new(Vec::new());
-    let name = text::narrow(name);
-    let Some(value) = process::variable(&name) else { return 0 };
-    let mut found = FOUND.get();
-    // The address holds for as long as the value is the same.
-    if let Some((.., at)) = found.iter().find(|(n, v, _)| files::same_name(n, &name) && *v == value) {
+    variable(&text::narrow(name), false)
+}
+/// The address holds for as long as the value is the same.
+pub fn variable(name: &str, wide: bool) -> Word {
+    static FOUND: Global<[Vec<(String, String, Word)>; 2]> = Global::new([const { Vec::new() }; 2]);
+    let Some(value) = process::variable(name) else { return 0 };
+    let found = &mut FOUND.get()[usize::from(wide)];
+    if let Some((.., at)) = found.iter().find(|(n, v, _)| files::same_name(n, name) && *v == value) {
         return *at;
     }
-    let at = new_narrow(&value);
-    found.push((name, value, at));
+    let at = if wide { new_wide(&value) } else { new_narrow(&value) };
+    found.push((String::from(name), value, at));
     at
 }
 pub extern "efiapi" fn getenv_s(size: *mut usize, to: *mut u8, room: usize, name: *const u8) -> i32 {
@@ -1024,7 +1026,9 @@ pub extern "efiapi" fn getenv_s(size: *mut usize, to: *mut u8, room: usize, name
 }
 /// `NAME=VALUE`, or without a value: it goes.
 pub extern "efiapi" fn putenv(text: *const u8) -> i32 {
-    let text = text::narrow(text);
+    putenv_line(&text::narrow(text))
+}
+pub fn putenv_line(text: &str) -> i32 {
     let Some((name, value)) = text.split_once('=') else {
         fail(EINVAL);
         return -1;
@@ -1034,7 +1038,7 @@ pub extern "efiapi" fn putenv(text: *const u8) -> i32 {
 pub extern "efiapi" fn putenv_s(name: *const u8, value: *const u8) -> i32 {
     putenv_as(&text::narrow(name), &text::narrow(value))
 }
-fn putenv_as(name: &str, value: &str) -> i32 {
+pub fn putenv_as(name: &str, value: &str) -> i32 {
     process::set_variable(name, Some(value).filter(|v| !v.is_empty()));
     ENVIRON.set(list(&environment(), false));
     WENVIRON.set(list(&environment(), true));

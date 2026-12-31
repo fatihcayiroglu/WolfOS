@@ -27,7 +27,7 @@ mod heap;
 #[cfg(target_arch = "x86")]
 mod short;
 #[cfg(target_arch = "x86")]
-pub use short::{SHORT_CODE, attach, call, detach, map, map_at, taken, unmap};
+pub use short::{SHORT_CODE, attach, call, detach, map, map_at, release, reserve, taken, unmap};
 
 struct Mapped;
 

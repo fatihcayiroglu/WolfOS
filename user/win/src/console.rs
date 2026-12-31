@@ -622,6 +622,17 @@ pub extern "efiapi" fn getch() -> i32 {
     }
     thread::wait(thread::FOREVER, code).map_or(-1, i32::from)
 }
+/// The next `_getch` is this one, if none waits already.
+pub extern "efiapi" fn ungetch(key: i32) -> i32 {
+    let console = &mut CONSOLE.get();
+    match u16::try_from(key) {
+        Ok(unit) if console.second.is_none() => {
+            console.second = Some(unit);
+            key
+        }
+        _ => -1,
+    }
+}
 pub extern "efiapi" fn getche() -> i32 {
     let key = getch();
     if let Some(letter) = u32::try_from(key).ok().and_then(char::from_u32).filter(|_| CONSOLE.get().second.is_none()) {

@@ -172,6 +172,17 @@ pub unsafe fn go(state: &State, vectors: *const u8) -> ! {
 pub fn fresh(rip: Word, rsp: Word) -> State {
     State { rip, flags: FLAGS, rsp, ..State::default() }
 }
+/// The registers of the function that called `stop`, by what that kept; the
+/// control words go to `vectors`.
+pub fn stopped(rsp: Word, vectors: *mut u8) -> State {
+    use crate::raw::{get, put};
+    let [words, r15, r14, r13, r12, rbp, rbx, rip] = get(rsp as *const [Word; 8]);
+    put(vectors.cast::<u16>(), (words >> 32) as u16);
+    put(vectors.wrapping_add(24).cast::<u32>(), words as u32);
+    let mut state = fresh(rip, rsp + 64);
+    [state.r[0], state.r[1], state.r[2], state.r[3], state.r[8], state.r[13]] = [r15, r14, r13, r12, rbp, rbx];
+    state
+}
 /// Where the last trap's vector registers are.
 pub fn trapped_vectors() -> *mut u8 {
     (&raw mut TRAPS).cast()

@@ -221,7 +221,6 @@ pub fn handle(name: &str) -> Option<Word> {
     loaded.modules.iter().find(|m| m.name == name).map(|m| m.base).or_else(|| library::by_name(&name))
 }
 
-/// The program's own handle.
 /// The program's file name.
 pub fn program_name() -> String {
     let base = program();
@@ -229,8 +228,25 @@ pub fn program_name() -> String {
     let path = loaded.modules.iter().find(|m| m.base == base).map_or("", |m| &m.path);
     String::from(path.rsplit('\\').next().unwrap_or(path))
 }
+/// The program's own handle.
 pub fn program() -> Word {
     LOADED.get().modules.iter().find(|m| !m.image.library).map_or(0, |m| m.base)
+}
+
+/// One that is loaded, as others are told of it.
+pub struct Known {
+    pub base: Word,
+    pub bytes: u32,
+    pub name: String,
+    pub path: String,
+}
+/// The program first, then its libraries.
+pub fn known() -> Vec<Known> {
+    let loaded = LOADED.get();
+    let mut all: Vec<&Module> = loaded.modules.iter().collect();
+    all.sort_by_key(|m| m.image.library);
+    let name = |path: &str| String::from(path.rsplit('\\').next().unwrap_or(path));
+    all.into_iter().map(|m| Known { base: m.base, bytes: m.image.size as u32, name: name(&m.path), path: m.path.clone() }).collect()
 }
 
 /// Where a module's file is.
@@ -246,6 +262,25 @@ pub fn path(handle: Word) -> Option<String> {
 /// The module an address is in, our own libraries' functions left out.
 pub fn module_at(at: Word) -> Option<Word> {
     image_at(at).map(|(base, ..)| base)
+}
+
+/// Folders `AddDllDirectory` named: libraries are looked for there last.
+static FOLDERS: Global<Vec<(Word, String)>> = Global::new(Vec::new());
+pub extern "win64" fn add_folder(path: *const u16) -> Word {
+    let path = files::full(&crate::text::wide(path));
+    if let Err(why) = files::info(&path) {
+        thread::set_error(why);
+        return 0;
+    }
+    let mut folders = FOLDERS.get();
+    let cookie = folders.last().map_or(1, |last| last.0 + 1);
+    folders.push((cookie, path));
+    cookie
+}
+pub extern "win64" fn remove_folder(cookie: Word) -> u32 {
+    let mut folders = FOLDERS.get();
+    let at = folders.iter().position(|folder| folder.0 == cookie);
+    crate::io::answer(at.map(|at| drop(folders.remove(at))).ok_or(files::error::INVALID_PARAMETER))
 }
 
 /// Load a library and what it needs, once: its handle. A file is looked for in
@@ -269,7 +304,12 @@ pub fn load(name: &str, beside: Option<&str>) -> Result<Word, Problem> {
         let program = path(0).unwrap_or_default();
         let folder = beside.or(program.rsplit_once('\\').map(|(folder, _)| folder)).unwrap_or("C:");
         let here = alloc::format!("{folder}\\{short}");
-        if files::exists(&here) { here } else { files::full(&short) }
+        let given = |here: &String| files::exists(here);
+        Some(here)
+            .filter(given)
+            .or_else(|| Some(files::full(&short)).filter(given))
+            .or_else(|| FOLDERS.get().iter().map(|(_, folder)| alloc::format!("{folder}\\{short}")).find(given))
+            .unwrap_or_else(|| files::full(&short))
     };
     if let Some(own) = own.filter(|_| !files::exists(&path)) {
         return Ok(own);
@@ -541,6 +581,7 @@ pub fn free(handle: Word) -> bool {
         if let Some(at) = loaded.modules.iter().position(|m| m.base == handle && m.users == 0) {
             let module = loaded.modules.remove(at);
             let _ = wolfos::unmap(module.base as *mut u8, (module.image.size / pe::PAGE) as u64);
+            crate::memory::forget(module.base, module.image.size as Word);
         }
     }
     true
