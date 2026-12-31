@@ -281,8 +281,11 @@ fn bad_or_unauthorized_data_paths_open_nothing() {
         assert_eq!(w.open(4, path, authorized), want as u64, "{path}");
         assert_eq!(w.open_count(), (0, 0), "{path}");
     }
-    let long = format!("/data/{}", "n".repeat(33));
-    assert_eq!(w.open(4, &long, &long), EINVAL as u64);
+    // Names may be longer than 32 bytes (ADR-0564), a path here not than 63.
+    for (len, want) in [(33, ENOENT), (57, ENOENT), (58, EINVAL)] {
+        let path = format!("/data/{}", "n".repeat(len));
+        assert_eq!(w.open(4, &path, &path), want as u64, "{len}");
+    }
     assert_eq!(w.open(0, "/data/notes.txt", "/data/notes.txt"), EINVAL as u64);
 }
 
