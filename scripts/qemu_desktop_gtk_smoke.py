@@ -25,8 +25,8 @@ SCHEMAS = "linux glib-compile-schemas /usr/share/glib-2.0/schemas"
 TEXT = "wolves write"
 # A line of the title of a window that is as high as the screen lets it.
 TITLE = 34
-# What GTK's own demonstration needs with the fonts it has here.
-WIDE = 1233
+# Inside a window as large as the screen.
+WIDE = 1278
 
 
 def title(desktop, words: str, at: int) -> int:
@@ -99,7 +99,9 @@ def use_controls(desktop, start: str, name: str) -> None:
     title(desktop, "gtk3-widget-factory", at)
     with tempfile.TemporaryDirectory(prefix="wolfos-gtk-") as tmp:
         person = Person(desktop, Path(tmp))
-        # It makes itself wider a few times, as its texts come: so wide at last.
+        # It makes itself wider a few times as its texts come, at any moment, and what
+        # is to be clicked moves with it. As large as the screen it stays where it is.
+        person.press("meta_l", "up")
         left, right = still("the controls", lambda: across(person), lambda ends: ends[1] - ends[0] == WIDE)
         window = Window(person, right - left, 727, left, 48)
         with window.changes("what is typed", (12, 238, 150, 262)):
