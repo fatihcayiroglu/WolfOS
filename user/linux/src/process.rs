@@ -13,7 +13,7 @@ use crate::{
     linux::{Answer, Linux, Stop},
     memory::Machine,
     open,
-    thread::{FOREVER, Thread, Wait},
+    thread::{FOREVER, Thread, Wait, soon},
     trap,
 };
 use wolfos::Child;
@@ -137,7 +137,7 @@ impl Linux {
         let board = family::found()?;
         if !board.begin() {
             // Another one is being made; the way is one's at a time.
-            return Err(Stop::Wait(Wait { until: FOREVER, outside: true }));
+            return Err(Stop::Wait(Wait { until: FOREVER, looks: soon() }));
         }
         let borrows = flags & clone::VM != 0 && self.threads.len() == 1;
         let made = self.make(&board, flags, [stack, child_tid, tls], borrows);
@@ -213,6 +213,11 @@ impl Linux {
         out.number(MAGIC)?;
         out.text(&self.here.clone())?;
         out.text(&crate::files::program())?;
+        out.number(self.words.len() as u64)?;
+        for word in &self.words {
+            out.number(word.len() as u64)?;
+            out.give(word)?;
+        }
         let me = self.me();
         let (mask, stack) = (me.mask, me.stack);
         let known = [self.mask.into(), self.brk.0, self.brk.1, self.missing.is_some().into(), mask, stack.at, stack.size, state.rip, state.flags, state.rsp];
@@ -268,6 +273,12 @@ impl Linux {
         }
         let here = way.text("")?;
         crate::files::set_program(&way.text("")?);
+        let mut words = Vec::new();
+        for _ in 0..way.number(0)? {
+            let mut word = vec![0; way.number(0)? as usize];
+            way.bytes(&mut word)?;
+            words.push(word);
+        }
         let mut known = [0; 10 + 4 + 15];
         for number in &mut known {
             *number = way.number(0)?;
@@ -275,6 +286,7 @@ impl Linux {
         let [mask, brk, brk_end, missing, blocked, stack_at, stack_size, rip, flags, rsp, fs, clear, tell, borrows, ..] = known;
         let mut linux = Self::new(missing != 0);
         (linux.here, linux.mask, linux.brk, linux.borrows) = (here, mask as u32, (brk, brk_end), borrows != 0);
+        linux.words = words;
         let mut state = State { rip, flags, rsp, ..State::default() };
         state.r.copy_from_slice(&known[14..]);
         for action in &mut linux.actions {
@@ -336,7 +348,7 @@ impl Linux {
             self.lent = Some(Lent { memory: false, ..lent });
         }
         if same && matches!(child.stage, Stage::Copy | Stage::Returning) {
-            return Err(Stop::Wait(Wait { until: FOREVER, outside: true }));
+            return Err(Stop::Wait(Wait { until: FOREVER, looks: soon() }));
         }
         self.lent = None;
         Ok(lent.pid.into())
@@ -482,7 +494,7 @@ impl Linux {
         const NOHANG: u64 = 1;
         let (board, ended) = self.child(i64::from(which as i32))?;
         let Some(member) = ended else {
-            return if options & NOHANG != 0 { Ok(0) } else { Err(Stop::Wait(Wait { until: FOREVER, outside: true })) };
+            return if options & NOHANG != 0 { Ok(0) } else { Err(Stop::Wait(Wait { until: FOREVER, looks: soon() })) };
         };
         if status != 0 {
             self.put(status, member.status)?;
@@ -517,7 +529,7 @@ impl Linux {
             (out[4], out[5]) = (member.pid, wolfos_linuxabi::record::PERSON);
             out[6] = if killed != 0 { killed } else { member.status >> 8 };
         } else if options & NOHANG == 0 {
-            return Err(Stop::Wait(Wait { until: FOREVER, outside: true }));
+            return Err(Stop::Wait(Wait { until: FOREVER, looks: soon() }));
         }
         if info != 0 {
             self.put(info, out)?;

@@ -153,6 +153,8 @@ impl Address {
 /// `peek` must not consume until `consume` is called.
 pub trait Backend {
     fn network(&self) -> Network;
+    /// How much came from there so far (`rest.rs`).
+    fn news(&self) -> u64 { 0 }
     /// Follow the hardware and the clock.
     fn poll(&mut self) {}
     /// The user's switch and the firewall's rules from now on; `mask` tells
@@ -344,6 +346,10 @@ impl<const SLOTS: usize> Service<SLOTS> {
         self.permissions.allows(pid, Permission::Network)
     }
 
+    /// It changes when something came that may be for `pid`.
+    pub fn news(&self, pid: u64, backend: &(impl Backend + ?Sized)) -> u64 {
+        if self.connections.iter().flatten().any(|c| c.pid == pid) { backend.news() } else { 0 }
+    }
     pub fn retire(&mut self, pid: u64, backend: &mut (impl Backend + ?Sized)) {
         self.end(backend, |c| c.pid == pid);
         let _ = self.permissions.retire(pid);
@@ -561,6 +567,7 @@ mod tests {
     }
     impl Backend for Net {
         fn network(&self) -> Network { self.online }
+        fn news(&self) -> u64 { 5 }
         fn decide(&mut self, policy: &Policy, mask: &dyn Fn(usize) -> Option<Mask>) {
             self.decided.push((policy.off, core::array::from_fn(mask)));
         }
@@ -736,6 +743,15 @@ mod tests {
         assert_eq!(s.call(A, SYS_NET_STATUS, [2, h, 0], &mut net, &mut m), 6);
         assert_eq!(s.call(A, SYS_NET_CLOSE, [h, 0, 0], &mut net, &mut m), 0);
         assert_eq!(s.call(A, SYS_NET_CLOSE, [h, 0, 0], &mut net, &mut m), no(Error::BadHandle));
+    }
+
+    #[test]
+    fn the_network_has_news_only_for_who_has_a_connection() {
+        let (mut s, mut net, mut m) = setup();
+        let h = s.call(A, SYS_NET_CONNECT, [0, 11, 80], &mut net, &mut m);
+        assert_eq!([A, B].map(|pid| s.news(pid, &net)), [5, 0]);
+        s.call(A, SYS_NET_CLOSE, [h, 0, 0], &mut net, &mut m);
+        assert_eq!(s.news(A, &net), 0);
     }
 
     #[test]

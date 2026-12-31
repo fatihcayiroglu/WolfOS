@@ -19,7 +19,7 @@ README = b"WolfOS boot files are read-only. Built-in applications: /system/apps.
 PROGRAM_SOURCE = Path(__file__).resolve().parent.parent / "kernel" / "src" / "user_app.rs"
 FILES_SOURCE = PROGRAM_SOURCE.with_name("wolf_files.rs")
 APPS_PATH = "/system/apps"
-LIST_BYTES = 256  # SYS_LIST ABI and wolf_each_entry's buffer.
+LIST_BYTES = 1024  # The wide buffer, which the SDKs give (ADR-0564).
 
 
 def builtin_programs(source):

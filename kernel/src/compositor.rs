@@ -697,6 +697,30 @@ impl<'a, const N: usize> Compositor<'a, N> {
         Ok(())
     }
 
+    /// Give a window another size and `detail`. With the same detail what it
+    /// shows stays, from its top-left corner on; what is new is `clear`.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn resize_kept(&mut self, id: u32, (width, height): (u32, u32), detail: u16, clear: u32) -> Result<(), Error> {
+        let index = self.find(id)?;
+        let window = self.window_mut(index);
+        let row = |units| detailed(units, detail) as usize;
+        let ((from_w, from_h), (to_w, to_h)) = ((row(window.width), row(window.height)), (row(width), row(height)));
+        let kept = if window.detail == detail { from_h.min(to_h) } else { 0 };
+        if let Some(pixels) = window.pixels.editable()
+            && pixels.len() >= to_w * to_h
+        {
+            // In place: longer rows from the last one up, shorter from the first
+            // one down, so that none is written over before it is moved.
+            let mut keep = |y: usize| {
+                pixels.copy_within(y * from_w..y * from_w + from_w.min(to_w), y * to_w);
+                pixels[y * to_w..(y + 1) * to_w].iter_mut().skip(from_w).for_each(|pixel| *pixel = clear);
+            };
+            if to_w > from_w { (0..kept).rev().for_each(&mut keep) } else { (0..kept).for_each(&mut keep) }
+            pixels[kept * to_w..to_w * to_h].fill(clear);
+        }
+        self.resize_detailed(id, (width, height), detail, |_, _| {})
+    }
+
     /// Give a window's image `detail` pixels to a hundred units. What it
     /// shows stays, coarser or in larger squares, until it is drawn again.
     #[cfg(any(test, wolfos_desktop))]
@@ -1298,6 +1322,40 @@ mod tests {
             depth: None,
         };
         c.compose(&mut target).unwrap()
+    }
+
+    #[test]
+    fn a_window_of_another_size_keeps_what_it_shows() {
+        const CLEAR: u32 = 0xff00_0001;
+        let mark = |x: usize, y: usize| 0xff00_0000 | (x as u32 + 1) << 8 | (y as u32 + 1) << 16;
+        for detail in [100u16, 200] {
+            for (to_w, to_h) in [(9, 7), (3, 9), (9, 2), (2, 3), (5, 8), (8, 4)] {
+                let row = |units: u32| (units * u32::from(detail) / 100) as usize;
+                let mut pixels = vec![0xff77_7777u32; 400];
+                let mut wm = Compositor::<2>::new(32, 32, 0xff00_0000).unwrap();
+                wm.add_editable(1, 0, 0, 5, 4, &mut pixels, true).unwrap();
+                wm.set_detail(1, detail).unwrap();
+                wm.edit(1, |pixels, wide| {
+                    for (at, pixel) in pixels.iter_mut().enumerate().take(row(5) * row(4)) {
+                        *pixel = mark(at % wide as usize, at / wide as usize);
+                    }
+                    None
+                })
+                .unwrap();
+                wm.resize_kept(1, (to_w, to_h), detail, CLEAR).unwrap();
+                assert_eq!(wm.bounds(1), Ok((0, 0, to_w, to_h)));
+                for (at, &pixel) in wm.pixels(1).unwrap().iter().enumerate().take(row(to_w) * row(to_h)) {
+                    let (x, y) = (at % row(to_w), at / row(to_w));
+                    assert_eq!(pixel, if x < row(5) && y < row(4) { mark(x, y) } else { CLEAR }, "{to_w}x{to_h} at {x}, {y}");
+                }
+                // What has other pixels to a unit is drawn anew.
+                wm.resize_kept(1, (4, 4), 300, CLEAR).unwrap();
+                assert!(wm.pixels(1).unwrap()[..12 * 12].iter().all(|&pixel| pixel == CLEAR));
+                // One there is no room for changes nothing.
+                assert_eq!(wm.resize_kept(1, (30, 30), 100, 0), Err(Error::InvalidImage));
+                assert!(wm.pixels(1).unwrap()[..12 * 12].iter().all(|&pixel| pixel == CLEAR));
+            }
+        }
     }
 
     #[test]

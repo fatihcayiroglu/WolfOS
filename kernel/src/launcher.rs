@@ -7,6 +7,7 @@
 //! It opens from the Wolf button or a tap of Left GUI. Pure:
 //! no devices, no allocation; the desk draws `text` into a terminal window.
 
+pub use wolfos_model::file_kinds::From;
 use wolfos_model::icons::Icon;
 use wolfos_model::marks::Row;
 use wolfos_model::speech::Language;
@@ -113,12 +114,14 @@ const QUERY: usize = 32;
 /// Room for `text`.
 pub const TEXT: usize = 2048;
 
+/// Where WolfLinux has a file for each of its programs, called as the menu shows them.
+pub const LINUX: &str = "data/linux/var/lib/wolfos/menu";
+
 #[derive(Clone, Copy)]
 struct Name {
     text: [u8; NAME],
     len: u8,
-    /// In /apps, not one that came with WolfOS.
-    file: bool,
+    from: From,
 }
 
 /// Large: keep it static.
@@ -140,7 +143,7 @@ pub struct Menu {
 
 impl Menu {
     pub const fn new() -> Self {
-        Self { words: Language::English, selected: 0, query: [0; QUERY], typed: 0, programs: [Name { text: [0; NAME], len: 0, file: false }; PROGRAMS], count: 0, tab: 0, about: 0, acts: [""; ACTS] }
+        Self { words: Language::English, selected: 0, query: [0; QUERY], typed: 0, programs: [Name { text: [0; NAME], len: 0, from: From::Own }; PROGRAMS], count: 0, tab: 0, about: 0, acts: [""; ACTS] }
     }
 
     /// As it is when it opens: nothing typed, and no programs yet.
@@ -169,22 +172,21 @@ impl Menu {
         if self.about == 0 { 2 + SHOWN } else { 1 + self.about }
     }
 
-    /// There is a program `name`: one that came with WolfOS, or the file of
-    /// that name without its ending in /apps.
-    pub fn add(&mut self, name: &str, file: bool) {
+    /// There is a program `name`; a file in /apps is without its ending.
+    pub fn add(&mut self, name: &str, from: From) {
         if let Some(place) = self.programs.get_mut(self.count)
             && name.len() <= NAME
         {
             place.text[..name.len()].copy_from_slice(name.as_bytes());
-            (place.len, place.file) = (name.len() as u8, file);
+            (place.len, place.from) = (name.len() as u8, from);
             self.count += 1;
         }
     }
 
-    /// The name of program `n`, and whether it is a file.
-    pub fn program(&self, n: usize) -> Option<(&str, bool)> {
+    /// The name of program `n`, and where it is from.
+    pub fn program(&self, n: usize) -> Option<(&str, From)> {
         let name = self.programs[..self.count].get(n)?;
-        Some((core::str::from_utf8(&name.text[..usize::from(name.len)]).ok()?, name.file))
+        Some((core::str::from_utf8(&name.text[..usize::from(name.len)]).ok()?, name.from))
     }
 
     pub fn query(&self) -> &str {
@@ -215,7 +217,7 @@ impl Menu {
         let programs = (0..if self.about == 0 { self.count } else { 0 }).filter(move |&n| match tab {
             _ if !query.is_empty() => true,
             0 => false,
-            tab => self.programs[n].file == (tab == 2),
+            tab => (self.programs[n].from != From::Own) == (tab == 2),
         });
         let entries = ENTRIES.iter().filter(move |_| own).map(|&(_, entry)| entry).chain(programs.map(Entry::Program));
         acts.chain(entries.filter(move |&entry| query.is_empty() || unicode_text::contains(self.label(entry), query) || unicode_text::contains(self.written(entry), query)))
@@ -462,7 +464,7 @@ mod tests {
         let mut menu = Menu::new();
         menu.open();
         for name in ["calc", "ls", "Şablon", "calendar"] {
-            menu.add(name, name == "calendar");
+            menu.add(name, if name == "calendar" { From::File } else { From::Own });
         }
         let labels = |menu: &Menu| {
             let (rows, count) = menu.shown();
@@ -475,7 +477,7 @@ mod tests {
         // The capital does not matter, and the first found is chosen.
         assert_eq!((labels(&menu), menu.selected), (vec!["calc".into(), "calendar".into()], 0));
         assert_eq!(menu.key(UP, true), Choice::Moved);
-        assert_eq!((menu.key(ENTER, true), menu.program(3)), (Choice::Chosen(Entry::Program(3)), Some(("calendar", true))));
+        assert_eq!((menu.key(ENTER, true), menu.program(3)), (Choice::Chosen(Entry::Program(3)), Some(("calendar", From::File))));
         let mut out = [0u8; TEXT];
         let n = menu.text(&mut out).unwrap();
         let text = core::str::from_utf8(&out[..n]).unwrap();
@@ -498,7 +500,7 @@ mod tests {
         assert_eq!((menu.key(RIGHT, true), labels(&menu)), (Choice::Moved, vec!["calc".into(), "ls".into(), "Şablon".into()]));
         assert_eq!((menu.click(1 + SHOWN, menu.tab_at(2).0), labels(&menu)), (Choice::Moved, vec!["calendar".into()]));
         assert_eq!((menu.key(RIGHT, true), menu.tab, menu.key(LEFT, true), menu.tab), (Choice::Moved, 0, Choice::Moved, 2));
-        for n in 0..20 { menu.add(&format!("own{n:02}"), false); }
+        for n in 0..20 { menu.add(&format!("own{n:02}"), From::Own); }
         menu.key(LEFT, true);
         for _ in 0..12 { menu.key(DOWN, true); }
         assert_eq!((labels(&menu).len(), labels(&menu).last().unwrap().as_str()), (SHOWN, "own09"));
@@ -508,7 +510,7 @@ mod tests {
             assert!(menu.tab_at(2).1 <= COLS);
         }
         menu.words = Language::English;
-        for n in 0..2 * PROGRAMS { menu.add(&format!("漢字の名前{n}"), true); }
+        for n in 0..2 * PROGRAMS { menu.add(&format!("漢字の名前{n}"), From::File); }
         menu.key(ESCAPE, true);
         while menu.write("漢".as_bytes()) {}
         assert!(menu.query().len() <= QUERY && menu.text(&mut out).is_some());

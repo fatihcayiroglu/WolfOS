@@ -36,7 +36,7 @@ use wolfos_model::clipboard;
 use wolfos_model::console_input;
 use wolfos_model::questions;
 use wolfos_model::power_policy;
-use wolfos_model::{font_service, random_service};
+use wolfos_model::{font_service, random_service, rest};
 use wolfos_model::screen_modes::SCREENS;
 use wolfos_model::screenshot::Shot;
 use wolfos_model::speech::Speaker;
@@ -494,6 +494,9 @@ impl app_files::Store for DeskFiles<'_, '_> {
     fn changed(&mut self, path: &str) -> Option<u64> {
         self.0.entry_date(path)
     }
+    fn volume_room(&mut self) -> Option<(u64, u64)> {
+        self.0.files().room_kib()
+    }
     fn ready(&mut self, who: u64, path: &str) -> bool {
         self.0.ready(who, path)
     }
@@ -568,6 +571,9 @@ impl win_calls::Windows for DeskWindows<'_, '_> {
     }
     fn size(&mut self, pid: u64, handle: u64, width: u32, height: u32) -> Result<(), win_calls::Refused> {
         self.0.program_size(pid, handle, width, height).map_err(refused)
+    }
+    fn most(&self) -> (u32, u32) {
+        self.0.program_most()
     }
     fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; win_calls::EVENT_BYTES]>, win_calls::Refused> {
         Ok(self.0.program_event(pid, handle).map_err(refused)?.map(|event| event.bytes))
@@ -1160,6 +1166,15 @@ fn log_gpu() {
 }
 
 /// The processor report on serial, after the shell's `smp` (ADR-0366).
+/// What each process used so far, at this tick (ADR-0567).
+fn log_processes() {
+    let now = user_app::ticks();
+    user_app::each(|p| serial::write_fmt(format_args!(
+        "WOLFOS_APP_USE pid={} name={} now={now} ticks={} syscalls={} frames={}\n",
+        p.pid, p.name.as_str(), p.ticks, p.syscalls, p.frames,
+    )));
+}
+
 fn log_smp() {
     let report = user_app::smp_report();
     serial::write_fmt(format_args!(
@@ -1447,6 +1462,18 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
             let memory: &mut dyn app_files::UserMemory = &mut memory;
             let value = font_service::call(request.args, crate::start_medium::fonts(), memory);
             let _ = user_app::answer(request.pid, value);
+            continue;
+        }
+        if request.number == rest::SYS_REST {
+            let may = in_terminal(desk, request.pid);
+            let [windows, keys] = desk.news(request.pid, may);
+            let services = services.borrow();
+            // SAFETY: boot CPU only; the desktop alone serves calls.
+            let (ports, children) = unsafe { ((*(&raw const PORTS)).news(request.pid), (*(&raw const CHILDREN)).news(request.pid)) };
+            let number = rest::number([windows, keys, ports, children, services.network.news(request.pid, services.link)]);
+            if let Some(value) = rest::call(request.args, (request.since, now), number) {
+                let _ = user_app::answer(request.pid, value);
+            }
             continue;
         }
         if win_calls::is_window_call(request.number) {
@@ -1802,6 +1829,11 @@ fn machine() -> crate::desktop_shell::Machine {
         // The Makefile names the commit; a build outside it says so.
         build: option_env!("WOLFOS_COMMIT").filter(|commit| !commit.is_empty()).unwrap_or("unknown"),
         disks: if cfg!(feature = "live-usb") { "live" } else { "ram_or_legacy_ide" },
+        lint0: crate::ap_desktop::local_interrupts().map_or("", |(lint0, _)| match (lint0 & 1 << 16 != 0, lint0 >> 8 & 0b111) {
+            (true, _) => "masked",
+            (false, 0b111) => "external",
+            _ => "other",
+        }),
         ..Default::default()
     };
     // Only the protected desktop sets the clock up whatever the flavor.
@@ -2395,6 +2427,9 @@ fn ran(
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
         if name == "smp" {
             log_smp();
+        }
+        if name == "ps" {
+            log_processes();
         }
         if name == "gpu" {
             log_gpu();
@@ -3218,6 +3253,12 @@ fn session(
         serial::write_fmt(format_args!(
             "WOLFOS_BUILD commit={} clock={} disks={}\n", machine.build, named(machine.clock), machine.disks,
         ));
+        // The keyboard, mouse and clock come from the 8259 through LINT0 as
+        // an external interrupt; a firmware that masks it or routes the 8259
+        // through the I/O APIC instead leaves them silent. Said, not changed.
+        if let Some((lint0, lint1)) = crate::ap_desktop::local_interrupts() {
+            serial::write_fmt(format_args!("WOLFOS_LAPIC_LINT lint0={lint0:#x} lint1={lint1:#x} lint0_is={}\n", machine.lint0));
+        }
     }
     serial::write_fmt(format_args!(
         "WOLFOS_DESKTOP_READY width={} height={} at={},{} terminal={tx},{ty} monitor={mx},{my} settings={sx},{sy} keyboard={keyboard} pointer={} layout={} focus={}\n",

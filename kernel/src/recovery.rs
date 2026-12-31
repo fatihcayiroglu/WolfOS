@@ -152,7 +152,7 @@ pub fn explain(cause: &Cause, trusted_keys: usize, out: &mut impl Write) -> fmt:
 #[path = "recovery_path_contract.rs"]
 mod recovery_path_contract;
 
-/// WolfFS permits eight 32-byte names separated by seven slashes.
+/// As long as a path in WolfFS is.
 pub const MAX_PATH_BYTES: usize = recovery_path_contract::MAX_PATH_BYTES;
 /// Every path byte can require escaping, plus quotes and the longest command.
 pub const MAX_LINE: usize = 2 * MAX_PATH_BYTES + 112;
@@ -1298,7 +1298,7 @@ mod tests {
 
     #[test]
     fn pinned_arguments_preserve_exact_paths_and_refuse_bad_metadata() {
-        let deepest = vec!["\\\"".repeat(16); 8].join("/");
+        let deepest = vec![["\\\""; 127].concat() + "x"; 4].join("/");
         assert_eq!(deepest.len(), MAX_PATH_BYTES);
         let mut quoted = String::new();
         quote_path(&deepest, &mut quoted).unwrap();
@@ -1337,8 +1337,8 @@ mod tests {
 
     #[test]
     fn quoted_paths_round_trip_and_refuse_malformed_syntax() {
-        let segment = "\\\"".repeat(16);
-        let deepest = vec![segment; 8].join("/");
+        let segment = "\\\"".repeat(127) + "x";
+        let deepest = vec![segment; 4].join("/");
         assert_eq!(deepest.len(), MAX_PATH_BYTES);
         for path in [" leading and trailing ", r#"a\"b/c"#, deepest.as_str()] {
             let mut encoded = String::new();

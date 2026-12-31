@@ -465,6 +465,9 @@ pub fn is_token(handle: Word) -> bool {
     handle == TOKEN
 }
 pub extern "win64" fn token_information(token: Word, what: u32, to: *mut u8, room: u32, needed: *mut u32) -> u32 {
+    if is_token(token) && what == 1 {
+        return crate::sid::person(to, room, needed);
+    }
     let value: u32 = match (is_token(token), what) {
         (false, _) => {
             crate::thread::set_error(INVALID_HANDLE);
@@ -517,6 +520,10 @@ const PRIVILEGES: [&str; 34] = [
     "SeSystemEnvironment", "SeChangeNotify", "SeRemoteShutdown", "SeUndock", "SeSyncAgent", "SeEnableDelegation", "SeManageVolume", "SeImpersonate", "SeCreateGlobal", "SeTrustedCredManAccess",
     "SeRelabel", "SeIncreaseWorkingSet", "SeTimeZone", "SeCreateSymbolicLink",
 ];
+pub extern "win64" fn privilege_a(_system: *const u8, name: *const u8, to: *mut Word) -> u32 {
+    let name: alloc::vec::Vec<u16> = crate::text::narrow(name).encode_utf16().chain([0]).collect();
+    privilege_w(core::ptr::null(), name.as_ptr(), to)
+}
 pub extern "win64" fn privilege_w(_system: *const u16, name: *const u16, to: *mut Word) -> u32 {
     let name = crate::text::wide(name);
     let found = PRIVILEGES.iter().position(|p| name.strip_suffix("Privilege").is_some_and(|n| n.eq_ignore_ascii_case(p)));

@@ -56,7 +56,7 @@ use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
 use wolfos_model::speech::Language;
 use wolfos_model::desk_words as words;
-use wolfos_model::file_kinds::{BEGIN, KIND, kind, run_by, shown_by};
+use wolfos_model::file_kinds::{BEGIN, KIND, application, kind, run_by, shown_by};
 use wolfos_model::gpt::{self, Extent};
 use wolfos_model::boot_slots::Manifest;
 #[cfg(any(test, wolfos_desktop))]
@@ -1252,6 +1252,15 @@ impl<'a> Files<'a> {
         if self.archive_path(path) {
             return None;
         }
+        if let Some((program, within)) = application(name) {
+            let (mut inner, mut len) = ([0; PATH_BYTES], 0);
+            for part in [path, "/", within] {
+                inner.get_mut(len..len + part.len())?.copy_from_slice(part.as_bytes());
+                len += part.len();
+            }
+            let inner = core::str::from_utf8(&inner[..len]).ok()?;
+            return self.volume.as_ref()?.find(inner).filter(|entry| entry.is_dir()).map(|_| program);
+        }
         shown_by(name).or_else(|| {
             let mut begin = [0; BEGIN];
             let len = self.volume.as_ref()?.begins(&mut self.disk, &mut self.scratch, path, &mut begin).ok()?;
@@ -1640,6 +1649,13 @@ impl<'a> Files<'a> {
     /// The volume's size in KiB.
     pub fn capacity_kib(&self) -> u64 {
         (self.disk.blocks() * BLOCK as u64) / 1024
+    }
+
+    /// KiB of the volume: all, and free.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn room_kib(&self) -> Option<(u64, u64)> {
+        let (_, _, free) = self.summary()?;
+        Some((self.capacity_kib(), free * BLOCK as u64 / 1024))
     }
 
     /// `name` joined to the folder shown.
@@ -2416,6 +2432,8 @@ impl<'a> Files<'a> {
                 if core::mem::replace(&mut self.top, top) == top { Event::None } else { Event::Changed }
             }
             ENTER | KEYPAD_ENTER if self.viewing.is_none() => match self.selected_entry() {
+                // An application for macOS is a folder: it is started. Shift opens it.
+                Some(entry) if entry.is_dir() && !self.shift && self.selected_path().and_then(|path| self.program_for(path.as_str())).is_some() => self.open(entry),
                 Some(entry) if entry.is_dir() => {
                     if entry.read_only() {
                         self.archive_dir = match (self.archive_dir, entry.name()) {
@@ -2808,7 +2826,7 @@ impl<'a> Files<'a> {
             Note::Reading => (b" Reading ", self.waits.map(|waits| waits.1), b" from the disk..."),
             Note::Created => (b" Created.", None, kept),
             Note::Renamed => (b" Renamed.", None, kept),
-            Note::Refused(Error::BadName) => (b" Not done: names are 1 to 32 characters, no '/'.", None, b""),
+            Note::Refused(Error::BadName) => (b" Not done: the name is empty, too long or has '/' in it.", None, b""),
             Note::Refused(Error::IsADirectory) => (b" Not done: a folder of the archive can't be copied.", None, b""),
             Note::Refused(Error::BufferTooSmall) => (b" Not done: file exceeds the operation buffer.", None, b""),
             Note::Refused(Error::ReadOnly) => (b" Not done: the mount is read-only.", None, b""),
@@ -3427,6 +3445,29 @@ mod tests {
     }
 
     #[test]
+    fn an_application_for_macos_is_started_and_shift_opens_its_folder() {
+        let mut files = started();
+        for folder in ["notes/Calc.app", "notes/Calc.app/Contents", "notes/Calc.app/Contents/MacOS", "notes/Empty.app"] {
+            files.make_folder(folder).unwrap();
+        }
+        assert_eq!(["notes/Calc.app", "notes/Empty.app", "notes/Calc.app/Contents", "notes/none.app"].map(|path| files.program_for(path)), [Some("mac"), None, None, None]);
+        assert_eq!((files.key(DOWN, true, b""), files.key(ENTER, true, b"")), (Event::Changed, Event::Changed));
+        while files.selected_path().unwrap().as_str() != "notes/Calc.app" { files.key(DOWN, true, b""); }
+        assert_eq!(files.key(ENTER, true, b""), Event::Show("mac"));
+        let mut path = [0; PATH_BYTES];
+        assert_eq!(files.shown_path(&mut path), Some("notes/Calc.app"));
+        files.shift = true;
+        assert_eq!(files.key(ENTER, true, b""), Event::Changed);
+        assert_eq!(names(&files), ["Contents/"]);
+        // One with nothing to start is a plain folder.
+        files.shift = false;
+        files.key(BACKSPACE, true, b"");
+        while files.selected_path().unwrap().as_str() != "notes/Empty.app" { files.key(DOWN, true, b""); }
+        assert_eq!(files.key(ENTER, true, b""), Event::Changed);
+        assert_eq!(names(&files), [""; 0]);
+    }
+
+    #[test]
     fn keys_browse_folders_and_open_files_with_checked_contents() {
         let mut files = started();
         assert_eq!(files.key(DOWN, false, b""), Event::None);
@@ -3615,7 +3656,7 @@ mod tests {
         // Slashes are not typed; an empty name is refused; Escape cancels.
         files.key(KEY_N, true, b"n");
         assert_eq!(answer(&mut files, "///"), Event::Failed(Error::BadName));
-        assert!(note_row(&files).contains("no '/'"));
+        assert!(note_row(&files).contains("the name is empty"));
         files.key(KEY_N, true, b"n");
         files.key(0x04, true, b"x");
         assert_eq!(files.key(ESCAPE, true, b"\x1b"), Event::Changed);
@@ -3643,9 +3684,9 @@ mod tests {
         assert!(names(&files).contains(&"atxt/".to_string()));
         // More than a name holds is not taken, and never cut in a letter.
         files.key(KEY_N, true, b"");
-        files.key(0x04, true, "日".repeat(20).as_bytes());
+        files.key(0x04, true, "日".repeat(100).as_bytes());
         assert_eq!(files.key(ENTER, true, b"\r"), Event::Committed);
-        assert!(names(&files).contains(&format!("{}/", "日".repeat(10))));
+        assert!(names(&files).contains(&format!("{}/", "日".repeat(85))));
     }
 
     #[test]

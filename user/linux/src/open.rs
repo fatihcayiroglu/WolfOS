@@ -5,7 +5,7 @@ use core::cell::{Cell, RefCell};
 
 use crate::{
     shared::Source,
-    event::{Timer, Watch},
+    event::{Noted, Timer, Watch},
     family,
     files::{self, Body, How, What},
     folder::Folder,
@@ -14,7 +14,7 @@ use crate::{
     process::{Out, Way},
     socket::Socket,
     terminal,
-    thread::Wait,
+    thread::{FOREVER, Wait, soon},
 };
 use wolfos_linuxabi::{
     PAGE,
@@ -34,8 +34,12 @@ pub mod flag {
     pub const APPEND: u64 = 0o2000;
     pub const NONBLOCK: u64 = 0o4000;
     pub const DIRECTORY: u64 = 0o200_000;
+    pub const NOFOLLOW: u64 = 0o400_000;
     pub const CLOEXEC: u64 = 0o2_000_000;
     pub const PATH: u64 = 0o10_000_000;
+    // Of `fstatat` and those like it.
+    pub const SYMLINK_NOFOLLOW: u64 = 0x100;
+    pub const EMPTY_PATH: u64 = 0x1000;
 }
 
 pub enum Kind {
@@ -50,6 +54,8 @@ pub enum Kind {
     Timer(Timer),
     /// `epoll`
     Watch(Watch),
+    /// `inotify`
+    Notes(Noted),
 }
 
 /// What `open` gave: shared by all numbers that were made from it.
@@ -99,17 +105,19 @@ impl Open {
         let used = &self.used[usize::from(writes)];
         used.set(used.get() + 1);
     }
-    /// Whether it changes without this process doing anything.
-    pub fn is_outside(&self) -> bool {
-        match &self.kind {
+    /// When it is looked at again (`Wait`).
+    pub fn looks(&self) -> u64 {
+        let outside = match &self.kind {
             Kind::Reads(pipe) => pipe.shared().is_some(),
             Kind::Writes(pipe) => pipe.shared().is_some(),
-            Kind::Socket(socket) => socket.is_outside(),
-            Kind::Timer(_) => true,
+            Kind::Socket(socket) => return socket.looks(),
+            Kind::Timer(timer) => return timer.rings(),
             Kind::Device(Device::Terminal) => terminal::is_there(),
-            Kind::Watch(watch) => watch.is_outside(),
+            Kind::Watch(watch) => return watch.looks(),
+            Kind::Notes(noted) => return noted.looks(),
             _ => false,
-        }
+        };
+        if outside { soon() } else { FOREVER }
     }
     /// It changes when something new came.
     pub fn came(&self) -> u64 {
@@ -119,6 +127,7 @@ impl Open {
             Kind::Socket(socket) => socket.came(),
             Kind::Timer(timer) => timer.rung(),
             Kind::Device(Device::Terminal) => terminal::came(self),
+            Kind::Notes(noted) => noted.came(),
             _ => 0,
         }
     }
@@ -136,6 +145,7 @@ impl Open {
             Kind::Socket(socket) => socket.ready(),
             Kind::Timer(timer) => if timer.rung() != 0 { IN } else { 0 },
             Kind::Watch(watch) => if watch.is_ready() { IN } else { 0 },
+            Kind::Notes(noted) => if noted.held() != 0 { IN } else { 0 },
             Kind::Device(Device::Terminal) => if terminal::is_ready() { IN | OUT } else { OUT },
             _ => IN | OUT,
         }
@@ -167,7 +177,8 @@ pub const MOST: usize = 1024;
 /// What a kind is called for a process that is a copy.
 const TIMER: u64 = 6;
 const WATCH: u64 = 7;
-const SOCKET: u64 = 8;
+const NOTES: u64 = 8;
+const SOCKET: u64 = 9;
 
 impl Table {
     pub fn new() -> Self {
@@ -268,6 +279,7 @@ impl Table {
                     (next, every) => (TIMER, next, every),
                 },
                 Kind::Watch(_) => (WATCH, 0, 0),
+                Kind::Notes(_) => (NOTES, 0, 0),
             };
             out.text(&open.full)?;
             for number in [kind, a, b, open.flags.get(), open.at.get()] {
@@ -280,8 +292,10 @@ impl Table {
             out.number(at.map_or(0, |(at, closes)| (at as u64 + 1) << 1 | u64::from(closes)))?;
         }
         for open in &opens {
-            if let Kind::Watch(watch) = &open.kind {
-                watch.show(out, |other| opens.iter().position(|open| Rc::ptr_eq(open, other)))?;
+            match &open.kind {
+                Kind::Watch(watch) => watch.show(out, |other| opens.iter().position(|open| Rc::ptr_eq(open, other)))?,
+                Kind::Notes(noted) => noted.show(out)?,
+                _ => {}
             }
         }
         Ok(())
@@ -309,6 +323,7 @@ impl Table {
                 (5, _) => Kind::Count(Cell::new(a), b != 0),
                 (TIMER, _) => Kind::Timer(Timer::of(a, b)),
                 (WATCH, _) => Kind::Watch(Watch::default()),
+                (NOTES, _) => Kind::Notes(Noted::default()),
                 (SOCKET.., _) => {
                     let (reads, writes) = (a.checked_sub(1).map(|n| Reader::new(pipe(n))), b.checked_sub(1).map(|n| Writer::new(pipe(n))));
                     Kind::Socket(Rc::new(Socket::copied(kind - SOCKET, reads, writes)))
@@ -332,8 +347,10 @@ impl Table {
             entries.push(((at >> 1) as usize).checked_sub(1).and_then(|n| opens.get(n)).map(|open| Entry { open: open.clone(), closes: at & 1 != 0 }));
         }
         for open in &opens {
-            if let Kind::Watch(watch) = &open.kind {
-                watch.shown(way, &opens)?;
+            match &open.kind {
+                Kind::Watch(watch) => watch.shown(way, &opens)?,
+                Kind::Notes(noted) => noted.shown(way)?,
+                _ => {}
             }
         }
         Ok(Self(entries))
@@ -350,24 +367,28 @@ const HERE: i32 = -100;
 /// How much one call reads or writes.
 pub const PART: u64 = 1 << 20;
 
+/// Out of a folder that a link goes to is not out of where the link is.
+fn joined(here: &str, text: &str) -> Result<String, u64> {
+    if text.split('/').any(|part| part == "..") { files::follow(here, text, false) } else { Ok(path::full(here, text)) }
+}
+
 impl Linux {
-    /// A path the program gave with the folder it is in.
-    pub fn path(&mut self, folder: u64, at: u64) -> Result<String, u64> {
+    /// A path the program gave with the folder it is in, without links in it; the `last`
+    /// one stays if it is meant itself.
+    pub fn real_path(&mut self, folder: u64, at: u64, last: bool) -> Result<String, u64> {
         let text = self.text(at)?;
-        if text.is_empty() {
-            return Err(ENOENT);
-        }
-        self.within(folder, &text)
+        let full = if text.is_empty() { Err(ENOENT) } else { self.within(folder, &text) }?;
+        files::follow("/", &full, last || text.ends_with('/'))
     }
     fn within(&mut self, folder: u64, text: &str) -> Result<String, u64> {
         if text.starts_with('/') || folder as i32 == HERE {
-            return Ok(path::full(&self.here, text));
+            return joined(&self.here, text);
         }
         let open = self.table.get(folder)?;
         if !matches!(open.kind, Kind::Folder(_)) {
             return Err(ENOTDIR);
         }
-        Ok(path::full(&open.full, text))
+        joined(&open.full, text)
     }
 
     pub fn open(&mut self, folder: u64, at: u64, flags: u64) -> Answer {
@@ -375,14 +396,19 @@ impl Linux {
         if text.is_empty() {
             return Err(ENOENT.into());
         }
-        let full = self.within(folder, &text)?;
+        let mut full = self.within(folder, &text)?;
+        if text.ends_with('/') {
+            full = files::follow("/", &full, true)?;
+        }
         let how = How { writes: flags & 3 != 0, makes: flags & flag::CREAT != 0, new: flags & flag::EXCL != 0, empties: flags & flag::TRUNC != 0 };
         if text.ends_with('/') && !files::is_folder(&full) {
             return Err(if files::is_file(&full) { ENOTDIR } else if how.makes { EISDIR } else { ENOENT }.into());
         }
-        let kind = match files::open(&full, how)? {
-            What::File(_) | What::Device(_) if flags & flag::DIRECTORY != 0 => return Err(ENOTDIR.into()),
+        let (what, full) = files::open_found(&full, how, flags & flag::NOFOLLOW != 0)?;
+        let kind = match what {
+            What::File(_) | What::Device(_) | What::Told(_) if flags & flag::DIRECTORY != 0 => return Err(ENOTDIR.into()),
             What::File(body) => Kind::File(body),
+            What::Told(told) => Kind::File(files::nameless(self.told(told))),
             What::Device(device) => Kind::Device(device),
             What::Folder => Kind::Folder(RefCell::default()),
         };
@@ -490,6 +516,10 @@ impl Linux {
                     }
                 }
             }
+            Kind::Notes(noted) => match noted.read(to)? {
+                0 => self.not_yet(open),
+                count => Ok(count as u64),
+            },
             Kind::Watch(_) => Err(EINVAL.into()),
             Kind::Writes(_) => Err(EBADF.into()),
         }
@@ -548,7 +578,7 @@ impl Linux {
             }
             Kind::Socket(socket) => self.transmit(open, socket, from, 0),
             Kind::Timer(_) | Kind::Watch(_) => Err(EINVAL.into()),
-            Kind::Folder(_) | Kind::Reads(_) => Err(EBADF.into()),
+            Kind::Folder(_) | Kind::Reads(_) | Kind::Notes(_) => Err(EBADF.into()),
         }
     }
 
@@ -559,7 +589,7 @@ impl Linux {
             return Err(EAGAIN.into());
         }
         self.me().woken = false;
-        Err(Stop::Wait(Wait { until: self.until(None), outside: open.is_outside() }))
+        Err(Stop::Wait(Wait { until: self.until(None), looks: open.looks() }))
     }
     pub fn pipe_news(&mut self, pipe: &Pipe) {
         self.news();
@@ -657,13 +687,14 @@ impl Linux {
         Ok(match &open.kind {
             Kind::File(body) => About { size: body.size(), date: body.date(), ..files::about(&open.full).unwrap_or(About { number: path::number(&open.full), mode: record::FILE | 0o600, ..About::default() }) },
             Kind::Reads(_) | Kind::Writes(_) => About { number: 1, mode: record::PIPE | 0o600, ..About::default() },
-            Kind::Count(..) | Kind::Timer(_) | Kind::Watch(_) => About { number: 2, mode: 0o600, ..About::default() },
+            Kind::Count(..) | Kind::Timer(_) | Kind::Watch(_) | Kind::Notes(_) => About { number: 2, mode: 0o600, ..About::default() },
             Kind::Socket(_) => About { number: 3, mode: record::SOCKET | 0o777, ..About::default() },
             _ => files::about(&open.full)?,
         })
     }
     /// What is at a path, or with an empty one, if `may_be_empty`, the file.
-    pub fn about_at(&mut self, folder: u64, at: u64, may_be_empty: bool) -> Result<About, u64> {
+    pub fn about_at(&mut self, folder: u64, at: u64, flags: u64) -> Result<About, u64> {
+        let may_be_empty = flags & flag::EMPTY_PATH != 0;
         let text = if at == 0 { String::new() } else { self.text(at)? };
         if text.is_empty() {
             return if !may_be_empty {
@@ -675,7 +706,7 @@ impl Linux {
             };
         }
         let full = self.within(folder, &text)?;
-        let about = files::about(&full)?;
+        let about = files::found(&full, flags & flag::SYMLINK_NOFOLLOW == 0 || text.ends_with('/'))?;
         if text.ends_with('/') && about.mode & 0o170_000 != record::FOLDER {
             return Err(ENOTDIR);
         }
@@ -798,6 +829,7 @@ impl Linux {
                     Kind::Reads(pipe) => pipe.state().0 as u64,
                     Kind::File(body) => body.size().saturating_sub(open.at()),
                     Kind::Socket(socket) => socket.held() as u64,
+                    Kind::Notes(noted) => noted.held() as u64,
                     _ => return Err(ENOTTY.into()),
                 };
                 self.put(value, count as u32)?;
@@ -812,7 +844,7 @@ impl Linux {
         if count > MOST as u64 {
             return Err(EINVAL.into());
         }
-        let (mut ready, mut outside) = (0, false);
+        let (mut ready, mut looks) = (0, FOREVER);
         for n in 0..count {
             let at = list + n * 8;
             let number = self.get::<i32>(at)?;
@@ -821,7 +853,7 @@ impl Linux {
             let is = match self.table.get(number as u64) {
                 _ if number < 0 => 0,
                 Ok(open) => {
-                    outside |= open.is_outside();
+                    looks = looks.min(open.looks());
                     open.ready() & (want | ERR | HUP)
                 }
                 Err(_) => 0x20,
@@ -832,16 +864,16 @@ impl Linux {
         if ready != 0 {
             return Ok(ready);
         }
-        self.waits_for_files(span, outside)
+        self.waits_for_files(span, looks)
     }
 
-    pub fn waits_for_files(&mut self, span: Option<u64>, outside: bool) -> Answer {
+    pub fn waits_for_files(&mut self, span: Option<u64>, looks: u64) -> Answer {
         let until = self.until(span);
         if wolfos::ticks() >= until {
             return Ok(0);
         }
         self.me().woken = false;
-        Err(Stop::Wait(Wait { until, outside }))
+        Err(Stop::Wait(Wait { until, looks }))
     }
 
     /// `select` and `pselect6`: sets of 1024 bits to read, to write, and of
@@ -857,14 +889,14 @@ impl Linux {
                 *word = self.get(at + n as u64 * 8)?;
             }
         }
-        let (mut ready, mut outside) = (0, false);
+        let (mut ready, mut looks) = (0, FOREVER);
         for n in 0..count as usize {
             let bit = 1u64 << (n % 64);
             if wanted.iter().all(|set| set[n / 64] & bit == 0) {
                 continue;
             }
             let open = self.table.get(n as u64)?;
-            outside |= open.is_outside();
+            looks = looks.min(open.looks());
             let is = open.ready();
             // An end can be read, and an error written, without waiting.
             for (which, mask) in [(0, 0x11), (1, 0x0c)] {
@@ -875,7 +907,7 @@ impl Linux {
             }
         }
         if ready == 0 && !matches!(self.me().wait, Some(wait) if wolfos::ticks() >= wait.until) && span != Some(0) {
-            return self.waits_for_files(span, outside);
+            return self.waits_for_files(span, looks);
         }
         for (set, &at) in found.iter().zip(&sets).filter(|(_, at)| **at != 0) {
             for (n, word) in set[..words].iter().enumerate() {

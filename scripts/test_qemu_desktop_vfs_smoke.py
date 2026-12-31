@@ -26,15 +26,15 @@ class ArchiveListingEvidenceTests(unittest.TestCase):
         self.assertGreater(apps_ls_calls(actual), 0)
 
     def test_whole_entry_pagination_and_empty_terminator(self):
-        # Eight 32-byte filenames + their newlines need two LIST pages
-        # (7 * 33 fits in 256); each row prints 35 bytes.
-        names = [f"{i:028d}" for i in range(8)]
-        self.assertEqual(apps_ls_calls(names), 14 + 8 * 35 + 19 + 2 + 1 + 1 + 1)
-        # Exactly 256 bytes fills one LIST page, not two.
-        exact = [f"{i:027d}" for i in range(8)]
-        self.assertEqual(apps_ls_calls(exact), 14 + 8 * 34 + 19 + 1 + 1 + 1 + 1)
-        # Ninth entry spills to a second page.
-        self.assertEqual(apps_ls_calls(exact + ["z" * 27]), 14 + 9 * 34 + 19 + 2 + 1 + 1 + 1)
+        # 32 filenames of 32 bytes + their newlines need two LIST pages
+        # (31 * 33 fits in 1024); each row prints 35 bytes.
+        names = [f"{i:028d}" for i in range(32)]
+        self.assertEqual(apps_ls_calls(names), 14 + 32 * 35 + 20 + 2 + 1 + 1 + 1)
+        # Exactly 1024 bytes fill one LIST page, not two.
+        exact = [f"{i:027d}" for i in range(32)]
+        self.assertEqual(apps_ls_calls(exact), 14 + 32 * 34 + 20 + 1 + 1 + 1 + 1)
+        # Entry 33 spills to a second page.
+        self.assertEqual(apps_ls_calls(exact + ["z" * 27]), 14 + 33 * 34 + 20 + 2 + 1 + 1 + 1)
 
     def test_manifest_parser_fails_closed(self):
         for bad in ("", manifest([]), manifest(["ls"], 2), manifest(["ls", "ls"]),

@@ -37,6 +37,9 @@ impl Desk for Fake {
     type Window = Window;
     type Reader = Bytes;
 
+    fn screen(&self) -> (i32, i32) {
+        (1024, 768)
+    }
     fn size_of(&self, file: &Bytes) -> u64 {
         file.borrow().len() as u64
     }
@@ -128,9 +131,10 @@ const SHM: u32 = 5;
 const SEAT: u32 = 6;
 const BASE: u32 = 8;
 const DATA: u32 = 10;
-const POINTER: u32 = 11;
-const KEYBOARD: u32 = 12;
-const DEVICE: u32 = 13;
+const FRAMES: u32 = 11;
+const POINTER: u32 = 12;
+const KEYBOARD: u32 = 13;
+const DEVICE: u32 = 14;
 
 impl Program {
     fn new() -> Self {
@@ -634,4 +638,18 @@ fn any_requests_are_survived() {
         }
     }
     assert!(went > 5000, "{went}");
+}
+
+#[test]
+fn the_desktop_has_the_frames_unless_a_program_wants_its_own() {
+    let mut program = Program::new();
+    program.say(COMPOSITOR, 0, |m| m.number(100));
+    // Asked in KDE's way; one that would rather draw its own hears that it may.
+    program.say(FRAMES, 0, |m| m.number(101).number(100));
+    program.say(101, 1, |m| m.number(1));
+    let told = program.hear();
+    assert_eq!(told, [2u32, 1].map(|mode| (101, 0, mode.to_le_bytes().to_vec())));
+    program.say(101, 0, |m| m);
+    assert_eq!(program.hear(), [(1, 1, 101u32.to_le_bytes().to_vec())]);
+    program.is_fine();
 }

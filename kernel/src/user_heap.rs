@@ -350,14 +350,20 @@ impl Heap {
         Ok(())
     }
 
-    /// Give `count` mapped pages from `addr` the protection `prot`.
+    /// Give `count` mapped pages from `addr` the protection `prot`. A program
+    /// that loads others (`run`) may have them run, and may say 0: they stay,
+    /// and nobody can use them (ADR-0574).
     pub fn protect(&mut self, frames: &mut dyn Frames, addr: u64, count: u64, prot: u64, run: bool) -> Result<(), Fail> {
-        let leaf = if run && prot == PROT_READ | PROT_EXEC { PRESENT | USER } else { leaf_flags(prot)? };
+        let leaf = match prot {
+            0 if run => None,
+            p if run && p == PROT_READ | PROT_EXEC => Some(PRESENT | USER),
+            _ => Some(leaf_flags(prot)?),
+        };
         let (first, count) = self.mapped_range(frames, addr, count)?;
         for at in first..first + count {
             let table = self.tables[at / ENTRIES];
             let frame = recorded(frames.read(table.record, at % ENTRIES));
-            frames.write(table.frame, at % ENTRIES, frame | leaf);
+            frames.write(table.frame, at % ENTRIES, leaf.map_or(0, |leaf| frame | leaf));
         }
         Ok(())
     }
@@ -447,6 +453,13 @@ impl Low {
 
     pub fn map_at(&mut self, frames: &mut dyn Frames, addr: u64, count: u64, prot: u64) -> Result<u64, Fail> {
         self.open(frames)?.map_at(frames, addr, count, prot)
+    }
+
+    /// The table the first root entry names, made if it is not there: what is
+    /// behind this window hangs from it too (ADR-0574).
+    pub fn table(&mut self, frames: &mut dyn Frames) -> Result<u64, Fail> {
+        self.open(frames)?;
+        Ok(self.upper)
     }
 
     /// As [`Heap::attach`], where the program says (ADR-0545).
@@ -598,9 +611,14 @@ mod tests {
         // Executable only for the loader, and then not writable.
         heap.protect(&mut m, a, 1, PROT_READ | PROT_EXEC, true).unwrap();
         assert_eq!(m.read(table, 0) & !ADDRESS, PRESENT | USER);
-        for prot in [0, PROT_WRITE, PROT_EXEC, PROT_WRITE | PROT_EXEC, 7, 8 | PROT_READ | PROT_EXEC] {
+        for prot in [PROT_WRITE, PROT_EXEC, PROT_WRITE | PROT_EXEC, 7, 8 | PROT_READ | PROT_EXEC] {
             assert_eq!(heap.protect(&mut m, a, 1, prot, true), Err(Fail::Invalid));
         }
+        // Nobody may use it, only for the loader too: its frame is still its own.
+        let (record, index) = heap.record_of(table).unwrap();
+        let frame = m.read(record, index);
+        heap.protect(&mut m, a, 1, 0, true).unwrap();
+        assert_eq!((m.read(table, 0), m.read(record, index), heap.mapped), (0, frame, 2));
         heap.protect(&mut m, a, 1, PROT_READ | PROT_WRITE, true).unwrap();
         assert_eq!(m.read(table, 0) & !ADDRESS, PRESENT | USER | WRITE | NX);
         // No executable or write-only page for any other, ever.

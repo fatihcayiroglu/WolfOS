@@ -53,6 +53,8 @@ pub const RIGHT_DRAGGED: usize = 7;
 pub const KEY: usize = 10;
 pub const KEY_UP: usize = 11;
 pub const HELD: usize = 12;
+/// NSEventTypeAppKitDefined: the person wants the window closed.
+pub const CLOSES: usize = 13;
 pub const WHEEL: usize = 22;
 pub const OTHER_DOWN: usize = 25;
 pub const OTHER_UP: usize = 26;

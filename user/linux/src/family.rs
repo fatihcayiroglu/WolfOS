@@ -74,6 +74,7 @@ pub fn join(region: u64, me: usize) -> Result<Board<'static>, u64> {
 /// Something changed that others may wait for.
 pub fn tell() {
     if let Some(board) = board() {
+        board.tells();
         for port in board.sleepers() {
             // A full one is awake already.
             let _ = wolfos::port_send(port, b"!");
@@ -87,16 +88,27 @@ pub fn is_time() -> bool {
     FAMILY.get().as_mut().is_some_and(|family| core::mem::replace(&mut family.looked, now) != now)
 }
 
-/// Sleep until somebody of the family has news, or so many ticks.
-pub fn sleep(ticks: u64) {
+/// What was known of the world and of the family when everything was looked at last.
+static KNOWN: Global<(u64, u32)> = Global::new((0, 0));
+
+/// Rest until something happens to this process, or so many ticks (ADR-0567).
+/// Everything is looked at after it.
+pub fn rest(ticks: u64) {
     let port = FAMILY.get().as_ref().map_or(0, |family| family.port);
-    let Some(board) = board().filter(|_| port != 0) else { return wolfos::sleep(ticks) };
-    let mut news = [0; 64];
+    let known = &mut *KNOWN.get();
+    let Some(board) = others() else {
+        known.0 = wolfos::rest(ticks, known.0);
+        return;
+    };
+    // Without a port nobody can wake it.
+    let ticks = if port == 0 { 1 } else { ticks };
     board.sleeps(true);
-    let mut left = ticks;
-    // All there are: one is as good as many.
-    while let Ok(Some(_)) = wolfos::port_receive(port, &mut news, left) {
-        left = 0;
+    if board.news() == known.1 {
+        known.0 = wolfos::rest(ticks, known.0);
     }
-    board.sleeps(false);
+    if board.sleeps(false) {
+        let mut word = [0; 64];
+        while let Ok(Some(_)) = wolfos::port_receive(port, &mut word, 0) {}
+    }
+    known.1 = board.news();
 }

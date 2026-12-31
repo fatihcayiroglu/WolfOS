@@ -353,6 +353,9 @@ mod win_calls;
 // Pages a desktop program maps at run time (ADR-0350).
 #[cfg(wolfos_desktop)]
 mod user_heap;
+// The wide window of a program that loads others (ADR-0574).
+#[cfg(wolfos_desktop)]
+mod user_wide;
 // Message ports between desktop programs (ADR-0351).
 #[cfg(wolfos_desktop)]
 mod ipc_ports;

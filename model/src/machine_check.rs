@@ -150,11 +150,14 @@ pub fn classify(facts: &Facts, usable: bool) -> Status {
         let detail = if facts.virtualization { "no_table_cpu_capable" } else { "no_table" };
         return status(Kind::OffOrAbsent, detail, advice);
     }
-    let detail = match (facts.dmar_units, facts.ivrs_units) {
-        (Some(d), Some(i)) if d > 0 && i > 0 => "units_of_two_makers",
-        (Some(d), _) if d > 1 => "several_vtd_units",
-        (_, Some(i)) if i > 1 => "several_amdvi_units",
-        _ => facts.refusal.unwrap_or("unit_not_taken"),
+    // The kernel's own reason first: with several units one may still be
+    // used, and something else can keep it from that (ADR-0607).
+    let detail = match (facts.refusal, facts.dmar_units, facts.ivrs_units) {
+        (Some(why), ..) => why,
+        (None, Some(d), Some(i)) if d > 0 && i > 0 => "units_of_two_makers",
+        (None, Some(d), _) if d > 1 => "several_vtd_units",
+        (None, _, Some(i)) if i > 1 => "several_amdvi_units",
+        _ => "unit_not_taken",
     };
     status(Kind::NotSupported, detail, "Devices are off: WolfOS cannot use this machine's IOMMU yet")
 }

@@ -57,6 +57,7 @@ unsafe extern "system" {
     fn SetWindowSubclass(window: Window, call: Under, id: usize, with: usize) -> i32;
     fn RemoveWindowSubclass(window: Window, call: Under, id: usize) -> i32;
     fn DefSubclassProc(window: Window, what: u32, w: usize, l: isize) -> isize;
+    fn PropertySheetW(about: *const Sheet) -> isize;
 }
 #[cfg_attr(target_arch = "x86", link(name = "comdlg32", kind = "raw-dylib", import_name_type = "undecorated"))]
 #[cfg_attr(not(target_arch = "x86"), link(name = "comdlg32", kind = "raw-dylib"))]
@@ -304,6 +305,146 @@ pub fn common() {
         DestroyWindow(parent);
     }
     say(format_args!("GUI common"));
+}
+
+/// COMBOBOXEXITEMW
+#[repr(C)]
+struct Entry {
+    mask: u32,
+    n: isize,
+    text: *const u16,
+    room: i32,
+    images: [i32; 3],
+    indent: i32,
+    with: isize,
+}
+/// PROPSHEETPAGEW
+#[repr(C)]
+struct Page {
+    size: u32,
+    flags: u32,
+    module: usize,
+    template: *const Template,
+    icon: usize,
+    title: *const u16,
+    call: extern "system" fn(Window, u32, usize, isize) -> isize,
+    with: isize,
+    callback: usize,
+    uses: usize,
+}
+/// PROPSHEETHEADERW
+#[repr(C)]
+struct Sheet {
+    size: u32,
+    flags: u32,
+    owner: Window,
+    module: usize,
+    icon: usize,
+    title: *const u16,
+    count: u32,
+    first: usize,
+    pages: *const Page,
+    callback: usize,
+}
+/// DLGTEMPLATE without a menu, a class of its own, a title and controls.
+#[repr(C, align(4))]
+struct Template {
+    style: u32,
+    ex: u32,
+    count: u16,
+    place: [i16; 4],
+    names: [u16; 3],
+}
+/// What pages were told, in order: a page's number and its letter.
+static HEARD: Mutable<([u8; 32], usize)> = Mutable(core::cell::UnsafeCell::new(([0; 32], 0)));
+struct Mutable<T>(core::cell::UnsafeCell<T>);
+// SAFETY: only the one thread has windows here.
+unsafe impl<T> Sync for Mutable<T> {}
+extern "system" fn page(window: Window, what: u32, _w: usize, l: isize) -> isize {
+    let hear = |letter: u8, page: u8| unsafe {
+        let (all, count) = &mut *HEARD.0.get();
+        if let Some(to) = all.get_mut(*count..*count + 2) {
+            to.copy_from_slice(&[page, letter]);
+            *count += 2;
+        }
+    };
+    unsafe {
+        let sheet = GetParent(window);
+        match what {
+            // WM_INITDIALOG: the page's own record; WM_NOTIFY: NMHDR
+            0x110 => {
+                let with = (*(l as *const Page)).with;
+                SetWindowLongPtrW(window, -21, with);
+                hear(b'i', with as u8);
+                if with as u8 == b'1' {
+                    // PSM_CHANGED, SETCURSEL, PRESSBUTTON with "OK"
+                    for (what, w) in [(0x468, window), (0x465, 1), (0x471, 3)] {
+                        PostMessageW(sheet, what, w, 0);
+                    }
+                }
+                1
+            }
+            0x4e => {
+                let letter = match *((l as *const usize).add(2).cast::<i32>()) {
+                    -200 => b's',
+                    -201 => b'k',
+                    -202 => b'a',
+                    -203 => b'r',
+                    _ => return 0,
+                };
+                hear(letter, GetWindowLongPtrW(window, -21) as u8);
+                1
+            }
+            _ => 0,
+        }
+    }
+}
+/// Lists with pictures, and sheets of pages (ADR-0573).
+pub fn sheets() {
+    unsafe {
+        let parent = CreateWindowExW(0, wide("Tested").at(), wide("").at(), OVERLAPPED, 0, 0, 400, 300, 0, 0, module(), 0);
+        // CBS_DROPDOWN
+        let boxed = CreateWindowExW(0, wide("ComboBoxEx32").at(), wide("").at(), CHILD | 2, 0, 0, 200, 200, parent, 7, module(), 0);
+        check("ComboBoxEx32", boxed != 0);
+        let entry = |mask: u32, n: isize, text: *const u16, with: isize| Entry { mask, n, text, room: 64, images: [5, 6, 0], indent: 2, with };
+        for (n, name) in ["one", "two"].into_iter().enumerate() {
+            let name = wide(name);
+            same("an entry", SendMessageW(boxed, 0x40b, 0, &raw const *&entry(0x37, -1, name.at(), n as isize + 10) as isize), n as isize);
+        }
+        SendMessageW(boxed, 0x14e, 1, 0);
+        same("the chosen one", (text_of(boxed).is("two"), SendMessageW(boxed, 0x147, 0, 0), SendMessageW(boxed, 0x150, 1, 0)), (true, 1, 11));
+        let mut text = wide("");
+        let mut back = Entry { images: [0; 3], indent: 0, ..entry(0x37, 0, text.0.as_mut_ptr(), 0) };
+        same("asked for", (SendMessageW(boxed, 0x40d, 0, &raw mut back as isize), text.is("one"), back.images, back.indent, back.with), (1, true, [5, 6, 0], 2, 10));
+        let own = wide("another");
+        SendMessageW(boxed, 0x40c, 0, &raw const *&entry(1, -1, own.at(), 0) as isize);
+        let field = SendMessageW(boxed, 0x407, 0, 0) as usize;
+        check("what the field says", field != 0 && text_of(field).is("another") && SendMessageW(boxed, 0x40a, 0, 0) == 0);
+        SendMessageW(field, KEYDOWN, 0x26, 0);
+        check("a key goes through the list", text_of(field).is("one") && SendMessageW(boxed, 0x146, 0, 0) == 2);
+        ShowWindow(boxed, 0);
+        let tabs = CreateWindowExW(0, wide("SysTabControl32").at(), wide("").at(), CHILD, 10, 20, 40, 40, parent, 8, module(), 0);
+        let picture = Canvas::new();
+        // WM_PRINT, its edges and what is inside
+        DefWindowProcW(tabs, 0x317, picture.dc, 6);
+        same("drawn elsewhere", (picture.at(20, 30), picture.at(39, 39), picture.at(40, 39)), (0xf9f9f9, 0xdcdcdc, 0));
+        same("PrintWindow", (PrintWindow(parent, picture.dc, 1), picture.at(30, 50), picture.at(49, 59)), (1, 0xf9f9f9, 0xdcdcdc));
+        drop(picture);
+        DestroyWindow(parent);
+
+        let template = Template { style: CHILD, ex: 0, count: 0, place: [0, 0, 120, 60], names: [0; 3] };
+        let titles = [wide("First"), wide("Second")];
+        // PSP_DLGINDIRECT, PSP_USETITLE
+        let one = |n: usize| Page { size: size_of::<Page>() as u32, flags: 9, module: module(), template: &template, icon: 0, title: titles[n].at(), call: page, with: b'1' as isize + n as isize, callback: 0, uses: 0 };
+        let pages = [one(0), one(1)];
+        let title = wide("Sheet");
+        // PSH_PROPSHEETPAGE
+        let sheet = Sheet { size: size_of::<Sheet>() as u32, flags: 8, owner: 0, module: module(), icon: 0, title: title.at(), count: 2, first: 0, pages: pages.as_ptr(), callback: 0 };
+        same("a sheet that was saved", PropertySheetW(&sheet), 1);
+        let (heard, count) = &*HEARD.0.get();
+        same("its pages in order", core::str::from_utf8(&heard[..*count]).unwrap_or("?"), "1i1s1k2i2s2k1a2a");
+    }
+    say(format_args!("GUI sheets"));
 }
 
 /// OPENFILENAMEW

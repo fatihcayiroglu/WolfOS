@@ -766,7 +766,7 @@ mod tests {
         assert_eq!((files.key(ENTER, true, b""), at(&files).as_str()), (Event::Failed(Error::NotFound), "docs/deep"));
         // A name has no slash still, and as much room as a name has.
         files.key(KEY_N, true, b"n");
-        for _ in 0..40 { files.key(0x04, true, b"/"); files.key(0x04, true, b"a"); }
+        for _ in 0..NAME_BYTES + 8 { files.key(0x04, true, b"/"); files.key(0x04, true, b"a"); }
         assert_eq!(files.key(ENTER, true, b""), Event::Committed);
         assert!(files.exists(&format!("docs/deep/{}", "a".repeat(NAME_BYTES))));
     }

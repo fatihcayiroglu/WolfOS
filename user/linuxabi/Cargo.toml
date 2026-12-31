@@ -8,3 +8,9 @@ description = "WolfLinux without the machine: ELF files, a program's memory, fir
 
 [lib]
 doctest = false
+
+[dependencies]
+wolfos-model = { path = "../../model" }
+# What packages of Debian are packed with (ADR-0571); gzip is the model's.
+ruzstd = { version = "=0.9.1", default-features = false, features = ["hash"] }
+lzma-rust2 = { version = "=0.27.0", default-features = false }

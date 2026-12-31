@@ -92,6 +92,10 @@ __attribute__((objc_root_class)) @interface NSObject <NSObject> { Class isa; }
 - (void)appendString:(NSString *)other;
 - (void)appendFormat:(NSString *)form, ...;
 @end
+@interface NSData : NSObject
+- (NSUInteger)length;
+- (const void *)bytes;
+@end
 @interface NSNumber : NSObject <NSCopying>
 + (NSNumber *)numberWithInt:(int)n;
 + (NSNumber *)numberWithLong:(long)n;
@@ -143,6 +147,46 @@ __attribute__((objc_root_class)) @interface NSObject <NSObject> { Class isa; }
 @interface NSMutableDictionary : NSDictionary
 - (void)setObject:(id)o forKeyedSubscript:(id)key;
 @end
+@interface NSDictionary (Files)
++ (instancetype)dictionaryWithContentsOfFile:(NSString *)path;
+- (BOOL)writeToFile:(NSString *)path atomically:(BOOL)whole;
+- (BOOL)isEqualToDictionary:(NSDictionary *)other;
+@end
+@interface NSBundle : NSObject
++ (NSBundle *)mainBundle;
++ (NSBundle *)bundleWithPath:(NSString *)path;
++ (NSBundle *)bundleWithIdentifier:(NSString *)name;
+- (NSString *)bundlePath;
+- (NSString *)resourcePath;
+- (NSString *)executablePath;
+- (NSString *)bundleIdentifier;
+- (NSDictionary *)infoDictionary;
+- (id)objectForInfoDictionaryKey:(NSString *)key;
+- (NSString *)pathForResource:(NSString *)name ofType:(NSString *)kind;
+- (NSString *)pathForResource:(NSString *)name ofType:(NSString *)kind inDirectory:(NSString *)within;
+- (NSString *)localizedStringForKey:(NSString *)key value:(NSString *)value table:(NSString *)table;
+@end
+@interface NSPropertyListSerialization : NSObject
++ (NSData *)dataWithPropertyList:(id)list format:(NSUInteger)format options:(NSUInteger)o error:(NSError **)error;
++ (id)propertyListWithData:(NSData *)data options:(NSUInteger)o format:(NSUInteger *)format error:(NSError **)error;
++ (BOOL)propertyList:(id)list isValidForFormat:(NSUInteger)format;
+@end
+@interface NSUserDefaults : NSObject
++ (NSUserDefaults *)standardUserDefaults;
+- (void)registerDefaults:(NSDictionary *)all;
+- (id)objectForKey:(NSString *)key;
+- (NSString *)stringForKey:(NSString *)key;
+- (NSInteger)integerForKey:(NSString *)key;
+- (void)setInteger:(NSInteger)n forKey:(NSString *)key;
+- (void)setObject:(id)o forKey:(NSString *)key;
+- (BOOL)synchronize;
+@end
+@interface NSFileManager : NSObject
++ (NSFileManager *)defaultManager;
+- (NSDictionary *)attributesOfFileSystemForPath:(NSString *)path error:(id *)error;
+- (NSDictionary *)attributesOfItemAtPath:(NSString *)path error:(id *)error;
+@end
+extern NSString *const NSFileSize, *const NSFileType, *const NSFileTypeDirectory, *const NSFileSystemSize, *const NSFileSystemFreeSize;
 @interface NSException : NSObject
 + (void)raise:(NSString *)name format:(NSString *)form, ...;
 - (NSString *)name;

@@ -55,6 +55,7 @@ pub mod screenshot;
 pub mod write_behind;
 pub mod process_lifecycle;
 pub mod machine_check;
+pub mod unit_evidence;
 pub mod process_table;
 pub mod ring3_event_wait_gate;
 pub mod ring3_runqueue;
@@ -170,6 +171,7 @@ pub mod audio_route;
 pub mod audio_ring;
 pub mod audio_service;
 pub mod random_service;
+pub mod rest;
 // USB Audio Class descriptors, requests and packets.
 pub mod usb_audio;
 pub mod touchpad;

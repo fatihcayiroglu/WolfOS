@@ -112,6 +112,7 @@ unsafe extern "system" {
     fn RegisterClassExW(class: *const Class) -> u16;
     fn CreateWindowExW(ex: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Window, menu: usize, instance: usize, with: usize) -> Window;
     fn CreateWindowExA(ex: u32, class: *const u8, name: *const u8, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Window, menu: usize, instance: usize, with: usize) -> Window;
+    fn PrintWindow(window: Window, dc: Dc, flags: u32) -> i32;
     fn DefWindowProcW(window: Window, what: u32, w: usize, l: isize) -> isize;
     fn CallWindowProcW(proc: isize, window: Window, what: u32, w: usize, l: isize) -> isize;
     fn DestroyWindow(window: Window) -> i32;
@@ -890,6 +891,7 @@ extern "system" fn WinMainCRTStartup() -> ! {
     dialogs();
     more::system();
     more::common();
+    more::sheets();
     say(format_args!("GUI failed={}", FAILED.load(SeqCst)));
     register("Main", main_window);
     unsafe {

@@ -43,6 +43,8 @@ struct Online<'a, N: Nic> {
     /// Bytes of the frames that came and went.
     moved: (u64, u64),
     settled: u64,
+    /// How many frames came.
+    news: u64,
 }
 
 fn error(failure: Failure) -> Error {
@@ -127,6 +129,7 @@ impl<N: Nic> Online<'_, N> {
             }
         }
         self.nic.looked(came != 0);
+        self.news += came as u64;
         self.more = came == RECEIVE_BUDGET;
         while self.nic.in_flight() < TX_BUFFERS {
             let Some(length) = self.stack.output(now, self.spread, &mut out) else { break };
@@ -180,6 +183,10 @@ impl<N: Nic> Backend for Online<'_, N> {
             gateway6: address6.and_then(|_| six.router()).map(|ip| ip.0),
             dns6: dns6.filter(|_| address6.is_some()),
         }
+    }
+
+    fn news(&self) -> u64 {
+        self.news
     }
 
     fn poll(&mut self) {
@@ -336,7 +343,7 @@ pub(crate) fn run<N: Nic>(
         // SAFETY: as above, and only the first call takes them.
         stack.start(mac.unwrap_or(Mac([0; 6])), number, unsafe { &mut *(&raw mut BUFFERS) });
     }
-    let mut online = Online { nic, stack, random, now, spread: 0, off: false, fault: None, more: false, moved: (0, 0), settled: now + SETTLING_MS };
+    let mut online = Online { nic, stack, random, now, spread: 0, off: false, fault: None, more: false, settled: now + SETTLING_MS, news: 0, moved: (0, 0) };
     desktop(&mut online)?;
     if let Some(why) = online.fault {
         return Err(why);

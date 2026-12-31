@@ -207,6 +207,19 @@ pub unsafe extern "C" fn on() {
 pub fn fresh(rip: Word, rsp: Word) -> State {
     State { rip: rip.into(), flags: FLAGS, rsp: rsp.into(), ..State::default() }
 }
+/// The registers of the function that called `stop`, by what that kept; the
+/// control words go to `vectors`.
+pub fn stopped(rsp: Word, vectors: *mut u8) -> State {
+    use crate::raw::{get, put};
+    let [mxcsr, control, esi, edi, ebp, ebx, eip] = get(rsp as *const [Word; 7]);
+    put(vectors.cast::<u16>(), control as u16);
+    put(vectors.wrapping_add(24).cast::<u32>(), mxcsr);
+    let mut state = fresh(eip, rsp + 28);
+    for (n, value) in [(8, ebp), (9, edi), (10, esi), (13, ebx)] {
+        state.r[n] = value.into();
+    }
+    state
+}
 /// Where the last trap's vector registers are.
 pub fn trapped_vectors() -> *mut u8 {
     (&raw mut TRAPS).cast()

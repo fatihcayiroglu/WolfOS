@@ -36,7 +36,9 @@ pub const SYS_SEEK: u64 = 26;
 /// LIST (27: path, length | first entry << 16, buffer): a folder's
 /// entries from the first one asked for, one a line, a folder's with `/`
 /// after it, as many whole lines as fit `LIST_BYTES`; the bytes written
-/// (ADR-0354). The path `/` is the volume's root.
+/// (ADR-0354). The path `/` is the volume's root. With `LIST_WIDE` in the
+/// second word as many as fit `WIDE_BYTES`, which every name does; one that
+/// does not fit the smaller buffer is -EFBIG there (ADR-0564).
 pub const SYS_LIST: u64 = 27;
 /// REMOVE (77: name, length): the file, or the empty folder, of that name
 /// in the program's own folder (ADR-0442).
@@ -56,6 +58,11 @@ pub const SYS_FILE_INFO: u64 = 80;
 /// (ADR-0482). CLOSE saves a file so that a reader finds the old or the new
 /// one whatever happens; only SYNC says that the new one stays.
 pub const SYS_SYNC: u64 = 88;
+/// VOLUME_ROOM (105: `ROOM_ALL` or `ROOM_FREE`, 0, 0): KiB of the volume programs
+/// write on; -EIO if it can't be read (ADR-0563).
+pub const SYS_VOLUME_ROOM: u64 = 105;
+pub const ROOM_ALL: u64 = 0;
+pub const ROOM_FREE: u64 = 1;
 pub const INFO_BYTES: usize = 16;
 /// With this in the length, a third u64 follows: when it was last written,
 /// in seconds since 1970, or 0 if that is not known (ADR-0516).
@@ -64,8 +71,10 @@ pub const INFO_DATE: u64 = 1 << 16;
 pub const INFO_FOLDER: u64 = 1;
 /// It is in the program's own folder, where the program may change it.
 pub const INFO_OWN: u64 = 2;
-/// The buffer LIST fills.
+/// The buffer LIST fills, and the one it does with `LIST_WIDE`.
 pub const LIST_BYTES: usize = 256;
+pub const WIDE_BYTES: usize = 1024;
+pub const LIST_WIDE: u64 = 1 << 32;
 /// The largest file that is kept here whole while it is open (ADR-0440). Where
 /// the volume takes files in parts (ADR-0532) only `WHOLE` is.
 pub const MAX_FILE: usize = 4 * 1024 * 1024;
@@ -207,6 +216,8 @@ pub trait Store {
     fn changed(&mut self, _path: &str) -> Option<u64> {
         None
     }
+    /// KiB of the volume programs write on: all, and free.
+    fn volume_room(&mut self) -> Option<(u64, u64)>;
     /// Whether `read_file` of `path` would not wait for the disk (ADR-0481).
     /// If not, it is on its way: ask again as `who`.
     fn ready(&mut self, _who: u64, _path: &str) -> bool {
@@ -578,6 +589,12 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
                 self.change(pid, program, number, args, memory, store).err().unwrap_or(0)
             }
             SYS_FILE_INFO => Self::info(own, program, args, memory, store),
+            SYS_VOLUME_ROOM => match (args, store.volume_room()) {
+                ([ROOM_ALL, 0, 0], Some((all, _))) => all,
+                ([ROOM_FREE, 0, 0], Some((_, free))) => free,
+                ([ROOM_ALL | ROOM_FREE, 0, 0], None) => EIO,
+                _ => EINVAL,
+            },
             SYS_WRITE => self.write(pid, args, memory, store, scratch),
             SYS_SEEK => self.seek(pid, args),
             SYS_LIST => Self::list(own, args, memory, store),
@@ -1037,9 +1054,12 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
 
     fn list(own: Option<&str>, [addr, packed, buffer]: [u64; 3], memory: &mut dyn UserMemory, store: &mut dyn Store) -> u64 {
         let (len, first) = (packed & 0xffff, (packed >> 16) as usize);
-        if packed >> 32 != 0 {
-            return EINVAL;
-        }
+        let first = first & 0xffff;
+        let room = match packed & !0xffff_ffff {
+            0 => LIST_BYTES,
+            LIST_WIDE => WIDE_BYTES,
+            _ => return EINVAL,
+        };
         let mut raw = [0u8; MAX_PATH];
         let len = match Self::path_arg(memory, addr, len, &mut raw) {
             Ok(len) => len,
@@ -1056,12 +1076,12 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
         if own.is_some_and(|program| !own_folder(path, program)) {
             return EACCES;
         }
-        let mut out = [0u8; LIST_BYTES];
+        let mut out = [0u8; WIDE_BYTES];
         let (mut at, mut index, mut full) = (0, 0, false);
         let listed = store.list(path, &mut |name, folder| {
             if index >= first && !full {
                 let need = name.len() + usize::from(folder) + 1;
-                if at + need > LIST_BYTES {
+                if at + need > room {
                     full = true;
                 } else {
                     out[at..at + name.len()].copy_from_slice(name.as_bytes());
@@ -1078,6 +1098,9 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
         });
         if let Err(fail) = listed {
             return errno(fail);
+        }
+        if at == 0 && full {
+            return EFBIG;
         }
         if at > 0 && !memory.write(buffer, &out[..at]) {
             return EFAULT;
@@ -1147,6 +1170,18 @@ mod tests {
         assert!(![SYS_REMOVE, SYS_RENAME, SYS_MAKE_FOLDER, SYS_FILE_INFO].contains(&SYS_SYNC));
     }
 
+    #[test]
+    fn a_program_is_told_how_much_room_there_is() {
+        assert_eq!(SYS_VOLUME_ROOM, c_sdk_number("SYS_VOLUME_ROOM") as u64);
+        let ask = |store: &mut Files, args| Small::new().call(5, "note", SYS_VOLUME_ROOM, args, &mut page_with(""), store, &mut [0; 64]);
+        let mut there = Files::seeded();
+        assert_eq!((ask(&mut there, [0; 3]), ask(&mut there, [1, 0, 0])), (4096, 1000));
+        for args in [[2, 0, 0], [0, 1, 0], [1, 0, 1]] {
+            assert_eq!(ask(&mut there, args), EINVAL);
+        }
+        assert_eq!(ask(&mut Files::default(), [0; 3]), EIO);
+    }
+
     /// A program's memory: one page at 0x40_0000; only its second half is
     /// writable.
     struct Page([u8; 4096]);
@@ -1195,6 +1230,9 @@ mod tests {
     impl Store for Files {
         fn changed(&mut self, path: &str) -> Option<u64> {
             path.starts_with("data/note/").then_some(1_800_000_000)
+        }
+        fn volume_room(&mut self) -> Option<(u64, u64)> {
+            (!self.files.is_empty()).then_some((4096, 1000))
         }
         fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Fail> {
             match path {
@@ -1304,6 +1342,7 @@ mod tests {
         fn remove(&mut self, path: &str) -> Result<(), Fail> { self.0.remove(path) }
         fn rename(&mut self, from: &str, to: &str) -> Result<(), Fail> { self.0.rename(from, to) }
         fn info(&mut self, path: &str) -> Result<(u64, bool), Fail> { self.0.info(path) }
+        fn volume_room(&mut self) -> Option<(u64, u64)> { self.0.volume_room() }
         fn ready(&mut self, who: u64, path: &str) -> bool {
             self.1.push(format!("{who} reads {path}"));
             false
@@ -1479,6 +1518,19 @@ mod tests {
         let lines = page.0[3000..3000 + n].iter().filter(|&&b| b == b'\n').count();
         let more = call(&mut files, &mut store, 7, SYS_LIST, [BASE, 4 | ((lines as u64) << 16), buf], &mut page);
         assert!(more > 0);
+        // A name with no room in the small buffer is said to be one, and has room
+        // in the other.
+        let long = "n".repeat(255);
+        store.folders.push(long.clone());
+        store.files.insert(format!("{long}/{long}"), vec![]);
+        let mut page = page_with(&long);
+        assert_eq!(call(&mut files, &mut store, 7, SYS_LIST, [BASE, 255, buf], &mut page), 256);
+        let mut page = page_with("/");
+        let last = 1 | 1 << 16;
+        assert_eq!(call(&mut files, &mut store, 7, SYS_LIST, [BASE, last, buf], &mut page), EFBIG);
+        assert_eq!(call(&mut files, &mut store, 7, SYS_LIST, [BASE, last | LIST_WIDE, buf], &mut page), 267);
+        assert_eq!(page.0[3000..3267], *format!("{long}/\nhello.txt\n").as_bytes());
+        assert_eq!(call(&mut files, &mut store, 7, SYS_LIST, [BASE, last | LIST_WIDE << 1, buf], &mut page), EINVAL);
         // Not a folder, not there, outside, a buffer it may not write.
         let mut page = page_with("hello.txt");
         assert_eq!(call(&mut files, &mut store, 7, SYS_LIST, [BASE, 9, buf], &mut page), EISDIR);
@@ -1747,7 +1799,7 @@ mod tests {
     #[test]
     fn open_can_name_the_full_bounded_wolffs_path() {
         let (mut files, mut store) = (Small::new(), Files::seeded());
-        let name = std::vec!["x".repeat(32); 8].join("/");
+        let name = [std::vec!["x".repeat(255); 3].join("/"), std::vec!["y"; 28].join("/"), "z".repeat(199)].join("/");
         store.files.insert(name.clone(), b"deep".to_vec());
         let absolute = format!("/{name}");
         assert_eq!(absolute.len(), MAX_PATH);
@@ -1756,7 +1808,7 @@ mod tests {
         assert!(fd > 0 && fd <= i64::MAX as u64);
         assert_eq!(call(&mut files, &mut store, 1, SYS_READ, [fd, BASE+2048, 8], &mut page), 4);
         assert_eq!(&page.0[2048..2052], b"deep");
-        for bad in ["x".repeat(33), "a/b/c/d/e/f/g/h/i".to_owned()] {
+        for bad in ["x".repeat(256), std::vec!["d"; 33].join("/")] {
             let mut page = page_with(&bad);
             assert_eq!(call(&mut files, &mut store, 1, SYS_OPEN, [BASE, bad.len() as u64, 0], &mut page), EINVAL);
         }
@@ -1882,6 +1934,7 @@ mod tests {
         fn remove(&mut self, path: &str) -> Result<(), Fail> { self.files.remove(path) }
         fn rename(&mut self, from: &str, to: &str) -> Result<(), Fail> { self.files.rename(from, to) }
         fn info(&mut self, path: &str) -> Result<(u64, bool), Fail> { self.files.info(path) }
+        fn volume_room(&mut self) -> Option<(u64, u64)> { self.files.volume_room() }
         fn room(&mut self, _: u64, _: usize) -> bool { self.room }
         fn parts(&mut self, _: Option<&str>) -> Option<&mut dyn Parts> { Some(self) }
     }

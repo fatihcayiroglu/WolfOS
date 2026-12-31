@@ -36,7 +36,7 @@ enum {
     SYS_TRAPS = 38, SYS_TRAP_RETURN = 39, SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80, SYS_SYNC = 88, SYS_WIN_ACCESS = 81,
     SYS_RANDOM = 82, SYS_WIN_TITLE = 93, SYS_WIN_SIZE = 94, SYS_FONTS = 95, SYS_ASK = 96, SYS_FS_BASE = 97,
     SYS_TERM_READ = 98, SYS_TERM_MODE = 99, SYS_TERM_WRITE = 100, SYS_CLIP_SET = 101, SYS_CLIP_GET = 102,
-    SYS_MEM_LIMIT = 103,
+    SYS_MEM_LIMIT = 103, SYS_WIN_MOST = 104, SYS_VOLUME_ROOM = 105, SYS_REST = 106,
     SYS_CAMERA_STATUS = 89, SYS_CAMERA_OPEN = 90, SYS_CAMERA_READ = 91, SYS_CAMERA_CLOSE = 92,
     SYS_NET_DATAGRAM = 83, SYS_NET_LISTEN = 84, SYS_NET_ACCEPT = 85, SYS_NET_SEND_TO = 86, SYS_NET_RECEIVE_FROM = 87,
 };
@@ -189,11 +189,17 @@ i64 wolf_dated_file_info(const char *path, struct wolf_dated_info *out);
  * -EAGAIN if that takes over `ticks` (0 to 1000, 100 a second), -EIO if the
  * disk failed, -ENODEV if files are only in memory (ADR-0482). */
 static inline i64 wolf_sync(u64 ticks) { return wolf_call(SYS_SYNC, ticks, 0, 0); }
+/* KiB of the volume programs write on: all, or only what is free (ADR-0563). */
+static inline i64 wolf_volume_room(int only_free) { return wolf_call(SYS_VOLUME_ROOM, only_free != 0, 0, 0); }
 /* A folder's entries from the `first`-th on, a line each, a folder's
  * ending in '/', whole lines into a 256-byte buffer: the bytes written.
- * "/" is the volume's root (ADR-0354). */
+ * "/" is the volume's root (ADR-0354). A name with no room there is -EFBIG:
+ * `wolf_list_wide` takes 1024 bytes, enough for any (ADR-0564). */
 static inline i64 wolf_list(const char *path, size_t len, u64 first, char *buf256) {
     return wolf_call(SYS_LIST, (u64)path, len | (first << 16), (u64)buf256);
+}
+static inline i64 wolf_list_wide(const char *path, size_t len, u64 first, char *buf1024) {
+    return wolf_call(SYS_LIST, (u64)path, len | (first << 16) | 1ull << 32, (u64)buf1024);
 }
 
 /* Memory (ADR-0350). */
@@ -219,10 +225,17 @@ static inline i64 wolf_win_event(i64 win, void *record16, u64 timeout) { return 
 /* Tell the person something under the window's title (ADR-0505), one line of
  * up to 96 bytes; -EAGAIN within five seconds of the last. */
 static inline i64 wolf_win_notice(i64 win, const char *text, size_t len) { return wolf_call(SYS_WIN_NOTICE, (u64)win, (u64)text, len); }
-/* Another title, of 1 to 32 bytes, or another size: the window is cleared and
- * an EV_RESIZE says how large it became (ADR-0517). */
+/* Another title, of 1 to 32 bytes, or another size: the window shows what
+ * it did until it is drawn again, and an EV_RESIZE says how large it became
+ * (ADR-0517). */
 static inline i64 wolf_win_title(i64 win, const char *title, size_t len) { return wolf_call(SYS_WIN_TITLE, (u64)win, (u64)title, len); }
 static inline i64 wolf_win_size(i64 win, u32 w, u32 h) { return wolf_call(SYS_WIN_SIZE, (u64)win, ((u64)w << 16) | h, 0); }
+/* Rest until something happens: input for a window or the terminal, a message, the end of a
+ * program this one started, something from the network; or for `ticks`, at most 1000.
+ * `known` is what the last call gave, 0 at first. Look at everything after each. */
+static inline i64 wolf_rest(u64 ticks, i64 known) { return wolf_call(SYS_REST, ticks, (u64)known, 0); }
+/* The largest a window can be now, width << 16 | height (ADR-0563). */
+static inline i64 wolf_win_most(void) { return wolf_call(SYS_WIN_MOST, 0, 0, 0); }
 /* The desktop's clipboard (ADR-0553). Copy a text after the person did something
  * in the window: 0. Paste, once they pressed Ctrl+V or Shift+Insert there: the
  * text, ended by a zero, in `room` bytes, cut at a whole letter; its length.

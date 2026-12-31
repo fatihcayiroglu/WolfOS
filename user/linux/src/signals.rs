@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use crate::{
     linux::{Answer, Linux, Stop},
     process::End,
+    thread::Call,
     time,
     trap,
 };
@@ -14,9 +15,14 @@ use wolfos_linuxabi::{
 };
 
 /// Calls that begin again after a handler that says so: reading, writing,
-/// those of sockets, and waiting for a futex, a child or a lock.
-fn begins_again(number: u64) -> bool {
-    matches!(number, 0 | 1 | 17..=20 | 42..=47 | 61 | 72 | 202 | 288)
+/// those of sockets, and waiting for a futex, a child or a lock. With a time limit a
+/// futex does not: its time would begin again too, and with a clock that rings more
+/// often than that it would never be over.
+fn begins_again(call: &Call) -> bool {
+    match call.number {
+        202 => call.args[3] == 0 || matches!(call.args[1] & 0x7f, 6 | 13),
+        number => matches!(number, 0 | 1 | 17..=20 | 42..=47 | 61 | 72 | 288),
+    }
 }
 
 impl Linux {
@@ -94,8 +100,14 @@ impl Linux {
 
     fn handle(&mut self, why: &Why, action: &Action) {
         let me = self.me();
+        // Somebody chose it to wake, or gave it a lock, before the signal came: nobody
+        // will do so again.
+        if me.woken && me.futex.take().is_some() {
+            (me.call, me.wait, me.woken) = (None, None, false);
+            me.state.r[RAX] = 0;
+        }
         if let (Some(call), Some(wait)) = (me.call.take(), me.wait.take()) {
-            if action.flags & flag::RESTART != 0 && begins_again(call.number) {
+            if action.flags & flag::RESTART != 0 && begins_again(&call) {
                 me.state.rip -= 2;
                 me.state.r[RAX] = call.number;
             } else {

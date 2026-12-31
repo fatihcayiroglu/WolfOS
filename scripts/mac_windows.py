@@ -108,10 +108,12 @@ def use_window(window: Window) -> None:
     window.click(354, 148)
     until("the triangle in blue", lambda: window.count(drawing, "2040cc") > 1300)
     window.write("ab")
-    with window.changes("the question", (100, 40, 340, 110)):
-        window.click(198, 121)
+    window.click(198, 121)
+    # The question is a window too.
+    Window(window.person, 420, 140, LEFT + 40, TOP + 30).in_front()
     with window.changes("the third wolf", (60, 206, 200, 222)):
         window.press("ret")
+    window.in_front()
     window.press("ctrl", "m")
     with window.changes("the menu", (140, 28, 220, 60)):
         window.click(138, 12)
