@@ -104,6 +104,9 @@ const TIGHT: (u32, u32) = (CELL_W as u32, CELL_H as u32);
 const AIRY: (u32, u32) = (8, 20);
 #[cfg(any(test, wolfos_desktop))]
 const CLOSE: (u32, u32) = (8, 16);
+/// A terminal's cells with letters from a font (ADR-0621).
+#[cfg(any(test, wolfos_desktop))]
+const EVEN: (u32, u32) = (8, 16);
 
 #[cfg(any(test, wolfos_desktop))]
 const fn larger((w, h): (u32, u32), percent: u16) -> (u32, u32) {
@@ -264,7 +267,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
     #[cfg(any(test, wolfos_desktop))]
     fn paint_on(&self, ground: (u32, Theme), painter: &mut Painter<'_, '_>) {
         painter.zoom(self.zoom);
-        terminal_render::paint(&self.term, self.renderer.cursor(), ground, painter);
+        terminal_render::paint(&self.term, self.renderer.cursor(), ground, self.pitch, painter);
     }
 
     #[cfg(test)]
@@ -893,7 +896,7 @@ pub mod desk {
     use wolfos_model::screen_keys;
     use wolfos_model::vault::{self, Asking, Purpose, Record, Verdict as Tried, Work};
     use super::lock_screen;
-    use wolfos_model::screen_setup::{self, LETTERS, Setup, Turn};
+    use wolfos_model::screen_setup::{self, LETTERS, Setup, TYPE, Turn};
     use wolfos_model::{wolfgpu, wolfgpu_memory};
 
     /// The logical canvas is bounded independently of the physical mode.
@@ -1000,8 +1003,8 @@ pub mod desk {
     const PROCESS_ROW: usize = MONITOR_ROWS - MONITOR_PROCS;
     const MONITOR_VALUES: usize = 15;
     pub type Monitor = TerminalWindow<MONITOR_COLS, MONITOR_ROWS, FEW>;
-    pub const SETTINGS_COLS: usize = 40;
-    pub const SETTINGS_ROWS: usize = 28;
+    pub const SETTINGS_COLS: usize = wolf_settings::COLS;
+    pub const SETTINGS_ROWS: usize = wolf_settings::HEIGHT;
     pub type SettingsWindow = TerminalWindow<SETTINGS_COLS, SETTINGS_ROWS>;
     pub type LauncherWindow = TerminalWindow<{ launcher::COLS }, { launcher::ROWS }, FEW>;
     /// The panel (ADR-0499): the quick settings, the notices below them, and
@@ -1069,6 +1072,7 @@ pub mod desk {
     const DIGIT_1: u16 = 0x1e;
     /// The two keys right of 0, and the number pad's signs.
     const MINUS: [u16; 2] = [0x2d, 0x56];
+    const ZERO: u16 = 0x27;
     const PLUS: [u16; 2] = [0x2e, 0x57];
     const PAGE_UP: u16 = 0x4b;
     const PAGE_DOWN: u16 = 0x4e;
@@ -1365,6 +1369,7 @@ pub mod desk {
         glide: Option<Glide>,
         stood: [Option<(Area, bool)>; APPS.len()],
         flash: Option<u64>,
+        launcher_window: LauncherWindow,
         panel: PanelWindow,
         panel_from: Option<Option<u32>>,
         /// What programs ask, and the window of the first of them (ADR-0536).
@@ -1444,6 +1449,7 @@ pub mod desk {
             Self {
                 questions: Questions::new(),
                 question: QuestionWindow::small(Layout::Us),
+                launcher_window: LauncherWindow::small(Layout::Us),
                 shown_question: None,
                 narrator: Narrator::new(),
                 caption: CaptionWindow::small(Layout::Us),
@@ -1516,17 +1522,21 @@ pub mod desk {
     /// Draw one character on a `ground` of one colour: by its design here, or by a
     /// font.
     pub fn paint_char(painter: &mut Painter<'_, '_>, x: i32, ch: char, (ink, ground): (u32, u32)) {
-        use super::terminal_render::{has_glyph, paint_glyph, unicode_glyph};
-        if !has_glyph(ch) && let Some(setter) = painter.take_typesetter() {
+        use super::terminal_render::{has_glyph, paint_letter};
+        let mut setter = painter.take_typesetter();
+        if !has_glyph(ch) && let Some(setter) = setter.take() {
             setter.begin();
             if setter.push(&[ch], 1, false, (ink, ground, false)) {
                 setter.arrange();
-                setter.draw(painter, x, 0, |painter, x, ch, ink| paint_glyph(painter, x, 0, &unicode_glyph(ch), ink));
+                setter.draw(painter, x, 0, |painter, setter, x, ch, ink| paint_letter(painter, Some(setter), (x, 0), super::TIGHT, ch, (ink, false)));
             }
             painter.put_typesetter(setter);
             return;
         }
-        paint_glyph(painter, x, 0, &unicode_glyph(ch), ink);
+        paint_letter(painter, setter.as_deref_mut(), (x, 0), super::TIGHT, ch, (ink, false));
+        if let Some(setter) = setter {
+            painter.put_typesetter(setter);
+        }
     }
 
     /// A press of the primary button in a window: in which, at which row and
@@ -1675,7 +1685,6 @@ pub mod desk {
         settings_saves: u64,
         settings: Settings,
         audio: wolfos_model::audio_service::Controls,
-        launcher_window: LauncherWindow,
         /// While the launcher is open: the window that had the focus.
         launched_from: Option<Option<u32>>,
         /// Left GUI is down and nothing else happened yet: its release
@@ -1692,6 +1701,8 @@ pub mod desk {
         laid: Setup,
         /// Whether that was done at all since the desk was opened.
         dressed: bool,
+        /// Whether there is a font whose letters are all as wide (ADR-0621).
+        even: bool,
         /// The screen with the bars.
         main: u8,
         /// Pixels to the inch of each screen, where it says so.
@@ -2322,8 +2333,7 @@ pub mod desk {
             let (lw, lh) = (LauncherWindow::WIDTH + 2 * INPUT_MARGIN as u32, LauncherWindow::HEIGHT + 2 * INPUT_MARGIN as u32);
             let lx = (taskbar::start_x(width) + taskbar::START_W) as i32 - lw as i32;
             let ly = by - lh as i32;
-            let mut launcher_window = LauncherWindow::small(Layout::Us);
-            launcher_window.open_painted(&mut desktop, LAUNCHER_ID, lx, ly, (launcher::COLS, launcher::ROWS))?;
+            helper.launcher_window.open_painted(&mut desktop, LAUNCHER_ID, lx, ly, (launcher::COLS, launcher::ROWS))?;
             desktop.resize_painted(LAUNCHER_ID, lw, lh)?;
             desktop.set_hidden(LAUNCHER_ID, true)?;
             let (tw, th) = TERMINAL_FRAME;
@@ -2364,7 +2374,6 @@ pub mod desk {
                 settings_saves: 0,
                 settings: Settings::new(),
                 audio: wolfos_model::audio_service::Controls::new(),
-                launcher_window,
                 launched_from: None,
                 gui_tap: false,
                 speed: 1,
@@ -2372,6 +2381,7 @@ pub mod desk {
                 setup: Setup::PLAIN,
                 laid: Setup::PLAIN,
                 dressed: false,
+                even: false,
                 main: 0,
                 densities: [None; SCREENS],
                 screens: None,
@@ -2935,7 +2945,7 @@ pub mod desk {
                 return self.show_settings();
             }
             self.lay_out()?;
-            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, apart: before.apart, keep: before.keep, quiet: before.quiet, power: before.power, lid: before.lid, bright: before.bright, words: before.words, exposed: before.exposed, vault: before.vault, patient: before.patient, ..setup } == before;
+            let safe = Setup { scales: before.scales, letters: before.letters, typed: before.typed, ease: before.ease, device: before.device, apart: before.apart, keep: before.keep, quiet: before.quiet, power: before.power, lid: before.lid, bright: before.bright, words: before.words, exposed: before.exposed, vault: before.vault, patient: before.patient, ..setup } == before;
             if safe {
                 self.store_settings()?;
             } else {
@@ -3504,7 +3514,7 @@ pub mod desk {
                     if self.on_sheet(id, (width, height), painter) {
                         let menu = &self.helper.menu;
                         let plan = Plan { ends: usize::MAX, sign: 2, rule: launcher::rule(menu), ..Plan::default() };
-                        self.launcher_window.paint_sheet(style, plan, &|n| launcher::sign(menu, n), painter);
+                        self.helper.launcher_window.paint_sheet(style, plan, &|n| launcher::sign(menu, n), painter);
                     }
                 }
                 CAPTION_ID => {
@@ -3661,7 +3671,7 @@ pub mod desk {
             painter.fill(0, top, width, line, ground);
             painter.enter_part(0, top, width, line);
             painter.zoom(self.term.zoom);
-            super::terminal_render::paint(&bar, None, (super::terminal_render::palette(self.theme())[0], self.theme()), painter);
+            super::terminal_render::paint(&bar, None, (super::terminal_render::palette(self.theme())[0], self.theme()), super::TIGHT, painter);
         }
 
         /// Look for a word in WolfTerminal from now on, or for the next one.
@@ -3774,8 +3784,15 @@ pub mod desk {
                 }
                 MONITOR_ID => self.paint_monitor(painter),
                 SETTINGS_ID => {
-                    let plan = Plan { columns: &[SETTINGS_VALUES], ends: usize::MAX, sign: 1, card: (2, 2 + wolf_settings::SHOWN), ..Plan::default() };
-                    let row = |n: usize| self.settings.seen(n).map_or(Row::default(), |row| self.settings.shown(row, self.audio, self.setup));
+                    use wolf_settings::{FIRST, KINDS, SIDE};
+                    let (count, on) = self.settings.shows();
+                    let signs = KINDS.map(|kind| kind.1);
+                    let pane = sheet::Pane { cols: SIDE, first: FIRST, signs: &signs, on };
+                    let plan = Plan { columns: &[SIDE + SETTINGS_VALUES], ends: usize::MAX, sign: SIDE + 1, card: (FIRST, FIRST + count), pane: Some(pane), field: Some(0), soft: wolf_settings::HELP, ..Plan::default() };
+                    let row = |n: usize| match n {
+                        0 => Row { sign: Some(Icon::Search), ..Row::default() },
+                        _ => self.settings.seen(n).map_or(Row::default(), |row| self.settings.shown(row, self.audio, self.setup)),
+                    };
                     self.settings_window.paint_sheet(style, plan, &row, painter);
                 }
                 FILES_ID if self.files.viewed().is_some() => self.files_window.paint_on((ground, theme), painter),
@@ -4575,7 +4592,7 @@ pub mod desk {
                     }
                 }
                 Some(Delivery::Key { id: LAUNCHER_ID, code, down }) => {
-                    let typed = delivery.and_then(|d| self.launcher_window.deliver(d));
+                    let typed = delivery.and_then(|d| self.helper.launcher_window.deliver(d));
                     match self.helper.menu.key(code as u16, down) {
                         Choice::None => {
                             if down && !self.gui && typed.is_some_and(|typed| self.helper.menu.write(typed.as_bytes())) {
@@ -4625,6 +4642,7 @@ pub mod desk {
                     }
                     self.files_event(event)?;
                 }
+                Some(Delivery::Key { id: EDITOR_ID | TERMINAL_ID, code, down: true }) if self.type_key(code as u16)? => {}
                 Some(Delivery::Key { id: EDITOR_ID, .. }) => {
                     if let Some(bytes) = delivery.and_then(|d| self.editor_window.deliver(d)) {
                         match self.editor.input(bytes.as_bytes()) {
@@ -4636,8 +4654,10 @@ pub mod desk {
                     }
                 }
                 Some(Delivery::Key { id: SETTINGS_ID, code, down }) => {
-                    let _ = delivery.and_then(|d| self.settings_window.deliver(d));
-                    let change = self.settings.key(code as u16, down, self.speed, self.audio, self.setup.ease);
+                    let typed = delivery.and_then(|d| self.settings_window.deliver(d));
+                    let typed = typed.as_ref().map_or(&b""[..], super::Encoded::as_bytes);
+                    let sought = down && !self.gui && self.settings.write(typed, code as u16, self.setup.words);
+                    let change = if sought { Change::Selection } else { self.settings.key(code as u16, down, self.speed, self.audio, self.setup.ease) };
                     self.settings_change(change)?;
                 }
                 Some(Delivery::Key { id, code, down }) if program(id).is_some() => {
@@ -4760,6 +4780,7 @@ pub mod desk {
                     // Nothing is written over a file still to be mended.
                     !policy.damaged && Name::new(name).is_some_and(|name| policy.set_access(name, access).is_ok())
                 })?,
+                Change::Type(step) => self.step_type(step)?,
                 Change::Letters(step) => {
                     let at = LETTERS.iter().position(|&size| size == self.setup.letters).unwrap_or(0) as isize;
                     let next = (at + isize::from(step)).rem_euclid(LETTERS.len() as isize) as usize;
@@ -4809,7 +4830,7 @@ pub mod desk {
                     self.term.choose(&mut self.desktop, at, reach)?;
                 }
                 SETTINGS_ID if down => {
-                    let change = match self.settings.click(at.0, back) {
+                    let change = match self.settings.click((at.0, at.1), back) {
                         Some(usage) => self.settings.key(usage, true, self.speed, self.audio, self.setup.ease),
                         None => Change::Selection,
                     };
@@ -5863,7 +5884,7 @@ pub mod desk {
             let _ = self.settings_window.deliver(up(SETTINGS_ID));
             let _ = self.files_window.deliver(up(FILES_ID));
             let _ = self.editor_window.deliver(up(EDITOR_ID));
-            let _ = self.launcher_window.deliver(up(LAUNCHER_ID));
+            let _ = self.helper.launcher_window.deliver(up(LAUNCHER_ID));
             let _ = self.program_keys.key(modifier, false);
         }
 
@@ -6569,7 +6590,7 @@ pub mod desk {
         fn show_launcher(&mut self) -> Result<(), DeskError> {
             let mut text = [0u8; launcher::TEXT];
             let n = self.helper.menu.text(&mut text).ok_or(Error::InvalidImage)?;
-            self.launcher_window.write(&mut self.desktop, &text[..n])?;
+            self.helper.launcher_window.write(&mut self.desktop, &text[..n])?;
             // Its rows are not at the window's corner.
             let (_, _, width, height) = self.desktop.bounds(LAUNCHER_ID)?;
             Ok(self.desktop.changed(LAUNCHER_ID, Rect { x: 0, y: 0, width, height })?)
@@ -6637,13 +6658,58 @@ pub mod desk {
                 FILES_ID => (window_frame::outer_resizable, (FILES_COLS, FILES_ROWS)),
                 _ => (window_frame::outer_resizable, (MIN_COLS, MIN_ROWS)),
             };
-            self.fitted(!matches!(app, TERMINAL_ID | EDITOR_ID), &|(cw, ch)| {
+            let fits = |(cw, ch): (u32, u32)| {
                 let (w, h) = outer(cols as u32 * cw, rows as u32 * ch);
                 (0..SCREENS as u8).filter(|&on| self.outputs.area(on).is_some()).all(|on| {
                     let (_, _, most_w, most_h) = self.work(on);
                     w <= most_w && h <= most_h
                 })
-            })
+            };
+            let typed = matches!(app, TERMINAL_ID | EDITOR_ID);
+            if typed && self.even {
+                let wanted = self.type_size();
+                let percent = TYPE.into_iter().rev().find(|&percent| percent != 0 && percent <= wanted && fits(super::larger(super::EVEN, percent)));
+                return (super::EVEN, percent.unwrap_or(TYPE[1]));
+            }
+            self.fitted(!typed, &fits)
+        }
+
+        /// The size of the terminal's letters asked for, or by itself that of
+        /// all text, and less where that leaves few columns.
+        fn type_size(&self) -> u16 {
+            match self.setup.typed {
+                0 if self.width < 800 => TYPE[1],
+                0 => self.text_size(),
+                chosen => chosen,
+            }
+        }
+
+        /// The next larger or smaller size there is.
+        fn step_type(&mut self, step: i8) -> Result<(), DeskError> {
+            let at = TYPE.iter().position(|&size| size == self.setup.typed).unwrap_or(0) as isize;
+            let next = (at + isize::from(step)).rem_euclid(TYPE.len() as isize) as usize;
+            self.change_setup(Setup { typed: TYPE[next], ..self.setup })
+        }
+
+        /// Ctrl with plus, minus and 0 in WolfTerminal and WolfEditor: their
+        /// letters larger, smaller, and as they are by themselves. Whether it
+        /// was one of these.
+        #[inline(never)]
+        fn type_key(&mut self, usage: u16) -> Result<bool, DeskError> {
+            if !self.even || !self.ctrl || self.shift || self.alt || self.gui {
+                return Ok(false);
+            }
+            let now = self.type_size();
+            let typed = match usage {
+                _ if PLUS.contains(&usage) => TYPE[1..].iter().copied().find(|&size| size > now),
+                _ if MINUS.contains(&usage) => TYPE[1..].iter().rev().copied().find(|&size| size < now),
+                ZERO => Some(0),
+                _ => return Ok(false),
+            };
+            if let Some(typed) = typed {
+                self.change_setup(Setup { typed, ..self.setup })?;
+            }
+            Ok(true)
         }
 
         /// The largest text up to what is asked for at which cells fit, and
@@ -6674,7 +6740,11 @@ pub mod desk {
                 _ => (self.term.cell(), (COLS, ROWS), (132, 50)),
             };
             let cols = ((w * 9 / 20 / window.0) as usize).clamp(least.0, most.0);
-            let rows = ((h * 2 / 5 / window.1) as usize).clamp(least.1, most.1);
+            let mut rows = ((h * 2 / 5 / window.1) as usize).clamp(least.1, most.1);
+            if self.even {
+                // Larger letters: a little less than the room there is.
+                rows = ((h * 3 / 5 / window.1) as usize).clamp(MIN_ROWS, most.1);
+            }
             if self.resize_app(app, on, cols, rows)? && (cols, rows) != least {
                 let (_, _, width, height) = self.desktop.bounds(app + FRAME)?;
                 let middle = |all: u32, own: u32| (all.saturating_sub(own) / 2) as i32;
@@ -6692,8 +6762,8 @@ pub mod desk {
                     MONITOR_ID => (window_frame::outer, { self.monitor.set_cell(desktop, pitch, percent)?; self.monitor.pixel_size() }),
                     SETTINGS_ID => (window_frame::outer, { self.settings_window.set_cell(desktop, pitch, percent)?; self.settings_window.pixel_size() }),
                     FILES_ID => (window_frame::outer_resizable, { self.files_window.set_cell(desktop, pitch, percent)?; self.files_window.pixel_size() }),
-                    EDITOR_ID => (window_frame::outer_resizable, { self.editor_window.set_zoom(desktop, percent)?; self.editor_window.pixel_size() }),
-                    _ => (window_frame::outer_resizable, { self.term.set_zoom(desktop, percent)?; self.term.pixel_size() }),
+                    EDITOR_ID => (window_frame::outer_resizable, { self.editor_window.set_cell(desktop, pitch, percent)?; self.editor_window.pixel_size() }),
+                    _ => (window_frame::outer_resizable, { self.term.set_cell(desktop, pitch, percent)?; self.term.pixel_size() }),
                 };
                 let (w, h) = outer(w, h);
                 self.desktop.resize_painted(app + FRAME, w, h)?;
@@ -6704,8 +6774,8 @@ pub mod desk {
             let margin = 2 * INPUT_MARGIN as u32;
             let whole = |cols: usize, rows: usize| self.fitted(true, &|(w, h)| cols as u32 * w + margin <= self.width && rows as u32 * h + margin <= room);
             let sizes = [whole(launcher::COLS, launcher::ROWS), whole(PANEL_COLS, PANEL_ROWS), whole(question_text::COLS, question_text::ROWS)];
-            self.launcher_window.set_cell(&mut self.desktop, sizes[0].0, sizes[0].1)?;
-            let (w, h) = self.launcher_window.pixel_size();
+            self.helper.launcher_window.set_cell(&mut self.desktop, sizes[0].0, sizes[0].1)?;
+            let (w, h) = self.helper.launcher_window.pixel_size();
             self.desktop.resize_painted(LAUNCHER_ID, w + margin, h + margin)?;
             self.helper.panel.set_cell(&mut self.desktop, sizes[1].0, sizes[1].1)?;
             let (w, h) = self.helper.panel.pixel_size();
@@ -7005,7 +7075,7 @@ pub mod desk {
                 (row, col)
             }
             match id {
-                LAUNCHER_ID => ("menu", Kind::List, chosen(&self.launcher_window, line)),
+                LAUNCHER_ID => ("menu", Kind::List, chosen(&self.helper.launcher_window, line)),
                 PANEL_ID => match self.helper.notices.notice().map(|n| (n, &self.helper.notices.list()[n])) {
                     // All of it, not what its row has room for.
                     Some((n, notice)) => {
@@ -7022,7 +7092,16 @@ pub mod desk {
                     ("buttons", Kind::List, (usize::from(yes), 0))
                 }
                 VIEW_ID => ("windows", Kind::List, (self.view_words(line), 0)),
-                SETTINGS_ID => ("list", Kind::List, chosen(self.settings_window, line)),
+                SETTINGS_ID => {
+                    // Without what stands in the pane beside it, but with what
+                    // the setting is for.
+                    let row = self.settings.at();
+                    for row in [row, wolf_settings::HELP, wolf_settings::HELP + 1] {
+                        let end = SETTINGS_COLS;
+                        (wolf_settings::SIDE..end).for_each(|col| read_cell(self.settings_window, row, col, line));
+                    }
+                    ("list", Kind::List, (row, 0))
+                }
                 MONITOR_ID => {
                     let row = chosen_row(&self.monitor).unwrap_or(0);
                     read_row(&self.monitor, row, 0, line);
@@ -7249,14 +7328,14 @@ pub mod desk {
                 EDITOR_ID => cursor(self.editor_window.term.cursor(), self.editor_window.cell()),
                 FILES_ID if self.files.asking() => cursor(self.files_window.term.cursor(), self.files_window.cell()),
                 FILES_ID => row(chosen_row(self.files_window)?, self.files_window.cell(), 0),
-                SETTINGS_ID => row(chosen_row(self.settings_window)?, self.settings_window.cell(), 0),
+                SETTINGS_ID => row(self.settings.at(), self.settings_window.cell(), 0),
                 MONITOR_ID => row(chosen_row(&self.monitor)?, self.monitor.cell(), 0),
                 VIEW_ID => {
                     let (grid, apps, count) = self.view_grid();
                     let (left, top, width, height) = grid.cell(self.view_chosen(&apps[..count])?);
                     rect(x + left, y + top, width, height)
                 }
-                LAUNCHER_ID => row(chosen_row(&self.launcher_window)?, self.launcher_window.cell(), INPUT_MARGIN),
+                LAUNCHER_ID => row(chosen_row(&self.helper.launcher_window)?, self.helper.launcher_window.cell(), INPUT_MARGIN),
                 PANEL_ID => row(chosen_row(&self.helper.panel)?, self.helper.panel.cell(), INPUT_MARGIN),
                 QUESTION_ID => row(0, self.helper.question.cell(), INPUT_MARGIN),
                 _ => {
@@ -7774,7 +7853,7 @@ pub mod desk {
 
         /// The launcher's row at `y` units below its window's top.
         fn launcher_row(&self, y: i32) -> usize {
-            (y - INPUT_MARGIN).max(0) as usize / self.launcher_window.cell().1 as usize
+            (y - INPUT_MARGIN).max(0) as usize / self.helper.launcher_window.cell().1 as usize
         }
 
         /// Redraw the frames when the focused application changed.
@@ -8224,6 +8303,8 @@ pub mod desk {
         /// letters show, at their own size.
         pub fn set_glyphs(&mut self, glyphs: &'a RefCell<Glyphs<'static>>) {
             self.glyphs = Some(glyphs);
+            // With a font for them the terminal's cells are larger.
+            self.even = glyphs.borrow().type_setter.as_ref().is_some_and(|setter| setter.has_even('a'));
         }
 
         /// How many pixels to a hundred units a program window of this size
@@ -9560,10 +9641,21 @@ pub mod desk {
             self.settings.panel = self.facts.panel.map(|now| now.level);
             self.settings.files = super::desktop_shell::Volume::sealing(&mut ShellVolume(&mut *self.files, &mut self.spare));
             self.settings.tpm = self.facts.tpm;
+            let free = self.facts.total_frames.saturating_sub(self.facts.metadata_frames + self.facts.allocated_frames);
+            self.settings.known = wolf_settings::Known {
+                build: self.facts.machine.build,
+                cpu: self.facts.machine.cpu,
+                cpus: self.facts.cpus,
+                memory: (free as u64 / 256, self.facts.total_frames as u64 / 256),
+                virtual_by: self.facts.machine.hypervisor,
+                on_disk: self.files.on_disk(),
+                room: self.files.summary().map(|(_, _, free)| (free * wolf_files::BLOCK as u64 / 1024, self.files.capacity_kib())),
+                battery: self.charge.map(|(percent, flow)| (percent, flow == Flow::Charging)),
+                no_sleep: self.facts.no_sleep,
+            };
             let window = &mut *self.settings_window;
             self.settings.sound = self.speaker.borrow().heard;
             self.settings.text(names, self.speed, self.audio, self.setup, screens, &mut |bytes| window.term.feed(bytes));
-            window.term.feed(b"\r\n");
             words::say(wolf_settings::stored_note(self.stored, self.stored_network, self.progress.waits()), self.setup.words, &mut |part| window.term.feed(part));
             self.settings_window.redraw(&mut self.desktop)?;
             self.show_panel()
@@ -10792,8 +10884,8 @@ pub mod desk {
             desk.notify(b"The screens stand as before again").unwrap();
             let all = |desk: &mut Desk<'_>| {
                 desk.show_launcher().unwrap();
-                macro_rules! text { ($window:ident) => { (0..desk.$window.grid().1).map(|n| latin5(&desk.$window.term.row_text(n)) + "\n").collect::<String>() } }
-                [text!(status), text!(monitor), text!(settings_window), text!(files_window), text!(editor_window), text!(launcher_window)]
+                macro_rules! text { ($($window:tt)+) => { (0..desk.$($window)+.grid().1).map(|n| latin5(&desk.$($window)+.term.row_text(n)) + "\n").collect::<String>() } }
+                [text!(status), text!(monitor), text!(settings_window), text!(files_window), text!(editor_window), text!(helper.launcher_window)]
             };
             let english = all(&mut desk);
             desk.change_setup(Setup { words: Language::Turkish, ..desk.setup }).unwrap();
@@ -11641,7 +11733,7 @@ pub mod desk {
             assert_eq!(desk.focused(), Some(SETTINGS_ID));
             assert!(caption(&desk).contains("WolfSettings, list. Keyboard layout Turkish Q"), "{}", caption(&desk));
             press(&mut desk, DOWN_KEY, &mut b.screen);
-            assert_eq!(caption(&desk), "Pointer speed 1x");
+            assert!(caption(&desk).starts_with("Pointer speed 1x How far"), "{}", caption(&desk));
             chord(&mut desk, &[GUI], 0x21, &mut b.screen);
             assert!(caption(&desk).contains("docs/") && caption(&desk).contains("folder"), "{}", caption(&desk));
             // Tab goes along a list, and Shift+Tab back, in each of them.
@@ -12146,6 +12238,48 @@ pub mod desk {
         }
 
         #[test]
+        fn the_terminals_letters_have_a_size_of_their_own() {
+            let mut b = bufs();
+            let mut screens = two((1280, 800), None, [1, 0]);
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.set_screens(&mut screens);
+            desk.even = true;
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert_eq!((desk.term.cell(), desk.editor_window.cell()), ((8, 16), (8, 16)));
+            let other = desk.settings_window.cell();
+            say(&mut desk, b"echo alinethatisalotlongerthananarrowwindowiswide\r", &mut b.screen);
+            // Ctrl with plus, minus and 0, in the window that has the keyboard.
+            ctrl(&mut desk, PLUS[0], &mut b.screen);
+            assert_eq!((desk.setup.typed, desk.term.cell()), (125, (10, 20)));
+            ctrl(&mut desk, MINUS[0], &mut b.screen);
+            ctrl(&mut desk, MINUS[0], &mut b.screen);
+            ctrl(&mut desk, MINUS[0], &mut b.screen);
+            assert_eq!((desk.setup.typed, desk.term.cell()), (75, (6, 12)), "there is none smaller");
+            for _ in 0..TYPE.len() {
+                ctrl(&mut desk, PLUS[0], &mut b.screen);
+            }
+            assert_eq!((desk.setup.typed, desk.term.cell()), (250, (20, 40)));
+            // The window stays on the canvas, and its lines whole.
+            let (x, y, w, h) = desk.window(TERMINAL_ID + FRAME).unwrap();
+            assert!(x >= 0 && y >= 0 && x as u32 + w <= 1280 && y as u32 + h <= 800, "{x} {y} {w} {h}");
+            ctrl(&mut desk, ZERO, &mut b.screen);
+            assert_eq!((desk.setup.typed, desk.term.cell()), (0, (8, 16)));
+            assert_eq!(desk.settings_window.cell(), other, "the rest is as it was");
+            let _ = desk.resize_app(TERMINAL_ID, 0, 30, 20).unwrap();
+            let shown: String = (0..20).map(|n| latin5(&desk.term.terminal().row_text(n))).collect();
+            assert!(shown.contains("alinethatisalotlongerthananarrowwindowiswide"), "{shown}");
+            // The same by a command and in the settings.
+            say(&mut desk, b"screens type 150\r", &mut b.screen);
+            assert_eq!((desk.setup.typed, desk.term.cell()), (150, (12, 24)));
+            desk.settings_change(Change::Type(1)).unwrap();
+            assert_eq!(desk.setup.typed, 175);
+            // Without the font they are as large as all text.
+            (desk.even, desk.dressed) = (false, false);
+            desk.lay_out().unwrap();
+            assert_eq!(desk.term.cell(), (6, 10));
+        }
+
+        #[test]
         fn at_every_scale_windows_menus_and_choices_are_on_the_screen() {
             let typed_ni = letters("ni");
             for size in [(640, 480), (800, 600), (1366, 768), (1920, 1080), (3840, 2160)] {
@@ -12160,6 +12294,7 @@ pub mod desk {
                             continue;
                         }
                         desk.setup = Setup { scales: [scale, 0], letters, ..Setup::PLAIN };
+                        desk.even = letters != 100;
                         desk.start(facts(), &mut b.screen).unwrap();
                         let (w, h) = desk.canvas();
                         for app in APPS.into_iter().take(5) {
@@ -12455,6 +12590,19 @@ pub mod desk {
             assert!(read(&mut desk, "settings.conf").ends_with(b"text=200\n"));
         }
 
+        /// Down and Up to a setting of the open window.
+        fn go(desk: &mut Desk<'_>, row: wolf_settings::Row, screen: &mut Vec<u32>) {
+            for key in wolf_settings::go(&desk.settings, row).collect::<Vec<_>>() {
+                press(desk, key, screen);
+            }
+            assert_eq!(desk.settings.selected(), row);
+        }
+
+        /// The chosen setting as it is shown.
+        fn chosen_set(desk: &Desk<'_>) -> String {
+            set_row(desk, desk.settings.at())
+        }
+
         #[test]
         fn each_screen_has_a_scale_of_its_own() {
             let mut b = bufs();
@@ -12470,10 +12618,10 @@ pub mod desk {
             assert_eq!([0, 1].map(|n| desk.screen_view(n).unwrap().view.percent()), [100, 75]);
             // WolfSettings steps each alone.
             taskbar_button(&mut desk, 2, &mut b.screen);
-            for _ in 0..8 { press(&mut desk, DOWN_KEY, &mut b.screen); }
+            go(&mut desk, wolf_settings::Row::SecondScale, &mut b.screen);
             press(&mut desk, 0x4f, &mut b.screen);
             assert_eq!(desk.setup.scales, [100, 100]);
-            assert!(set_row(&desk, 10).contains("> Second scale     100%"), "{}", set_row(&desk, 10));
+            assert!(chosen_set(&desk).contains("> Second scale     100%"), "{}", chosen_set(&desk));
         }
 
         #[test]
@@ -12484,15 +12632,15 @@ pub mod desk {
             desk.set_screens(&mut screens);
             desk.start(facts(), &mut b.screen).unwrap();
             taskbar_button(&mut desk, 2, &mut b.screen);
-            for _ in 0..5 { press(&mut desk, DOWN_KEY, &mut b.screen); }
-            assert!(set_row(&desk, 7).contains("> Screen size      1280x720"), "{}", set_row(&desk, 7));
+            go(&mut desk, wolf_settings::Row::Screen, &mut b.screen);
+            assert!(chosen_set(&desk).contains("> Screen size      1280x720"), "{}", chosen_set(&desk));
             press(&mut desk, 0x4f, &mut b.screen);
             assert_eq!(desk.trying(), Some((0, (1280, 800))));
-            assert!(set_row(&desk, 7).contains("1280x800"));
+            assert!(chosen_set(&desk).contains("1280x800"));
             press(&mut desk, 0x28, &mut b.screen);
             assert_eq!(desk.trying(), None);
-            press(&mut desk, DOWN_KEY, &mut b.screen);
-            assert!(set_row(&desk, 8).contains("> Second screen    Off"));
+            go(&mut desk, wolf_settings::Row::Second, &mut b.screen);
+            assert!(chosen_set(&desk).contains("> Second screen    Off"));
             // Left from off is the largest it offers.
             press(&mut desk, 0x50, &mut b.screen);
             assert_eq!(desk.trying(), Some((1, (2560, 1440))));
@@ -12508,12 +12656,12 @@ pub mod desk {
             desk.set_display(1920, 1080);
             desk.start(facts(), &mut b.screen).unwrap();
             taskbar_button(&mut desk, 2, &mut b.screen);
-            for _ in 0..4 { press(&mut desk, DOWN_KEY, &mut b.screen); }
+            go(&mut desk, wolf_settings::Row::Scale, &mut b.screen);
             for want in [75, 100, 125, 150, 175, 200, 0, 75] {
                 press(&mut desk, 0x4f, &mut b.screen);
                 assert_eq!(desk.scale(), want);
             }
-            assert!(set_row(&desk, 6).contains("Interface scale  75%"));
+            assert!(chosen_set(&desk).contains("Interface scale  75%"));
             assert_eq!(desk.focused(), Some(SETTINGS_ID));
             laid_out(&mut desk, &mut b.screen, 2559, 1439);
 
@@ -12888,11 +13036,12 @@ pub mod desk {
             assert_eq!(desk.audio_controls().volume(), 40);
             assert!(desk.audio_controls().muted());
             taskbar_button(&mut desk, 2, &mut b.screen);
-            assert!(set_row(&desk, 4).contains("Output volume    40%"));
-            assert!(set_row(&desk, 5).contains("Output mute      On"));
-            assert!(set_row(&desk, 24).contains("no admitted device"));
-            press(&mut desk, DOWN_KEY, &mut b.screen);
-            press(&mut desk, DOWN_KEY, &mut b.screen);
+            go(&mut desk, wolf_settings::Row::Volume, &mut b.screen);
+            assert!(chosen_set(&desk).contains("Output volume    40%"));
+            let row = desk.settings.at();
+            assert!(set_row(&desk, row + 1).contains("Output mute      On"));
+            assert!(set_row(&desk, row + 2).contains("Sound device     None"));
+            assert!(set_row(&desk, wolf_settings::HELP).contains("No sound device WolfOS has a driver for"));
             press(&mut desk, 0x4f, &mut b.screen);
             press(&mut desk, DOWN_KEY, &mut b.screen);
             press(&mut desk, 0x4f, &mut b.screen);
@@ -13396,7 +13545,7 @@ pub mod desk {
         }
 
         fn launcher_row(desk: &Desk<'_>, row: usize) -> String {
-            latin5(&desk.launcher_window.terminal().row_text(row))
+            latin5(&desk.helper.launcher_window.terminal().row_text(row))
         }
 
         fn wolf_button(desk: &mut Desk<'_>, screen: &mut dyn Output) {
@@ -14437,7 +14586,10 @@ pub mod desk {
                 let mut all = Vec::new();
                 desk.settings.all((b"US", b"US"), 1, desk.audio, Setup { words: Language::English, ..desk.setup }, desk.infos(), &mut |part: &[u8]| all.extend_from_slice(part));
                 let all = String::from_utf8(all).unwrap();
-                all.lines().skip(50).map(|line| line.trim_end().rsplit("  ").next().unwrap().trim().to_string()).collect::<Vec<_>>()
+                let first = wolf_settings::above(wolf_settings::Row::Vault(Guard::Passphrase));
+                let files = wolf_settings::above(wolf_settings::Row::Vault(Guard::Files));
+                let lines: Vec<_> = all.lines().collect();
+                [first, first + 1, first + 2, files, first + 3].into_iter().map(|n| lines[n]).map(|line| line.trim_end().rsplit("  ").next().unwrap().trim().to_string()).collect::<Vec<_>>()
             };
             assert_eq!(shown(&mut desk), ["None", "None", "No TPM", "Not sealed", "Off"]);
             for guard in [Guard::Recovery, Guard::Chip, Guard::Files, Guard::Locks] {
@@ -14901,7 +15053,7 @@ pub mod desk {
             taskbar_button(&mut desk, 2, &mut b.screen);
             let size = desk.settings_window.cell();
             let at = (0..30).find(|&row| latin5(&desk.settings_window.terminal().row_text(row)).contains("Pointer speed")).unwrap();
-            let (x, y) = cell_of(&desk, SETTINGS_ID, (at as i32, 5), size);
+            let (x, y) = cell_of(&desk, SETTINGS_ID, (at as i32, wolf_settings::SIDE as i32 + 5), size);
             click(&mut desk, x, y, &mut b.screen);
             assert_eq!(desk.speed(), 1);
             click(&mut desk, x, y, &mut b.screen);

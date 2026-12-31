@@ -557,9 +557,9 @@ pub fn paint<const COLS: usize, const ROWS: usize, const NAMES: usize>(
     term: &Terminal<COLS, ROWS, NAMES>,
     cursor: Option<(usize, usize)>,
     (ground, theme): (u32, Theme),
+    (width, height): (u32, u32),
     painter: &mut wolfos_model::paint::Painter<'_, '_>,
 ) {
-    let (width, height) = (CELL_W as u32, CELL_H as u32);
     let (cols, rows) = painter.cells((width, height));
     let (all_cols, all_rows) = term.size();
     let cols = cols.start..cols.end.min(all_cols);
@@ -568,11 +568,13 @@ pub fn paint<const COLS: usize, const ROWS: usize, const NAMES: usize>(
             let (fg, bg) = colours_on(term.cell(row, col), (cursor == Some((row, col))) != term.is_chosen(row, col), ground, palette(theme));
             (wolfos_model::ease::readable(fg, bg, theme.least()), bg)
         };
-        let y = (row * CELL_H) as i32;
+        let y = (row as u32 * height) as i32;
+        let mut even = painter.take_typesetter();
         // A line with anything the designs here don't have is set as a whole.
-        if (0..all_cols).any(|col| needs_type(term, term.cell(row, col))) && let Some(setter) = painter.take_typesetter() {
+        if (0..all_cols).any(|col| needs_type(term, term.cell(row, col))) && let Some(setter) = even.take() {
+            setter.begin_in((width as i32, height as i32));
             set_line(term, row, look, setter);
-            setter.draw(painter, 0, y, |painter, x, ch, fg| paint_glyph(painter, x, y, &unicode_glyph(ch), fg));
+            setter.draw(painter, 0, y, |painter, setter, x, ch, fg| paint_letter(painter, Some(setter), (x, y), (width, height), ch, (fg, false)));
             painter.put_typesetter(setter);
             continue;
         }
@@ -581,19 +583,22 @@ pub fn paint<const COLS: usize, const ROWS: usize, const NAMES: usize>(
         while from < cols.end {
             let (_, bg) = look(from);
             let to = (from + 1..cols.end).find(|&col| look(col).1 != bg).unwrap_or(cols.end);
-            painter.fill((from * CELL_W) as i32, y, ((to - from) * CELL_W) as u32, height, bg);
+            painter.fill((from as u32 * width) as i32, y, (to - from) as u32 * width, height, bg);
             from = to;
         }
         for col in cols.clone() {
             let cell = term.cell(row, col);
             let (fg, _) = look(col);
-            let x = (col * CELL_W) as i32;
+            let x = (col as u32 * width) as i32;
             if cell.ch() != ' ' && cell.ch() != terminal::WIDE_TAIL {
-                paint_glyph(painter, x, y, &unicode_glyph(cell.ch()), fg);
+                paint_letter(painter, even.as_deref_mut(), (x, y), (width, height), cell.ch(), (fg, cell.attrs() & BOLD != 0));
             }
             if cell.attrs() & UNDERLINE != 0 {
-                painter.fill(x, y + CELL_H as i32 - 1, width, 1, fg);
+                painter.fill(x, y + height as i32 - 1, width, 1, fg);
             }
+        }
+        if let Some(setter) = even {
+            painter.put_typesetter(setter);
         }
     }
 }
@@ -618,14 +623,13 @@ fn set_line<const COLS: usize, const ROWS: usize, const NAMES: usize>(
 ) {
     let (cols, _) = term.size();
     let mut all = ['\0'; terminal::CLUSTER];
-    setter.begin();
     let mut col = 0;
     while col < cols {
         let cell = term.cell(row, col);
         let count = term.cluster(cell, &mut all);
         let cells = 1 + usize::from(col + 1 < cols && term.cell(row, col + 1).ch() == terminal::WIDE_TAIL && !term.is_cluster(term.cell(row, col + 1)));
         let (fg, bg) = look(col);
-        let designed = count == 1 && has_glyph(all[0]);
+        let designed = count == 1 && (has_glyph(all[0]) || setter.has_even(all[0]));
         if !setter.push(&all[..count], cells as u8, designed, (fg, bg, cell.attrs() & UNDERLINE != 0)) {
             break;
         }
@@ -634,12 +638,24 @@ fn set_line<const COLS: usize, const ROWS: usize, const NAMES: usize>(
     setter.arrange();
 }
 
+/// Draw a letter in a cell of the window (ADR-0621): by the font whose letters
+/// are all as wide, or where that has none or there is none, by its design.
+#[cfg(any(test, wolfos_desktop))]
+pub fn paint_letter(
+    painter: &mut wolfos_model::paint::Painter<'_, '_>, setter: Option<&mut wolfos_model::typeset::Typesetter>, at: (i32, i32), cell: (u32, u32), ch: char,
+    (colour, bold): (u32, bool),
+) {
+    if !setter.is_some_and(|setter| setter.even(painter, at, cell, ch, (colour, bold))) {
+        paint_glyph(painter, at, cell, &unicode_glyph(ch), colour);
+    }
+}
+
 /// Draw one glyph's strokes in the cell at (`x`, `y`) of the window.
 #[cfg(any(test, wolfos_desktop))]
-pub fn paint_glyph(painter: &mut wolfos_model::paint::Painter<'_, '_>, x: i32, y: i32, rows: &[u8; GLYPH_ROWS], colour: u32) {
+fn paint_glyph(painter: &mut wolfos_model::paint::Painter<'_, '_>, (x, y): (i32, i32), (width, height): (u32, u32), rows: &[u8; GLYPH_ROWS], colour: u32) {
     let rows = rows.map(u16::from);
     let pattern = wolfos_model::paint::Pattern { rows: &rows, cols: GLYPH_COLS as u8, pitch: (CELL_W as u8, CELL_H as u8) };
-    painter.pattern(x, y, CELL_W as u32, CELL_H as u32, pattern, colour);
+    painter.pattern(x, y, width, height, pattern, colour);
 }
 
 #[cfg(not(wolfos_desktop))]
@@ -769,7 +785,7 @@ mod tests {
                 let mut tile = vec![0; (w * h) as usize];
                 let mut painter = Painter::new(&mut tile, map, Area { x, y, width: w, height: h }, &mut glyphs).unwrap();
                 painter.enter(0, 0, width, height);
-                paint(&term, renderer.cursor(), (PALETTE[0], Theme::Dark), &mut painter);
+                paint(&term, renderer.cursor(), (PALETTE[0], Theme::Dark), (CELL_W as u32, CELL_H as u32), &mut painter);
                 for (row, line) in tile.chunks(w as usize).enumerate() {
                     let at = (y as usize + row) * width as usize + x as usize;
                     assert_eq!(line, &drawn[at..at + w as usize], "{x},{y} row {row}");
@@ -963,8 +979,9 @@ mod tests {
         assert_eq!(frame, Frame { rows: Rows::of(&[0, 1]), cells: 6 });
         assert!(pixels[..w * h].iter().all(|p| *p != CANARY));
         assert_eq!(pixels[w * h], CANARY);
-        assert_eq!(read_cell_pitch(&pixels, w, 0, 2, PALETTE[7]), expected(b'c'));
-        assert_eq!(read_cell_pitch(&pixels, w, 1, 0, PALETTE[7]), [0; CELL_H]);
+        assert_eq!(read_cell_pitch(&pixels, w, 0, 2, PALETTE[7]), expected(b'f'), "the line's end, laid out anew");
+        assert_eq!(read_cell_pitch(&pixels, w, 1, 0, PALETTE[7]), expected(b'g'));
+        assert_eq!(read_cell_pitch(&pixels, w, 1, 2, PALETTE[7]), [0; CELL_H]);
         // Grown back past the target, it no longer fits.
         assert!(term.resize(COLS, ROWS));
         let mut small = Target { width: w, height: h, pitch: w, pixels: &mut pixels };

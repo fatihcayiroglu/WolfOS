@@ -42,7 +42,7 @@ use wolfos_model::file_kinds::shown_by;
 use wolfos_model::lens::{Look, ZOOMS};
 use wolfos_model::screen_keys;
 use wolfos_model::speech::{Language, RATES};
-use wolfos_model::screen_setup::{LETTERS, Place, Setup, Turn};
+use wolfos_model::screen_setup::{LETTERS, Place, Setup, TYPE, Turn};
 use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::net_policy::{Access, Name, Policy, Rule};
 use wolfos_model::unicode_text;
@@ -442,6 +442,8 @@ fn screens_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
         },
         b"text" if rest == b"auto" => Some(setup.letters = display_viewport::AUTO),
         b"text" => percent(rest, &LETTERS[1..]).map(|size| setup.letters = size),
+        b"type" if rest == b"auto" => Some(setup.typed = display_viewport::AUTO),
+        b"type" => percent(rest, &TYPE[1..]).map(|size| setup.typed = size),
         _ => None,
     };
     if changed.is_some() {
@@ -480,7 +482,14 @@ fn screens_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
         reply.number(facts.setup.letters.into());
         reply.put(b"%");
     }
-    reply.put(b"\r\nscreens turn [1|2] 0|90|180|270\r\nscreens second right|left|above|below|mirror\r\nscreens primary 1|2, screens text auto|100|150|200\r\n");
+    reply.put(b", terminal ");
+    if facts.setup.typed == display_viewport::AUTO {
+        reply.put(b"auto");
+    } else {
+        reply.number(facts.setup.typed.into());
+        reply.put(b"%");
+    }
+    reply.put(b"\r\nscreens turn [1|2] 0|90|180|270\r\nscreens second right|left|above|below|mirror\r\nscreens primary 1|2, screens text auto|100|150|200\r\nscreens type auto|75|100|125|150|175|200|250 (also Ctrl and + - 0)\r\n");
 }
 
 /// The one of `sizes` that `text` names, with or without a percent sign.
@@ -5028,7 +5037,7 @@ mod tests {
         };
         let (action, shown) = ask(b"");
         assert_eq!(action, Action::None);
-        assert!(shown.starts_with("screen 1  1280x800  300x190 mm  turn 0\r\nscreen 2  1280x800  turn 0\r\nsecond screen: right, primary: 1, text auto\r\n"), "{shown}");
+        assert!(shown.starts_with("screen 1  1280x800  300x190 mm  turn 0\r\nscreen 2  1280x800  turn 0\r\nsecond screen: right, primary: 1, text auto, terminal auto\r\n"), "{shown}");
         for (line, want) in [
             (&b"turn 90"[..], Setup { turns: [Turn::Quarter, Turn::None], ..Setup::PLAIN }),
             (b"turn 2 270", Setup { turns: [Turn::None, Turn::ThreeQuarters], ..Setup::PLAIN }),

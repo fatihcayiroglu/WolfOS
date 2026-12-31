@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Make boot/wolf-fonts.ttc, the fonts WolfOS starts with (ADR-0447).
 
-    python3 scripts/build_font_resource.py NOTO_CORE_DIR NOTO_CJK_DIR NOTO_EMOJI OUT
+    python3 scripts/build_font_resource.py NOTO_CORE_DIR NOTO_CJK_DIR NOTO_EMOJI NOTO_MONO_DIR OUT
 
-The directories hold the files of Ubuntu's fonts-noto-core 20201225-2 and
-fonts-noto-cjk 20230817+repack1-3; NOTO_EMOJI is the file
+The directories hold the files of Ubuntu's fonts-noto-core 20201225-2,
+fonts-noto-cjk 20230817+repack1-3 and fonts-noto-mono 20201225-2; NOTO_EMOJI is the file
 files/noto-emoji-emoji-400-normal.woff2 of the npm package
 @fontsource/noto-emoji 6.0.0. Needs fontTools, with cu2qu, and brotli. The result is a TrueType collection: outlines, `cmap`,
 metrics and layout tables only, in 256 units to an em, without hints, names
@@ -63,6 +63,12 @@ SYMBOLS = {"NotoSansSymbols-Regular.ttf", "NotoSansSymbols2-Regular.ttf"}
 CJK = ("NotoSansCJK-Regular.ttc", 2, [
     (0x1100, 0x11ff), (0x2e80, 0x2fff), (0x2460, 0x24ff), (0x3000, 0x30ff), (0x3100, 0x33ff),
     (0x4e00, 0x9fff), (0xac00, 0xd7a3), (0xf900, 0xfaff), (0xfe10, 0xfe1f), (0xfe30, 0xfe6f), (0xff00, 0xffef), (0x1f200, 0x1f2ff),
+])
+# WolfTerminal's letters, all as wide (ADR-0621). The last font of the file, so
+# that no other text falls back to it.
+MONO = ("NotoSansMono-Regular.ttf", [
+    (0x20, 0x7e), (0xa0, 0x24f), (0x2b0, 0x2ff), (0x370, 0x3ff), (0x400, 0x52f), (0x1e00, 0x1eff), (0x2010, 0x2027), (0x2030, 0x203a),
+    (0x20a0, 0x20bf), (0x2100, 0x214f), (0x2190, 0x21ff), (0x2200, 0x22ff), (0x2300, 0x23ff), (0x2500, 0x25ff), (0x2713, 0x2718), (0xfffd, 0xfffd),
 ])
 TABLES = {"head", "hhea", "maxp", "hmtx", "cmap", "loca", "glyf", "GDEF", "GSUB", "GPOS", "name"}
 # OS/2 and post are absent: nothing here reads them.
@@ -124,6 +130,7 @@ def main():
     parser.add_argument("core", type=Path)
     parser.add_argument("cjk", type=Path)
     parser.add_argument("emoji", type=Path)
+    parser.add_argument("mono", type=Path)
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     fonts = []
@@ -143,6 +150,11 @@ def main():
     font = TTFont(args.cjk / name, fontNumber=index)
     cut(font, ranges, False)
     quadratic(font)
+    fonts.append(finish(font))
+    print(name, len(font.getGlyphOrder()))
+    name, ranges = MONO
+    font = TTFont(args.mono / name)
+    cut(font, ranges, False)
     fonts.append(finish(font))
     print(name, len(font.getGlyphOrder()))
     collection = TTCollection()

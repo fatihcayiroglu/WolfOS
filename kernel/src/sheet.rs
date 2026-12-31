@@ -12,6 +12,7 @@ use super::{terminal, taskbar::window_frame, terminal_render};
 use terminal::{BOLD, DEFAULT_FG, INVERSE, Terminal};
 use window_frame::words;
 use wolfos_model::ease::readable;
+use wolfos_model::icons::Icon;
 pub use wolfos_model::marks::{Mark, Row};
 use wolfos_model::paint::Painter;
 use wolfos_model::paint::shape::between;
@@ -34,6 +35,24 @@ pub struct Plan<'a> {
     pub rule: usize,
     /// What stands behind a name matters more than the name.
     pub values: bool,
+    /// The columns at the left that lead to other parts of the application.
+    pub pane: Option<Pane<'a>>,
+    /// The row from which on text is less than what is above it, if not 0.
+    pub soft: usize,
+    /// A row where letters are written, drawn as a field.
+    pub field: Option<usize>,
+}
+
+/// Where an application can go (ADR-0622).
+#[derive(Clone, Copy, Debug)]
+pub struct Pane<'a> {
+    /// How many columns that takes.
+    pub cols: usize,
+    /// The row of the first, and the sign of each.
+    pub first: usize,
+    pub signs: &'a [Icon],
+    /// Which of them is shown now.
+    pub on: Option<usize>,
 }
 
 /// From the window's edge to its cards and to what is at a row's end.
@@ -68,12 +87,32 @@ pub fn paint<const COLS: usize, const ROWS: usize, const NAMES: usize>(
     let (_, seen) = painter.cells((cw, ch));
     let (cols, rows) = term.size();
     painter.fill(0, 0, width, rows as u32 * ch, t.surface);
+    let left = plan.pane.map_or(0, |pane| pane.cols as u32 * cw);
+    if let Some(pane) = plan.pane {
+        painter.fill(0, 0, left, rows as u32 * ch, t.sunk);
+        painter.fill(left as i32 - 1, 0, 1, rows as u32 * ch, t.line);
+        for (n, sign) in pane.signs.iter().enumerate() {
+            let (y, on) = (((pane.first + n) as u32 * ch) as i32, pane.on == Some(n));
+            if on {
+                painter.round(EDGE, y, left - 2 * EDGE as u32, ch, style.inner().min(ch / 2), t.raised);
+                painter.round(EDGE, y + 3, 3, ch - 6, 1, style.accent());
+            }
+            let side = (ch - 2).min(16);
+            sign.draw(painter, (3 * EDGE, y + ((ch - side) / 2) as i32), side, (if on { t.ink } else { t.soft }, style.accent()));
+        }
+    }
+    if let Some(row) = plan.field {
+        let (x, y) = (left as i32 + EDGE, (row as u32 * ch) as i32);
+        let wide = width - left - 2 * EDGE as u32;
+        painter.round(x, y + 1, wide, ch - 2, style.inner().min(ch / 2 - 1), t.sunk);
+        painter.round_edge(x, y + 1, wide, ch - 2, style.inner().min(ch / 2 - 1), t.line);
+    }
     if plan.card.0 < plan.card.1 && !style.strong() {
         let (y, high) = ((plan.card.0 as u32 * ch) as i32, (plan.card.1 - plan.card.0) as u32 * ch);
-        painter.round(EDGE, y - 2, width - 2 * EDGE as u32, high + 4, style.inner(), t.sunk);
+        painter.round(left as i32 + EDGE, y - 2, width - left - 2 * EDGE as u32, high + 4, style.inner(), t.sunk);
     }
     if plan.rule != 0 {
-        painter.fill(EDGE + 4, (plan.rule as u32 * ch) as i32 - 1, width - 2 * EDGE as u32 - 8, 1, t.line);
+        painter.fill(left as i32 + EDGE + 4, (plan.rule as u32 * ch) as i32 - 1, width - left - 2 * EDGE as u32 - 8, 1, t.line);
     }
     // Letters may reach a little out of their row.
     for n in seen.start.saturating_sub(1)..(seen.end + 1).min(rows) {
@@ -120,9 +159,14 @@ struct Line<'a, const COLS: usize, const ROWS: usize, const NAMES: usize> {
 }
 
 impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Line<'_, COLS, ROWS, NAMES> {
+    /// The column after the pane.
+    fn left(&self) -> usize {
+        self.plan.pane.map_or(0, |pane| pane.cols)
+    }
+
     /// Whether a column begins here, in this row.
     fn begins(&self, col: usize) -> bool {
-        (self.plan.values || (self.plan.card.0..self.plan.card.1).contains(&self.n)) && self.plan.columns.contains(&col)
+        (col != 0 && col == self.left()) || (self.plan.values || (self.plan.card.0..self.plan.card.1).contains(&self.n)) && self.plan.columns.contains(&col)
     }
 
     fn attrs(&self, col: usize) -> (u8, u8) {
@@ -146,7 +190,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Line<'_, COLS, RO
             let mut to = col + 1;
             col += 1;
             // What marks a row stands by itself, whatever comes after it.
-            if from < 3 && (self.is(from, '>') || self.is(from, '*')) {
+            if (self.left()..self.left() + 3).contains(&from) && (self.is(from, '>') || self.is(from, '*')) {
                 parts[count] = Part { from, to };
                 count += 1;
                 continue;
@@ -176,17 +220,18 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Line<'_, COLS, RO
     /// not in a column of its own.
     fn follows(&self, part: Part, next: Part) -> bool {
         next.from == part.to + 1 && next.from < self.plan.ends && !self.begins(next.from) && !self.begins(part.to) && !self.is(part.from, '[')
-            && part.from > 2
+            && part.from > self.left() + 2
     }
 
     /// The chosen cells of the row, and whether they are all of it.
     fn chosen(&self) -> Option<(usize, usize, bool)> {
         let on = |col: &usize| self.attrs(*col).0 & INVERSE != 0;
-        let Some(from) = (0..self.cols).find(on) else {
-            return (0..2).any(|col| self.is(col, '>')).then_some((0, self.cols, true));
+        let left = self.left();
+        let Some(from) = (left..self.cols).find(on) else {
+            return (left..left + 2).any(|col| self.is(col, '>')).then_some((left, self.cols, true));
         };
         let to = (from..self.cols).find(|col| !on(col)).unwrap_or(self.cols);
-        Some((from, to, from < 2 && (from..to.min(from + 3)).any(|col| self.is(col, '>'))))
+        Some((from, to, from < left + 2 && (from..to.min(from + 3)).any(|col| self.is(col, '>'))))
     }
 
     fn text<'b>(&self, part: Part, out: &'b mut [u8; BYTES]) -> &'b [u8] {
@@ -213,11 +258,12 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Line<'_, COLS, RO
         let chosen = self.chosen();
         let whole = chosen.is_some_and(|chosen| chosen.2);
         let radius = style.inner().min(ch / 2);
+        let (left, pane) = (self.left(), self.left() as i32 * cw);
         let (parts, count) = self.parts();
         let mut em = em(ch);
         let ink = |plain: u32| if whole { style.on_accent() } else { plain };
         match chosen {
-            Some((.., true)) => painter.round(EDGE, y, self.width - 2 * EDGE as u32, ch, radius, style.accent()),
+            Some((.., true)) => painter.round(pane + EDGE, y, (self.width as i32 - pane - 2 * EDGE) as u32, ch, radius, style.accent()),
             // A blank that is chosen is where letters are written.
             Some((from, to, _)) if to > from + 1 => {
                 painter.round(from as i32 * cw, y, (to - from) as u32 * self.cw, ch, radius, style.accent());
@@ -242,18 +288,27 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Line<'_, COLS, RO
             let text = self.text(part, &mut bytes);
             let (attrs, fg) = self.attrs(part.from);
             let x = part.from as i32 * cw;
-            if whole && part.from < 3 && text == b">" {
+            if part.from < left {
+                // Where one can go: its name behind its sign.
+                let on = self.plan.pane.is_some_and(|pane| pane.on.is_some_and(|on| pane.first + on == self.n));
+                let x = x.max(if n == 0 && part.from > 1 { 3 * EDGE + (ch - 2).min(16) as i32 + 6 } else { 0 });
+                let colour = if on || attrs & BOLD != 0 { t.ink } else { t.soft };
+                words(painter, (x, y), ch, (pane - x - 3).max(0) as u32, text, Letters { em: if attrs & BOLD != 0 && !on { em + 8 } else { em }, colour, bold: attrs & BOLD != 0 });
+                continue;
+            }
+            if whole && part.from < left + 3 && text == b">" {
                 continue;
             }
             // What is marked, with or without being chosen.
-            if part.from < 3 && text == b"*" {
+            if part.from < left + 3 && text == b"*" {
                 let side = ch / 3;
-                painter.round(EDGE + 2, y + ((ch - side) / 2) as i32, side, side, side / 2, ink(style.accent()));
+                painter.round(pane + EDGE + 2, y + ((ch - side) / 2) as i32, side, side, side / 2, ink(style.accent()));
                 continue;
             }
             let colour = match () {
                 () if whole || attrs & INVERSE != 0 => style.on_accent(),
                 () if fg != DEFAULT_FG => readable(terminal_render::palette(style.theme)[usize::from(fg & 15)], t.surface, 45),
+                () if self.plan.soft != 0 && self.n >= self.plan.soft => t.soft,
                 () if attrs & BOLD != 0 || (names == 0) != self.plan.values => t.ink,
                 () => t.soft,
             };
@@ -278,20 +333,20 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Line<'_, COLS, RO
                 Some(next) => self.place(next.from),
                 None => last,
             };
-            let x = if n != 0 && self.follows(parts[n - 1], part) {
+            let x = if n != 0 && parts[n - 1].from >= left && self.follows(parts[n - 1], part) {
                 self.place(part.from).max(written + 5)
             } else if part.from >= self.plan.ends {
                 (part.to as i32 * cw).min(last) - window_frame::words_width(painter, text, em) as i32
             } else {
                 // Never on the sign.
-                self.place(part.from).max(if n == 0 || names == 1 { signed } else { 0 })
+                self.place(part.from).max(if names == 1 { signed } else { 0 }).max(if left == 0 { 0 } else { pane + 2 * EDGE })
             };
             let room = if part.from >= self.plan.ends { self.width } else { (next - x - 3).max(0) as u32 };
             written = x + words(painter, (x, y), ch, room, text, Letters { em, colour, bold }) as i32;
             em = self::em(ch);
         }
         if let Some((from, to, false)) = chosen && to == from + 1 && self.is(from, ' ') {
-            painter.fill(written.max(3 * cw) + 1, y + 1, 2, ch - 2, style.accent());
+            painter.fill(written.max(pane + 3 * cw) + 1, y + 1, 2, ch - 2, style.accent());
         }
     }
 
@@ -301,34 +356,43 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Line<'_, COLS, RO
         let end = self.width as i32 - END;
         let (on, ink) = if whole { (style.on_accent(), style.accent()) } else { (style.accent(), style.on_accent()) };
         let off = if whole { between(style.accent(), style.on_accent(), 110) } else { t.line };
+        // Where the lines are as strong as the letters, what is not on is
+        // told by its edge alone.
+        let bare = style.strong() && !whole;
+        let rail = |painter: &mut Painter<'_, '_>, x: i32, y: i32, w: u32, h: u32| {
+            painter.round(x, y, w, h, h / 2, if bare { t.surface } else { off });
+            if bare {
+                painter.round_edge(x, y, w, h, h / 2, t.line);
+            }
+        };
         match mark {
             Mark::None => 0,
             Mark::Switch(set) => {
                 let high = (ch - 2).min(14);
                 let (wide, y) = (high * 7 / 4, y + ((ch - high) / 2) as i32);
                 let x = end - wide as i32;
-                painter.round(x, y, wide, high, high / 2, if set { on } else { off });
+                if set { painter.round(x, y, wide, high, high / 2, on) } else { rail(painter, x, y, wide, high) }
                 let knob = high - 4;
                 painter.round(if set { x + (wide - knob) as i32 - 2 } else { x + 2 }, y + 2, knob, knob, knob / 2, if set { ink } else { t.ink });
                 x
             }
             Mark::Slider(part) => {
-                let wide = (self.width / 4).min(80);
+                let wide = ((self.width - self.left() as u32 * self.cw) / 4).min(80);
                 let x = end - wide as i32;
                 let middle = y + (ch / 2) as i32;
                 let at = wide * u32::from(part.min(100)) / 100;
-                painter.round(x, middle - 2, wide, 4, 2, off);
+                rail(painter, x, middle - 2, wide, 4);
                 painter.round(x, middle - 2, at.max(4), 4, 2, on);
                 let knob = (ch - 2).min(12);
                 painter.round(x + (at * (wide - knob) / wide.max(1)) as i32, middle - (knob / 2) as i32, knob, knob, knob / 2, on);
                 x
             }
             Mark::Meter(part) => {
-                let wide = self.width / 5;
+                let wide = (self.width - self.left() as u32 * self.cw) / 5;
                 let x = end - wide as i32;
                 let high = (ch / 3).min(6);
                 let y = y + ((ch - high) / 2) as i32;
-                painter.round(x, y, wide, high, high / 2, off);
+                rail(painter, x, y, wide, high);
                 if part != 0 {
                     // What is nearly used up is told by another colour too.
                     let colour = if part >= 90 && !whole && !style.strong() { t.danger.0 } else { on };

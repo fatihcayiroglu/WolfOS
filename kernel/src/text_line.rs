@@ -5,7 +5,7 @@
 use crate::terminal_render;
 #[cfg(test)]
 use super::terminal_render;
-use terminal_render::{CELL_W, glyph, has_glyph, paint_glyph, unicode_glyph};
+use terminal_render::{CELL_H, CELL_W, has_glyph, paint_letter};
 use wolfos_model::paint::Painter;
 use wolfos_model::unicode_text;
 
@@ -16,10 +16,15 @@ const TEXT: usize = 256;
 /// corner at (`x`, `y`), on the colour `ground`, or on what is there if that
 /// is clear; the cells it takes.
 pub fn text(painter: &mut Painter<'_, '_>, x: i32, y: i32, bytes: &[u8], room: usize, (colour, ground): (u32, u32)) -> usize {
+    let cell = (CELL_W as u32, CELL_H as u32);
+    let mut setter = painter.take_typesetter();
     // Everything here is one line of a few words: plain ones need no more.
     if bytes.iter().all(|ch| (0x20..0x7f).contains(ch)) {
         for (n, &ch) in bytes.iter().take(room).enumerate() {
-            paint_glyph(painter, x + (n * CELL_W) as i32, y, glyph(ch), colour);
+            paint_letter(painter, setter.as_deref_mut(), (x + (n * CELL_W) as i32, y), cell, ch.into(), (colour, false));
+        }
+        if let Some(setter) = setter {
+            painter.put_typesetter(setter);
         }
         return bytes.len().min(room);
     }
@@ -29,7 +34,6 @@ pub fn text(painter: &mut Painter<'_, '_>, x: i32, y: i32, bytes: &[u8], room: u
         *to = ch;
         count += 1;
     }
-    let mut setter = painter.take_typesetter();
     if let Some(setter) = &mut setter {
         setter.begin();
     }
@@ -49,14 +53,14 @@ pub fn text(painter: &mut Painter<'_, '_>, x: i32, y: i32, bytes: &[u8], room: u
                 setter.push(cluster, cells as u8, one.is_some(), (colour, ground, false));
             }
             // Without fonts, what there is a design for.
-            None if cells != 0 => paint_glyph(painter, x + (used * CELL_W) as i32, y, &unicode_glyph(one.unwrap_or(line[from])), colour),
+            None if cells != 0 => paint_letter(painter, None, (x + (used * CELL_W) as i32, y), cell, one.unwrap_or(line[from]), (colour, false)),
             None => {}
         }
         (from, used) = (to, used + cells);
     }
     if let Some(setter) = setter {
         setter.arrange();
-        setter.draw(painter, x, y, |painter, x, ch, colour| paint_glyph(painter, x, y, &unicode_glyph(ch), colour));
+        setter.draw(painter, x, y, |painter, setter, x, ch, colour| paint_letter(painter, Some(setter), (x, y), cell, ch, (colour, false)));
         painter.put_typesetter(setter);
     }
     used

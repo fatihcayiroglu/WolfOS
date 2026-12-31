@@ -71,8 +71,11 @@ type Touched = (i32, i32, u32, u32);
 pub struct Typesetter {
     fonts: [Option<Font<'static>>; FONTS],
     by_script: [u8; SCRIPTS],
-    /// The font of emoji.
+    /// The font of emoji, and the one whose letters are all as wide.
     pictures: u8,
+    even: u8,
+    /// The cell of the line that is set.
+    cell: (i32, i32),
     run: Run,
     word: [char; WORD],
     /// The word's glyphs' clusters: the piece each character is of.
@@ -122,6 +125,8 @@ impl Typesetter {
             fonts: [None; FONTS],
             by_script: [NO_FONT; SCRIPTS],
             pictures: NO_FONT,
+            even: NO_FONT,
+            cell: (0, 0),
             run: Run::new(),
             word: ['\0'; WORD],
             of: [0; WORD],
@@ -161,6 +166,10 @@ impl Typesetter {
             self.by_script[n as usize] = self.first_with(sign);
         }
         self.pictures = self.first_with('😀');
+        self.even = (0..count).rev().find(|&n| {
+            let wide = |ch| self.fonts[n].and_then(|font| Some(font.advance(font.glyph(ch)?)));
+            wide('i').is_some_and(|i| i != 0 && Some(i) == wide('W'))
+        }).map_or(NO_FONT, |n| n as u8 + 1);
         count
     }
 
@@ -185,8 +194,56 @@ impl Typesetter {
         self.font_for(script(ch), ch) != NO_FONT
     }
 
+    /// How large a letter of the even font is drawn in a cell, across and
+    /// down in tenths of a unit, and where the line it stands on is.
+    fn evenly(&self, (width, height): (u32, u32)) -> Option<(Font<'static>, u32, u32, i32)> {
+        let font = self.font(self.even)?;
+        let units = u32::from(font.units);
+        let across = width * 10 * units / u32::from(font.advance(font.glyph('W')?)).max(1);
+        // From the ring of an Å to the foot of a g.
+        let down = across.min(height * 1000 / 117);
+        Some((font, across, down, ((height * 10 + down * 69 / 100) / 2) as i32))
+    }
+
+    /// Whether the even font has a letter. Lines and blocks are left to who
+    /// asks: they fill their cell, whatever its shape.
+    pub fn has_even(&self, ch: char) -> bool {
+        !matches!(ch, '\u{2500}'..='\u{259f}') && self.font(self.even).is_some_and(|font| font.glyph(ch).is_some())
+    }
+
+    /// Draw a letter of the even font in the cell at (`x`, `y`) (ADR-0621).
+    /// False, and nothing drawn, if it has none.
+    pub fn even(&mut self, painter: &mut Painter<'_, '_>, (x, y): (i32, i32), cell: (u32, u32), ch: char, (colour, bold): (u32, bool)) -> bool {
+        if !self.has_even(ch) {
+            return false;
+        }
+        let Some((font, across, down, line)) = self.evenly(cell) else { return false };
+        let Some(glyph) = font.glyph(ch) else { return false };
+        let (unit, (origin, row)) = painter.fine(x, y);
+        let rows = (row, painter.fine(x, y + cell.1 as i32).1.1);
+        if font.bounds(glyph).is_none() || !painter.shows(rows.0, rows.1) {
+            return true;
+        }
+        let scale = Scale { across: across * unit as u32, down: down * unit as u32, per: u32::from(font.units) * 2560, shift: 0, fit: fit::DOWN | fit::ACROSS };
+        let line = row + (line * unit + 1280) / 2560;
+        let apart = (down as i32 * unit / 10 / 20).max(64);
+        for by in 0..=i32::from(bold) {
+            let at = (origin + by * apart + 32).div_euclid(64) * 64;
+            let scale = Scale { shift: at.rem_euclid(256) as u8, ..scale };
+            let area = self.touched(self.even, &font, glyph, scale);
+            painter.outline_glyph((self.even, &font), glyph, scale, area, (at, line), rows, &mut self.cells, colour);
+        }
+        true
+    }
+
     /// Begin a line.
     pub fn begin(&mut self) {
+        self.begin_in(CELL);
+    }
+
+    /// The same in cells of another size.
+    pub fn begin_in(&mut self, cell: (i32, i32)) {
+        self.cell = cell;
         (self.chars, self.count, self.seen) = (0, 0, 0);
     }
 
@@ -238,7 +295,7 @@ impl Typesetter {
         for &n in &self.order[..self.seen] {
             let piece = &mut self.pieces[usize::from(n)];
             piece.x = x;
-            piece.width = i16::from(piece.cells) * CELL.0 as i16;
+            piece.width = i16::from(piece.cells) * self.cell.0 as i16;
             x += piece.width;
         }
     }
@@ -282,7 +339,7 @@ impl Typesetter {
     /// Draw the line with its top left corner at (`x`, `y`) of the window.
     /// `design` draws a character the caller has a design for, or says that
     /// it is missing, in the cells from the place it gets.
-    pub fn draw(&mut self, painter: &mut Painter<'_, '_>, x: i32, y: i32, mut design: impl FnMut(&mut Painter<'_, '_>, i32, char, u32)) {
+    pub fn draw(&mut self, painter: &mut Painter<'_, '_>, x: i32, y: i32, mut design: impl FnMut(&mut Painter<'_, '_>, &mut Self, i32, char, u32)) {
         let mut from = 0;
         while from < self.seen {
             let to = self.word_end(from);
@@ -290,12 +347,12 @@ impl Typesetter {
             let piece = self.pieces[n];
             if piece.plain || piece.font == NO_FONT {
                 if piece.bg >> 24 != 0 {
-                    painter.fill(x + i32::from(piece.x), y, piece.width as u32, CELL.1 as u32, piece.bg);
+                    painter.fill(x + i32::from(piece.x), y, piece.width as u32, self.cell.1 as u32, piece.bg);
                 }
                 let ch = self.text[usize::from(piece.first)];
                 let ch = if self.levels[n] & 1 == 1 { mirrored(ch).unwrap_or(ch) } else { ch };
                 if ch != ' ' {
-                    design(painter, x + i32::from(piece.x), ch, piece.fg);
+                    design(painter, self, x + i32::from(piece.x), ch, piece.fg);
                 }
             } else {
                 self.word(painter, x, y, from, to);
@@ -303,7 +360,7 @@ impl Typesetter {
             for &n in &self.order[from..to] {
                 let piece = self.pieces[usize::from(n)];
                 if piece.underlined {
-                    painter.fill(x + i32::from(piece.x), y + CELL.1 - 1, piece.width as u32, 1, piece.fg);
+                    painter.fill(x + i32::from(piece.x), y + self.cell.1 - 1, piece.width as u32, 1, piece.fg);
                 }
             }
             from = to;
@@ -316,7 +373,7 @@ impl Typesetter {
         let (first, last) = (ends.0.min(ends.1), ends.0.max(ends.1));
         let piece = self.pieces[first];
         let left = i32::from(self.pieces[ends.0].x);
-        let room: i32 = self.pieces[first..=last].iter().map(|piece| i32::from(piece.cells) * CELL.0).sum();
+        let room: i32 = self.pieces[first..=last].iter().map(|piece| i32::from(piece.cells) * self.cell.0).sum();
         let right = self.levels[first] & 1 == 1;
         let Some(font) = self.font(piece.font) else { return };
         let mut chars = 0;
@@ -330,7 +387,15 @@ impl Typesetter {
             }
         }
         shape(&font, &self.word[..chars], piece.script, right, &mut self.run);
-        let (em, mut baseline) = size(piece.script);
+        let (mut em, mut baseline) = size(piece.script);
+        if self.cell != CELL {
+            let (w, h) = self.cell;
+            em = em * (w * 100 / CELL.0).min(h * 100 / CELL.1) as u32 / 100;
+            baseline = match self.evenly((w as u32, h as u32)) {
+                Some((.., line)) if baseline == 70 => line,
+                _ => baseline * h / CELL.1,
+            };
+        }
         let natural: i32 = self.run.iter().map(|glyph| i32::from(glyph.advance)).sum::<i32>().max(1);
         let units = i32::from(font.units);
         // Both in the font's units: what the cells hold, and the word drawn
@@ -347,8 +412,8 @@ impl Typesetter {
         }
         let tenths = |v: i32, em: u32| (v * em as i32 + units - 1).div_euclid(units);
         let tall = tenths(top - bottom, em);
-        let down = if tall > CELL.1 * 10 { em * CELL.1 as u32 * 10 / tall as u32 } else { em };
-        baseline = baseline.max(tenths(top, down)).min(CELL.1 * 10 + tenths(bottom, down));
+        let down = if tall > self.cell.1 * 10 { em * self.cell.1 as u32 * 10 / tall as u32 } else { em };
+        baseline = baseline.max(tenths(top, down)).min(self.cell.1 * 10 + tenths(bottom, down));
 
         // Which part of the word each cluster is, for its background.
         let width = |v: i32| v * across / natural * em as i32 / 10 / units;
@@ -373,12 +438,12 @@ impl Typesetter {
         for n in first..=last {
             let piece = self.pieces[n];
             if piece.bg >> 24 != 0 {
-                painter.fill(x + i32::from(piece.x), y, piece.width as u32, CELL.1 as u32, piece.bg);
+                painter.fill(x + i32::from(piece.x), y, piece.width as u32, self.cell.1 as u32, piece.bg);
             }
         }
 
         let (unit, (origin, row)) = painter.fine(x + left, y);
-        let rows = (row, painter.fine(x, y + CELL.1).1.1);
+        let rows = (row, painter.fine(x, y + self.cell.1).1.1);
         if !painter.shows(rows.0, rows.1) {
             return;
         }
@@ -577,8 +642,46 @@ mod tests {
 
     fn setter() -> Box<Typesetter> {
         let mut setter = Box::new(Typesetter::new());
-        assert_eq!(setter.load(FILE), 30);
+        assert_eq!(setter.load(FILE), 31);
         setter
+    }
+
+    #[test]
+    fn letters_all_as_wide_fill_their_cells_at_every_size() {
+        let mut setter = setter();
+        let mut glyphs = Glyphs::new(vec![None; SLOTS].leak(), vec![0; SAMPLES].leak(), vec![0; POOL].leak());
+        for ch in " aIiışŞğĞçÇöÖüÜéßøżőΩжЯ€→".chars() {
+            assert!(setter.has_even(ch), "{ch}");
+        }
+        assert!(!['漢', 'ش', '─', '█', '😀'].iter().any(|&ch| setter.has_even(ch)));
+        for percent in [75, 100, 125, 150, 175, 200, 250, 400] {
+            let map = Map::new(Viewport::scaled(7680, 4320, percent).unwrap(), 0, 0);
+            let (w, h) = (map.x(24) as u32, map.y(16) as u32);
+            let mut ink = |setter: &mut Typesetter, ch, bold| {
+                let mut pixels = vec![0; (w * h) as usize];
+                let mut painter = Painter::new(&mut pixels, map, Area { x: 0, y: 0, width: w, height: h }, &mut glyphs).unwrap();
+                painter.enter(0, 0, 24, 16);
+                painter.clear(GROUND);
+                let done = setter.even(&mut painter, (8, 0), (8, 16), ch, (INK, bold));
+                drop(painter);
+                assert_eq!(done, setter.has_even(ch));
+                pixels.iter().enumerate().filter(|(_, px)| **px & 0xff != 0).map(|(at, px)| (at as u32 % w, at as u32 / w, px & 0xff)).collect::<Vec<_>>()
+            };
+            // The highest and the lowest letters stay in their row.
+            for ch in "ÅŞğçgjy_|W@".chars() {
+                let all = ink(&mut setter, ch, false);
+                let sides = (all.iter().map(|px| px.0).min().unwrap(), all.iter().map(|px| px.0).max().unwrap());
+                assert!(sides.0 + 1 >= w / 3 && sides.1 <= w * 2 / 3 + 1, "{ch} {percent}: {sides:?} of {w}");
+                assert!(all.iter().all(|px| px.1 < h), "{ch} {percent}");
+                let sum = |all: &[(u32, u32, u32)]| all.iter().map(|px| px.2).sum::<u32>();
+                let bold = sum(&ink(&mut setter, ch, true));
+                // A line across the whole cell has no room to be bolder.
+                assert!(bold > sum(&all) || (ch == '_' && bold == sum(&all)), "{ch} {percent}");
+            }
+            assert!(ink(&mut setter, ' ', false).is_empty() && ink(&mut setter, '漢', false).is_empty());
+        }
+        // Without fonts nothing is drawn and who asks draws it.
+        assert!(!Typesetter::new().has_even('a'));
     }
 
     /// Lines set in the desktop's way, plain characters as full blocks.
@@ -597,7 +700,7 @@ mod tests {
                 painter.clear(GROUND);
                 for (row, text) in texts.iter().enumerate() {
                     set(setter, text, |_| (INK, GROUND, false));
-                    setter.draw(&mut painter, 0, row as i32 * CELL.1, |painter, x, _, colour| {
+                    setter.draw(&mut painter, 0, row as i32 * CELL.1, |painter, _, x, _, colour| {
                         painter.fill(x + 1, row as i32 * CELL.1 + 1, 3, 6, colour);
                     });
                 }
@@ -738,7 +841,7 @@ mod tests {
             let mut painter = Painter::new(&mut pixels, map, Area { x: 0, y: 0, width: 200, height: 20 }, &mut glyphs).unwrap();
             painter.enter(0, 0, 100, 10);
             painter.clear(GROUND);
-            setter.draw(&mut painter, 0, 0, |_, _, _, _| {});
+            setter.draw(&mut painter, 0, 0, |_, _, _, _, _| {});
             let (x, width) = setter.place(n).unwrap();
             assert!(width >= 2 && x >= 0, "{text} {x} {width}");
             for at in 0..200 {
