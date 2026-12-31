@@ -24,7 +24,7 @@ pub struct Own {
     functions: fn() -> &'static [Function],
 }
 
-static ALL: [Own; 37] = [
+static ALL: [Own; 39] = [
     Own {
         name: "kernel32.dll",
         also: &["kernelbase.dll", "api-ms-win-core-", "ext-ms-win-core-"],
@@ -40,7 +40,7 @@ static ALL: [Own; 37] = [
     Own { name: "gdi32.dll", also: &["gdi32full.dll", "ext-ms-win-gdi-"], numbers: &[], functions: || &GDI.0 },
     Own { name: "user32.dll", also: &["ext-ms-win-ntuser-"], numbers: &[], functions: || &USER.0 },
     Own { name: "msimg32.dll", also: &[], numbers: &[], functions: || &IMAGE.0 },
-    Own { name: "shlwapi.dll", also: &["api-ms-win-core-shlwapi-"], numbers: &[], functions: || &SHLWAPI.0 },
+    Own { name: "shlwapi.dll", also: &["api-ms-win-core-shlwapi-"], numbers: &[(219, "QISearch")], functions: || &SHLWAPI.0 },
     Own { name: "comctl32.dll", also: &[], numbers: &[(8, "CreateMappedBitmap"), (17, "InitCommonControls"), (345, "TaskDialogIndirect"), (381, "LoadIconWithScaleDown"), (410, "SetWindowSubclass"), (411, "GetWindowSubclass"), (412, "RemoveWindowSubclass"), (413, "DefSubclassProc")], functions: || &COMMON.0 },
     Own { name: "shell32.dll", also: &[], numbers: &[(155, "ILFree"), (165, "SHCreateDirectory")], functions: || &SHELL.0 },
     Own { name: "comdlg32.dll", also: &[], numbers: &[], functions: || &ASK.0 },
@@ -119,6 +119,8 @@ static ALL: [Own; 37] = [
     Own { name: "dwmapi.dll", also: &[], numbers: &[], functions: || &COMPOSER.0 },
     Own { name: "sensapi.dll", also: &[], numbers: &[], functions: || &NETWORK.0 },
     Own { name: "wininet.dll", also: &[], numbers: &[], functions: || &WEB.0 },
+    Own { name: "uiautomationcore.dll", also: &[], numbers: &[], functions: || &READERS.0 },
+    Own { name: "urlmon.dll", also: &[], numbers: &[], functions: || &MONIKERS.0 },
     Own { name: "mpr.dll", also: &[], numbers: &[], functions: || &FOLDERS.0 },
     Own { name: "winspool.drv", also: &[], numbers: &[(203, "GetDefaultPrinterW")], functions: || &PRINTERS.0 },
     Own { name: "userenv.dll", also: &[], numbers: &[], functions: || &PERSON.0 },
@@ -894,7 +896,7 @@ static BCRYPT: Table<1> = Table([
 static PRNG: Table<1> = Table([
     ("ProcessPrng", kernel::random_prng as *const ()),
 ]);
-static GDI: Table<188> = Table([
+static GDI: Table<190> = Table([
     ("AbortDoc", gdi::no_printer::<1> as *const ()),
     ("Arc", gdi::arc as *const ()),
     ("ArcTo", gdi::arc_to as *const ()),
@@ -975,6 +977,8 @@ static GDI: Table<188> = Table([
     ("GetDIBits", gdi::get_dib_bits as *const ()),
     ("GetDeviceCaps", gdi::device_caps as *const ()),
     ("GetDeviceGammaRamp", devices::no_ramp as *const ()),
+    ("GetGlyphOutlineA", gdi::glyph_a as *const ()),
+    ("GetGlyphOutlineW", gdi::glyph_w as *const ()),
     ("GetICMProfileW", devices::no_profile as *const ()),
     ("GetLayout", extra::never::<1> as *const ()),
     ("GetMapMode", gdi::get_map_mode as *const ()),
@@ -2133,7 +2137,7 @@ static C: Table<598> = Table([
     ("wmemcpy", crt::wmemcpy as *const ()),
     ("wprintf", stdio::wprintf as *const ()),
 ]);
-static SHLWAPI: Table<69> = Table([
+static SHLWAPI: Table<76> = Table([
     ("AssocQueryStringW", extra::no_program::<6> as *const ()),
     ("ColorAdjustLuma", extra::adjust_light as *const ()),
     ("ColorHLSToRGB", extra::from_hls_call as *const ()),
@@ -2151,6 +2155,7 @@ static SHLWAPI: Table<69> = Table([
     ("PathGetDriveNumberW", shlwapi::drive_w as *const ()),
     ("PathIsDirectoryW", shlwapi::is_folder_w as *const ()),
     ("PathIsFileSpecW", shlwapi::is_name_w as *const ()),
+    ("PathIsNetworkPathW", shlwapi::is_unc_w as *const ()),
     ("PathIsPrefixW", shlwapi::is_prefix_w as *const ()),
     ("PathIsRelativeA", shlwapi::is_relative_a as *const ()),
     ("PathIsRelativeW", shlwapi::is_relative_w as *const ()),
@@ -2168,7 +2173,12 @@ static SHLWAPI: Table<69> = Table([
     ("PathStripToRootW", shlwapi::strip_to_root_w as *const ()),
     ("PathUnExpandEnvStringsW", shlwapi::unexpand_w as *const ()),
     ("PathUnquoteSpacesW", shlwapi::unquote_w as *const ()),
+    ("QISearch", shlwapi::interface as *const ()),
     ("SHAutoComplete", shlwapi::auto_complete as *const ()),
+    ("SHDeleteKeyW", registry::delete_tree_w as *const ()),
+    ("SHDeleteValueW", registry::unset_at_once_w as *const ()),
+    ("SHGetValueW", registry::at_once_w as *const ()),
+    ("SHSetValueW", registry::set_at_once_w as *const ()),
     ("StrCatA", shlwapi::append_a as *const ()),
     ("StrCatBuffA", shlwapi::append_into_a as *const ()),
     ("StrCatBuffW", shlwapi::append_into_w as *const ()),
@@ -2192,6 +2202,7 @@ static SHLWAPI: Table<69> = Table([
     ("StrFormatByteSizeW", shlwapi::size_text_w as *const ()),
     ("StrNCatW", shlwapi::append_some_w as *const ()),
     ("StrRChrW", shlwapi::find_last_w as *const ()),
+    ("StrRStrIW", shlwapi::find_text_last_same_w as *const ()),
     ("StrStrA", shlwapi::find_text_a as *const ()),
     ("StrStrIA", shlwapi::find_text_same_a as *const ()),
     ("StrStrIW", shlwapi::find_text_same_w as *const ()),
@@ -2637,8 +2648,31 @@ static NETWORK: Table<2> = Table([
     ("IsDestinationReachableW", extra::not_here::<2> as *const ()),
     ("IsNetworkAlive", link::is_alive as *const ()),
 ]);
-static WEB: Table<1> = Table([
+/// Nobody listens to UI Automation: WolfOS's own reader reads windows itself.
+static READERS: Table<7> = Table([
+    ("UiaClientsAreListening", extra::not_here::<0> as *const ()),
+    ("UiaGetReservedMixedAttributeValue", extra::not_made::<1> as *const ()),
+    ("UiaGetReservedNotSupportedValue", extra::not_made::<1> as *const ()),
+    ("UiaHostProviderFromHwnd", extra::not_made::<2> as *const ()),
+    ("UiaRaiseAutomationEvent", extra::unheard::<2> as *const ()),
+    ("UiaRaiseStructureChangedEvent", extra::unheard::<4> as *const ()),
+    ("UiaReturnRawElementProvider", extra::unheard::<4> as *const ()),
+]);
+static MONIKERS: Table<1> = Table([
+    ("CoInternetGetSession", extra::not_made::<3> as *const ()),
+]);
+static WEB: Table<11> = Table([
+    ("HttpOpenRequestW", extra::not_here::<8> as *const ()),
+    ("HttpQueryInfoW", extra::not_here::<5> as *const ()),
+    ("HttpSendRequestA", extra::not_here::<5> as *const ()),
+    ("InternetCloseHandle", extra::not_here::<1> as *const ()),
+    ("InternetConnectW", extra::not_here::<8> as *const ()),
     ("InternetCrackUrlW", link::crack_url_w as *const ()),
+    ("InternetGetLastResponseInfoA", extra::not_here::<3> as *const ()),
+    ("InternetOpenUrlW", extra::not_here::<6> as *const ()),
+    ("InternetOpenW", extra::not_here::<5> as *const ()),
+    ("InternetReadFile", extra::not_here::<4> as *const ()),
+    ("InternetSetOptionW", extra::not_here::<4> as *const ()),
 ]);
 static FOLDERS: Table<17> = Table([
     ("WNetAddConnection2A", extra::no_network::<4> as *const ()),

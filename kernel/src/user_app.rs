@@ -160,6 +160,11 @@ static PACKED: [&[u8]; PROGRAMS.len()] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-linux.packed")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-mac.packed")),
 ];
+/// Large parts of them, for those who ask (ADR-0575).
+pub static PARTS: [&[u8]; wolfos_model::part_service::COUNT] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-part-plus.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-part-plus32.packed")),
+];
 /// Where each is once it is unpacked, and after the last where they end.
 const PLACES: [usize; PACKED.len() + 1] = {
     let mut places = [0; PACKED.len() + 1];
@@ -2889,6 +2894,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | wolfos_model::rest::SYS_REST
         | wolfos_model::random_service::SYS_RANDOM
         | wolfos_model::font_service::SYS_FONTS
+        | wolfos_model::part_service::SYS_PART
         | wolfos_model::questions::SYS_ASK
         | wolfos_model::console_input::SYS_TERM_READ..=wolfos_model::console_input::SYS_TERM_WRITE
         | wolfos_model::camera_service::SYS_CAMERA_STATUS..=wolfos_model::camera_service::SYS_CAMERA_CLOSE

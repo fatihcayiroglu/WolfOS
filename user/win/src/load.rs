@@ -5,7 +5,7 @@ use alloc::{string::String, vec::Vec};
 
 use crate::global::Global;
 use crate::machine::peb as at;
-use crate::{WORD, Word, either, files, library, thread};
+use crate::{WORD, Word, either, files, library, part, thread};
 use wolfos::sys;
 use wolfos_winpe::pe::{self, Export, Image, Page, Wanted};
 
@@ -297,6 +297,15 @@ pub fn load(name: &str, beside: Option<&str>) -> Result<Word, Problem> {
     if let Some(own) = own.filter(|_| !library::replaced(&short)) {
         return Ok(own);
     }
+    // A large library of our own comes from WolfOS itself, whatever a program
+    // has beside it.
+    if let Some(file) = part::of(&short) {
+        let base = place_image(&file, &alloc::format!("C:\\Windows\\System32\\{short}"), short)?;
+        if LOADED.get().runs {
+            tell_of(base, 1);
+        }
+        return Ok(base);
+    }
     let path = if name.contains(['\\', '/']) {
         files::full(name)
     } else {
@@ -328,8 +337,11 @@ pub fn load_program(path: &str) -> Result<Word, Problem> {
 
 fn place_file(path: &str, name: String) -> Result<Word, Problem> {
     let file = files::whole(path).ok_or_else(|| Problem::NotFound(String::from(path)))?;
+    place_image(&file, path, name)
+}
+fn place_image(file: &[u8], path: &str, name: String) -> Result<Word, Problem> {
     let wrong = |why| Problem::File(name.clone(), why);
-    let image = Image::parse(&file, crate::MACHINE).map_err(wrong)?;
+    let image = Image::parse(file, crate::MACHINE).map_err(wrong)?;
     let pages = image.size / pe::PAGE;
     let at = room(&image, pages as u64).map_err(|_| Problem::Memory)?;
     let base = at as Word;
@@ -339,8 +351,7 @@ fn place_file(path: &str, name: String) -> Result<Word, Problem> {
         let _ = wolfos::unmap(at, pages as u64);
         why
     };
-    image.place(&file, memory, base.into()).map_err(|why| undo(wrong(why)))?;
-    drop(file);
+    image.place(file, memory, base.into()).map_err(|why| undo(wrong(why)))?;
     let mut imports = Vec::new();
     pe::each_import(&image, memory, |import| {
         let what = match import.what {

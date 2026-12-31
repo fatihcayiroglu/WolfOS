@@ -119,6 +119,7 @@ pub mod sys {
     pub const WIN_MOST: u64 = 104;
     pub const VOLUME_ROOM: u64 = 105;
     pub const REST: u64 = 106;
+    pub const PART: u64 = 107;
     pub const FONTS: u64 = 95;
     pub const ASK: u64 = 96;
     pub const AUDIO_STATUS: u64 = 63;
@@ -897,6 +898,16 @@ pub fn fonts(offset: u64, to: &mut [u8]) -> Result<usize, u64> {
     }
     check(call(sys::FONTS, offset, to.as_mut_ptr() as u64, to.len().min(64 * 1024) as u64)).map(|n| n as usize)
 }
+/// A large part of WolfBridge (ADR-0575), packed as it is in the kernel: number
+/// `which`, from `offset` on, as `fonts` answers. ENODEV (19) if there is none.
+pub fn part(which: u32, offset: u32, to: &mut [u8]) -> Result<usize, u64> {
+    if to.is_empty() {
+        return Ok(0);
+    }
+    check(call(sys::PART, u64::from(which) << 32 | u64::from(offset), to.as_mut_ptr() as u64, to.len().min(64 * 1024) as u64)).map(|n| n as usize)
+}
+/// How large it is, packed.
+pub fn part_size(which: u32) -> Result<u64, u64> { check(call(sys::PART, u64::from(which) << 32, 0, 0)) }
 /// How large that collection is.
 pub fn fonts_size() -> Result<u64, u64> { check(call(sys::FONTS, 0, 0, 0)) }
 
