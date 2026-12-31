@@ -73,11 +73,16 @@ pub struct Window {
     autosave: Held,
     shadow: Cell<bool>,
     title_hidden: Cell<isize>,
+    /// Who made it, and who has what is in it.
+    controller: Known,
+    inside: Held,
 }
 impl Default for Window {
     fn default() -> Self {
         static COUNT: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(1);
         Self {
+            controller: Known::default(),
+            inside: Held::default(),
             title: Held::default(),
             style: Cell::default(),
             at: Cell::default(),
@@ -147,7 +152,7 @@ pub const CLASSES: &[Own] = &[
         "setHidesOnDeactivate:" set_flag; "setCanHide:" set_flag; "childWindows" none_there; "addChildWindow:ordered:" add_child; "removeChildWindow:" view::say_no; "parentWindow" sheet_parent; "undoManager" crate::found::none;
         "setDefaultButtonCell:" view::say_no; "disableFlushWindow" block::nothing; "enableFlushWindow" block::nothing; "flushWindow" block::nothing; "inLiveResize" view::no; "occlusionState" seen;
         "setContentBorderThickness:forEdge:" no_border; "setAutorecalculatesContentBorderThickness:forEdge:" no_border; "setContentAspectRatio:" no_shape; "setAspectRatio:" no_shape; "effectiveAppearance" crate::found::none;
-        "setAppearance:" view::say_no; "toolbar" crate::found::none; "setToolbar:" view::say_no; "contentViewController" crate::found::none; "resizeIncrements" one_each; "setResizeIncrements:" no_shape; "runToolbarCustomizationPalette:" view::say_no;
+        "setAppearance:" view::say_no; "toolbar" crate::found::none; "setToolbar:" view::say_no; "contentViewController" inside; "setContentViewController:" set_inside; "windowController" controller; "setWindowController:" set_controller; "resizeIncrements" one_each; "setResizeIncrements:" no_shape; "runToolbarCustomizationPalette:" view::say_no;
         "dataWithPDFInsideRect:" no_print; "print:" view::say_no; "nextResponder" next;
     }, class_does: does! { "frameRectForContentRect:styleMask:" outer_of; "contentRectForFrameRect:styleMask:" inner_of; "minFrameWidthWithTitle:styleMask:" least_wide; } },
     Own { name: "NSPanel", parent: "NSWindow", keeps: None, does: does! {
@@ -218,6 +223,26 @@ extern "C" fn init(object: Id, _: Sel, r: Rect, style: usize, _: usize, _: bool)
     let new = objc::autorelease(send!(send!(objc::class("NSView").cast(), "alloc"), "initWithFrame:", Rect { at: Point::default(), size: own.size.get() }));
     set_content(object, sel!("setContentView:"), new);
     object
+}
+extern "C" fn controller(object: Id, _: Sel) -> Id {
+    it(object).controller.get()
+}
+extern "C" fn set_controller(object: Id, _: Sel, new: Id) {
+    it(object).controller.set(new);
+}
+extern "C" fn inside(object: Id, _: Sel) -> Id {
+    it(object).inside.get()
+}
+extern "C" fn set_inside(object: Id, name: Sel, new: Id) {
+    it(object).inside.set(new);
+    if !new.is_null() {
+        let view = send!(new, "view");
+        let size = view::view(view).frame.get().size;
+        set_content(object, name, view);
+        if size.width > 0. && size.height > 0. {
+            set_size(object, name, size);
+        }
+    }
 }
 fn whole(size: Size) -> Size {
     Size { width: libm::round(size.width).clamp(1., desk::most().0.into()), height: libm::round(size.height).clamp(1., desk::most().1.into()) }

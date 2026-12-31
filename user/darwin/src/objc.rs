@@ -71,6 +71,8 @@ pub struct Method {
     name: Sel,
     types: *const u8,
     does: AtomicPtr<()>,
+    /// The same as `types` for one of ours, piece by piece.
+    own: Shape,
 }
 
 /// What is known of a class. `RUNTIME` is locked whenever it is changed.
@@ -143,8 +145,55 @@ static RUNTIME: Shared<Runtime> = Shared::new(Runtime {
 
 // Our own classes.
 
-/// A message one of our classes knows, and what it does.
-pub struct Does(pub &'static str, pub Imp);
+/// A message one of our classes knows, what it does, and what that takes and gives.
+pub struct Does(pub &'static str, pub Imp, pub Shape);
+/// How the runtime writes what a method gives, `@`, `:`, and what else it takes.
+pub type Shape = &'static [&'static str];
+/// What a method can take or give.
+pub trait Kind {
+    const SAID: &'static str;
+}
+macro_rules! kinds {
+    ($($kind:ty: $said:literal;)*) => { $(impl Kind for $kind { const SAID: &'static str = $said; })* };
+}
+kinds! {
+    (): "v"; bool: "B"; i8: "c"; u8: "C"; i16: "s"; u16: "S"; i32: "i"; u32: "I"; i64: "q"; u64: "Q"; isize: "q"; usize: "Q"; f32: "f"; f64: "d"; char: "I";
+    wolfos_cocoa::shape::Point: "{CGPoint=dd}"; wolfos_cocoa::shape::Size: "{CGSize=dd}"; wolfos_cocoa::shape::Rect: "{CGRect={CGPoint=dd}{CGSize=dd}}";
+    wolfos_cocoa::shape::Matrix: "{CGAffineTransform=dddddd}"; crate::found::Range: "{_NSRange=QQ}";
+}
+// A name is written so; what else is only looked at is taken for one, which does no harm.
+impl<T> Kind for *const T {
+    const SAID: &'static str = ":";
+}
+impl<T> Kind for *mut T {
+    const SAID: &'static str = "@";
+}
+impl<T> Kind for &T {
+    const SAID: &'static str = "@";
+}
+impl<T> Kind for Option<T> {
+    const SAID: &'static str = "@?";
+}
+/// `M` only tells one count of words from another.
+pub trait Method_<M> {
+    const SHAPE: Shape;
+}
+macro_rules! shapes {
+    ($(($($more:ident)*))*) => { $(impl<F, O, N, R: Kind, $($more: Kind),*> Method_<(O, N, R, $($more),*)> for F where F: Fn(O, N, $($more),*) -> R {
+        const SHAPE: Shape = &[R::SAID, "@", ":", $($more::SAID),*];
+    })* };
+}
+shapes! { () (A) (A B) (A B C) (A B C D) (A B C D E) (A B C D E G) (A B C D E G H) (A B C D E G H I) (A B C D E G H I J) (A B C D E G H I J K) (A B C D E G H I J K L) }
+// Those that take as many words as they are given.
+impl<F: Fn()> Method_<()> for F {
+    const SHAPE: Shape = &["@", "@", ":", "@"];
+}
+impl<A, B, C, R> Kind for extern "C" fn(A, B, C) -> R {
+    const SAID: &'static str = "^?";
+}
+pub const fn shape<M, F: Method_<M>>(_: &F) -> Shape {
+    F::SHAPE
+}
 // SAFETY: it is only an address.
 unsafe impl Sync for Does {}
 
@@ -178,7 +227,7 @@ pub(crate) use keeps;
 /// The messages of a class: `"name:" what_it_does`.
 macro_rules! does {
     ($($name:literal $what:path;)*) => {
-        &[$($crate::objc::Does($name, $what as *const ())),*]
+        &[$($crate::objc::Does($name, $what as *const (), $crate::objc::shape(&$what))),*]
     };
 }
 pub(crate) use does;
@@ -309,6 +358,26 @@ macro_rules! send {
     ($object:expr, $name:literal $(, $arg:expr)*) => { $crate::objc::send!($object, $name $(, $arg)*; $crate::objc::Id) };
 }
 pub(crate) use send;
+/// Give an object something by the name of what sets it.
+pub fn set<T>(object: Id, name: Sel, value: T) {
+    // SAFETY: what sets one thing takes that one, and gives nothing.
+    let does: extern "C" fn(Id, Sel, T) = unsafe { core::mem::transmute(msg_send as *const ()) };
+    does(object, name, value);
+}
+/// Ask an object for another by the name of what gives it.
+pub fn ask(object: Id, name: Sel) -> Id {
+    // SAFETY: what gives an object takes nothing.
+    let does: extern "C" fn(Id, Sel) -> Id = unsafe { core::mem::transmute(msg_send as *const ()) };
+    does(object, name)
+}
+/// Begin a view as a class of ours does, whatever the program's own says to that.
+pub fn begin_as(class: *mut Class, object: Id, area: wolfos_cocoa::shape::Rect) -> Id {
+    let name = sel!("initWithFrame:");
+    let Some(does) = find(class, name) else { return object };
+    // SAFETY: all of them take an area, and give the object.
+    let does: extern "C" fn(Id, Sel, wolfos_cocoa::shape::Rect) -> Id = unsafe { core::mem::transmute(does) };
+    does(object, name, area)
+}
 /// A name as messages have it.
 macro_rules! sel {
     ($name:literal) => {{
@@ -577,10 +646,10 @@ fn read_methods(list: *const u32, to: &mut BTreeMap<usize, &'static Method>) {
                 at.cast::<u8>().wrapping_offset(get(at.cast::<i32>()) as isize)
             };
             let named = if each & 0x4000_0000 != 0 { near(0) } else { get(near(0).cast::<*const u8>()) };
-            Method { name: name(raw::text(named)), types: near(1), does: AtomicPtr::new(near(2).cast_mut().cast()) }
+            Method { name: name(raw::text(named)), types: near(1), does: AtomicPtr::new(near(2).cast_mut().cast()), own: &[] }
         } else {
             let words: [usize; 3] = get(first.wrapping_add(n * 6).cast());
-            Method { name: name(raw::text(words[0] as *const u8)), types: words[1] as *const u8, does: AtomicPtr::new(words[2] as *mut ()) }
+            Method { name: name(raw::text(words[0] as *const u8)), types: words[1] as *const u8, does: AtomicPtr::new(words[2] as *mut ()), own: &[] }
         };
         // The first of a name counts.
         to.entry(method.name as usize).or_insert_with(|| Box::leak(Box::new(method)));
@@ -656,7 +725,7 @@ fn put_methods(class: *mut Class, new: BTreeMap<usize, &'static Method>, over: b
 
 fn own_methods(does: &'static [Does]) -> BTreeMap<usize, &'static Method> {
     does.iter().map(|one| {
-        let method: &'static Method = Box::leak(Box::new(Method { name: name(one.0.as_bytes()), types: null(), does: AtomicPtr::new(one.1.cast_mut()) }));
+        let method: &'static Method = Box::leak(Box::new(Method { name: name(one.0.as_bytes()), types: null(), does: AtomicPtr::new(one.1.cast_mut()), own: one.2 }));
         (method.name as usize, method)
     }).collect()
 }
@@ -685,7 +754,9 @@ fn begin() {
         RUNTIME.take().classes.insert(own.name.as_bytes().to_vec(), class as usize);
     }
     for (name, does) in crate::classes::added() {
-        put_methods(listed(name.as_bytes()), own_methods(does), true);
+        // With a plus before the name it is what the class itself can do.
+        let class = listed(name.trim_start_matches('+').as_bytes());
+        put_methods(if name.starts_with('+') { get(class).meta } else { class }, own_methods(does), true);
     }
 }
 fn listed(name: &[u8]) -> *mut Class {
@@ -1284,7 +1355,7 @@ extern "C" fn class_conforms_c(class: *mut Class, protocol: *const Protocol) -> 
 }
 fn new_method(name: Sel, does: Imp, types: *const u8) -> BTreeMap<usize, &'static Method> {
     let types = if types.is_null() { types } else { c_text(&String::from_utf8_lossy(raw::text(types))) };
-    let one: &'static Method = Box::leak(Box::new(Method { name, types, does: AtomicPtr::new(does.cast_mut()) }));
+    let one: &'static Method = Box::leak(Box::new(Method { name, types, does: AtomicPtr::new(does.cast_mut()), own: &[] }));
     [(name as usize, one)].into()
 }
 extern "C" fn add_method(class: *mut Class, name: Sel, does: Imp, types: *const u8) -> bool {
@@ -1314,7 +1385,19 @@ extern "C" fn method_name(method: &Method) -> Sel {
     method.name
 }
 extern "C" fn method_types(method: &Method) -> *const u8 {
-    method.types
+    if method.own.is_empty() {
+        return method.types;
+    }
+    // Written out when somebody asks, once for each way of writing.
+    static KNOWN: Shared<BTreeMap<String, usize>> = Shared::new(BTreeMap::new());
+    let whole = method.own.concat();
+    let mut known = KNOWN.take();
+    if let Some(&at) = known.get(&whole) {
+        return at as *const u8;
+    }
+    let at = c_text(&whole);
+    known.insert(whole, at as usize);
+    at
 }
 extern "C" fn method_set(method: &Method, does: Imp) -> Imp {
     let old = method.does.swap(does.cast_mut(), AcqRel);
@@ -1368,6 +1451,9 @@ pub fn variable(mut class: *mut Class, name: &[u8]) -> Option<Variable> {
 }
 impl Method {
     fn kind(&self, skip: usize) -> u8 {
+        if let Some(one) = self.own.get(skip) {
+            return one.as_bytes()[0];
+        }
         // One letter each, between them where it lies; not for what is made of parts.
         let mut kinds = if self.types.is_null() { &[][..] } else { raw::text(self.types) }.iter().filter(|b| !b.is_ascii_digit() && !b"rnNoORV".contains(b));
         kinds.nth(skip).copied().unwrap_or(0)
@@ -1378,6 +1464,19 @@ impl Method {
     }
     pub fn takes(&self) -> u8 {
         self.kind(3)
+    }
+    /// The same in full, for what is made of parts.
+    pub fn said(&self) -> String {
+        self.own.first().map_or_else(|| String::from_utf8_lossy(raw::text(self.types)).trim_start_matches(|c| "rnNoORV".contains(c)).into(), |own| (*own).into())
+    }
+    pub fn said_taken(&self) -> String {
+        self.own.get(3).map_or_else(|| {
+            let all = String::from_utf8_lossy(raw::text(self.types));
+            all.split_once(':').and_then(|(_, rest)| rest.find('{').map(|at| rest[at..].into())).unwrap_or_default()
+        }, |own| (*own).into())
+    }
+    pub fn what(&self) -> Imp {
+        self.does.load(Relaxed)
     }
 }
 impl Variable {

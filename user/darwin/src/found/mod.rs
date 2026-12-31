@@ -14,6 +14,7 @@ use crate::{
     say, thread,
 };
 
+pub mod archive;
 pub mod bundle;
 pub mod dates;
 pub mod files;
@@ -160,7 +161,7 @@ extern "C" fn is_kind(object: Id, _: Sel, class: *mut Class) -> bool {
 extern "C" fn is_member(object: Id, _: Sel, class: *mut Class) -> bool {
     objc::class_of(object) == class
 }
-extern "C" fn is_below(class: *mut Class, _: Sel, other: *mut Class) -> bool {
+pub extern "C" fn is_below(class: *mut Class, _: Sel, other: *mut Class) -> bool {
     let mut at = class;
     while !at.is_null() && at != other {
         at = get(at).parent;
@@ -201,6 +202,31 @@ fn capital(key: &str) -> String {
     let mut letters = key.chars();
     letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
+/// What a method gives that is made of numbers.
+fn parts_of(object: Id, name: Sel) -> Option<Id> {
+    use wolfos_cocoa::shape::{Point, Rect, Size};
+    let method = objc::method_of(objc::class_of(object), name)?;
+    let said = method.said();
+    let class: Id = objc::class("NSValue").cast();
+    macro_rules! ask {
+        ($kind:ty, $make:literal) => {{
+            // SAFETY: so the method says it is called.
+            let send: extern "C" fn(Id, Sel) -> $kind = unsafe { core::mem::transmute(method.what()) };
+            send!(class, $make, send(object, name))
+        }};
+    }
+    Some(if said.starts_with("{CGRect=") || said.starts_with("{_NSRect=") {
+        ask!(Rect, "valueWithRect:")
+    } else if said.starts_with("{CGPoint=") || said.starts_with("{_NSPoint=") {
+        ask!(Point, "valueWithPoint:")
+    } else if said.starts_with("{CGSize=") || said.starts_with("{_NSSize=") {
+        ask!(Size, "valueWithSize:")
+    } else if said.starts_with("{_NSRange=") {
+        ask!(Range, "valueWithRange:")
+    } else {
+        return None;
+    })
+}
 /// What a method gives, by how the runtime says it is written, as an object.
 fn boxed(object: Id, name: Sel) -> Option<Id> {
     let method = objc::method_of(objc::class_of(object), name)?;
@@ -224,7 +250,9 @@ fn boxed(object: Id, name: Sel) -> Option<Id> {
         b'Q' | b'L' => number::unsigned(ask!(u64)),
         b'f' => number::real(ask!(f32).into()),
         b'd' => number::real(ask!(f64)),
-        b'v' | b'{' => return None,
+        // Of parts there is an object only for these.
+        b'{' => return parts_of(object, name),
+        b'v' | b':' | b'*' => return None,
         _ => ask!(Id),
     })
 }
@@ -252,7 +280,28 @@ extern "C" fn set_value_for(object: Id, _: Sel, value: Id, key: Id) {
     }
     let setter = objc::name(format!("set{}:", capital(&name)).as_bytes());
     let Some(method) = objc::method_of(objc::class_of(object), setter) else {
-        return send!(object, "setValue:forUndefinedKey:", value, key; ());
+        // Without one, a variable of that name.
+        let names = [format!("_{name}"), format!("_is{}", capital(&name)), name.clone(), format!("is{}", capital(&name))];
+        let Some(one) = names.iter().find_map(|name| objc::variable(objc::class_of(object), name.as_bytes())) else {
+            return send!(object, "setValue:forUndefinedKey:", value, key; ());
+        };
+        let at = object.wrapping_add(one.place());
+        match one.types().first() {
+            Some(b'@') => {
+                objc::retain(value);
+                let old = get(at.cast::<Id>());
+                put(at.cast(), value);
+                objc::release(old);
+            }
+            Some(b'c' | b'B' | b'C') => put(at.cast(), send!(value, "longLongValue"; i64) as i8),
+            Some(b's' | b'S') => put(at.cast(), send!(value, "longLongValue"; i64) as i16),
+            Some(b'i' | b'I') => put(at.cast(), send!(value, "longLongValue"; i64) as i32),
+            Some(b'l' | b'L' | b'q' | b'Q') => put(at.cast(), send!(value, "longLongValue"; i64)),
+            Some(b'f') => put(at.cast(), send!(value, "floatValue"; f32)),
+            Some(b'd') => put(at.cast(), send!(value, "doubleValue"; f64)),
+            _ => send!(object, "setValue:forUndefinedKey:", value, key; ()),
+        }
+        return;
     };
     macro_rules! tell {
         ($kind:ty, $value:expr) => {{
@@ -265,6 +314,19 @@ extern "C" fn set_value_for(object: Id, _: Sel, value: Id, key: Id) {
         b'f' => tell!(f32, send!(value, "floatValue"; f32)),
         b'd' => tell!(f64, send!(value, "doubleValue"; f64)),
         b'@' | b'#' | 0 => tell!(Id, value),
+        b'{' => {
+            use wolfos_cocoa::shape::{Point, Rect, Size};
+            let taken = method.said_taken();
+            if taken.starts_with("{CGRect=") || taken.starts_with("{_NSRect=") {
+                tell!(Rect, number::as_four_reals(value, core::ptr::null()));
+            } else if taken.starts_with("{CGPoint=") || taken.starts_with("{_NSPoint=") {
+                tell!(Point, send!(value, "pointValue"; Point));
+            } else if taken.starts_with("{CGSize=") || taken.starts_with("{_NSSize=") {
+                tell!(Size, send!(value, "sizeValue"; Size));
+            } else if taken.starts_with("{_NSRange=") {
+                tell!(Range, send!(value, "rangeValue"; Range));
+            }
+        }
         _ => tell!(i64, send!(value, "longLongValue"; i64)),
     }
 }
@@ -475,6 +537,9 @@ const SYSTEM: Version = Version(10, 15, 7);
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 struct Version(i64, i64, i64);
+impl objc::Kind for Version {
+    const SAID: &'static str = "{NSOperatingSystemVersion=qqq}";
+}
 extern "C" fn system_name(_: Id, _: Sel) -> Id {
     text_id("Version 10.15.7 (Build 19H15)")
 }

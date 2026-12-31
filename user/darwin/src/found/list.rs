@@ -121,6 +121,10 @@ pub fn items(object: Id) -> Vec<Id> {
     // The keys of a table, or what is left of a walk.
     if is(object, "NSEnumerator") { items(rest(object, core::ptr::null())) } else { super::table::pairs(object).into_iter().map(|pair| pair.0).collect() }
 }
+/// The same for one of a file's, which may have something else there.
+pub fn nested(object: Id) -> Vec<Id> {
+    if !object.is_null() && (is(object, "NSArray") || is(object, "NSSet")) { items(object) } else { Vec::new() }
+}
 fn filled(class: &str, items: &[Id]) -> Id {
     let new = objc::create(objc::class(class), 0);
     fill(new, items);
