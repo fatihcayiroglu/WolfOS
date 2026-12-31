@@ -641,6 +641,14 @@ pub extern "win64" fn function(library: Word, name: *const u8) -> Word {
     })
 }
 /// `GetModuleFileName`: cut off where there is no room.
+/// `GetModuleFileNameEx`: only this program's own modules can be seen.
+pub extern "win64" fn module_path_of_w(process: Word, handle: Word, to: *mut u16, room: u32) -> u32 {
+    if process != Word::MAX {
+        crate::thread::set_error(6);
+        return 0;
+    }
+    module_path_w(handle, to, room)
+}
 pub extern "win64" fn module_path_w(handle: Word, to: *mut u16, room: u32) -> u32 {
     let units: Vec<u16> = load::path(handle).unwrap_or_default().encode_utf16().collect();
     cut(&units, 0, to, room)
