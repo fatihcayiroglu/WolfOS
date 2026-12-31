@@ -13,7 +13,8 @@ use crate::power_policy::{self, Lid};
 use crate::ease::{Ease, POINTERS};
 use crate::lens::{Look, ZOOMS};
 use crate::speech::{Language, RATES};
-use crate::theme::Accent;
+use crate::habits::Habits;
+use crate::theme::{Accent, Wall};
 use crate::screen_modes::SCREENS;
 
 /// How far a screen stands turned, clockwise.
@@ -172,6 +173,8 @@ pub struct Setup {
     /// they run, a bit each, and that its keys were looked at (ADR-0625).
     pub off_bar: u16,
     pub known: bool,
+    /// Their mouse, clock, files and keys (ADR-0627).
+    pub habits: Habits,
 }
 
 /// The sizes text windows offer: `AUTO`, and those whose cells are whole units.
@@ -206,10 +209,11 @@ impl Setup {
         let Ease { language, rate, loud, slow, bounce, alert, .. } = other.ease;
         let ease = Ease { language, rate, loud, slow, bounce, alert, ..self.ease };
         let Self { power, lid, bright, keep, patient, .. } = other;
-        Self { ease, power, lid, bright, keep, patient, ..self } == other
+        let habits = Habits { half: self.habits.half, ..other.habits };
+        Self { ease, power, lid, bright, keep, patient, habits, ..self } == other
     }
 
-    pub const PLAIN: Self = Self { scales: [AUTO; SCREENS], turns: [Turn::None; SCREENS], place: Place::Right, primary: 0, letters: AUTO, typed: AUTO, ease: Ease::PLAIN, device: None, apart: false, keep: false, quiet: false, power: power_policy::Profile::Balanced, lid: Lid::Dark, bright: 0, exposed: false, vault: None, patient: false, words: Language::English, off_bar: 0, known: false };
+    pub const PLAIN: Self = Self { scales: [AUTO; SCREENS], turns: [Turn::None; SCREENS], place: Place::Right, primary: 0, letters: AUTO, typed: AUTO, ease: Ease::PLAIN, device: None, apart: false, keep: false, quiet: false, power: power_policy::Profile::Balanced, lid: Lid::Dark, bright: 0, exposed: false, vault: None, patient: false, words: Language::English, off_bar: 0, known: false, habits: Habits::PLAIN };
 
     /// The primary among the screens that are on, and where each one that
     /// shows desktop of its own is, given how large a canvas each shows.
@@ -315,6 +319,7 @@ impl Setup {
             (self.ease.alert == Alert::Line, self.ease.alert.name(), b"alerts="),
             (self.ease.board == Show::Auto, self.ease.board.name(), b"screenkeys="),
             (self.ease.accent == Accent::Amber, self.ease.accent.name(), b"accent="),
+            (self.ease.wall == Wall::Mountains, self.ease.wall.name(), b"wallpaper="),
         ] {
             if !own {
                 out(name);
@@ -322,6 +327,7 @@ impl Setup {
                 out(b"\n");
             }
         }
+        self.habits.store(out);
         if self.bright != 0 {
             out(b"brightness=");
             out(&number(self.bright.into()));
@@ -400,6 +406,7 @@ impl Setup {
             b"effects" => switch(value).map(|on| self.ease.plain = !on),
             b"known" => switch(value).map(|on| self.known = on),
             b"offbar" => number().filter(|&value| value < 32).map(|value| self.off_bar = value),
+            b"wallpaper" => Wall::find(value).map(|wall| self.ease.wall = wall),
             b"accent" => Accent::find(value).map(|accent| self.ease.accent = accent),
             b"slowkeys" => number().filter(|v| PAUSES.contains(v)).map(|v| self.ease.slow = v),
             b"bouncekeys" => number().filter(|v| PAUSES.contains(v)).map(|v| self.ease.bounce = v),
@@ -422,7 +429,7 @@ impl Setup {
                 [digit @ b'1'..=b'2'] => Some(self.primary = digit - b'1'),
                 _ => None,
             },
-            _ => None,
+            _ => self.habits.load(name, value),
         };
         done.is_some()
     }
@@ -537,14 +544,14 @@ mod tests {
         for scales in [[150, 150], [100, 200], [0, 75], [400, 0]] {
             for (turn, _) in TURNS {
                 for (place, _) in PLACES {
-                    let setup = Setup { off_bar: 5, known: true, words: Language::Turkish, scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150, typed: if turn == Turn::Half { 125 } else { AUTO }, apart: turn == Turn::Half, keep: turn == Turn::Quarter, quiet: turn == Turn::None, power: power_policy::Profile::Performance, lid: Lid::PowerOff, bright: 60, exposed: turn == Turn::None, vault: (turn == Turn::Half).then_some(RECORD), patient: turn == Turn::None, device: Profile::step(None, scales[0] as i8 & 7), ease: Ease { light: turn == Turn::Quarter, accent: Accent::Amber.step(scales[0] as i8 & 3), plain: turn == Turn::Half, contrast: turn == Turn::None, sticky: place == Place::Left, pointer: 150, zoom: 300, look: Look::Strip.step(scales[0] as i8 & 1), reader: turn == Turn::Half, language: Language::Turkish, rate: 300, loud: 5, keys: place == Place::Below, slow: 600, bounce: 0, ink: Ink::Pink, filter: Filter::Blue, alert: Alert::Flash, calm: turn == Turn::Half, edges: Edges::Bgr, board: if place == Place::Below { Show::On } else { Show::Off } } };
+                    let setup = Setup { off_bar: 5, known: true, habits: Habits { left: true, pair: 300, ..Habits::PLAIN }, words: Language::Turkish, scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150, typed: if turn == Turn::Half { 125 } else { AUTO }, apart: turn == Turn::Half, keep: turn == Turn::Quarter, quiet: turn == Turn::None, power: power_policy::Profile::Performance, lid: Lid::PowerOff, bright: 60, exposed: turn == Turn::None, vault: (turn == Turn::Half).then_some(RECORD), patient: turn == Turn::None, device: Profile::step(None, scales[0] as i8 & 7), ease: Ease { light: turn == Turn::Quarter, wall: Wall::Sea, accent: Accent::Amber.step(scales[0] as i8 & 3), plain: turn == Turn::Half, contrast: turn == Turn::None, sticky: place == Place::Left, pointer: 150, zoom: 300, look: Look::Strip.step(scales[0] as i8 & 1), reader: turn == Turn::Half, language: Language::Turkish, rate: 300, loud: 5, keys: place == Place::Below, slow: 600, bounce: 0, ink: Ink::Pink, filter: Filter::Blue, alert: Alert::Flash, calm: turn == Turn::Half, edges: Edges::Bgr, board: if place == Place::Below { Show::On } else { Show::Off } } };
                     assert_eq!(read(&text(setup)), setup);
                 }
             }
         }
         assert_eq!(text(Setup { scales: [150; 2], ..Setup::PLAIN }), "scale=150\n");
-        let all = Setup { words: Language::Turkish, scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200, typed: 75, power: power_policy::Profile::Saver, lid: Lid::PowerOff, bright: 5, exposed: true, vault: Some(RECORD), patient: true, off_bar: 31, known: true, device: Some(Profile::Server), apart: true, keep: true, quiet: true, ease: Ease { light: true, accent: Accent::Stone, plain: true, contrast: true, sticky: true, pointer: 200, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 300, ink: Ink::Yellow, filter: Filter::Green, alert: Alert::Both, calm: true, edges: Edges::Rgb, board: Show::Off } };
-        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\ntype=075\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\neffects=0\nknown=1\noffbar=031\npointer=200\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=300\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nletteredges=rgb\nalerts=both\nscreenkeys=off\naccent=stone\nbrightness=005\ndevice=server\nvault=014000000003070707070707070707070707070707070909090909090909090909090909090909090909090909090909090909090909\nautolock=0\npower=saver\nlid=off\nhibernation=unprotected\n");
+        let all = Setup { habits: Habits { half: true, paper: true, ..Habits::PLAIN }, words: Language::Turkish, scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200, typed: 75, power: power_policy::Profile::Saver, lid: Lid::PowerOff, bright: 5, exposed: true, vault: Some(RECORD), patient: true, off_bar: 31, known: true, device: Some(Profile::Server), apart: true, keep: true, quiet: true, ease: Ease { light: true, wall: Wall::Plain, accent: Accent::Stone, plain: true, contrast: true, sticky: true, pointer: 200, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 300, ink: Ink::Yellow, filter: Filter::Green, alert: Alert::Both, calm: true, edges: Edges::Rgb, board: Show::Off } };
+        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\ntype=075\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\neffects=0\nknown=1\noffbar=031\npointer=200\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=300\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nletteredges=rgb\nalerts=both\nscreenkeys=off\naccent=stone\nwallpaper=plain\nwheel=paper\nclock=12\nbrightness=005\ndevice=server\nvault=014000000003070707070707070707070707070707070909090909090909090909090909090909090909090909090909090909090909\nautolock=0\npower=saver\nlid=off\nhibernation=unprotected\n");
         // What the voice speaks is what is written, unless that is said too.
         let apart = Setup { words: Language::English, ease: Ease { language: Language::Turkish, ..Ease::PLAIN }, ..Setup::PLAIN };
         assert_eq!((text(apart), read("voice=tr\n").words), ("voice=tr\nlanguage=en\n".into(), Language::Turkish));
@@ -552,7 +559,7 @@ mod tests {
             assert_eq!(read(&text(setup)), setup);
         }
         let mut setup = all;
-        for (name, value) in [("language", "xx"), ("scale", "110"), ("scale", ""), ("scale2", "1000"), ("turn", "45"), ("second", "behind"), ("primary", "3"), ("primary", ""), ("text", "125"), ("type", "110"), ("type", "big"), ("theme", "blue"), ("contrast", "2"), ("sticky", "on"), ("pointer", "400"), ("magnify", "250"), ("reader", "yes"), ("mousekeys", ""), ("slowkeys", "250"), ("bouncekeys", "x"), ("pointercolour", "mauve"), ("colourfilter", ""), ("alerts", "1"), ("device", "toaster"), ("power", "fast"), ("lid", ""), ("brightness", "0"), ("brightness", "101"), ("hibernation", "1"), ("vault", ""), ("vault", "01"), ("autolock", "yes"), ("colour", "1"), ("accent", "blue"), ("effects", "some")] {
+        for (name, value) in [("language", "xx"), ("scale", "110"), ("scale", ""), ("scale2", "1000"), ("turn", "45"), ("second", "behind"), ("primary", "3"), ("primary", ""), ("text", "125"), ("type", "110"), ("type", "big"), ("theme", "blue"), ("contrast", "2"), ("sticky", "on"), ("pointer", "400"), ("magnify", "250"), ("reader", "yes"), ("mousekeys", ""), ("slowkeys", "250"), ("bouncekeys", "x"), ("pointercolour", "mauve"), ("colourfilter", ""), ("alerts", "1"), ("device", "toaster"), ("power", "fast"), ("lid", ""), ("brightness", "0"), ("brightness", "101"), ("hibernation", "1"), ("vault", ""), ("vault", "01"), ("autolock", "yes"), ("colour", "1"), ("accent", "blue"), ("effects", "some"), ("wallpaper", "beach"), ("clock", "24")] {
             assert!(!setup.load(name.as_bytes(), value.as_bytes()), "{name}={value}");
         }
         assert_eq!(setup, all);

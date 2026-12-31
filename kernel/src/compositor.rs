@@ -118,6 +118,9 @@ struct Window<'a> {
     /// How far its shadow reaches past it.
     #[cfg(any(test, wolfos_desktop))]
     margin: u32,
+    /// It is only seen: the pointer goes through it.
+    #[cfg(any(test, wolfos_desktop))]
+    airy: bool,
     opaque: bool,
     /// A hidden window keeps its place in the stack and its image but is
     /// neither drawn nor hit.
@@ -489,6 +492,8 @@ impl<'a, const N: usize> Compositor<'a, N> {
             detail: 100,
             #[cfg(any(test, wolfos_desktop))]
             margin: 0,
+            #[cfg(any(test, wolfos_desktop))]
+            airy: false,
             opaque,
             hidden: false,
         };
@@ -512,6 +517,14 @@ impl<'a, const N: usize> Compositor<'a, N> {
             self.focus = self.count.checked_sub(1).map(|top| self.window(top).id);
         }
         self.damage(area);
+        Ok(())
+    }
+
+    /// The pointer goes through a window that only shows something.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn let_through(&mut self, id: u32) -> Result<(), Error> {
+        let index = self.find(id)?;
+        self.window_mut(index).airy = true;
         Ok(())
     }
 
@@ -1070,6 +1083,10 @@ impl<'a, const N: usize> Compositor<'a, N> {
             .map(|i| self.window(i))
             .filter(|window| !window.hidden)
             .find_map(|window| {
+                #[cfg(any(test, wolfos_desktop))]
+                if window.airy {
+                    return None;
+                }
                 let (dx, dy) = (x as i64 - window.x as i64, y as i64 - window.y as i64);
                 let inside = (0..window.width as i64).contains(&dx)
                     && (0..window.height as i64).contains(&dy);

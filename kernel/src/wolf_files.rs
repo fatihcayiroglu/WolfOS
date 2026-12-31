@@ -56,6 +56,7 @@ use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
 use wolfos_model::speech::Language;
 use wolfos_model::desk_words as words;
+use wolfos_model::habits::{self, Habits, OPENS, Opener};
 use wolfos_model::file_kinds::{BEGIN, KIND, application, kind, run_by, shown_by};
 use wolfos_model::gpt::{self, Extent};
 use wolfos_model::boot_slots::Manifest;
@@ -350,6 +351,8 @@ pub enum Event {
     Edit,
     /// Show this file (`shown_path`) with this built-in program.
     Show(&'static str),
+    /// Show it with a program in /apps.
+    With(Opener),
 }
 
 const UP: u16 = 0x52;
@@ -572,6 +575,7 @@ macro_rules! closed {
             next: None,
             error: Some(Error::NotFormatted),
             words: Language::English,
+            habits: Habits::PLAIN,
             dir: 0,
             medium: None,
             archive: None,
@@ -632,6 +636,8 @@ macro_rules! closed {
 pub struct Files<'a> {
     /// The language it writes (ADR-0533).
     pub words: Language,
+    /// What the person chose to open their files with (ADR-0627).
+    pub habits: Habits,
     /// The time, in seconds since 1970.
     pub clock: fn() -> Option<u64>,
     disk: Store<'a>,
@@ -2484,13 +2490,46 @@ impl<'a> Files<'a> {
         }
     }
 
+    /// Which of `habits::OPENS` the chosen entry is, if it is a file of one of
+    /// those kinds; `name` is given its name.
+    pub fn chosen_file(&self, name: &mut dyn FnMut(&str)) -> Option<usize> {
+        let entry = self.selected_entry().filter(|entry| matches!(entry, BrowserEntry::Primary(_)) && !entry.is_dir())?;
+        let kind = OPENS.iter().position(|(own, _)| *own == kind(entry.name()))?;
+        name(entry.name());
+        Some(kind)
+    }
+
+    /// Open the chosen file with `opener`.
+    pub fn open_with(&mut self, opener: Opener) -> Event {
+        let Some(entry) = self.selected_entry().filter(|entry| !entry.is_dir()) else { return Event::None };
+        match opener.built_in() {
+            Some(habits::EDITOR) => {
+                self.edit = self.selected_path();
+                self.viewing = None;
+                Event::Edit
+            }
+            Some(habits::FILES) => self.read_entry(entry),
+            Some(program) => Event::Show(program),
+            None if opener.file => Event::With(opener),
+            None => Event::None,
+        }
+    }
+
     /// Read a file through WolfFS, its CRC checked, into the viewer. A
     /// file larger than the viewer is refused (`BufferTooSmall`), never cut.
     fn open(&mut self, entry: BrowserEntry) -> Event {
         let Some(path) = self.selected_path() else { return self.refused(Error::NotFound); };
+        if let (BrowserEntry::Primary(_), Some(opener)) = (&entry, self.habits.opener(entry.name()).filter(|_| !entry.is_dir())) {
+            return self.open_with(opener);
+        }
         if let (BrowserEntry::Primary(_), Some(program)) = (&entry, self.program_for(path.as_str())) {
             return Event::Show(program);
         }
+        self.read_entry(entry)
+    }
+
+    fn read_entry(&mut self, entry: BrowserEntry) -> Event {
+        let Some(path) = self.selected_path() else { return self.refused(Error::NotFound); };
         let result = match entry {
             BrowserEntry::Archive { .. } => {
                 self.archive.filter(|_| self.archive_mounted()).ok_or(Error::NotFound)

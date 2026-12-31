@@ -2195,6 +2195,29 @@ impl Shell {
         Self::began(name, started)
     }
 
+    /// The same with a program in /apps, which somebody chose for such files
+    /// (ADR-0627). It has what every program there has, and the path to ask by.
+    pub fn show_file_with(&self, name: &str, path: &str, volume: &mut dyn Volume, procs: &mut dyn Processes) -> Reply {
+        let mut words = [0u8; PATH + 2];
+        words[0] = b'/';
+        let mut app = [0u8; PATH];
+        let mut len = 0;
+        for part in ["apps/", name, ".elf"] {
+            if let Some(room) = app.get_mut(len..len + part.len()) {
+                room.copy_from_slice(part.as_bytes());
+            }
+            len += part.len();
+        }
+        let started = match (words.get_mut(1..1 + path.len()), app.get(..len).and_then(|app| core::str::from_utf8(app).ok())) {
+            (Some(room), Some(app)) if path.len() <= PATH => {
+                room.copy_from_slice(path.as_bytes());
+                procs.spawn_file(name, app, volume, &words[..path.len() + 2])
+            }
+            _ => Err("path too long"),
+        };
+        Self::began(name, started)
+    }
+
     /// Start program `name` in the background, chosen in the launcher
     /// (ADR-0502): one that came with WolfOS, that file in /apps, or one that
     /// WolfLinux knows by this name.

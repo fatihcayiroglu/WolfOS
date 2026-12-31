@@ -19,6 +19,7 @@ pub mod aml_vm;
 pub mod ati_2d;
 pub mod comfort;
 pub mod clipboard;
+pub mod habits;
 pub mod console_input;
 pub mod device_bell;
 pub mod device_manager;

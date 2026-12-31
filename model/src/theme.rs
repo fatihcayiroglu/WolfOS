@@ -160,12 +160,69 @@ const STRONG: Tokens = Tokens {
     land: Scenery { sky: (0xff00_0000, 0xff00_0000), glow: 0, moon: 0, ridges: [0xff00_0000; 3], stars: false },
 };
 
+/// What is behind all windows: a land in the light of some hour, all painted
+/// here as the screen needs it, or one colour, which takes the least.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Wall {
+    #[default]
+    Mountains,
+    Dawn,
+    Forest,
+    Sea,
+    Plain,
+}
+
+impl Wall {
+    pub const ALL: [Self; 5] = [Self::Mountains, Self::Dawn, Self::Forest, Self::Sea, Self::Plain];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Mountains => "mountains",
+            Self::Dawn => "dawn",
+            Self::Forest => "forest",
+            Self::Sea => "sea",
+            Self::Plain => "plain",
+        }
+    }
+
+    pub fn find(name: &[u8]) -> Option<Self> {
+        Self::ALL.into_iter().find(|wall| wall.name().as_bytes() == name)
+    }
+
+    pub fn step(self, step: i8) -> Self {
+        Self::ALL[(self as isize + isize::from(step)).rem_euclid(Self::ALL.len() as isize) as usize]
+    }
+
+    /// The land by night and by day; `None` for the theme's own.
+    const fn land(self, light: bool) -> Option<&'static Scenery> {
+        const LANDS: [[Scenery; 2]; 3] = [
+            [
+                Scenery { sky: (0xff17_1230, 0xff7c_4650), glow: 0x54ff_b27a, moon: 0xf0ff_dca6, ridges: [0xff43_2c48, 0xff2e_1f38, 0xff1a_1325], stars: true },
+                Scenery { sky: (0xffee_b3a2, 0xfffd_ebcf), glow: 0x5aff_dca8, moon: 0xe0ff_f5df, ridges: [0xffd8_a79f, 0xffb8_848b, 0xff91_667c], stars: false },
+            ],
+            [
+                Scenery { sky: (0xff07_1519, 0xff20_4a46), glow: 0x707f_d87a, moon: 0xe8ea_f5d8, ridges: [0xff16_3934, 0xff0f_2a28, 0xff09_1a1a], stars: true },
+                Scenery { sky: (0xffa6_d6c6, 0xfff2_f3d9), glow: 0x5aff_f3bc, moon: 0xd8ff_fbe6, ridges: [0xffa2_c8aa, 0xff7e_ad8d, 0xff5c_8f76], stars: false },
+            ],
+            [
+                Scenery { sky: (0xff05_1326, 0xff1c_5880), glow: 0x465f_d0e8, moon: 0xf0e8_f4ff, ridges: [0xff15_4569, 0xff0e_324e, 0xff09_2136], stars: true },
+                Scenery { sky: (0xff82_c3ea, 0xffe5_f5fb), glow: 0x50ff_ffff, moon: 0xd8ff_ffff, ridges: [0xff9e_cee5, 0xff6e_afd2, 0xff49_8eb7], stars: false },
+            ],
+        ];
+        match self {
+            Self::Mountains | Self::Plain => None,
+            _ => Some(&LANDS[self as usize - 1][light as usize]),
+        }
+    }
+}
+
 /// How the desktop is drawn: the colours, and whether what costs time to
 /// draw is left out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
     pub theme: Theme,
     pub accent: Accent,
+    pub wall: Wall,
     /// No shadows, nothing seen through and nothing drawn behind the
     /// windows: for slow machines, and for who finds it easier.
     pub plain: bool,
@@ -178,11 +235,21 @@ pub const SHADOW_REACH: u32 = SHADOW.0 + SHADOW.1 as u32 + 2;
 
 impl Style {
     pub const fn of(theme: Theme) -> Self {
-        Self { theme, accent: Accent::Amber, plain: false }
+        Self { theme, accent: Accent::Amber, wall: Wall::Mountains, plain: false }
     }
 
     pub const fn tokens(self) -> &'static Tokens {
         self.theme.tokens()
+    }
+
+    /// The land behind the windows, unless there is one colour.
+    pub const fn land(self) -> Option<&'static Scenery> {
+        match (self.wall, self.wall.land(matches!(self.theme, Theme::Light))) {
+            _ if !self.rich() => None,
+            (Wall::Plain, _) => None,
+            (_, Some(land)) => Some(land),
+            (_, None) => Some(&self.tokens().land),
+        }
     }
 
     /// What stands out.
@@ -244,7 +311,7 @@ mod tests {
             }
             assert!(contrast(t.danger.0, t.danger.1) >= least);
             for accent in Accent::ALL {
-                let style = Style { theme, accent, plain: false };
+                let style = Style { theme, accent, wall: Wall::Mountains, plain: false };
                 assert!(contrast(style.accent(), style.on_accent()) >= least, "{theme:?} {accent:?}");
                 // Lines and signs in it are told from what is behind them.
                 for ground in [t.bar, t.surface, t.raised, t.sunk] {

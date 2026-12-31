@@ -930,7 +930,10 @@ pub mod desk {
     use super::question_text;
     use super::wolf_editor::{self, Editor, Reach};
     use super::wolf_files::{self, Files, Pick};
-    use super::wolf_settings::{self, Change, Guard, NetNow, Settings};
+    use super::wolf_settings::{self, Change, Guard, NetNow, Settings, Task};
+    #[cfg(test)]
+    use wolfos_model::habits::Habits;
+    use wolfos_model::habits::{KEYS, OPENS, Opener};
     use wolfos_model::file_seal::Kind as Seals;
     use wolfos_model::net_policy::{self, Name, Policy};
     use wolfos_model::overview::{self, Grid};
@@ -1654,6 +1657,9 @@ pub mod desk {
         /// About a program in WolfMonitor's list.
         End(u64),
         Share(u64, Priority),
+        /// What else opens the file that is chosen in WolfFiles.
+        With,
+        Open(Opener),
     }
 
     /// What decides what the keys of the keyboard on the screen show: Shift,
@@ -1671,6 +1677,9 @@ pub mod desk {
             Priority::High => 1,
         }
     }
+
+    /// The most programs that are offered for a file: a menu's entries.
+    const OPENERS: usize = launcher::ACTS;
 
     /// The beginning of a copied text on one line, to know it by.
     fn clip_name(text: &str, name: &mut Line<{ launcher::NAME }>) {
@@ -1778,7 +1787,6 @@ pub mod desk {
     /// The outline of the part a window would go to is this thick.
     const STRIP: u32 = 3;
     /// The most ticks between two presses that are one double click.
-    const DOUBLE_TICKS: u64 = 50;
     /// Ticks for which a program's answer to a key or a click is waited for.
     const LISTEN_TICKS: u64 = 200;
     /// Lines a step of the wheel goes on, and the steps taken from one report.
@@ -2450,6 +2458,7 @@ pub mod desk {
             desktop.set_hidden(BOARD_ID, true)?;
             for id in SNAP_IDS {
                 desktop.add_painted(id, 0, 0, STRIP, STRIP)?;
+                desktop.let_through(id)?;
                 desktop.set_hidden(id, true)?;
             }
             let (pw, ph) = (PanelWindow::WIDTH + 2 * INPUT_MARGIN as u32, PanelWindow::HEIGHT + 2 * INPUT_MARGIN as u32);
@@ -2874,6 +2883,23 @@ pub mod desk {
             self.notify(text.strip_prefix(b"\r\n").unwrap_or(text))
         }
 
+        /// Start a program of /apps with the file that was opened.
+        #[inline(never)]
+        fn show_file_with(&mut self, opener: Opener) -> Result<(), DeskError> {
+            let mut path = [0u8; wolf_files::PATH_BYTES];
+            let mut named = Line::<{ wolf_files::PATH_BYTES }>::new();
+            named.put(self.files.shown_path(&mut path).unwrap_or("").as_bytes());
+            let mut none = NoProcesses;
+            let procs: &mut dyn Processes = match self.procs.as_deref_mut() {
+                Some(procs) => procs,
+                None => &mut none,
+            };
+            let reply = self.shell.show_file_with(opener.name(), named.as_str(), &mut ShellVolume(&mut *self.files, &mut self.spare), procs);
+            self.term.write(&mut self.desktop, reply.as_bytes())?;
+            let text = reply.as_bytes();
+            self.notify(text.strip_prefix(b"\r\n").unwrap_or(text))
+        }
+
         /// After processes ran: WolfMonitor again, and what to repaint.
         pub fn after_processes(&mut self, now: u64, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
             if let Some(procs) = self.procs.as_deref_mut() {
@@ -3141,7 +3167,7 @@ pub mod desk {
                 return self.show_settings();
             }
             self.lay_out()?;
-            let safe = Setup { scales: before.scales, letters: before.letters, typed: before.typed, ease: before.ease, device: before.device, apart: before.apart, keep: before.keep, quiet: before.quiet, power: before.power, lid: before.lid, bright: before.bright, words: before.words, exposed: before.exposed, vault: before.vault, patient: before.patient, off_bar: before.off_bar, known: before.known, ..setup } == before;
+            let safe = Setup { scales: before.scales, letters: before.letters, typed: before.typed, ease: before.ease, device: before.device, apart: before.apart, keep: before.keep, quiet: before.quiet, power: before.power, lid: before.lid, bright: before.bright, words: before.words, exposed: before.exposed, vault: before.vault, patient: before.patient, off_bar: before.off_bar, known: before.known, habits: before.habits, ..setup } == before;
             if safe {
                 self.store_settings()?;
             } else {
@@ -3374,6 +3400,7 @@ pub mod desk {
         /// becomes automatic.
         fn lay_out(&mut self) -> Result<(), DeskError> {
             self.speak()?;
+            self.files.habits = self.setup.habits;
             if self.display.is_none() {
                 return Ok(());
             }
@@ -3674,16 +3701,14 @@ pub mod desk {
         fn paint_ground(&self, painter: &mut Painter<'_, '_>) {
             let style = self.style();
             painter.clear(if style.theme == Theme::Dark { self.desktop.background() } else { style.tokens().ground });
-            if !style.rich() {
-                return;
-            }
+            let Some(land) = style.land() else { return };
             for area in (0..SCREENS as u8).filter_map(|n| self.outputs.area(n)) {
                 if painter.covers(area.x, area.y, area.w, area.h) != Covers::Nothing {
                     self.open_parts(0, (area.x, area.y, area.x + area.w as i32, area.y + area.h as i32), &mut |(x, y, width, height)| {
                         if painter.covers(x, y, width, height) != Covers::Nothing {
                             painter.enter(area.x, area.y, area.w, area.h);
                             painter.only(x, y, width, height);
-                            painter.scenery(area.w, area.h, &style.tokens().land);
+                            painter.scenery(area.w, area.h, land);
                         }
                     });
                 }
@@ -3859,9 +3884,8 @@ pub mod desk {
                 right -= 10;
             };
             if let Some(now) = self.minute.and_then(|minute| Civil::at(minute * 60)) {
-                let mut text = [0u8; 16];
-                now.text(&mut text);
-                put(&text[11..], (None, ink), painter);
+                let (text, len) = now.clock(self.setup.habits.half);
+                put(&text[..len], (None, ink), painter);
             }
             put(self.layout.code().as_bytes(), (None, soft), painter);
             let space = self.space_now();
@@ -4209,10 +4233,10 @@ pub mod desk {
             let Ok((left, top, _, height)) = self.desktop.bounds(VIEW_ID) else { return };
             let t = style.tokens();
             let on = self.helper.view.and_then(|view| self.outputs.area(view.on));
-            if let Some(area) = on.filter(|_| style.rich()) {
+            if let (Some(area), Some(land)) = (on, style.land()) {
                 // The land goes on behind it, further away.
                 painter.start_at(area.x, area.y);
-                painter.scenery(area.w, area.h, &t.land);
+                painter.scenery(area.w, area.h, land);
                 painter.enter(left, top, width, height);
                 painter.round(0, 0, width, height, 0, clear(t.bar, 0xa8));
             } else {
@@ -4856,7 +4880,7 @@ pub mod desk {
             }
             if down && usage < u16::from(FIRST_MODIFIER) {
                 // What helps to see changes nothing of where one is.
-                self.helper.typed |= !(self.gui && self.helps(usage));
+                self.helper.typed |= !(self.gui && self.setup.habits.meant(usage).is_some_and(|usage| self.helps(usage)));
                 self.helper.listen = self.now + LISTEN_TICKS;
             }
             if self.setup.ease.keys && (PAD_1..=PAD_0).contains(&usage) {
@@ -4865,7 +4889,7 @@ pub mod desk {
             if down && self.helper.bar.is_some() && self.bar_key(usage)? {
                 return quiet(self, screen);
             }
-            if down && self.gui && self.help_key(usage)? {
+            if down && self.gui && self.setup.habits.meant(usage).map_or(Ok(false), |usage| self.help_key(usage))? {
                 return quiet(self, screen);
             }
             // Print Screen saves the desktop's picture, with Alt the
@@ -4983,6 +5007,9 @@ pub mod desk {
                     let sought = down && !self.gui && self.settings.write(typed, code as u16, self.setup.words);
                     let change = if sought { Change::Selection } else { self.settings.key(code as u16, down, self.speed, self.audio, self.setup.ease) };
                     self.settings_change(change)?;
+                    if self.pending.0.is_some() || self.pending.1 != Action::None {
+                        (ran, action) = self.take_action();
+                    }
                 }
                 Some(Delivery::Key { id, code, down }) if program(id).is_some() => {
                     self.program_key(id, code, down);
@@ -5040,6 +5067,48 @@ pub mod desk {
                 _ => {}
             }
             self.notify(reply.as_bytes())
+        }
+
+        /// What can open a kind of files, one of `habits::OPENS`: WolfOS's own,
+        /// the one that does it by itself first, and the programs in /apps.
+        #[inline(never)]
+        fn openers(&mut self, kind: usize) -> ([Opener; OPENERS], usize) {
+            let (mut all, mut count) = ([Opener::OWN; OPENERS], 0);
+            let mut add = |own: Option<Opener>| {
+                if let (Some(place), Some(own)) = (all.get_mut(count), own) {
+                    *place = own;
+                    count += 1;
+                }
+            };
+            OPENS[kind].1.iter().for_each(|own| add(Opener::new(own, false)));
+            // Without a volume, or without that folder, there are no others.
+            let _ = self.files.folder("apps", &mut |entry| {
+                if let Some(name) = entry.name().strip_suffix(".elf").filter(|_| !entry.is_dir()) {
+                    add(Opener::new(name, true));
+                }
+            });
+            (all, count)
+        }
+
+        /// Type a task's command in WolfTerminal, for all to see what it does
+        /// and what came of it.
+        #[inline(never)]
+        fn run_task(&mut self, task: Task) -> Result<(Option<&'static str>, Action), DeskError> {
+            if self.shell.foreground().is_some() || self.finding.is_some() {
+                self.hint(b"WolfTerminal is in use: end what runs there first")?;
+                return Ok((None, Action::None));
+            }
+            self.launch(TERMINAL_ID)?;
+            self.term.choose_none(&mut self.desktop)?;
+            let facts = self.facts;
+            // Whatever was half typed is left out.
+            for part in [&b"\x1b[F"[..], b"\x15", task.command().as_bytes(), b"\r"] {
+                let (ran, action) = self.terminal_input(Some(part), || facts)?;
+                if ran.is_some() || action != Action::None {
+                    return Ok((ran, action));
+                }
+            }
+            Ok((None, Action::None))
         }
 
         /// Do what WolfSettings asked for.
@@ -5113,6 +5182,26 @@ pub mod desk {
                 Change::Power(step) => self.change_setup(Setup { power: self.setup.power.step(step), ..self.setup })?,
                 Change::Bright(step) => self.brighten(step)?,
                 Change::Vault(guard) => self.guard(guard)?,
+                Change::Habits(habits) => {
+                    self.change_setup(Setup { habits, ..self.setup })?;
+                    self.show_status()?;
+                }
+                Change::Opens(kind, step) => {
+                    let mut habits = self.setup.habits;
+                    let (all, count) = self.openers(kind);
+                    let now = all[..count].iter().position(|&own| own == habits.opens[kind]).unwrap_or(0) as isize;
+                    habits.opens[kind] = match (now + isize::from(step)).rem_euclid(count.max(1) as isize) as usize {
+                        0 => Opener::OWN,
+                        n => all[n],
+                    };
+                    self.change_setup(Setup { habits, ..self.setup })?;
+                }
+                Change::Zone(zone) => {
+                    self.zone = zone;
+                    self.show_status()?;
+                    self.store_settings()?;
+                }
+                Change::Do(task) => self.pending = self.run_task(task)?,
                 Change::Radio => {
                     self.monitor_page = RADIO_PAGE;
                     self.launch(MONITOR_ID)?;
@@ -5215,7 +5304,7 @@ pub mod desk {
         fn twice(&mut self, id: u32, at: (i32, i32)) -> bool {
             let before = self.helper.clicked;
             let twice = before.is_some_and(|before| {
-                (before.id, before.at.0) == (id, at.0) && before.when.is_some_and(|when| self.now.wrapping_sub(when) <= DOUBLE_TICKS)
+                (before.id, before.at.0) == (id, at.0) && before.when.is_some_and(|when| self.now.wrapping_sub(when) <= u64::from(self.setup.habits.pair / 10))
             });
             // A third one is a first again.
             self.helper.clicked = Some(Clicked { id, at, when: (!twice).then_some(self.now) });
@@ -5284,6 +5373,10 @@ pub mod desk {
                 }
                 wolf_files::Event::Changed | wolf_files::Event::Failed(_) | wolf_files::Event::Committed => self.show_files(),
                 wolf_files::Event::Show(program) => self.show_file(program, false),
+                wolf_files::Event::With(opener) => {
+                    self.show_files()?;
+                    self.show_file_with(opener)
+                }
                 wolf_files::Event::Edit => {
                     self.show_files()?;
                     self.edit_file(false)
@@ -5921,12 +6014,8 @@ pub mod desk {
             self.paint_ground(painter);
             let board = if self.helper.boarded { self.desktop.bounds(BOARD_ID).ok() } else { None };
             if let Some(area) = self.outputs.area(self.main) {
-                let time = self.minute.and_then(|minute| Civil::at(minute * 60)).map(|now| {
-                    let mut text = [0; 16];
-                    now.text(&mut text);
-                    text
-                });
-                let shown = lock_screen::Shown { asking, pause: self.helper.asked, time, layout: self.layout.name(), caps: self.caps, language: self.setup.words, style: self.style(), person: self.person(), others: self.at_door() };
+                let time = self.minute.and_then(|minute| Civil::at(minute * 60));
+                let shown = lock_screen::Shown { asking, pause: self.helper.asked, time, half: self.setup.habits.half, layout: self.layout.name(), caps: self.caps, language: self.setup.words, style: self.style(), person: self.person(), others: self.at_door() };
                 let high = area.h - board.map_or(0, |board| board.3.min(area.h));
                 lock_screen::paint(painter, (area.x, area.y), (area.w, high), &shown);
             }
@@ -6790,9 +6879,8 @@ pub mod desk {
                 out(if chosen { b"\r\n \x1b[7m> " } else { b"\r\n   " });
                 let mut line = Line::<12>::new();
                 if let Some(at) = notice.minute.and_then(|minute| Civil::at(minute * 60)) {
-                    let mut text = [0u8; 16];
-                    at.text(&mut text);
-                    line.put(&text[11..]);
+                    let (text, len) = at.clock(self.setup.habits.half);
+                    line.put(&text[..len]);
                     line.put(b" ");
                 }
                 if notice.times > 1 {
@@ -6860,7 +6948,27 @@ pub mod desk {
             let (_, _, wide, high) = self.work(self.main);
             self.helper.acts = [Do::View; launcher::ACTS];
             self.helper.acts[..keys.len()].copy_from_slice(&keys.map(|key| key.1));
-            self.helper.menu.about(words::own("The keys: Enter does it", self.setup.words), &keys.map(|key| key.0));
+            // Those that have another letter now are called by that.
+            let mut labels = keys.map(|key| key.0);
+            let mut named = [const { None }; launcher::ACTS];
+            for (label, named) in labels.iter_mut().zip(&mut named) {
+                if let Some((own, _)) = label.strip_prefix("GUI+").and_then(|rest| rest.split_once("  "))
+                    && let Some(n) = KEYS.iter().position(|&key| own.as_bytes() == [key.to_ascii_uppercase()])
+                    && self.setup.habits.keys[n] != KEYS[n]
+                {
+                    let key = self.setup.habits.keys[n];
+                    let mut line = Line::<{ launcher::NAME }>::new();
+                    let written = words::own(label, self.setup.words);
+                    line.put(b"GUI+");
+                    line.put(&[if key == 0 { b'-' } else { key.to_ascii_uppercase() }]);
+                    line.put(written.get(5..).unwrap_or("").as_bytes());
+                    (*label, *named) = ("", Some(line));
+                }
+            }
+            self.helper.menu.about(words::own("The keys: Enter does it", self.setup.words), &labels);
+            for named in &named {
+                self.helper.menu.add(named.as_ref().map_or("", Line::as_str), launcher::From::Own);
+            }
             self.helper.about = (0, (wide / 3) as i32, (high / 4) as i32);
             self.show_menu()?;
             if !self.setup.known {
@@ -7009,7 +7117,10 @@ pub mod desk {
                     if !self.files.name_at(at.0, &mut |name| title.put(name)) {
                         title.put(self.own("This folder"));
                     }
-                    does[..many].iter().for_each(|&(label, act)| add(true, label, Do::Files(act)));
+                    for (n, &(label, act)) in does[..many].iter().enumerate() {
+                        add(true, label, Do::Files(act));
+                        add(n == 0 && self.files.chosen_file(&mut |_| ()).is_some(), "Open with another", Do::With);
+                    }
                     self.show_files()?;
                 }
                 Some(EDITOR_ID) => {
@@ -7141,6 +7252,23 @@ pub mod desk {
             self.show_menu()
         }
 
+        /// The programs there are for the file that is chosen in WolfFiles.
+        #[inline(never)]
+        fn show_openers(&mut self) -> Result<(), DeskError> {
+            let mut title = Line::<64>::new();
+            let Some(kind) = self.files.chosen_file(&mut |name| title.put(name.as_bytes())) else { return Ok(()) };
+            let (all, count) = self.openers(kind);
+            let (_, x, y) = self.helper.about;
+            self.helper.acts = [Do::With; launcher::ACTS];
+            self.helper.menu.about(core::str::from_utf8(title.as_bytes()).unwrap_or(""), &[""; launcher::ACTS][..count]);
+            for (n, opener) in all[..count].iter().enumerate() {
+                self.helper.acts[n] = Do::Open(*opener);
+                self.helper.menu.add(opener.name(), if opener.file { launcher::From::File } else { launcher::From::Own });
+            }
+            self.helper.about = (FILES_ID, x, y);
+            self.show_menu()
+        }
+
         /// Have one of those be the text that is copied, and in the window in use.
         fn use_clip(&mut self, n: usize) -> Result<(Option<&'static str>, Action), DeskError> {
             if !self.editor.clip().choose(n) {
@@ -7214,6 +7342,11 @@ pub mod desk {
                 Do::Clip(n) => return self.use_clip(n),
                 Do::Forget => self.editor.clip().forget(),
                 Do::Clips => self.show_clips()?,
+                Do::With => self.show_openers()?,
+                Do::Open(opener) => {
+                    let event = self.files.open_with(opener);
+                    self.files_event(event)?;
+                }
                 Do::End(pid) => self.list_asks(usage::Ask::End(pid))?,
                 Do::Share(pid, share) => self.set_share(pid, share)?,
                 Do::Pin(app) => self.change_setup(Setup { off_bar: self.setup.off_bar ^ 1 << slot(app), ..self.setup })?,
@@ -8793,6 +8926,7 @@ pub mod desk {
             held: &mut u8,
             screen: &mut dyn Output,
         ) -> Result<Option<Rect>, DeskError> {
+            let buttons = self.setup.habits.buttons(buttons);
             if let Some(event) = event {
                 self.helper.typed = false;
                 if self.helper.asking.is_some() {
@@ -8882,6 +9016,7 @@ pub mod desk {
             if self.trying.is_some() || self.drag.is_some() || self.helper.asking.is_some() {
                 return Ok(());
             }
+            let dy = if self.setup.habits.paper { dy.saturating_neg() } else { dy };
             let Some(Delivery::Wheel { id, x, y, dy }) = self.router.handle(&mut self.desktop, Event::Wheel { dy })? else {
                 return Ok(());
             };
@@ -9667,10 +9802,9 @@ pub mod desk {
             line.number(facts.height);
             self.minute = self.this_minute();
             if let Some(now) = self.minute.and_then(|minute| Civil::at(minute * 60)) {
-                let mut text = [0u8; 16];
-                now.text(&mut text);
+                let (text, len) = now.clock(self.setup.habits.half);
                 line.put(b"  ");
-                line.put(&text[11..]);
+                line.put(&text[..len]);
             }
             if let Some((percent, flow)) = self.charge {
                 line.say(b"  battery ", own);
@@ -10660,7 +10794,13 @@ pub mod desk {
                 room: self.files.summary().map(|(_, _, free)| (free * wolf_files::BLOCK as u64 / 1024, self.files.capacity_kib())),
                 battery: self.charge.map(|(percent, flow)| (percent, flow == Flow::Charging)),
                 no_sleep: self.facts.no_sleep,
+                // Only who looks at it has the disk asked.
+                system: if self.settings.about("Recovery") { self.files.system() } else { None }.and_then(Result::ok).map(|state| {
+                    let state = installed(state);
+                    wolf_settings::System { starts: state.active as u8, before: state.previous, trial: state.trial, gave_up: state.gave_up }
+                }),
             };
+            (self.settings.habits, self.settings.zone) = (self.setup.habits, self.zone);
             let window = &mut *self.settings_window;
             self.settings.sound = self.speaker.borrow().heard;
             self.settings.text(names, self.speed, self.audio, self.setup, screens, &mut |bytes| window.term.feed(bytes));
@@ -12462,7 +12602,7 @@ pub mod desk {
             desk.tell_time(Some(1_798_398_310)).unwrap();
             assert_eq!(desk.compose(&mut b.screen).unwrap(), None);
             desk.tell_time(Some(1_798_398_360)).unwrap();
-            assert!(bar(&desk).contains("  19:06 "));
+            assert!(bar(&desk).contains("  19:06"));
             let mut out = None;
             for &c in b"layout us\rdate zone +03:00\r" {
                 let (shift, key) = match c {
@@ -14886,6 +15026,129 @@ pub mod desk {
         }
 
         #[test]
+        fn habits_are_what_the_mouse_the_clock_and_the_keys_go_by() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.tell_time(Some(1_798_398_360)).unwrap();
+            let bar = |desk: &Desk<'_>| latin5(&desk.status().row_text(0)).to_string();
+            assert!(bar(&desk).contains("  19:06"), "{}", bar(&desk));
+            desk.settings_change(Change::Habits(Habits { half: true, left: true, paper: true, ..Habits::PLAIN })).unwrap();
+            assert!(bar(&desk).contains("  7:06 PM"), "{}", bar(&desk));
+            desk.settings_change(Change::Zone(330)).unwrap();
+            assert!(bar(&desk).contains("  12:36 AM") && read(&mut desk, "settings.conf").windows(12).any(|part| part == b"zone=+05:30\n"));
+            // The right button chooses now, and the left one has the menu.
+            let ((x, y, w, h), mut held) = (desk.window(TERMINAL_ID).unwrap(), 0);
+            to(&mut desk, x + w as i32 / 2, y + h as i32 / 2, &mut held, &mut b.screen);
+            for (button, menu) in [(2, false), (1, true)] {
+                desk.pointer(0, 0, button, &mut held, &mut b.screen).unwrap();
+                desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+                assert_eq!(desk.menu_open(), menu, "{button}");
+            }
+            press(&mut desk, ESCAPE, &mut b.screen);
+            // Another letter for the panel; the one it had does nothing.
+            let mut habits = desk.setup.habits;
+            assert!(habits.assign(0, 0x10));
+            desk.settings_change(Change::Habits(habits)).unwrap();
+            chord(&mut desk, &[LEFT_GUI], N, &mut b.screen);
+            assert_ne!(desk.focused(), Some(PANEL_ID));
+            chord(&mut desk, &[LEFT_GUI], 0x10, &mut b.screen);
+            assert_eq!(desk.focused(), Some(PANEL_ID));
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert_ne!(desk.focused(), Some(PANEL_ID));
+            chord(&mut desk, &[LEFT_GUI], F1, &mut b.screen);
+            assert!(launcher_row(&desk, 7).contains("GUI+M  notices and more"), "{:?}", launcher_row(&desk, 7));
+            press_all(&mut desk, &[DOWN_KEY; 6], &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!(desk.focused(), Some(PANEL_ID));
+        }
+
+        #[test]
+        fn every_wallpaper_is_painted_and_one_colour_is_one_colour() {
+            use wolfos_model::theme::Wall;
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.set_display(1280, 800);
+            let mut seen: Vec<Vec<u32>> = vec![];
+            for wall in Wall::ALL {
+                desk.settings_change(Change::Ease(Ease { wall, ..desk.setup.ease })).unwrap();
+                desk.compose(&mut b.screen).unwrap();
+                // At the right of all windows.
+                let part: Vec<u32> = (0..2).flat_map(|n| b.screen[1280 * (500 + 100 * n) - 8..][..8].to_vec()).collect();
+                assert!(!seen.contains(&part), "{wall:?}");
+                assert_eq!(part.iter().all(|&pixel| pixel & 0xff_ffff == part[0] & 0xff_ffff), wall == Wall::Plain, "{wall:?}");
+                seen.push(part);
+            }
+            assert!(read(&mut desk, "settings.conf").ends_with(b"wallpaper=plain\n"));
+        }
+
+        #[test]
+        fn a_task_of_the_settings_is_done_in_wolfterminal() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            for ch in *b"rm x" {
+                press(&mut desk, usage(ch), &mut b.screen);
+            }
+            desk.settings_change(Change::Do(Task::Check)).unwrap();
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            let shown: String = (0..desk.term.grid().1).map(|row| latin5(&desk.term.terminal().row_text(row)).trim_end().to_string() + "\n").collect();
+            assert!(shown.contains("$ disk check\n") && !shown.contains("rm x"), "{shown}");
+            assert_eq!(desk.take_action().0, Some("disk_check"));
+        }
+
+        #[test]
+        fn a_file_is_opened_by_what_was_chosen_for_its_kind() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.files.make_folder("apps").unwrap();
+            for (path, text) in [("a.txt", &b"bir"[..]), ("apps/draw.elf", b"\x7fELF")] {
+                desk.files.write_file(path, text).unwrap();
+            }
+            desk.files.refresh();
+            let choose = |desk: &mut Desk<'_>| {
+                desk.launch(FILES_ID).unwrap();
+                desk.files.home();
+                while !{ let mut own = false; desk.files.chosen_file(&mut |name| own = name == "a.txt"); own } {
+                    desk.files.key(DOWN, true, b"");
+                }
+            };
+            // By itself WolfFiles shows it; then WolfEditor, and then a
+            // program that was put in /apps.
+            for (want, name) in [(None, "WolfFiles"), (Some(EDITOR_ID), "WolfEditor"), (Some(FILES_ID), "draw"), (None, "WolfFiles")] {
+                let kept = desk.setup.habits.opens[2];
+                assert_eq!(if kept == Opener::OWN { "WolfFiles" } else { kept.name() }, name);
+                choose(&mut desk);
+                let event = desk.files.key(ENTER, true, b"");
+                match want {
+                    None => assert!(matches!(event, wolf_files::Event::Opened(3)), "{event:?}"),
+                    Some(EDITOR_ID) => assert_eq!(event, wolf_files::Event::Edit),
+                    _ => assert_eq!(event, wolf_files::Event::With(kept)),
+                }
+                desk.files_event(event).unwrap();
+                if want == Some(EDITOR_ID) {
+                    assert_eq!((desk.focused(), desk.editor.path()), (want, "a.txt"));
+                }
+                desk.settings_change(Change::Opens(2, 1)).unwrap();
+            }
+            // The menu offers them for this once.
+            desk.setup.habits = Habits::PLAIN;
+            desk.lay_out().unwrap();
+            choose(&mut desk);
+            desk.show_files().unwrap();
+            assert!(desk.about_key().unwrap());
+            let at = desk.helper.menu.labels().iter().position(|&label| label == "Open with another").unwrap();
+            press_all(&mut desk, &vec![DOWN_KEY; at], &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!([1, 2, 3].map(|row| launcher_row(&desk, row).trim().trim_start_matches("> ").trim().to_string()), ["WolfFiles", "WolfEditor", "draw"]);
+            press_all(&mut desk, &[DOWN_KEY], &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!(desk.focused(), Some(EDITOR_ID));
+        }
+
+        #[test]
         fn what_was_copied_before_is_chosen_from_a_menu_and_pasted() {
             const V: u16 = 0x19;
             let mut b = bufs();
@@ -15278,6 +15541,8 @@ pub mod desk {
                         return path;
                     }
                     let ((x, y, w, _), (_, _, _, h)) = (desk.window(SNAP_IDS[0]).unwrap(), desk.window(SNAP_IDS[if card { 0 } else { 2 }]).unwrap());
+                    let over = |at: i32, size: u32| at + size as i32 / 2;
+                    assert!(desk.desktop.hit(x + 1, over(y, h)).is_none_or(|id| !SNAP_IDS.contains(&id)), "a press goes to what is behind it");
                     path.push((x, y, w, h));
                 }
             };
@@ -16325,7 +16590,7 @@ pub mod desk {
             let (x, y) = cell_of(&desk, FILES_ID, (3, 5), size);
             click(&mut desk, x, y, &mut b.screen);
             assert!(files_row(&desk, 3).starts_with(" > notes/"), "{}", files_row(&desk, 3));
-            desk.tell_ticks(1000 + DOUBLE_TICKS + 1);
+            desk.tell_ticks(1000 + 50 + 1);
             click(&mut desk, x, y, &mut b.screen);
             assert_eq!(files_row(&desk, 0), " /");
             click(&mut desk, x, y, &mut b.screen);

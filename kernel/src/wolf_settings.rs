@@ -17,11 +17,12 @@ use wolfos_model::net_policy::Access;
 use wolfos_model::speech::{Language, RATES};
 use wolfos_model::key_layouts::KeyLayout;
 use wolfos_model::desk_words as words;
-use wolfos_model::civil_time::{parse_zone, zone_text};
+use wolfos_model::civil_time::{MAX_ZONE, parse_zone, zone_text};
 use wolfos_model::screen_modes::{self, Info, SCREENS};
 use wolfos_model::screen_setup::Setup;
 use wolfos_model::file_seal::Kind;
-use wolfos_model::theme::Accent;
+use wolfos_model::theme::{Accent, Wall};
+use wolfos_model::habits::{Habits, OPENS, Opener};
 use wolfos_model::icons::Icon;
 use wolfos_model::marks::{self, Mark};
 
@@ -142,6 +143,57 @@ pub enum Row {
     Vault(Guard),
     /// What the machine says and nobody chooses (ADR-0622).
     About(About),
+    /// What is behind the windows, and their mouse, clock, files and keys
+    /// (ADR-0627).
+    Wall,
+    Left,
+    Paper,
+    Pair,
+    Zone,
+    Clock,
+    Opens(usize),
+    Key(usize),
+    /// What a command of WolfTerminal does, there for all to see.
+    Do(Task),
+}
+
+/// Commands that a setting starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Task {
+    Store,
+    Packages,
+    People,
+    SignOut,
+    Date,
+    Check,
+    Update,
+    Back,
+}
+
+impl Task {
+    pub const fn command(self) -> &'static str {
+        match self {
+            Self::Store => "run store &",
+            Self::Packages => "pkg list",
+            Self::People => "people",
+            Self::SignOut => "signout",
+            Self::Date => "date",
+            Self::Check => "disk check",
+            Self::Update => "disk update",
+            Self::Back => "disk rollback",
+        }
+    }
+}
+
+/// The WolfOS that is on the disk its files are on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct System {
+    /// Which of the two places starts, 0 or 1.
+    pub starts: u8,
+    /// The other one is kept as the version before.
+    pub before: bool,
+    pub trial: bool,
+    pub gave_up: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +210,9 @@ pub enum About {
     Processor,
     Memory,
     Machine,
+    /// The installed system, and the one before it.
+    System,
+    Before,
 }
 
 /// What the rows about the machine show. Nothing is guessed: what is not
@@ -176,6 +231,7 @@ pub struct Known {
     /// In percent, and whether it is being charged.
     pub battery: Option<(u8, bool)>,
     pub no_sleep: Option<&'static str>,
+    pub system: Option<System>,
 }
 
 impl Row {
@@ -245,6 +301,24 @@ impl Row {
             Self::About(About::Processor) => "Processors",
             Self::About(About::Memory) => "Memory",
             Self::About(About::Machine) => "Machine",
+            Self::About(About::System) => "WolfOS on disk",
+            Self::About(About::Before) => "Version before",
+            Self::Wall => "Wallpaper",
+            Self::Left => "Main button",
+            Self::Paper => "Wheel",
+            Self::Pair => "Double press",
+            Self::Zone => "Time zone",
+            Self::Clock => "Clock",
+            Self::Opens(kind) => ["Pictures", "Sounds", "Texts", "Web pages"][kind],
+            Self::Key(key) => ["Notices", "What was copied", "The taskbar", "Lock", "Read it all", "To a question", "Reader waits"][key],
+            Self::Do(Task::Store) => "WolfStore",
+            Self::Do(Task::Packages) => "Installed",
+            Self::Do(Task::People) => "Who uses it",
+            Self::Do(Task::SignOut) => "Sign out",
+            Self::Do(Task::Date) => "Date and time",
+            Self::Do(Task::Check) => "Check files",
+            Self::Do(Task::Update) => "Update",
+            Self::Do(Task::Back) => "Go back",
         }
     }
 
@@ -314,6 +388,24 @@ impl Row {
             Self::About(About::Processor) => "How many work and what they call themselves.",
             Self::About(About::Memory) => "What no program and no file takes now.",
             Self::About(About::Machine) => "What the firmware and the processor say it is.",
+            Self::About(About::System) => "Which of its two places the disk starts WolfOS from.",
+            Self::About(About::Before) => "Kept until the next update, should the new one not suit you.",
+            Self::Wall => "What is behind the windows. One colour takes the least work.",
+            Self::Left => "Which mouse button chooses; the other one shows menus.",
+            Self::Paper => "Whether the wheel moves the bar, or the page as fingers do.",
+            Self::Pair => "How soon the second press must come to count with the first.",
+            Self::Zone => "How far the clock here is from UTC.",
+            Self::Clock => "How the bar's clock counts the hours.",
+            Self::Opens(_) => "What opens these files. A right click on one offers the others.",
+            Self::Key(_) => "Enter, then the letter that does it with Left GUI. Another's letter is exchanged.",
+            Self::Do(Task::Store) => "Gets, updates and removes programs from publishers you trust.",
+            Self::Do(Task::Packages) => "Lists what was installed; pkg remove NAME takes it away.",
+            Self::Do(Task::People) => "Lists who has files here; people add NAME and people remove NAME change it.",
+            Self::Do(Task::SignOut) => "Closes your programs, for the next person.",
+            Self::Do(Task::Date) => "Shows the day and time. WolfOS reads the machine's clock and does not set it.",
+            Self::Do(Task::Check) => "Reads every file and compares it with its checksum.",
+            Self::Do(Task::Update) => "Puts the WolfOS you started from another medium on this disk. The one before is kept.",
+            Self::Do(Task::Back) => "Has the disk start the version before again.",
         }
     }
 }
@@ -349,23 +441,28 @@ pub enum NetNow {
     Connected,
 }
 
-const ROWS: [Row; 66] = [
-    Row::Layout, Row::Speed, Row::Other, Row::Pointer, Row::Ink,
+const ROWS: [Row; 93] = [
+    Row::Layout, Row::Speed, Row::Other, Row::Pointer, Row::Ink, Row::Left, Row::Paper, Row::Pair,
+    Row::Key(0), Row::Key(1), Row::Key(2), Row::Key(3), Row::Key(4), Row::Key(5), Row::Key(6),
     Row::Scale, Row::Screen, Row::Turn(0), Row::Bright, Row::Second, Row::SecondScale, Row::Turn(1), Row::Place, Row::Primary, Row::Apart, Row::About(About::Rate),
     Row::Volume, Row::Mute, Row::About(About::Audio),
     Row::Network, Row::App(0), Row::App(1), Row::App(2), Row::App(3), Row::Rules, Row::Radio,
-    Row::Colours, Row::Accent, Row::Effects, Row::Motion, Row::Letters, Row::Type, Row::Edges, Row::Quiet, Row::Keep,
+    Row::Colours, Row::Accent, Row::Wall, Row::Effects, Row::Motion, Row::Letters, Row::Type, Row::Edges, Row::Quiet, Row::Keep,
     Row::Contrast, Row::Filter, Row::Magnifier, Row::Look, Row::Reader, Row::Voice, Row::Rate, Row::Loud, Row::Alert, Row::Sticky, Row::Slow, Row::Bounce, Row::Keys, Row::Board,
+    Row::Opens(0), Row::Opens(1), Row::Opens(2), Row::Opens(3), Row::Do(Task::Store), Row::Do(Task::Packages),
     Row::About(About::Place), Row::About(About::Room), Row::Vault(Guard::Files),
+    Row::Do(Task::People), Row::Do(Task::SignOut),
     Row::Vault(Guard::Passphrase), Row::Vault(Guard::Recovery), Row::Vault(Guard::Chip), Row::Vault(Guard::Locks),
     Row::Power, Row::Lid, Row::About(About::Battery), Row::About(About::Sleep),
-    Row::Words, Row::Device, Row::About(About::Version), Row::About(About::Processor), Row::About(About::Memory), Row::About(About::Machine),
+    Row::Words, Row::Zone, Row::Clock, Row::Do(Task::Date),
+    Row::About(About::System), Row::About(About::Before), Row::Do(Task::Update), Row::Do(Task::Back), Row::Do(Task::Check),
+    Row::Device, Row::About(About::Version), Row::About(About::Processor), Row::About(About::Memory), Row::About(About::Machine),
 ];
 
 /// What settings are about, in the order of `ROWS`, with how many there are.
-pub const KINDS: [(&str, Icon, usize); 10] = [
-    ("Input devices", Icon::Keyboard, 5), ("Display", Icon::Screen, 11), ("Sound", Icon::Sound, 3), ("Network", Icon::Network, 7), ("Personalisation", Icon::Colours, 9),
-    ("Accessibility", Icon::Person, 14), ("Storage", Icon::Archive, 3), ("Security", Icon::Shield, 4), ("Power", Icon::Power, 4), ("System", Icon::Wolf, 6),
+pub const KINDS: [(&str, Icon, usize); 15] = [
+    ("Input devices", Icon::Keyboard, 8), ("Shortcuts", Icon::Terminal, 7), ("Display", Icon::Screen, 11), ("Sound", Icon::Sound, 3), ("Network", Icon::Network, 7), ("Personalisation", Icon::Colours, 10),
+    ("Accessibility", Icon::Search, 14), ("Applications", Icon::Program, 6), ("Storage", Icon::Archive, 3), ("Users", Icon::Person, 2), ("Security", Icon::Shield, 4), ("Power", Icon::Power, 4), ("Date and region", Icon::Bell, 4), ("Recovery", Icon::Restart, 5), ("System", Icon::Monitor, 5),
 ];
 
 /// The first setting of a kind, and the one after its last.
@@ -394,6 +491,11 @@ fn pause(ms: u16, step: isize) -> u16 {
 }
 
 impl Settings {
+    /// Whether it shows those about `kind`, or some that were found.
+    pub fn about(&self, kind: &str) -> bool {
+        self.long != 0 || KINDS[kind_of(self.row)].0 == kind
+    }
+
     /// Show the settings about `kind`, by its name in `KINDS`.
     pub fn show_kind(&mut self, kind: &str) {
         if let Some(kind) = KINDS.iter().position(|own| own.0 == kind) {
@@ -414,6 +516,9 @@ pub fn go(settings: &Settings, row: Row) -> impl Iterator<Item = u16> + use<> {
     let (now, then) = (settings.row, above(row));
     core::iter::repeat_n(if then < now { UP } else { DOWN }, now.abs_diff(then))
 }
+
+
+
 
 /// What a key asks the desktop to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,6 +564,13 @@ pub enum Change {
     Radio,
     /// The next size this screen offers (+1) or the one before (-1).
     Screen(usize, i8),
+    /// The next wish of theirs (ADR-0627), and what opens a kind of files.
+    Habits(Habits),
+    Opens(usize, i8),
+    /// Minutes east of UTC.
+    Zone(i16),
+    /// Run it in WolfTerminal.
+    Do(Task),
     /// Something about the passphrase; most of it asks for that.
     Vault(Guard),
 }
@@ -466,7 +578,7 @@ pub enum Change {
 /// The file the desktop keeps its settings in, at the volume's root.
 pub const FILE: &str = "settings.conf";
 /// The most bytes that file holds when written here.
-pub const FILE_BYTES: usize = 1024;
+pub const FILE_BYTES: usize = 1536;
 
 /// Settings read back from `FILE`: each one only if its line was there
 /// and its value one the desktop offers.
@@ -666,11 +778,16 @@ pub struct Settings {
     /// How the person's files are, and whether there is a TPM.
     pub files: Kind,
     pub tpm: bool,
+    /// Their habits, and the clock's zone, when the window was drawn.
+    pub habits: Habits,
+    pub zone: i16,
+    /// The next key is for this one of `habits::KEYS`.
+    catching: Option<usize>,
 }
 
 impl Settings {
     pub const fn new() -> Self {
-        Self { row: 0, first: 0, sought: [0; SOUGHT], long: 0, found: 0, known: Known { build: "", cpu: "", cpus: 0, memory: (0, 0), virtual_by: "", on_disk: false, room: None, battery: None, no_sleep: None }, sound: false, net: Net { off: false, state: NetNow::NoDevice, apps: [Access::Ask; NET_APPS.len()], rules: 0 }, radio: None, device: Decision { profile: Profile::Unknown, source: wolfos_model::device_profile::Source::Fallback }, panel: None, files: Kind::Open, tpm: false }
+        Self { row: 0, first: 0, sought: [0; SOUGHT], long: 0, found: 0, known: Known { build: "", cpu: "", cpus: 0, memory: (0, 0), virtual_by: "", on_disk: false, room: None, battery: None, no_sleep: None, system: None }, sound: false, net: Net { off: false, state: NetNow::NoDevice, apps: [Access::Ask; NET_APPS.len()], rules: 0 }, radio: None, device: Decision { profile: Profile::Unknown, source: wolfos_model::device_profile::Source::Fallback }, panel: None, files: Kind::Open, tpm: false, habits: Habits::PLAIN, zone: 0, catching: None }
     }
 
     pub const fn selected(&self) -> Row {
@@ -681,6 +798,15 @@ impl Settings {
     pub fn key(&mut self, usage: u16, down: bool, speed: u8, audio: Controls, ease: Ease) -> Change {
         if !down {
             return Change::None;
+        }
+        if let Some(n) = self.catching {
+            // Left GUI itself may come first.
+            if usage >= 0xe0 {
+                return Change::None;
+            }
+            self.catching = None;
+            let mut habits = self.habits;
+            return if habits.assign(n, usage) { Change::Habits(habits) } else { Change::Selection };
         }
         let kind = kind_of(self.row);
         let row = match usage {
@@ -714,7 +840,22 @@ impl Settings {
             RIGHT | ENTER | SPACE => 1,
             _ => return Change::None,
         };
+        let habits = self.habits;
         match self.selected() {
+            Row::Wall => Change::Ease(Ease { wall: ease.wall.step(step as i8), ..ease }),
+            Row::Left => Change::Habits(Habits { left: !habits.left, ..habits }),
+            Row::Paper => Change::Habits(Habits { paper: !habits.paper, ..habits }),
+            Row::Pair => Change::Habits(Habits { pair: habits.pair(step as i8), ..habits }),
+            Row::Clock => Change::Habits(Habits { half: !habits.half, ..habits }),
+            // By quarters of an hour, from one end to the other.
+            Row::Zone => Change::Zone((self.zone / 15 * 15 + 15 * step as i16).clamp(-MAX_ZONE, MAX_ZONE)),
+            Row::Opens(kind) => Change::Opens(kind, step as i8),
+            Row::Key(key) => {
+                self.catching = Some(key);
+                Change::Selection
+            }
+            Row::Do(task) if self.why_not(task).is_none() => Change::Do(task),
+            Row::Do(_) => Change::None,
             Row::Layout => Change::Layout(step as i8),
             Row::Words => Change::Words(step as i8),
             Row::Other => Change::Other(step as i8),
@@ -782,7 +923,17 @@ impl Settings {
         }
     }
 
+    /// Why a task cannot be done on this machine.
+    fn why_not(&self, task: Task) -> Option<&'static str> {
+        match (task, self.known.system) {
+            (Task::Update | Task::Back, None) => Some("WolfOS isn't installed on the disk of your files; disk install in WolfTerminal does it."),
+            (Task::Back, Some(System { before: false, .. })) => Some("There is no version before: nothing was updated yet."),
+            _ => None,
+        }
+    }
+
     fn choose(&mut self, row: usize) {
+        self.catching = None;
         self.row = row;
         let at = self.listed().take_while(|&listed| listed < row).count();
         self.first = if self.long == 0 { 0 } else { self.first.clamp((at + 1).saturating_sub(SHOWN), at) };
@@ -805,6 +956,9 @@ impl Settings {
     /// is not about that: with nothing written yet a space changes a setting.
     pub fn write(&mut self, typed: &[u8], usage: u16, language: Language) -> bool {
         let before = self.long;
+        if self.catching.is_some() {
+            return false;
+        }
         match usage {
             BACKSPACE => self.long = self.sought().char_indices().next_back().map_or(0, |(at, _)| at),
             ESCAPE => self.long = 0,
@@ -875,7 +1029,7 @@ impl Settings {
                 if chosen == self.row {
                     return Some(if back { LEFT } else { RIGHT });
                 }
-                self.row = chosen;
+                self.choose(chosen);
                 None
             }
             _ => None,
@@ -966,6 +1120,8 @@ impl Settings {
             Row::Vault(Guard::Files) if !self.known.on_disk => "The files are only in memory now, so there is nothing to seal.",
             Row::Vault(Guard::Recovery | Guard::Locks) if setup.vault.is_none() => "First choose a passphrase.",
             Row::About(About::Battery) if self.known.battery.is_none() => "The firmware tells of no battery.",
+            Row::About(About::System) if self.known.system.is_none() => "WolfOS isn't installed on the disk of your files; disk install in WolfTerminal does it.",
+            Row::Do(task) if let Some(why) = self.why_not(task) => why,
             _ => row.help(),
         }
     }
@@ -986,10 +1142,21 @@ impl Settings {
     pub fn shown(&self, row: Row, audio: Controls, setup: Setup) -> marks::Row {
         let ease = setup.ease;
         let sign = match row {
-            Row::Words | Row::Layout | Row::Other | Row::Sticky | Row::Slow | Row::Bounce | Row::Board | Row::Keys => Icon::Keyboard,
+            Row::Words | Row::Layout | Row::Other | Row::Sticky | Row::Slow | Row::Bounce | Row::Board | Row::Keys | Row::Key(_) => Icon::Keyboard,
             Row::Volume | Row::Voice | Row::Rate | Row::Loud | Row::Reader => Icon::Sound,
             Row::Mute => Icon::Silent,
             Row::Scale | Row::SecondScale | Row::Turn(_) | Row::Place | Row::Primary | Row::Screen | Row::Second | Row::Bright => Icon::Screen,
+            Row::Wall | Row::Opens(0) => Icon::Picture,
+            Row::Opens(1) => Icon::Music,
+            Row::Opens(2) => Icon::Text,
+            Row::Opens(_) => Icon::Network,
+            Row::Do(Task::Store) => Icon::Store,
+            Row::Do(Task::Packages | Task::Check) => Icon::Archive,
+            Row::Do(Task::People) => Icon::Person,
+            Row::Do(Task::SignOut) => Icon::Leave,
+            Row::Do(Task::Update | Task::Back) => Icon::Restart,
+            Row::Zone | Row::Clock | Row::Do(Task::Date) => Icon::Bell,
+            Row::About(About::System | About::Before) => Icon::Wolf,
             Row::Quiet | Row::Alert => Icon::Bell,
             Row::Letters | Row::Type | Row::Edges => Icon::Text,
             Row::Colours | Row::Accent | Row::Effects | Row::Contrast | Row::Filter | Row::Ink => Icon::Colours,
@@ -1004,7 +1171,7 @@ impl Settings {
             Row::About(About::Place | About::Room) => Icon::Archive,
             Row::About(About::Battery | About::Sleep) => Icon::Power,
             Row::About(About::Version) => Icon::Wolf,
-            Row::Speed | Row::Pointer | Row::Motion => Icon::Settings,
+            Row::Speed | Row::Pointer | Row::Motion | Row::Left | Row::Paper | Row::Pair => Icon::Settings,
         };
         let mark = match row {
             Row::Volume => Mark::Slider(audio.volume()),
@@ -1117,6 +1284,41 @@ impl Settings {
                     Accent::Stone => b"Stone",
                 });
             }
+            Row::Wall => {
+                out(match setup.ease.wall {
+                    Wall::Mountains => b"Mountains",
+                    Wall::Dawn => b"Dawn",
+                    Wall::Forest => b"Forest",
+                    Wall::Sea => b"Sea",
+                    Wall::Plain => b"One colour",
+                });
+            }
+            Row::Left => out(if setup.habits.left { b"Right" } else { b"Left" }),
+            Row::Paper => out(if setup.habits.paper { b"Moves the page" } else { b"Moves the bar" }),
+            Row::Pair => {
+                out(&digits(setup.habits.pair));
+                out(b" ms");
+            }
+            Row::Clock => out(if setup.habits.half { b"12 hours" } else { b"24 hours" }),
+            Row::Zone => out(&zone_text(self.zone)),
+            Row::Opens(kind) => {
+                let chosen = setup.habits.opens[*kind];
+                out(if chosen == Opener::OWN { OPENS[*kind].1[0].as_bytes() } else { chosen.name().as_bytes() });
+            }
+            Row::Key(key) => match setup.habits.keys[*key] {
+                _ if self.catching == Some(*key) => out(b"Press a letter"),
+                0 => out(b"None"),
+                letter => {
+                    out(b"GUI+");
+                    out(&[letter.to_ascii_uppercase()]);
+                }
+            },
+            Row::Do(task) => out(match task {
+                _ if self.why_not(*task).is_some() => b"Not possible",
+                Task::Store => b"Open",
+                Task::Packages | Task::People | Task::Date => b"Show",
+                _ => b"Start",
+            }),
             Row::Effects => {
                 out(if setup.ease.plain { b"None, for speed" } else { b"Shadows and glass" });
             }
@@ -1294,6 +1496,16 @@ impl Settings {
                         None => put.write_str("None"),
                     },
                     About::Sleep => put.write_str(if known.no_sleep.is_none() { "Possible" } else { "Not possible" }),
+                    About::System => match known.system {
+                        None => put.write_str("Not installed"),
+                        Some(System { trial: true, .. }) => put.write_str("On trial"),
+                        Some(system) => put.write_str(if system.starts == 0 { "First place" } else { "Second place" }),
+                    },
+                    About::Before => match known.system {
+                        Some(System { gave_up: true, .. }) => put.write_str("Did not start"),
+                        Some(System { before: true, .. }) => put.write_str("Kept"),
+                        _ => put.write_str("None"),
+                    },
                     About::Version => write!(put, "{:.12}", known.build),
                     About::Processor => write!(put, "{} x {:.18}", known.cpus, known.cpu.trim()),
                     About::Machine => match known.virtual_by {
@@ -1360,9 +1572,9 @@ mod tests {
         assert_eq!((s.click((3, right), false), s.selected()), (None, Row::Speed));
         assert_eq!((s.click((3, right), false), s.click((3, right), true)), (Some(RIGHT), Some(LEFT)));
         // Below the last there is nothing.
-        assert_eq!((s.click((7, right), false), s.click((FIRST as i32 + SHOWN as i32, right), false), s.selected()), (None, None, Row::Speed));
+        assert_eq!((s.click((12, right), false), s.click((FIRST as i32 + SHOWN as i32, right), false), s.selected()), (None, None, Row::Speed));
         // At the left another kind.
-        assert_eq!((s.click((FIRST as i32 + 3, 5), false), s.selected()), (None, Row::Network));
+        assert_eq!((s.click((FIRST as i32 + 4, 5), false), s.selected()), (None, Row::Network));
         assert_eq!((s.click((FIRST as i32 + KINDS.len() as i32, 5), false), s.selected()), (None, Row::Network));
         // Where more was found than there is room for, the rest.
         for key in b"e" { assert!(s.write(&[*key], 0, Language::English)); }
@@ -1461,12 +1673,12 @@ mod tests {
         assert_eq!(s.selected(), Row::Layout);
         assert_eq!(s.key(UP, true, 1, Controls::new(), Ease::PLAIN), Change::Selection);
         assert_eq!(s.selected(), Row::Layout);
-        for want in [Row::Speed, Row::Other, Row::Pointer, Row::Ink, Row::Scale, Row::Screen] {
+        for want in [Row::Speed, Row::Other, Row::Pointer, Row::Ink, Row::Left, Row::Paper, Row::Pair, Row::Key(0)] {
             assert_eq!(s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN), Change::Selection);
             assert_eq!(s.selected(), want, "from one kind into the next");
         }
         // Page goes to the first of another kind.
-        for (key, want) in [(PAGE_DOWN, Row::Volume), (PAGE_DOWN, Row::Network), (PAGE_UP, Row::Volume), (PAGE_UP, Row::Scale), (PAGE_UP, Row::Layout), (PAGE_UP, Row::Layout)] {
+        for (key, want) in [(PAGE_DOWN, Row::Scale), (PAGE_DOWN, Row::Volume), (PAGE_UP, Row::Scale), (PAGE_UP, Row::Key(0)), (PAGE_UP, Row::Layout), (PAGE_UP, Row::Layout)] {
             s.key(key, true, 1, Controls::new(), Ease::PLAIN);
             assert_eq!(s.selected(), want);
         }
@@ -1512,6 +1724,38 @@ mod tests {
         assert!(t.contains("\x1b[7m> Pointer speed    2x \x1b[m"));
         // It starts by clearing the window, so a redraw replaces it.
         assert!(t.starts_with("\x1b[?25l\x1b[H\x1b[2J"));
+    }
+
+    #[test]
+    fn a_shortcut_gets_the_letter_that_is_pressed_next() {
+        let mut s = Settings::new();
+        to(&mut s, Row::Key(3));
+        let key = |s: &mut Settings, usage| s.key(usage, true, 1, Controls::new(), Ease::PLAIN);
+        assert_eq!(key(&mut s, ENTER), Change::Selection);
+        assert!(text(&s, b"US", 1).contains("> Lock             Press a letter"));
+        // Left GUI may come first, and the letter is not looked for.
+        assert_eq!((key(&mut s, 0xe3), s.write(b"m", 0x10, Language::English)), (Change::None, false));
+        assert_eq!(key(&mut s, 0x10), Change::Habits(Habits { keys: *b"nvtmryp", ..Habits::PLAIN }));
+        assert_eq!(key(&mut s, 0x10), Change::None);
+        // Another key, or another place, leaves it as it was.
+        for other in [ESCAPE, DOWN] {
+            key(&mut s, ENTER);
+            assert_eq!((key(&mut s, other), s.selected(), key(&mut s, 0x10)), (Change::Selection, Row::Key(3), Change::None));
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_done_with_the_system_says_why() {
+        let mut s = Settings::new();
+        let said = |s: &Settings, task| (s.why_not(task).is_none(), screen(s, Setup::PLAIN, [Info::default(); SCREENS])[HELP].contains(if s.known.system.is_none() { "WolfOS isn't installed" } else { "no version before" }));
+        to(&mut s, Row::Do(Task::Back));
+        assert_eq!(said(&s, Task::Back), (false, true));
+        s.known.system = Some(System::default());
+        assert_eq!((said(&s, Task::Back), s.why_not(Task::Update)), ((false, true), None));
+        s.known.system = Some(System { starts: 1, before: true, ..System::default() });
+        assert_eq!(s.key(ENTER, true, 1, Controls::new(), Ease::PLAIN), Change::Do(Task::Back));
+        let t = text(&s, b"US", 1);
+        assert!(t.contains("WolfOS on disk   Second place") && t.contains("Version before   Kept"), "{t}");
     }
 
     #[test]
@@ -1624,7 +1868,7 @@ mod audio_tests {
         assert!(all(&s).contains("> Sound device     WolfAudio") && !all(&s).contains("No sound device"));
         to(&mut s, Row::About(About::Battery));
         assert!(all(&s).contains("> Battery          None") && all(&s).contains("no battery"));
-        s.known = Known { build: "0123456789abcdef", cpu: "A processor whose name is long enough to be cut", cpus: 4, memory: (700, 904), virtual_by: "KVM", on_disk: true, room: Some((3000, 4096)), battery: Some((57, true)), no_sleep: Some("no plan") };
+        s.known = Known { build: "0123456789abcdef", cpu: "A processor whose name is long enough to be cut", cpus: 4, memory: (700, 904), virtual_by: "KVM", on_disk: true, room: Some((3000, 4096)), battery: Some((57, true)), no_sleep: Some("no plan"), system: None };
         assert!(all(&s).contains("> Battery          57% (charging)") && all(&s).contains("Sleep            Not possible"));
         to(&mut s, Row::About(About::Memory));
         for row in ["WolfOS build     0123456789ab ", "Processors       4 x A processor whose ", "Memory           700 / 904 MiB free", "Machine          Virtual: KVM"] {
@@ -1637,10 +1881,12 @@ mod audio_tests {
 
     #[test]
     fn a_time_zone_is_kept_and_the_longest_file_fits() {
-        let all = Setup { words: Language::English, scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, apart: true, keep: true, quiet: true, letters: 200, typed: 250, device: Some(Profile::Workstation), power: wolfos_model::power_policy::Profile::Performance, lid: wolfos_model::power_policy::Lid::Nothing, bright: 100, exposed: true, vault: Some(wolfos_model::vault::Record { cost: wolfos_model::argon2id::Cost { blocks: 65536, passes: 3 }, salt: [255; 16], public: [255; 32], chip: false, spare: true }), patient: true, off_bar: 31, known: true, ease: Ease { light: true, accent: Accent::Berry, plain: true, contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 900, ink: wolfos_model::comfort::Ink::Yellow, filter: Filter::Green, alert: Alert::Flash, calm: true, edges: Edges::Bgr, board: Show::Auto.next(-1) } };
+        let app = |name| Opener::new(name, true).unwrap();
+        let habits = Habits { left: true, paper: true, pair: 900, half: true, opens: [app("a-program-of-24-letters1"), app("a-program-of-24-letters2"), app("a-program-of-24-letters3"), app("a-program-of-24-letters4")], keys: *b"abcdefg" };
+        let all = Setup { habits, words: Language::English, scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, apart: true, keep: true, quiet: true, letters: 200, typed: 250, device: Some(Profile::Workstation), power: wolfos_model::power_policy::Profile::Performance, lid: wolfos_model::power_policy::Lid::Nothing, bright: 100, exposed: true, vault: Some(wolfos_model::vault::Record { cost: wolfos_model::argon2id::Cost { blocks: 65536, passes: 3 }, salt: [255; 16], public: [255; 32], chip: false, spare: true }), patient: true, off_bar: 31, known: true, ease: Ease { light: true, wall: Wall::Forest, accent: Accent::Berry, plain: true, contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 900, ink: wolfos_model::comfort::Ink::Yellow, filter: Filter::Green, alert: Alert::Flash, calm: true, edges: Edges::Bgr, board: Show::Auto.next(-1) } };
         let mut out = [0u8; FILE_BYTES];
         let n = store((KeyLayout::TurkishQ, KeyLayout::find(b"us-intl").unwrap()), 3, Controls::new(), all, -570, [Some(Some((7680, 4320))); 2], &mut out);
-        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntype=250\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\neffects=0\nknown=1\noffbar=031\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=900\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nletteredges=bgr\nalerts=flash\nscreenkeys=off\naccent=berry\nbrightness=100\ndevice=workstation\nvault=030000010003ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\nautolock=0\nlanguage=en\npower=performance\nlid=nothing\nhibernation=unprotected\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
+        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntype=250\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\neffects=0\nknown=1\noffbar=031\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=900\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nletteredges=bgr\nalerts=flash\nscreenkeys=off\naccent=berry\nwallpaper=forest\nbuttons=left\nwheel=paper\nclock=12\ndoubleclick=900\nopen-picture=apps/a-program-of-24-letters1\nopen-sound=apps/a-program-of-24-letters2\nopen-text=apps/a-program-of-24-letters3\nopen-page=apps/a-program-of-24-letters4\nguikeys=abcdefg\nbrightness=100\ndevice=workstation\nvault=030000010003ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\nautolock=0\nlanguage=en\npower=performance\nlid=nothing\nhibernation=unprotected\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
         assert_eq!((load(&out[..n]).zone, load(&out[..n]).setup), (Some(-570), Some(all)));
         assert_eq!(load(b"zone=+3\nzone=+15:00\n").zone, None);
     }
@@ -1696,12 +1942,12 @@ mod audio_tests {
     #[test]
     fn how_the_screens_stand_is_shown_and_changed() {
         let mut s = Settings::new();
-        let setup = Setup { words: Language::English, scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, apart: true, keep: true, quiet: true, letters: 150, typed: 175, device: Some(Profile::TwoInOne), power: wolfos_model::power_policy::Profile::Saver, lid: wolfos_model::power_policy::Lid::PowerOff, bright: 0, exposed: false, vault: Some(wolfos_model::vault::Record { cost: wolfos_model::argon2id::Cost { blocks: 65536, passes: 3 }, salt: [255; 16], public: [255; 32], chip: false, spare: false }), patient: true, off_bar: 31, known: true, ease: Ease { light: true, accent: Accent::Frost, plain: true, contrast: true, sticky: false, pointer: 200, zoom: 300, look: Look::Glass, reader: true, language: Language::Turkish, rate: 75, loud: 5, keys: false, slow: 300, bounce: 0, ink: wolfos_model::comfort::Ink::Pink, filter: Filter::Blue, alert: Alert::Both, calm: true, edges: Edges::Rgb, board: Show::On } };
+        let setup = Setup { habits: Habits { left: true, paper: true, pair: 700, half: true, ..Habits::PLAIN }, words: Language::English, scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, apart: true, keep: true, quiet: true, letters: 150, typed: 175, device: Some(Profile::TwoInOne), power: wolfos_model::power_policy::Profile::Saver, lid: wolfos_model::power_policy::Lid::PowerOff, bright: 0, exposed: false, vault: Some(wolfos_model::vault::Record { cost: wolfos_model::argon2id::Cost { blocks: 65536, passes: 3 }, salt: [255; 16], public: [255; 32], chip: false, spare: false }), patient: true, off_bar: 31, known: true, ease: Ease { light: true, wall: Wall::Dawn, accent: Accent::Frost, plain: true, contrast: true, sticky: false, pointer: 200, zoom: 300, look: Look::Glass, reader: true, language: Language::Turkish, rate: 75, loud: 5, keys: false, slow: 300, bounce: 0, ink: wolfos_model::comfort::Ink::Pink, filter: Filter::Blue, alert: Alert::Both, calm: true, edges: Edges::Rgb, board: Show::On } };
         let mut shown = Vec::new();
         s.text((b"US", b"US"), 1, Controls::new(), setup, [Info::default(); SCREENS], &mut |b: &[u8]| shown.extend_from_slice(b));
         s.all((b"US", b"US"), 1, Controls::new(), setup, [Info::default(); SCREENS], &mut |b: &[u8]| shown.extend_from_slice(b));
         let shown = String::from_utf8(shown).unwrap();
-        for row in ["Second scale     75%", "Screen turned    0 degrees", "Second turned    90 degrees", "Second's place   left", "Bars and menu on screen 2", "Desktops         Each screen's", "Windows at start As left", "Do not disturb   On", "Text size        150%", "Terminal text    175%", "Letter edges     Stripes, red first", "Colours          Light", "Accent colour    Frost", "Effects          None, for speed", "High contrast    On", "Colour filter    For blue-blind eyes", "Sticky keys      Off", "Slow keys        300 ms", "Bounce keys      Off", "Pointer colour   pink", "Motion           Off", "Notices also     Light up and sound", "Pointer size     200%", "Magnifier        300%", "Magnifier shape  lens", "Screen reader    On", "Reader voice     Türkçe", "Voice speed      75%", "Voice volume     5%", "Mouse keys       Off", "Screen keyboard  On", "Device           2-in-1", "Power profile    Power saver", "Lid closed       Power off"] {
+        for row in ["Second scale     75%", "Screen turned    0 degrees", "Second turned    90 degrees", "Second's place   left", "Bars and menu on screen 2", "Desktops         Each screen's", "Windows at start As left", "Do not disturb   On", "Text size        150%", "Terminal text    175%", "Letter edges     Stripes, red first", "Colours          Light", "Accent colour    Frost", "Wallpaper        Dawn", "Main button      Right", "Wheel            Moves the page", "Double press     700 ms", "Clock            12 hours", "Time zone        +00:00", "Pictures         view", "Notices          GUI+N", "WolfOS on disk   Not installed", "Update           Not possible", "Who uses it      Show", "Effects          None, for speed", "High contrast    On", "Colour filter    For blue-blind eyes", "Sticky keys      Off", "Slow keys        300 ms", "Bounce keys      Off", "Pointer colour   pink", "Motion           Off", "Notices also     Light up and sound", "Pointer size     200%", "Magnifier        300%", "Magnifier shape  lens", "Screen reader    On", "Reader voice     Türkçe", "Voice speed      75%", "Voice volume     5%", "Mouse keys       Off", "Screen keyboard  On", "Device           2-in-1", "Power profile    Power saver", "Lid closed       Power off"] {
             assert!(shown.contains(&format!("   {row}\r\n")), "{row}: {shown}");
         }
         assert!(shown.contains("Refresh rate     The screen's own"));
@@ -1720,6 +1966,15 @@ mod audio_tests {
             (Row::Edges, Change::Ease(Ease { edges: Edges::Rgb, ..Ease::PLAIN })),
             (Row::Colours, Change::Ease(Ease { light: true, ..Ease::PLAIN })),
             (Row::Accent, Change::Ease(Ease { accent: Accent::Frost, ..Ease::PLAIN })),
+            (Row::Wall, Change::Ease(Ease { wall: Wall::Dawn, ..Ease::PLAIN })),
+            (Row::Left, Change::Habits(Habits { left: true, ..Habits::PLAIN })),
+            (Row::Paper, Change::Habits(Habits { paper: true, ..Habits::PLAIN })),
+            (Row::Pair, Change::Habits(Habits { pair: 700, ..Habits::PLAIN })),
+            (Row::Clock, Change::Habits(Habits { half: true, ..Habits::PLAIN })),
+            (Row::Zone, Change::Zone(15)),
+            (Row::Opens(2), Change::Opens(2, 1)),
+            (Row::Do(Task::People), Change::Do(Task::People)),
+            (Row::Do(Task::Update), Change::None),
             (Row::Effects, Change::Ease(Ease { plain: true, ..Ease::PLAIN })),
             (Row::Contrast, Change::Ease(Ease { contrast: true, ..Ease::PLAIN })),
             (Row::Filter, Change::Ease(Ease { filter: Filter::Red, ..Ease::PLAIN })),

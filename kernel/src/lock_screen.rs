@@ -8,6 +8,7 @@ use wolfos_model::speech::Language;
 use wolfos_model::theme::Style;
 use wolfos_model::vault::{Asking, Purpose, Said, Stage};
 
+use wolfos_model::civil_time::Civil;
 use super::terminal_render::{CELL_H, CELL_W};
 use super::window_frame::{words, words_width};
 use wolfos_model::paint::shape::clear;
@@ -18,8 +19,9 @@ pub struct Shown<'a> {
     pub asking: &'a Asking,
     /// Seconds until the next try.
     pub pause: u64,
-    /// "2026-12-29 14:05", if the time is known.
-    pub time: Option<[u8; 16]>,
+    /// The day, and the time as their clock shows it, if it is known.
+    pub time: Option<Civil>,
+    pub half: bool,
     pub layout: &'a str,
     pub caps: bool,
     pub language: Language,
@@ -135,15 +137,17 @@ pub fn paint(painter: &mut Painter<'_, '_>, (left, top): (i32, i32), (wide, high
     let (style, t) = (shown.style, shown.style.tokens());
     let large = high >= 320;
     let clock = if large { 600 } else { 200 };
-    let time = shown.time.as_ref().and_then(|time| core::str::from_utf8(time).ok());
+    let time = shown.time;
     let above = if time.is_some() { step(painter.has_fonts(), clock) + step(painter.has_fonts(), 100) + if large { 28 } else { 6 } } else { 0 };
     let card = wide.saturating_sub(16).min(440);
     let x = left + (wide - card) as i32 / 2;
     let tall = ask(painter, (x, card), 0, shown, false);
     let mut y = top + ((high as i32 - above - tall) / 2).max(4);
     if let Some(time) = time {
-        let after = write(painter, (left, wide), y, &time[11..], clock, Some(t.ink));
-        write(painter, (left, wide), after, &time[..10], 100, Some(t.ink));
+        let ((hour, len), mut day) = (time.clock(shown.half), [0; 10]);
+        time.text(&mut day);
+        let after = write(painter, (left, wide), y, core::str::from_utf8(&hour[..len]).unwrap_or(""), clock, Some(t.ink));
+        write(painter, (left, wide), after, core::str::from_utf8(&day).unwrap_or(""), 100, Some(t.ink));
         y += above;
     }
     // Where it is higher than the screen its beginning is seen.
