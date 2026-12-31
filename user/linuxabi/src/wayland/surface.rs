@@ -83,12 +83,14 @@ pub struct State<F> {
     taking: Option<Taking>,
     scale: Option<i32>,
     turn: Option<u32>,
+    /// How far the picture moves with it.
+    offset: (i32, i32),
     pub geometry: Option<Place>,
 }
 
 impl<F> Default for State<F> {
     fn default() -> Self {
-        Self { buffer: None, damage: Place::default(), in_picture: Place::default(), callbacks: Vec::new(), taking: None, scale: None, turn: None, geometry: None }
+        Self { buffer: None, damage: Place::default(), in_picture: Place::default(), callbacks: Vec::new(), taking: None, scale: None, turn: None, offset: (0, 0), geometry: None }
     }
 }
 
@@ -105,6 +107,8 @@ pub struct Within<F> {
 pub enum Role<D: Desk> {
     None,
     Cursor,
+    /// What goes with the pointer while something is dragged.
+    Icon,
     Within(Within<D::File>),
     Toplevel(Toplevel<D::Window>),
     Popup(Popup),
@@ -116,6 +120,8 @@ pub struct Surface<D: Desk> {
     picture: Option<Picture>,
     scale: i32,
     turn: u32,
+    /// From the pointer, for an icon.
+    pub offset: (i32, i32),
     taking: Taking,
     pub geometry: Option<Place>,
     /// Those that lie in it from below to above; 0 is this one itself.
@@ -127,7 +133,7 @@ pub struct Surface<D: Desk> {
 
 impl<D: Desk> Default for Surface<D> {
     fn default() -> Self {
-        Self { role: Role::None, next: State::default(), picture: None, scale: 1, turn: 0, taking: None, geometry: None, children: vec![0], xdg: None, configured: false }
+        Self { role: Role::None, next: State::default(), picture: None, scale: 1, turn: 0, offset: (0, 0), taking: None, geometry: None, children: vec![0], xdg: None, configured: false }
     }
 }
 
@@ -164,12 +170,15 @@ impl<D: Desk> Server<D> {
             }
             1 => {
                 let buffer = words.number().map_err(short)?;
+                let (x, y) = (near(words.signed().map_err(short)?), near(words.signed().map_err(short)?));
                 let buffer = match self.objects.get(&buffer) {
                     Some((Object::Buffer(picture), _)) => Some((buffer, picture.clone())),
                     None if buffer == 0 => None,
                     _ => return Err((1, super::NO_OBJECT, "that is no picture")),
                 };
-                self.surface(id)?.next.buffer = Some(buffer);
+                let next = &mut self.surface(id)?.next;
+                next.buffer = Some(buffer);
+                next.offset = (x, y);
             }
             2 | 9 => {
                 let place = place(words).map_err(short)?;
@@ -323,6 +332,7 @@ impl<D: Desk> Server<D> {
     }
     /// It is not to be seen any more: neither pointer nor keyboard is there.
     pub(super) fn unseen(&mut self, id: u32) {
+        self.drag_without(id);
         if self.over_surface == Some(id) {
             self.over_surface = None;
             self.buttons = 0;
@@ -367,6 +377,8 @@ impl<D: Desk> Server<D> {
         let Some(surface) = self.surfaces.get_mut(&id) else { return Ok(()) };
         surface.scale = state.scale.unwrap_or(surface.scale);
         surface.turn = state.turn.unwrap_or(surface.turn);
+        let shifted = matches!(surface.role, Role::Icon) && state.offset != (0, 0);
+        surface.offset = (near(surface.offset.0.saturating_add(state.offset.0)), near(surface.offset.1.saturating_add(state.offset.1)));
         surface.taking = state.taking.unwrap_or_else(|| surface.taking.take());
         let before = surface.picture.as_ref().map(Picture::whole);
         let moved = state.geometry.is_some_and(|new| surface.geometry.replace(new) != Some(new));
@@ -381,7 +393,7 @@ impl<D: Desk> Server<D> {
         }
         self.frames.extend(state.callbacks);
         let Some(surface) = self.surfaces.get(&id) else { return Ok(()) };
-        if moved || before != surface.picture.as_ref().map(Picture::whole) {
+        if moved || shifted || before != surface.picture.as_ref().map(Picture::whole) {
             self.mark(id);
         } else if !area.is_empty()
             && let Some((top, x, y)) = self.origin(id)
@@ -451,14 +463,16 @@ impl<D: Desk> Server<D> {
         let mut at = id;
         loop {
             let surface = self.surfaces.get(&at)?;
-            if let Role::Toplevel(_) = surface.role {
-                return Some(at);
+            match surface.role {
+                Role::Toplevel(_) => return Some(at),
+                Role::Icon => return self.icon_at().map(|(window, ..)| window),
+                _ => {}
             }
             at = surface.parent()?;
         }
     }
     /// What it shows with all that lies in it.
-    fn extent(&self, id: u32) -> Place {
+    pub(super) fn extent(&self, id: u32) -> Place {
         let Some(surface) = self.surfaces.get(&id) else { return Place::default() };
         let Some(picture) = &surface.picture else { return Place::default() };
         surface.children.iter().fold(picture.whole(), |all, child| match self.surfaces.get(child).map(|s| &s.role) {
@@ -485,6 +499,7 @@ impl<D: Desk> Server<D> {
                 let ((top, x, y), base, own) = (self.origin(parent)?, self.window_of(parent), self.window_of(id));
                 Some((top, x + base.left + popup.place.left - own.left, y + base.top + popup.place.top - own.top))
             }
+            Role::Icon => self.icon_at(),
             _ => None,
         }
     }
@@ -524,7 +539,7 @@ impl<D: Desk> Server<D> {
             self.mark_place(top, Place::new(0, 0, self.screen.0, self.screen.1));
         }
     }
-    fn mark_place(&mut self, top: u32, place: Place) {
+    pub(super) fn mark_place(&mut self, top: u32, place: Place) {
         if let Some(Role::Toplevel(top)) = self.surfaces.get_mut(&top).map(|s| &mut s.role) {
             top.changed = top.changed.around(&place);
         }
@@ -542,7 +557,10 @@ impl<D: Desk> Server<D> {
         }
         let windows: Vec<u32> = self.surfaces.iter().filter(|(_, s)| s.window().is_some()).map(|(&id, _)| id).collect();
         for id in windows {
-            let layers = self.layers(id);
+            let mut layers = self.layers(id);
+            if let (Some(icon), Some((_, x, y))) = (self.icon_over(id), self.icon_at()) {
+                self.tree(icon, x, y, &mut layers);
+            }
             let mut pictures = match self.surfaces.get_mut(&id).map(|s| &mut s.role) {
                 Some(Role::Toplevel(top)) if !top.changed.is_empty() => (core::mem::take(&mut top.picture), core::mem::take(&mut top.shown), core::mem::take(&mut top.changed)),
                 _ => continue,

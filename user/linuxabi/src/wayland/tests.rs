@@ -587,6 +587,112 @@ fn there_are_only_so_many_windows() {
     program.is_fine();
 }
 
+/// A window in which a button is held, and what is dragged from there: a text, with a picture.
+fn dragging() -> Program {
+    let mut program = Program::new();
+    program.window(100, (200, 100), RED);
+    program.person(1, Event::Focus(true, 0));
+    program.person(1, Event::Button { button: 0, down: true, at: (20, 30) });
+    program.say(DATA, 0, |m| m.number(140));
+    program.say(140, 0, |m| m.text("text/plain"));
+    program.say(140, 2, |m| m.number(3));
+    program.say(COMPOSITOR, 0, |m| m.number(120));
+    program.turn();
+    program.hear();
+    program.say(DEVICE, 0, |m| m.number(140).number(100).number(120).number(1));
+    program.picture(121, (10, 10), BLUE);
+    program.say(120, 1, |m| m.number(122).signed(-2).signed(-3));
+    program.say(120, 2, |m| m.signed(0).signed(0).signed(10).signed(10));
+    program.say(120, 6, |m| m);
+    program
+}
+fn codes(told: &[Told], object: u32) -> Vec<u16> {
+    told.iter().filter(|t| t.0 == object).map(|t| t.1).collect()
+}
+
+#[test]
+fn what_is_dragged_is_asked_for_where_it_is_dropped() {
+    let mut program = dragging();
+    program.turn();
+    let told = program.hear();
+    // The pointer leaves, and what is dragged enters where it began.
+    assert_eq!(codes(&told, POINTER), [1, 5]);
+    assert_eq!(codes(&told, DEVICE), [0, 1]);
+    let entered = Program::numbers(&told, DEVICE, 1)[0].clone();
+    let offer = entered[4];
+    assert_eq!(entered[1..4], [100, 20 * 256, 30 * 256]);
+    assert_eq!(codes(&told, offer), [0, 1]);
+    assert_eq!(Program::numbers(&told, offer, 1), [[3]]);
+    // Its picture is beside the pointer and goes with it.
+    assert_eq!([program.pixel(1, 18, 27), program.pixel(1, 27, 36), program.pixel(1, 28, 30)], [BLUE, BLUE, RED]);
+    program.person(1, Event::Pointer(120, 50));
+    program.turn();
+    assert_eq!([program.pixel(1, 18, 27), program.pixel(1, 118, 47)], [RED, BLUE]);
+    let told = program.hear();
+    assert_eq!(Program::numbers(&told, DEVICE, 3)[0][1..], [120 * 256, 50 * 256]);
+    assert!(codes(&told, POINTER).is_empty());
+
+    // It can be had, moved best; with Ctrl it is copied.
+    program.say(offer, 4, |m| m.number(3).number(2));
+    program.say(offer, 0, |m| m.number(1).text("text/plain"));
+    let told = program.hear();
+    assert_eq!((Program::numbers(&told, 140, 5), Program::numbers(&told, offer, 2)), (vec![vec![2]], vec![vec![2]]));
+    assert_eq!(codes(&told, 140), [5, 0]);
+    program.person(1, key_with(0xe0, true, 1, ""));
+    program.turn();
+    assert_eq!(Program::numbers(&program.hear(), 140, 5), [[1]]);
+    program.person(1, key_with(0xe0, false, 0, ""));
+    program.person(1, Event::Button { button: 0, down: false, at: (121, 50) });
+    program.turn();
+    let told = program.hear();
+    assert_eq!((codes(&told, DEVICE), codes(&told, 140)), (vec![3, 4], vec![5, 3]));
+    // The pointer is back, without its picture.
+    assert_eq!(codes(&told, POINTER), [0, 5]);
+    assert_eq!(program.pixel(1, 122, 50), RED);
+
+    // The program gives it to itself.
+    let file = Bytes::default();
+    program.files.clear();
+    program.say_with(offer, 1, |m| m.text("text/plain"), Some(file.clone()));
+    assert_eq!(codes(&program.hear(), 140), [1]);
+    assert!(Rc::ptr_eq(&program.files[0], &file));
+    program.say(offer, 3, |m| m);
+    program.say(offer, 2, |m| m);
+    assert_eq!(codes(&program.hear(), 140), [4]);
+    program.is_fine();
+}
+
+#[test]
+fn what_nobody_wants_is_not_dropped() {
+    // Not wanted; thought better of; outside; the window left; and its surface gone.
+    let ends: [fn(&mut Program); 5] = [
+        |p| p.person(1, Event::Button { button: 0, down: false, at: (50, 50) }),
+        |p| p.person(1, key(0x29, true, "")),
+        |p| p.person(1, Event::Button { button: 0, down: false, at: (-50, 50) }),
+        |p| p.person(1, Event::Focus(false, 0)),
+        |p| p.say(102, 0, |m| m),
+    ];
+    for (n, end) in ends.into_iter().enumerate() {
+        let mut program = dragging();
+        program.turn();
+        program.hear();
+        end(&mut program);
+        program.turn();
+        let told = program.hear();
+        let told: Vec<Told> = told.into_iter().filter(|t| (t.0, t.1) != (DEVICE, 3)).collect();
+        assert_eq!((codes(&told, DEVICE), codes(&told, 140)), (vec![2], vec![2]), "{n}");
+        assert!(!program.server.is_dragging());
+        program.is_fine();
+    }
+    // Nothing is held: there is nothing to drag.
+    let mut program = Program::new();
+    program.window(100, (200, 100), RED);
+    program.say(DATA, 0, |m| m.number(140));
+    program.say(DEVICE, 0, |m| m.number(140).number(100).number(0).number(1));
+    assert_eq!(codes(&program.hear(), 140), [2]);
+    program.is_fine();
+}
+
 /// Whatever a program says, nothing breaks.
 #[test]
 fn any_requests_are_survived() {
@@ -597,8 +703,7 @@ fn any_requests_are_survived() {
     };
     let mut went = 0;
     for _ in 0..150 {
-        let mut program = Program::new();
-        program.window(100, (200, 100), RED);
+        let mut program = dragging();
         program.window(110, (90, 60), BLUE);
         for _ in 0..300 {
             let known: Vec<u32> = program.server.objects.keys().copied().collect();
