@@ -50,7 +50,7 @@ WINDOWS = ["controlgallery", "histogram"]
 # The same with libui beside them, as a library.
 SHARED = [
     ("https://github.com/andlabs/libui/releases/download/alpha4.1/examples-alpha4.1-darwin-amd64-shared.tgz",
-     "3864f9a795c9108ea2937cf85815e5be93b1a7737079360d4bbf89e75cb80c20", WINDOWS),
+     "3864f9a795c9108ea2937cf85815e5be93b1a7737079360d4bbf89e75cb80c20", [f"./{name}" for name in WINDOWS]),
     ("https://github.com/andlabs/libui/releases/download/alpha4.1/libui-alpha4.1-darwin-amd64-shared.tgz",
      "40c944b68cf3ab7b04d569663df3051f964b8d2bea5114aa9415015dc383b0d8", ["libui.A.dylib"]),
 ]
@@ -202,7 +202,7 @@ def main() -> int:
         for url, sha256, names in SHARED:
             archive = checked(fetch(url), sha256, None)
             for name in names:
-                (out / "shared" / name).write_bytes(inside(archive, f"./{name}"))
+                (out / "shared" / Path(name).name).write_bytes(inside(archive, name))
         for name, url, sha256, part in PUBLISHED:
             (out / name).write_bytes(inside(checked(fetch(url), sha256, None), part))
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as error:
