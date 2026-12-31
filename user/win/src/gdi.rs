@@ -12,12 +12,13 @@ use core::{
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
-use crate::{Long, Unread, Word, either};
+use crate::{Long, Unread, WORD, Word, either};
 use crate::font::{self, Look};
 use crate::global::Global;
 use crate::raw::{bytes, get, maybe, put, room};
 use crate::{memory, text};
 use wolfos_winpe::dib::{self, Layout};
+use wolfos_winpe::glyph::{self, Outline};
 use wolfos_winpe::draw::{self, Brush, COPY_PATTERN, COPY_SOURCE, Painter, Picture, Pixels, Place, Point, Region};
 
 /// The whole screen, as programs see it: the largest window there can be.
@@ -184,7 +185,20 @@ pub struct Dc {
     extra: i32,
     spread: (i32, i32),
     dc_colours: (u32, u32),
+    path: Path,
     saved: Vec<Dc>,
+}
+/// Lines a program collects before it draws them, in pixels from where the DC
+/// begins (ADR-0576).
+#[derive(Clone, Default)]
+struct Path {
+    /// Between BeginPath and EndPath: what is drawn goes here.
+    open: bool,
+    /// EndPath was there, so that it can be used.
+    ready: bool,
+    figures: Vec<(Vec<Point>, bool)>,
+    /// The next line does not go on where the last one ended.
+    apart: bool,
 }
 
 pub struct Surface {
@@ -415,6 +429,7 @@ impl Dc {
             extra: 0,
             spread: (0, 0),
             dc_colours: (0xff_ffff, 0),
+            path: Path::default(),
             saved: Vec::new(),
         }
     }
@@ -1086,6 +1101,7 @@ pub extern "win64" fn get_brush_origin(hdc: Word, to: *mut Point) -> u32 {
 pub extern "win64" fn move_to(hdc: Word, x: i32, y: i32, old: *mut Point) -> u32 {
     change(hdc, 0, |dc| {
         maybe(old, mem::replace(&mut dc.at, (x, y)));
+        dc.path.apart = true;
         1
     })
 }
@@ -1393,7 +1409,180 @@ fn program_points(points: *const Point, count: usize) -> Vec<Point> {
     (0..count).map(|n| get(points.wrapping_add(n))).collect()
 }
 
+/// Whether the DC collects a path, which has these lines then.
+fn collected(hdc: Word, figures: impl FnOnce() -> Vec<Vec<Point>>, closed: bool) -> bool {
+    if !change(hdc, false, |dc| dc.path.open) {
+        return false;
+    }
+    let figures = figures();
+    change(hdc, (), |dc| {
+        for figure in figures {
+            let figure: Vec<Point> = figure.into_iter().map(|at| dc.map.point(at)).collect();
+            let apart = mem::replace(&mut dc.path.apart, closed);
+            match dc.path.figures.last_mut() {
+                Some((last, false)) if !apart && !closed && last.last() == figure.first() => last.extend(figure.into_iter().skip(1)),
+                _ => dc.path.figures.push((figure, closed)),
+            }
+        }
+    });
+    true
+}
+pub extern "win64" fn begin_path(hdc: Word) -> u32 {
+    change(hdc, 0, |dc| {
+        dc.path = Path { open: true, apart: true, ..Path::default() };
+        1
+    })
+}
+pub extern "win64" fn end_path(hdc: Word) -> u32 {
+    let ended = change(hdc, false, |dc| {
+        let was = mem::replace(&mut dc.path.open, false);
+        dc.path.ready |= was;
+        was
+    });
+    // ERROR_CAN_NOT_COMPLETE
+    crate::io::answer(if ended { Ok(()) } else { Err(1003) })
+}
+pub extern "win64" fn abort_path(hdc: Word) -> u32 {
+    change(hdc, 0, |dc| {
+        dc.path = Path::default();
+        1
+    })
+}
+pub extern "win64" fn close_figure(hdc: Word) -> u32 {
+    change(hdc, 0, |dc| {
+        if !dc.path.open {
+            return 0;
+        }
+        if let Some(last) = dc.path.figures.last_mut() {
+            last.1 = true;
+        }
+        dc.path.apart = true;
+        1
+    })
+}
+/// A path is used once.
+fn used_path(hdc: Word) -> Option<Vec<(Vec<Point>, bool)>> {
+    let path = change(hdc, None, |dc| dc.path.ready.then(|| mem::take(&mut dc.path).figures));
+    if path.is_none() {
+        crate::thread::set_error(1003);
+    }
+    path
+}
+/// The path is lines already.
+pub extern "win64" fn flatten_path(hdc: Word) -> u32 {
+    change(hdc, false, |dc| dc.path.ready).into()
+}
+fn draw_path(hdc: Word, fills: bool, strokes: bool) -> u32 {
+    let (Some(figures), Some((pen, fill))) = (used_path(hdc), tools(hdc)) else { return 0 };
+    paint(hdc, |p, dc| {
+        let moved = |line: &Vec<Point>| -> Vec<Point> { line.iter().map(|at| (at.0 + dc.origin.0, at.1 + dc.origin.1)).collect() };
+        let all: Vec<Vec<Point>> = figures.iter().map(|(line, _)| moved(line)).collect();
+        if fills {
+            fill_rows(p, dc, &fill, |rows| draw::polygons(&all, dc.winding, rows));
+        }
+        all.iter().zip(&figures).fold(Place::default(), |area, (line, (_, closed))| {
+            if strokes {
+                stroke(p, dc, pen, line, *closed);
+            }
+            area.around(&dc.drawn(around(line, pen.width + 1)))
+        })
+    }).into()
+}
+pub extern "win64" fn stroke_path(hdc: Word) -> u32 {
+    draw_path(hdc, false, true)
+}
+pub extern "win64" fn fill_path(hdc: Word) -> u32 {
+    draw_path(hdc, true, false)
+}
+pub extern "win64" fn stroke_and_fill_path(hdc: Word) -> u32 {
+    draw_path(hdc, true, true)
+}
+fn path_region(hdc: Word) -> Option<Region> {
+    let lines: Vec<Vec<Point>> = used_path(hdc)?.into_iter().map(|(line, _)| line).collect();
+    let winding = change(hdc, false, |dc| dc.winding);
+    Some(Region::from_rows(|rows| draw::polygons(&lines, winding, rows)))
+}
+pub extern "win64" fn path_to_region(hdc: Word) -> Word {
+    path_region(hdc).map_or(0, new_region)
+}
+pub extern "win64" fn select_clip_path(hdc: Word, how: u32) -> u32 {
+    let Some(region) = path_region(hdc) else { return 0 };
+    let region = new_region(region);
+    let done = ext_select_clip(hdc, region, how);
+    delete_object(region);
+    (done != 0).into()
+}
+/// `GetPath`: its points and what each is. PT_CLOSEFIGURE 1, LINETO 2, MOVETO 6
+pub extern "win64" fn get_path(hdc: Word, points: *mut Point, kinds: *mut u8, room: i32) -> i32 {
+    let Some((figures, map)) = change(hdc, None, |dc| dc.path.ready.then(|| (dc.path.figures.clone(), dc.map))) else {
+        crate::thread::set_error(1003);
+        return -1;
+    };
+    let count = figures.iter().map(|(line, _)| line.len()).sum::<usize>() as i32;
+    if room == 0 {
+        return count;
+    }
+    if room < count {
+        return -1;
+    }
+    let mut n = 0;
+    for (line, closed) in figures {
+        for (at, &point) in line.iter().enumerate() {
+            put(points.wrapping_add(n), map.back(point));
+            put(kinds.wrapping_add(n), if at == 0 { 6 } else { 2 } | u8::from(closed && at + 1 == line.len()));
+            n += 1;
+        }
+    }
+    count
+}
+/// `PolyDraw`: lines and curves, by what each point is.
+pub extern "win64" fn poly_draw(hdc: Word, points: *const Point, kinds: *const u8, count: i32) -> u32 {
+    let count = count.max(0) as usize;
+    let (points, kinds) = (program_points(points, count), crate::raw::bytes(kinds, count));
+    let mut first = change(hdc, (0, 0), |dc| dc.at);
+    let mut n = 0;
+    while n < count {
+        let many = match kinds[n] & 6 {
+            6 => {
+                move_to(hdc, points[n].0, points[n].1, core::ptr::null_mut());
+                first = points[n];
+                1
+            }
+            2 => {
+                line_to(hdc, points[n].0, points[n].1);
+                1
+            }
+            4 if n + 3 <= count => {
+                poly_bezier_to(hdc, points[n..].as_ptr(), 3);
+                3
+            }
+            _ => return 0,
+        };
+        n += many;
+        if kinds[n - 1] & 1 != 0 && close_figure(hdc) == 0 {
+            line_to(hdc, first.0, first.1);
+        }
+    }
+    1
+}
+fn scaled(hdc: Word, by: [i32; 4], old: *mut Point, which: fn(&mut Map) -> &mut Point) -> u32 {
+    let now = change(hdc, (0, 0), |dc| *which(&mut dc.map));
+    if by.contains(&0) {
+        return 0;
+    }
+    set_size(hdc, now.0 * by[0] / by[1], now.1 * by[2] / by[3], old, which)
+}
+pub extern "win64" fn scale_view_size(hdc: Word, x: i32, by_x: i32, y: i32, by_y: i32, old: *mut Point) -> u32 {
+    scaled(hdc, [x, by_x, y, by_y], old, |map| &mut map.view_size)
+}
+pub extern "win64" fn scale_window_size(hdc: Word, x: i32, by_x: i32, y: i32, by_y: i32, old: *mut Point) -> u32 {
+    scaled(hdc, [x, by_x, y, by_y], old, |map| &mut map.window_size)
+}
+
 fn lines(hdc: Word, points: &[Point], closed: bool) -> u32 {
+    if collected(hdc, || vec![points.to_vec()], closed) {
+        return 1;
+    }
     let Some((pen, _)) = tools(hdc) else { return 0 };
     paint(hdc, |p, dc| {
         let points: Vec<Point> = points.iter().map(|&at| dc.pixel(at)).collect();
@@ -1444,6 +1633,9 @@ pub extern "win64" fn poly_bezier_to(hdc: Word, points: *const Point, count: u32
     lines(hdc, &curves(first, &all), false)
 }
 fn polygons(hdc: Word, all: &[Vec<Point>]) -> u32 {
+    if collected(hdc, || all.to_vec(), true) {
+        return 1;
+    }
     let Some((pen, fill)) = tools(hdc) else { return 0 };
     paint(hdc, |p, dc| {
         let all: Vec<Vec<Point>> = all.iter().map(|line| line.iter().map(|&at| dc.pixel(at)).collect()).collect();
@@ -1513,14 +1705,39 @@ fn outlined(hdc: Word, place: [i32; 4], shape: impl Fn(Place, &mut dyn FnMut(i32
     }).into()
 }
 pub extern "win64" fn rectangle(hdc: Word, left: i32, top: i32, right: i32, bottom: i32) -> u32 {
+    if collected(hdc, || vec![vec![(left, top), (left, bottom - 1), (right - 1, bottom - 1), (right - 1, top)]], true) {
+        return 1;
+    }
     outlined(hdc, [left, top, right, bottom], |place, rows| place_rows(place)(rows))
 }
 pub extern "win64" fn ellipse(hdc: Word, left: i32, top: i32, right: i32, bottom: i32) -> u32 {
+    if collected(hdc, || vec![arc_points(left, top, right, bottom, (right, top), (right, top)).0], true) {
+        return 1;
+    }
     outlined(hdc, [left, top, right, bottom], |place, rows| draw::ellipse(place, rows))
 }
 pub extern "win64" fn round_rect(hdc: Word, left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> u32 {
+    if collected(hdc, || vec![round_points(Place::new(left, top, right, bottom).ordered(), width.abs(), height.abs())], true) {
+        return 1;
+    }
     let (width, height) = change(hdc, (0, 0), |dc| dc.map.size((width, height)));
     outlined(hdc, [left, top, right, bottom], |place, rows| draw::round_place(place, width.abs(), height.abs(), rows))
+}
+/// The outline of a place with round corners.
+fn round_points(p: Place, width: i32, height: i32) -> Vec<Point> {
+    let (w, h) = (width.min(p.width()), height.min(p.height()));
+    let corner = |left: i32, top: i32, from: Point, to: Point| {
+        let middle = (left + w / 2, top + h / 2);
+        arc_points(left, top, left + w, top + h, (middle.0 + from.0, middle.1 + from.1), (middle.0 + to.0, middle.1 + to.1)).0
+    };
+    const FAR: i32 = 1000;
+    let (right, bottom) = (p.right - w, p.bottom - h);
+    [
+        corner(right, p.top, (FAR, 0), (0, -FAR)),
+        corner(p.left, p.top, (0, -FAR), (-FAR, 0)),
+        corner(p.left, bottom, (-FAR, 0), (0, FAR)),
+        corner(right, bottom, (0, FAR), (FAR, 0)),
+    ].concat()
 }
 /// Points of a part of an ellipse, against the clock from one direction to
 /// another.
@@ -2111,6 +2328,12 @@ pub extern "win64" fn palette_entries(palette: Word, first: u32, count: u32, to:
     colours.iter().skip(first as usize).take(count as usize).enumerate().map(|(n, &c)| put(to.wrapping_add(n), c)).count() as u32
 }
 
+pub extern "win64" fn set_palette_entries(palette: Word, first: u32, count: u32, from: *const u32) -> u32 {
+    let mut gdi = GDI.get();
+    let Some(Object::Palette(colours)) = gdi.objects.get_mut(&palette) else { return 0 };
+    colours.iter_mut().skip(first as usize).take(count as usize).enumerate().map(|(n, to)| *to = get(from.wrapping_add(n)) & 0xff_ffff).count() as u32
+}
+
 // Text.
 
 pub fn characters(from: &[u16]) -> impl Iterator<Item = (char, usize)> + '_ {
@@ -2326,6 +2549,81 @@ pub extern "win64" fn abc_widths_w(hdc: Word, first: u32, last: u32, to: *mut [i
     }
     1
 }
+struct Ways(Outline);
+impl font::Pen for Ways {
+    fn begin(&mut self, to: Point) {
+        self.0.begin(to);
+    }
+    fn line(&mut self, to: Point) {
+        self.0.line(to);
+    }
+    fn curve(&mut self, by: Point, to: Point) {
+        self.0.curve(by, to);
+    }
+}
+/// GLYPHMETRICS
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Metrics {
+    width: u32,
+    height: u32,
+    at: Point,
+    next: [i16; 2],
+}
+/// One letter: how large it is, its pixels or its outline, turned as `by` says.
+pub extern "win64" fn glyph_w(hdc: Word, ch: u32, format: u32, metrics: *mut Metrics, bytes: u32, to: *mut u8, by: *const [i32; 4]) -> u32 {
+    const WRONG: u32 = u32::MAX;
+    let Some((_, _, look)) = dc_look(hdc) else { return WRONG };
+    let ch = char::from_u32(ch).unwrap_or('\u{fffd}');
+    let turn = if by.is_null() { [0x1_0000, 0, 0, 0x1_0000] } else { get(by) };
+    let wide = font::advance(look, ch);
+    let mut new = Metrics { width: 1, height: 1, at: (0, 0), next: [wide as i16, 0] };
+    // Neither numbers of glyphs, which are letters here, nor fitting change it.
+    let kind = format & 0x7f;
+    let all: Vec<u8> = if matches!(kind, 2 | 3) {
+        let mut upright = Ways(Outline::new(kind == 3));
+        font::outline(look, ch, &mut upright);
+        let Ways(upright) = upright;
+        if let Some([left, bottom, right, top]) = upright.bounds {
+            let (l, t) = (left >> 16, -(-top >> 16));
+            new = Metrics { width: (-(-right >> 16) - l).max(1) as u32, height: (t - (bottom >> 16)).max(1) as u32, at: (l, t), ..new };
+        }
+        upright.turned(turn).iter().flat_map(|word| word.to_le_bytes()).collect()
+    } else {
+        // Pixels stand upright.
+        if turn != [0x1_0000, 0, 0, 0x1_0000] {
+            return WRONG;
+        }
+        let letter = font::letter(look, ch);
+        let width = letter.width.max(0) as usize;
+        if width > 0 {
+            new = Metrics { width: width as u32, height: (letter.mask.len() / width) as u32, at: (letter.left, -letter.top), ..new };
+        }
+        match kind {
+            0 => Vec::new(),
+            1 => glyph::bits(&letter.mask, width),
+            4 => glyph::greys(&letter.mask, width, 4),
+            5 => glyph::greys(&letter.mask, width, 16),
+            6 => glyph::greys(&letter.mask, width, 64),
+            _ => return WRONG,
+        }
+    };
+    maybe(metrics, new);
+    if to.is_null() || bytes == 0 {
+        return all.len() as u32;
+    }
+    if (bytes as usize) < all.len() {
+        return WRONG;
+    }
+    room(to, all.len()).copy_from_slice(&all);
+    all.len() as u32
+}
+/// The same for a letter of the code page, whose first byte may be a high one.
+pub extern "win64" fn glyph_a(hdc: Word, ch: u32, format: u32, metrics: *mut Metrics, bytes: u32, to: *mut u8, by: *const [i32; 4]) -> u32 {
+    let pair = [(ch >> 8) as u8, ch as u8, 0];
+    let letter = text::narrow(pair[usize::from(pair[0] == 0)..].as_ptr()).chars().next().unwrap_or('\0');
+    glyph_w(hdc, letter.into(), format, metrics, bytes, to, by)
+}
 pub extern "win64" fn text_face_a(hdc: Word, count: i32, to: *mut u8) -> i32 {
     let Some((_, font, _)) = dc_look(hdc) else { return 0 };
     let name = text::wide(font.face.as_ptr());
@@ -2406,4 +2704,35 @@ pub extern "win64" fn no_batch(_count: u32) -> u32 {
 }
 pub extern "win64" fn system_palette(_hdc: Word, first: u32, count: u32, to: *mut u32) -> u32 {
     palette_entries(STOCK_PALETTE, first, count, to)
+}
+/// `GetCharacterPlacementW`, of a text that is written from left to right in
+/// the order it is stored. The number of a glyph is its letter here.
+pub extern "win64" fn placement(hdc: Word, from: *const u16, count: i32, _most: i32, results: *mut u8, _flags: u32) -> u32 {
+    let from = units_of(from, count);
+    if results.is_null() {
+        return 0;
+    }
+    // GCP_RESULTS: a size, six lists that may be none, how many and how many fit.
+    let list = |n: usize| get(results.wrapping_add((1 + n) * WORD).cast::<Word>());
+    let numbers = results.wrapping_add(7 * WORD).cast::<u32>();
+    let room_ = from.len().min(get(numbers) as usize);
+    let mut sums = vec![0; from.len()];
+    let mut size = (0, 0);
+    if extent_ex(hdc, &from, i32::MAX, core::ptr::null_mut(), sums.as_mut_ptr(), &mut size) == 0 {
+        return 0;
+    }
+    for n in 0..room_ {
+        let before = if n == 0 { 0 } else { sums[n - 1] };
+        let to = |of: usize, each: usize| if list(of) == 0 { 0 } else { list(of) + (n * each) as Word };
+        maybe(to(0, 2) as *mut u16, from[n]);
+        maybe(to(1, 4) as *mut u32, n as u32);
+        maybe(to(2, 4) as *mut i32, sums[n] - before);
+        maybe(to(3, 4) as *mut i32, before);
+        // GCPCLASS_LATIN
+        maybe(to(4, 1) as *mut u8, 1);
+        maybe(to(5, 2) as *mut u16, from[n]);
+    }
+    put(numbers, room_ as u32);
+    put(numbers.wrapping_add(1), room_ as u32);
+    (size.0 as u32 & 0xffff) | (size.1 as u32) << 16
 }

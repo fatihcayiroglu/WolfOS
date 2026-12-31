@@ -3,7 +3,7 @@
 use alloc::{string::String, vec::Vec};
 
 use crate::Word;
-use crate::files;
+use crate::{com, files, ole};
 use crate::message::give_text;
 use crate::raw::{get, put};
 use crate::text::{bytes, narrow, units, wide};
@@ -154,6 +154,33 @@ pub extern "win64" fn find_text_a(at: *const u8, part: *const u8) -> *const u8 {
 pub extern "win64" fn find_text_same_a(at: *const u8, part: *const u8) -> *const u8 {
     at_a(at, position(&bytes(at).to_ascii_lowercase(), &bytes(part).to_ascii_lowercase()))
 }
+/// `StrRStrI`: the last place that begins before `end`.
+pub extern "win64" fn find_text_last_same_w(at: *const u16, end: *const u16, part: *const u16) -> *const u16 {
+    let lower = |at: *const u16| units(at).into_iter().map(small).collect::<Vec<_>>();
+    let (text, part) = (lower(at), lower(part));
+    let before = if end.is_null() { text.len() } else { (end as usize).saturating_sub(at as usize) / 2 };
+    at_w(at, (0..before).rev().find(|&n| !part.is_empty() && text.get(n..).is_some_and(|rest| rest.starts_with(&part))))
+}
+/// `QISearch`: an object that has several tables, each at a distance from it.
+/// The list has pairs of an interface and that distance, IUnknown is the first.
+pub extern "win64" fn interface(this: Word, list: *const [Word; 2], wanted: *const u128, to: *mut Word) -> u32 {
+    let unknown = com::UNKNOWN;
+    let wanted = get(wanted);
+    for n in 0.. {
+        let [id, away] = get(list.wrapping_add(n));
+        if id == 0 {
+            break;
+        }
+        if wanted == unknown || wanted == get(id as *const u128) {
+            let at = this.wrapping_add(away as u32 as i32 as Word);
+            ole::add_ref(at);
+            put(to, at);
+            return 0;
+        }
+    }
+    put(to, 0);
+    com::NO_INTERFACE
+}
 fn trimmed<T: PartialEq + Copy>(text: &[T], away: &[T]) -> Option<Vec<T>> {
     let first = text.iter().position(|u| !away.contains(u)).unwrap_or(text.len());
     let end = text.iter().rposition(|u| !away.contains(u)).map_or(first, |n| n + 1);
@@ -282,6 +309,9 @@ pub extern "win64" fn remove_backslash_w(at: *mut u16) -> *mut u16 {
 }
 pub extern "win64" fn is_relative_w(at: *const u16) -> u32 {
     path::is_relative(&wide(at)).into()
+}
+pub extern "win64" fn is_relative_a(at: *const u8) -> u32 {
+    path::is_relative(&crate::text::narrow(at)).into()
 }
 pub extern "win64" fn is_root_w(at: *const u16) -> u32 {
     path::is_root(&wide(at)).into()

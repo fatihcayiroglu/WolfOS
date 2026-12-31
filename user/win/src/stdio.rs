@@ -1153,7 +1153,7 @@ pub extern "efiapi" fn common_vfscanf(options: Word, file: *mut u8, format: *con
 // Other programs.
 
 /// `_spawnvp`: 0 waits for its end and says how, 1 says its handle.
-fn spawn(mode: u32, program: &str, words: &[String]) -> Result<i64, u32> {
+pub fn spawn(mode: u32, program: &str, words: &[String], environment: Option<Vec<(String, String)>>) -> Result<i64, u32> {
     let mut command = String::new();
     for word in words {
         if !command.is_empty() {
@@ -1164,7 +1164,7 @@ fn spawn(mode: u32, program: &str, words: &[String]) -> Result<i64, u32> {
     flush_all();
     let standard = core::array::from_fn(|n| object::get(process::standard(n)));
     let program = process::find(&format!("\"{program}\"")).ok_or(FILE_NOT_FOUND)?;
-    let start = process::Start { deaf: false, program: Some(&program), command: &command, folder: None, environment: None, standard };
+    let start = process::Start { deaf: false, program: Some(&program), command: &command, folder: None, environment, standard };
     let child = process::start(start)?;
     match mode {
         0 | 2 => {
@@ -1178,7 +1178,7 @@ fn spawn(mode: u32, program: &str, words: &[String]) -> Result<i64, u32> {
         _ => Err(INVALID_PARAMETER),
     }
 }
-fn spawned(done: Result<i64, u32>) -> i64 {
+pub fn spawned(done: Result<i64, u32>) -> i64 {
     done.unwrap_or_else(|code| {
         failed(code);
         -1
@@ -1186,11 +1186,11 @@ fn spawned(done: Result<i64, u32>) -> i64 {
 }
 pub extern "efiapi" fn spawnvp(mode: u32, program: *const u8, words: *const *const u8) -> i64 {
     let words: Vec<String> = raw::list(words.cast::<Word>(), 1024).into_iter().map(|at| text::narrow(at as *const u8)).collect();
-    spawned(spawn(mode, &text::narrow(program), &words))
+    spawned(spawn(mode, &text::narrow(program), &words, None))
 }
 pub extern "efiapi" fn wspawnvp(mode: u32, program: *const u16, words: *const *const u16) -> i64 {
     let words: Vec<String> = raw::list(words.cast::<Word>(), 1024).into_iter().map(|at| text::wide(at as *const u16)).collect();
-    spawned(spawn(mode, &text::wide(program), &words))
+    spawned(spawn(mode, &text::wide(program), &words, None))
 }
 pub extern "efiapi" fn execvp(program: *const u8, words: *const *const u8) -> i64 {
     spawnvp(2, program, words)

@@ -32,13 +32,16 @@ import terminal_keys
 from wolffs_image import Volume
 
 ROOT = Path(__file__).resolve().parent.parent
-PROGRAMS = ["check.exe", "part.dll", "more.dll", "throw.exe", "solid.exe", "typed.exe", "play.exe", "SDL2.dll", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe", "7za.exe"]
+PROGRAMS = ["check.exe", "part.dll", "more.dll", "throw.exe", "solid.exe", "typed.exe", "play.exe", "plus.exe", "office.exe", "real.exe", "SDL2.dll", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe", "7za.exe"]
 # What is run, how it ends, and how those end that it starts.
 RUNS = [
     ("win check", 0, [42]),
     ("win throw", 0, []),
     ("win solid", 0, []),
     ("win play", 0, []),
+    ("win real", 0, []),
+    ("win plus", 0, []),
+    ("win office", 0, []),
     # Each part has a child, and one waits for Ctrl-C, which ends it.
     ("win typed", terminal_keys.END, [*[0] * 8, 0xC000013A, 0, 0, 0]),
     ("win yasm --version", 0, []),
@@ -61,7 +64,7 @@ SHORT_RUNS = [(words if words in ("win ninja", "win hello") else words.replace("
 RUNS += [("win32 throw", 0, [0]), ("open data/win/throw.exe", 0, [])]
 SHORT_RUNS += [("win throw", 0, [0]), ("open data/win/throw.exe", 0, [0])]
 # What gui.exe says by itself, and then of what is done in its window.
-GROUPS = ["drawing", "windows", "menus", "controls", "dialogs", "system", "common", "failed=0", "ready"]
+GROUPS = ["drawing", "windows", "menus", "controls", "dialogs", "system", "common", "sheets", "failed=0", "ready"]
 # "wolf" is what was copied in gui.exe.
 WRITTEN = "int wolf = 7;"
 EXIT = re.compile(r"^WOLFOS_APP_EXIT name=win(?:32)? pid=(\d+) exit=(-?\d+) .*\bframes_freed=[1-9]\d* pmm_no_leak=1$", re.M)

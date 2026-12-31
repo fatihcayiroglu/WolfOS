@@ -19,7 +19,7 @@ static IMAGE: &[u8] = include_bytes!(env!("WOLFOS_WIN32"));
 
 const PAGE: usize = 4096;
 /// The low window (ADR-0541) and how far from its end the library may begin.
-const WINDOW: [usize; 2] = [0x40_0000, 0x440_0000];
+const WINDOW: [usize; 2] = [0x40_0000, 0x2040_0000];
 const CHANCE: usize = 256;
 const STACK: usize = 16;
 /// The words' longest text: they come on one page.

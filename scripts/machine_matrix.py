@@ -41,6 +41,7 @@ MACHINE = re.compile(
     r"iommu=(\w+) iommu_detail=(\S+) maker=\"([^\"]*)\" product=\"([^\"]*)\"$"
 )
 READY = re.compile(r"^WOLFOS_DESKTOP_READY width=(\d+) height=(\d+) .* keyboard=(\S+) pointer=(\S+) ")
+BUILD = re.compile(r"^WOLFOS_BUILD commit=(\S+) clock=(\w+) disks=(\w+)$")
 
 
 @dataclass
@@ -211,8 +212,13 @@ def run(iso: Path, machine: Machine, work: Path) -> dict:
     lines = [line.rstrip("\r") for line in out.decode(errors="replace").splitlines()]
     facts = [m for m in map(MACHINE.match, lines) if m]
     ready = [m for m in map(READY.match, lines) if m]
-    if len(facts) != 1 or len(ready) != 1:
-        raise ValueError(f"{machine.name}: {len(facts)} machine lines, {len(ready)} ready lines")
+    build = [m for m in map(BUILD.match, lines) if m]
+    if len(facts) != 1 or len(ready) != 1 or len(build) != 1:
+        raise ValueError(f"{machine.name}: {len(facts)} machine lines, {len(ready)} ready lines, {len(build)} build lines")
+    # A machine without an HPET runs without the network (ADR-0605).
+    clock = "none" if any("hpet=off" in arg for arg in machine.args) else "hpet"
+    if build[0][2] != clock:
+        raise ValueError(f"{machine.name}: clock {build[0][2]}, wanted {clock}")
     firmware, cpu, hypervisor, keyboard, pointer, iommu, detail, maker, product = facts[0].groups()
     row.update(firmware=firmware, cpu=cpu, hypervisor=hypervisor, keyboard=keyboard, pointer=pointer,
                iommu=iommu, iommu_detail=detail, maker=maker, product=product,

@@ -4,7 +4,7 @@
 use alloc::{rc::Rc, vec::Vec};
 use core::cell::Cell;
 
-use crate::Word;
+use crate::{Word, calls};
 use crate::files::error::*;
 use crate::global::Global;
 use crate::object::{self, Kind, Object};
@@ -20,6 +20,10 @@ fn was_abandoned(object: &Object) -> bool {
 }
 
 pub extern "win64" fn wait_many(count: u32, handles: *const Word, all: u32, milliseconds: u32) -> u32 {
+    wait_many_ex(count, handles, all, milliseconds, 0)
+}
+/// Alertable: until there is a call for the thread too.
+pub extern "win64" fn wait_many_ex(count: u32, handles: *const Word, all: u32, milliseconds: u32, alertable: u32) -> u32 {
     let mut objects = Vec::new();
     for n in 0..count.min(64) as usize {
         // SAFETY: the program says that there are so many.
@@ -34,10 +38,11 @@ pub extern "win64" fn wait_many(count: u32, handles: *const Word, all: u32, mill
         set_error(INVALID_PARAMETER);
         return FAILED;
     }
+    let called = || (alertable != 0 && calls::any()).then_some(calls::CALLED);
     let answer = thread::wait(thread::after(milliseconds), || {
         if all != 0 {
             if !objects.iter().all(|o| o.ready(false) == Some(true)) {
-                return None;
+                return called();
             }
             objects.iter().for_each(|o| {
                 o.ready(true);
@@ -45,22 +50,22 @@ pub extern "win64" fn wait_many(count: u32, handles: *const Word, all: u32, mill
             let left = objects.iter().filter(|o| was_abandoned(o)).count();
             return Some(if left != 0 { ABANDONED } else { 0 });
         }
-        let n = objects.iter().position(|o| o.ready(true) == Some(true))?;
+        let Some(n) = objects.iter().position(|o| o.ready(true) == Some(true)) else { return called() };
         Some(n as u32 + if was_abandoned(&objects[n]) { ABANDONED } else { 0 })
     });
+    if answer == Some(calls::CALLED) {
+        calls::make();
+    }
     answer.unwrap_or(TIMEOUT)
 }
 
 pub extern "win64" fn wait_one(handle: Word, milliseconds: u32) -> u32 {
     wait_many(1, &handle, 0, milliseconds)
 }
-pub extern "win64" fn wait_one_ex(handle: Word, milliseconds: u32, _alertable: u32) -> u32 {
-    wait_one(handle, milliseconds)
+pub extern "win64" fn wait_one_ex(handle: Word, milliseconds: u32, alertable: u32) -> u32 {
+    wait_many_ex(1, &handle, 0, milliseconds, alertable)
 }
-pub extern "win64" fn wait_many_ex(count: u32, handles: *const Word, all: u32, milliseconds: u32, _alertable: u32) -> u32 {
-    wait_many(count, handles, all, milliseconds)
-}
-pub extern "win64" fn signal_and_wait(signal: Word, wait: Word, milliseconds: u32, _alertable: u32) -> u32 {
+pub extern "win64" fn signal_and_wait(signal: Word, wait: Word, milliseconds: u32, alertable: u32) -> u32 {
     let done = match object::get(signal).as_deref().map(|o| &o.kind) {
         Some(Kind::Event { .. }) => set_event(signal),
         Some(Kind::Mutex { .. }) => release_mutex(signal),
@@ -71,7 +76,7 @@ pub extern "win64" fn signal_and_wait(signal: Word, wait: Word, milliseconds: u3
         set_error(INVALID_HANDLE);
         return FAILED;
     }
-    wait_one(wait, milliseconds)
+    wait_one_ex(wait, milliseconds, alertable)
 }
 
 pub extern "win64" fn sleep(milliseconds: u32) {
@@ -81,9 +86,17 @@ pub extern "win64" fn sleep(milliseconds: u32) {
         let _ = thread::wait(thread::after(milliseconds), || None::<()>);
     }
 }
-pub extern "win64" fn sleep_ex(milliseconds: u32, _alertable: u32) -> u32 {
-    sleep(milliseconds);
-    0
+pub extern "win64" fn sleep_ex(milliseconds: u32, alertable: u32) -> u32 {
+    if alertable == 0 {
+        sleep(milliseconds);
+        return 0;
+    }
+    let called = thread::wait(thread::after(milliseconds), || calls::any().then_some(()));
+    if called.is_none() {
+        return 0;
+    }
+    calls::make();
+    calls::CALLED
 }
 
 /// Make an object with a name, or find the one that has it.

@@ -364,7 +364,7 @@ fn send_as(window: Word, what: u32, w: Word, l: Long, wide: bool) -> Long {
     };
     let me = thread::id();
     if owner == me {
-        return call_as(proc, wide, window, what, w, l);
+        return call_sent(proc, wide, window, what, w, l);
     }
     send_over(owner, Message { window, what, w, l, ..Message::default() }, wide, me, FOREVER).unwrap_or(0)
 }
@@ -392,7 +392,7 @@ fn answer_sent() {
     }) {
         let m = sent.message;
         let proc = window::with(m.window, |w| w.proc);
-        let answer = proc.map_or(0, |proc| call_as(proc, sent.wide, m.window, m.what, m.w, m.l));
+        let answer = proc.map_or(0, |proc| call_sent(proc, sent.wide, m.window, m.what, m.w, m.l));
         queue(me, |q| q.answering.pop());
         if sent.answer.get().is_none() {
             sent.answer.set(Some(answer));
@@ -517,10 +517,30 @@ fn call_hook(call: Word, code: i32, w: Word, l: Long) -> Long {
     let call: extern "win64" fn(i32, Word, Long) -> Long = unsafe { mem::transmute(call) };
     call(code, w, l)
 }
+/// A message that is sent goes past two kinds of hooks: before the window has it
+/// (CWPSTRUCT), and with its answer after (CWPRETSTRUCT).
+fn call_sent(proc: Proc, wide: bool, window: Word, what: u32, w: Word, l: Long) -> Long {
+    #[repr(C)]
+    struct Told {
+        l: Long,
+        w: Word,
+        what: u32,
+        window: Word,
+    }
+    #[repr(C)]
+    struct Answered {
+        answer: Long,
+        told: Told,
+    }
+    hook(4, 0, 0, &raw const *&Told { l, w, what, window } as Long);
+    let answer = call_as(proc, wide, window, what, w, l);
+    hook(12, 0, 0, &raw const *&Answered { answer, told: Told { l, w, what, window } } as Long);
+    answer
+}
 /// Only the kinds that are told here: dialogs and menus, keys, messages taken
-/// out, windows, the pointer; and only for this program.
+/// out, windows, the pointer, messages sent; and only for this program.
 pub extern "win64" fn set_hook(kind: i32, call: Word, _module: Word, thread: u32) -> Word {
-    if !matches!(kind, -1 | 2 | 3 | 5 | 7) {
+    if !matches!(kind, -1 | 2 | 3 | 4 | 5 | 7 | 12) {
         set_error(INVALID_PARAMETER);
         return 0;
     }
@@ -643,7 +663,8 @@ pub extern "win64" fn get_active() -> Word {
 }
 pub extern "win64" fn set_active(window: Word) -> Word {
     let old = active();
-    activate(window::all().outermost(window), 1);
+    let outer = window::all().outermost(window);
+    activate(outer, 1);
     old
 }
 pub extern "win64" fn set_foreground(window: Word) -> u32 {
@@ -1334,6 +1355,31 @@ pub fn drag(window: Word, from: Point) {
     });
     release_capture();
 }
+/// Pull a window's edge (HTLEFT 10 to HTBOTTOMRIGHT 17) until the button is let go.
+pub fn stretch(window: Word, from: Point, edge: Word) {
+    let place = window::place_of(window);
+    let (left, right) = (matches!(edge, 10 | 13 | 16), matches!(edge, 11 | 14 | 17));
+    let (top, bottom) = (matches!(edge, 12..=14), matches!(edge, 15..=17));
+    let corner = window::with(window, |w| (w.place.left - place.left, w.place.top - place.top)).unwrap_or((0, 0));
+    set_capture(window);
+    modal(|m| {
+        if captured() != window || matches!(m.what, wm::LBUTTONUP | wm::RBUTTONDOWN) {
+            return false;
+        }
+        if m.what == wm::MOUSEMOVE {
+            const LEAST: i32 = 60;
+            let by = (m.at.0 - from.0, m.at.1 - from.1);
+            let mut p = place;
+            if left { p.left = (p.left + by.0).min(p.right - LEAST) }
+            if right { p.right = (p.right + by.0).max(p.left + LEAST) }
+            if top { p.top = (p.top + by.1).min(p.bottom - LEAST) }
+            if bottom { p.bottom = (p.bottom + by.1).max(p.top + LEAST) }
+            window::set_place(window, 0, p.left + corner.0, p.top + corner.1, p.width(), p.height(), window::NOZORDER | window::NOACTIVATE);
+        }
+        true
+    });
+    release_capture();
+}
 pub extern "win64" fn message_time() -> i32 {
     queue(thread::id(), |q| q.last.1) as i32
 }
@@ -1355,6 +1401,10 @@ pub extern "win64" fn async_key_state(key: u32) -> i16 {
 }
 pub extern "win64" fn keyboard_state(to: *mut u8) -> u32 {
     crate::raw::room(to, 256).copy_from_slice(&INPUT.get().keys);
+    1
+}
+pub extern "win64" fn set_keyboard_state(from: *const u8) -> u32 {
+    INPUT.get().keys.copy_from_slice(crate::raw::bytes(from, 256));
     1
 }
 /// TRACKMOUSEEVENT: 2 leave, 0x80000000 not any more, 0x40000000 ask.

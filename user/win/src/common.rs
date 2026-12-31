@@ -108,6 +108,7 @@ pub fn classes(windows: &mut Windows) {
     add("msctls_progress32", progress, 3);
     add("tooltips_class32", tips, 0);
     things::classes(windows);
+    crate::boxes::classes(windows);
     crate::pages::classes(windows);
 }
 /// The classes are there from the beginning.
@@ -220,6 +221,20 @@ pub extern "win64" fn list_add_masked(list: Word, bitmap: Word, colour: u32) -> 
 pub extern "win64" fn list_replace(list: Word, n: i32, bitmap: Word, mask: Word) -> u32 {
     let Some(new) = from_bitmap(list, bitmap, mask).and_then(|new| new.into_iter().next()) else { return 0 };
     with_list(list, |l| l.all.get_mut(n as usize).map(|old| *old = new)).flatten().is_some().into()
+}
+/// ImageList_Copy: a picture to another place of the list, or both exchanged (1).
+pub extern "win64" fn list_copy(to: Word, n: i32, from: Word, m: i32, flags: u32) -> u32 {
+    if to != from {
+        return 0;
+    }
+    with_list(to, |l| {
+        let (n, m) = (n as usize, m as usize);
+        if n.max(m) >= l.all.len() {
+            return false;
+        }
+        if flags & 1 != 0 { l.all.swap(n, m) } else { l.all[n] = l.all[m].clone() }
+        true
+    }).unwrap_or(false).into()
 }
 /// ImageList_AddIcon is the same with -1.
 pub extern "win64" fn list_icon(list: Word, n: i32, icon: Word) -> i32 {

@@ -27,7 +27,7 @@ mod heap;
 #[cfg(target_arch = "x86")]
 mod short;
 #[cfg(target_arch = "x86")]
-pub use short::{SHORT_CODE, attach, call, detach, map, map_at, taken, unmap};
+pub use short::{SHORT_CODE, attach, call, detach, map, map_at, release, reserve, taken, unmap};
 
 struct Mapped;
 
@@ -119,6 +119,7 @@ pub mod sys {
     pub const WIN_MOST: u64 = 104;
     pub const VOLUME_ROOM: u64 = 105;
     pub const REST: u64 = 106;
+    pub const PART: u64 = 107;
     pub const FONTS: u64 = 95;
     pub const ASK: u64 = 96;
     pub const AUDIO_STATUS: u64 = 63;
@@ -755,13 +756,48 @@ pub fn each_entry(path: &str, mut each: impl FnMut(&str, bool)) -> Result<usize,
 /// memory decides, and it does not change while the program runs.
 pub fn most_memory() -> u64 { call(sys::MEM_LIMIT, 0, 0, 0).max(0) as u64 * 4096 }
 
+/// The kernel maps at most so many pages at once.
+pub const AT_ONCE: u64 = 4096;
+
+/// Where more than `AT_ONCE` pages come from and go to, for a program that has
+/// a place for them (ADR-0574): `map` then has no limit but the program's.
+#[cfg(not(target_arch = "x86"))]
+#[derive(Clone, Copy)]
+pub struct Large {
+    pub map: fn(u64) -> Option<*mut u8>,
+    pub unmap: fn(*mut u8, u64),
+}
+#[cfg(not(target_arch = "x86"))]
+struct Place(core::cell::Cell<Option<Large>>);
+// SAFETY: a program of WolfOS runs on one processor at a time, and a `Cell` is
+// read and set in one step.
+#[cfg(not(target_arch = "x86"))]
+unsafe impl Sync for Place {}
+#[cfg(not(target_arch = "x86"))]
+static LARGE: Place = Place(core::cell::Cell::new(None));
+#[cfg(not(target_arch = "x86"))]
+pub fn set_large(large: Large) {
+    LARGE.0.set(Some(large));
+}
+
 /// Pages from MEM_MAP: never executable, freed when the program ends.
 #[cfg(not(target_arch = "x86"))]
 pub fn map(pages: u64, writable: bool) -> Result<*mut u8, u64> {
+    if let Some(large) = LARGE.0.get().filter(|_| pages > AT_ONCE) {
+        let at = (large.map)(pages).ok_or(12u64)?;
+        if !writable {
+            check(call(sys::MEM_PROTECT, at as u64, pages, 1))?;
+        }
+        return Ok(at);
+    }
     check(call(sys::MEM_MAP, pages, if writable { 3 } else { 1 }, 0)).map(|a| a as *mut u8)
 }
 #[cfg(not(target_arch = "x86"))]
 pub fn unmap(at: *mut u8, pages: u64) -> Result<(), u64> {
+    if let Some(large) = LARGE.0.get().filter(|_| pages > AT_ONCE) {
+        (large.unmap)(at, pages);
+        return Ok(());
+    }
     check(call(sys::MEM_UNMAP, at as u64, pages, 0)).map(|_| ())
 }
 
@@ -862,6 +898,16 @@ pub fn fonts(offset: u64, to: &mut [u8]) -> Result<usize, u64> {
     }
     check(call(sys::FONTS, offset, to.as_mut_ptr() as u64, to.len().min(64 * 1024) as u64)).map(|n| n as usize)
 }
+/// A large part of WolfBridge (ADR-0575), packed as it is in the kernel: number
+/// `which`, from `offset` on, as `fonts` answers. ENODEV (19) if there is none.
+pub fn part(which: u32, offset: u32, to: &mut [u8]) -> Result<usize, u64> {
+    if to.is_empty() {
+        return Ok(0);
+    }
+    check(call(sys::PART, u64::from(which) << 32 | u64::from(offset), to.as_mut_ptr() as u64, to.len().min(64 * 1024) as u64)).map(|n| n as usize)
+}
+/// How large it is, packed.
+pub fn part_size(which: u32) -> Result<u64, u64> { check(call(sys::PART, u64::from(which) << 32, 0, 0)) }
 /// How large that collection is.
 pub fn fonts_size() -> Result<u64, u64> { check(call(sys::FONTS, 0, 0, 0)) }
 

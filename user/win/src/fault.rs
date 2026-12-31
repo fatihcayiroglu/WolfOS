@@ -13,11 +13,12 @@ use crate::Word;
 use crate::global::Global;
 use crate::load;
 use crate::machine::{self, FLAGS, State, Trap};
-use crate::thread;
+use crate::{memory, thread};
 use wolfos_winpe::unwind::{self, Function, Handler, Registers};
 
 pub const ACCESS_VIOLATION: u32 = 0xc000_0005;
 const BREAKPOINT: u32 = 0x8000_0003;
+const GUARD_PAGE: u32 = 0x8000_0001;
 const STACK_OVERFLOW: u32 = 0xc000_00fd;
 const FAST_FAIL: u32 = 0xc000_0409;
 const UNWIND: u32 = 0xc000_0027;
@@ -101,6 +102,28 @@ impl Context {
             state.r[place] = self.general[n];
         }
         state
+    }
+
+    /// The parts `what` names, of another.
+    fn take(&mut self, from: &Self, what: u32) {
+        if what & 1 != 0 {
+            (self.rip, self.flags, self.general[RSP]) = (from.rip, from.flags, from.general[RSP]);
+            (self.segments[0], self.segments[5]) = (from.segments[0], from.segments[5]);
+        }
+        if what & 2 != 0 {
+            let rsp = self.general[RSP];
+            self.general = from.general;
+            self.general[RSP] = rsp;
+        }
+        if what & 4 != 0 {
+            self.segments[1..5].copy_from_slice(&from.segments[1..5]);
+        }
+        if what & 8 != 0 {
+            (self.float, self.mxcsr) = (from.float, from.mxcsr);
+        }
+        if what & 16 != 0 {
+            self.debug = from.debug;
+        }
     }
 
     /// The first two arguments of `win_throw`, and who called it.
@@ -310,6 +333,20 @@ impl unwind::Memory for Stack {
 /// about, on the stack it has, below where it was.
 pub fn raise(trap: &Trap, vectors: *const u8) -> State {
     let state = &trap.state;
+    let mut is_full = false;
+    if trap.vector == 14 {
+        let to_run = trap.error & 16 != 0;
+        if (to_run || trap.error & 2 != 0) && memory::turn(trap.address as Word, to_run) {
+            return *state;
+        }
+        is_full = thread::stack_is_full(trap.address as Word);
+        // Ours goes on, on what there is now; the program hears of it when it
+        // comes there itself.
+        if is_full && load::own_code(state.rip) {
+            return *state;
+        }
+    }
+    let is_guard = trap.vector == 14 && !is_full && memory::is_guard(trap.address as Word);
     let (code, information): (u32, &[Word]) = match (trap.vector, trap.error) {
         (0, _) => (0xc000_0094, &[]),
         (1, _) => (0x8000_0004, &[]),
@@ -318,7 +355,7 @@ pub fn raise(trap: &Trap, vectors: *const u8) -> State {
         (13, 0x1a) => (BREAKPOINT, &[]),
         (13, 0x14a) => (FAST_FAIL, &[]),
         (6, _) => (0xc000_001d, &[]),
-        (14, error) => (ACCESS_VIOLATION, &[if error & 16 != 0 { 8 } else { error >> 1 & 1 }, trap.address]),
+        (14, error) => (if is_full { STACK_OVERFLOW } else if is_guard { GUARD_PAGE } else { ACCESS_VIOLATION }, &[if error & 16 != 0 { 8 } else { error >> 1 & 1 }, trap.address]),
         (16 | 19, _) => (float_error(trap.vector, vectors), &[]),
         (17, _) => (0x8000_0002, &[]),
         _ => (ACCESS_VIOLATION, &[0, Word::MAX]),
@@ -475,6 +512,11 @@ pub extern "C" fn dispatch(context: *mut Context, record: *mut Record) -> ! {
         if record.code == ACCESS_VIOLATION {
             let how = match record.information[0] { 0 => "read", 1 => "written", _ => "run" };
             println!("win: {:#x} can not be {how}", record.information[1]);
+            // SAFETY: as above.
+            let top = unsafe { (*context).general[RSP] };
+            if let Some(from) = Some(record.information[0]).filter(|&how| how == 8).and_then(|_| unwind::Memory::word(&Stack::mine(), top)) {
+                println!("win: it was called before {:#x}", load::place(from));
+            }
         }
     }
     crate::process::end(record.code)
@@ -708,6 +750,51 @@ pub extern "win64" fn virtual_unwind(
             None => 0,
         }
     }
+}
+
+/// `GetThreadContext`: as much of it as is asked for.
+pub extern "win64" fn get_context(thread: Word, to: *mut Context) -> u32 {
+    let Some(id) = crate::kernel::thread_of(thread) else { return 0 };
+    crate::io::answer(
+        thread::registers(id, |state, vectors| {
+            let mut told = crate::raw::get(to);
+            let what = told.what;
+            told.take(&Context::of(state, vectors), what);
+            crate::raw::put(to, told);
+            false
+        })
+        .then_some(())
+        .ok_or(crate::files::error::INVALID_PARAMETER),
+    )
+}
+/// `SetThreadContext`: the thread goes on there.
+pub extern "win64" fn set_context(thread: Word, from: *const Context) -> u32 {
+    let Some(id) = crate::kernel::thread_of(thread) else { return 0 };
+    let from = crate::raw::get(from);
+    crate::io::answer(
+        thread::registers(id, |state, vectors| {
+            let mut whole = Context::of(state, vectors);
+            whole.take(&from, from.what);
+            *state = whole.state();
+            crate::raw::room(vectors, 416).copy_from_slice(&whole.float[..416]);
+            // Bits that are none would be a fault; and in XSAVE's header, that
+            // both are there.
+            let control = vectors.wrapping_add(24).cast::<u32>();
+            crate::raw::put(control, crate::raw::get(control) & 0xffff);
+            let header = vectors.wrapping_add(512).cast::<u64>();
+            crate::raw::put(header, crate::raw::get(header) | 3);
+            true
+        })
+        .then_some(())
+        .ok_or(crate::files::error::INVALID_PARAMETER),
+    )
+}
+
+/// `RaiseFailFastException`: nobody is asked.
+pub extern "win64" fn fail_fast(record: *const Record, _context: Word, _flags: u32) {
+    let code = if record.is_null() { FAST_FAIL } else { crate::raw::get(record).code };
+    println!("win: the program gave up: exception {code:#x}");
+    crate::process::end(code)
 }
 
 pub extern "win64" fn add_vectored(first: u32, handler: Word) -> Word {

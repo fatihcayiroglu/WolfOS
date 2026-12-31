@@ -412,7 +412,7 @@ start:
 	cp target/$(TARGET)/release/wolfos-start $(OUT)/wolfos-start
 
 kernel:
-	cargo build --release --target $(TARGET) $(FEATURES) --bin wolfos-kernel
+	WOLFOS_COMMIT=$$(git rev-parse --short=12 HEAD 2>/dev/null)$$(git diff --quiet HEAD -- 2>/dev/null || echo +changes) cargo build --release --target $(TARGET) $(FEATURES) --bin wolfos-kernel
 	mkdir -p $(OUT)
 	cp target/$(TARGET)/release/wolfos-kernel $(OUT)/wolfos-kernel-$(FLAVOR)
 
@@ -2113,6 +2113,8 @@ test:
 	$(OUT)/win_calls_tests --skip app_files::
 	rustc --edition=2024 --test kernel/src/user_heap.rs -o $(OUT)/user_heap_tests
 	$(OUT)/user_heap_tests
+	rustc --edition=2024 --test kernel/src/user_wide.rs -o $(OUT)/user_wide_tests
+	$(OUT)/user_wide_tests --skip user_heap::
 	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/ipc_ports.rs -o $(OUT)/ipc_ports_tests
 	$(OUT)/ipc_ports_tests --skip app_files::
 	rustc --edition=2024 --test kernel/src/shared_memory.rs -o $(OUT)/shared_memory_tests

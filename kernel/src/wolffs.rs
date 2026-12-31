@@ -99,6 +99,7 @@ pub mod seal;
 pub use seal::Seal;
 #[path = "wolffs_names.rs"]
 mod names;
+#[cfg(any(test, wolffs_writer))]
 use names::MORE_RECORDS;
 #[path = "wolffs_pages.rs"]
 mod pages;

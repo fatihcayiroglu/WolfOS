@@ -353,6 +353,9 @@ mod win_calls;
 // Pages a desktop program maps at run time (ADR-0350).
 #[cfg(wolfos_desktop)]
 mod user_heap;
+// The wide window of a program that loads others (ADR-0574).
+#[cfg(wolfos_desktop)]
+mod user_wide;
 // Message ports between desktop programs (ADR-0351).
 #[cfg(wolfos_desktop)]
 mod ipc_ports;
@@ -1605,9 +1608,10 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         && fb.bpp == 32
         && fb.memory_model == limine::framebuffer::FRAMEBUFFER_RGB
         && (fb.red_mask_size, fb.green_mask_size, fb.blue_mask_size) == (8, 8, 8)
+        && let Some(order) = wolfos_model::pixel_order::Order::of((fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift))
         && let (Ok(width), Ok(height), Ok(pitch)) = (u32::try_from(fb.width), u32::try_from(fb.height), usize::try_from(fb.pitch))
     {
-        last_log::screen(Some(desktop_screens::Frame { pixels: fb.address().cast::<u32>(), stride: pitch / 4, width, height }));
+        last_log::screen(Some(desktop_screens::Frame { pixels: fb.address().cast::<u32>(), stride: pitch / 4, width, height, order }));
     }
     let stats = pmm::statistics();
     serial::write_fmt(format_args!(

@@ -1,5 +1,18 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme (31) — 2026-12-31, 04.40 UTC: PR #717, GDI+ (ADR-0575), MDI (ADR-0576)
+
+- **PR #717** (taslak): 0565 … 0574, dal `claude/sweet-darwin-ihya4k` = `9528c5d4`. İki iş kırmızı: `desktop-programs` (GTK sınamasında tıklama yanına düşüyordu)
+  ve `compare` (bir kullanılmayan `use`). Düzeltmesi `5e50666a` (yerel dal `names`, bu yedeğin geçmişinde); `build-and-boot`/`normal-boot` bitince itilecek:
+  `git merge --ff-only 5e50666a && git push`. Yeşil olunca squash ile birleştirilir. main `6d35b625` yeşil.
+- 0573: gerçek Windows programları (PuTTY, 7-Zip, Notepad++, Doom …). 0574: belleksiz adresler, geniş pencere (Go, Node başlıyor).
+- Yerel dal `plus` (bu yedeğin kaynağı), #717'den sonra yeni PR:
+  - 0575 (commit'li): `user/plus` = GDI+, çekirdek kalıbında paketli parça, çağrı `PART` (107), `user/win/src/part.rs` yükler. SumatraPDF PDF açıyor.
+    Tam Windows sınaması 32/64 bit, 1/2 işlemci geçti.
+  - 0576 (**commit'siz, denenmemiş**): `user/win/src/{mdi,older}.rs`, `gdi.rs` yolları, `user/winpe/src/words.rs`, sınama `tests/windows/office`. Hedef: WinMerge.
+- Sonra: WinMerge ve Node'un eksikleri, RPM/Flatpak değerlendirmesi, pano/sürükle-bırak/yazdırma/PDF, GTK 4/Qt 6, macOS çerçeveleri.
+- Boş: ADR 0577, sistem çağrısı 108 (donanım oturumu ADR 0600-0606 kullanıyor).
+
 ## Güncelleme (30) — 2026-12-31, 00.40 UTC: bağlantılar, AppImage, DEB, menü (ADR-0569 … 0572)
 
 - Dal `names` = `claude/sweet-darwin-ihya4k` + 0564 … 0572, main `22a87444` ile birleşik. PR yok; hepsi tek PR olacak.

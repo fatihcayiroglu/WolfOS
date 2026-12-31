@@ -1483,3 +1483,11 @@ pub extern "win64" fn no_device<const N: usize>(_: Unread<N>) -> u32 {
 pub extern "win64" fn no_driver<const N: usize>(_: Unread<N>) -> u32 {
     NO_DRIVER
 }
+/// MMSYSERR_INVALHANDLE: nothing was opened that this could be.
+pub extern "win64" fn bad_handle<const N: usize>(_: Unread<N>) -> u32 {
+    BAD_HANDLE
+}
+/// MMSYSERR_BADERRNUM
+pub extern "win64" fn no_words<const N: usize>(_: Unread<N>) -> u32 {
+    9
+}

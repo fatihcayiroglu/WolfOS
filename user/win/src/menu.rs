@@ -410,11 +410,15 @@ fn units(text: &str) -> Vec<u16> {
 fn plain(text: &str) -> Vec<u16> {
     user::without_marks(&units(text)).0
 }
+/// What a bar shows of an item: not the keys that do the same, after a tab.
+fn word(item: &Item) -> &str {
+    item.text.split('\t').next().unwrap_or("")
+}
 /// Where each word of a bar is, along it.
 fn bar_places(dc: Word, menu: Word, place: Place) -> Vec<Place> {
     let mut x = place.left;
     items(menu).iter().map(|item| {
-        let wide = gdi::extent(dc, &plain(&item.text)).0 + 16;
+        let wide = gdi::extent(dc, &plain(word(item))).0 + 16;
         x += wide;
         Place { left: x - wide, right: x, ..place }
     }).collect()
@@ -430,7 +434,7 @@ pub fn draw_bar(window: Word, dc: Word, menu: Word, place: Place, on: Option<usi
             gdi::fill(dc, at, gdi::system_brush(13));
         }
         gdi::set_text_colour(dc, gdi::SYSTEM[if item.grayed() { 17 } else if chosen { 14 } else { 7 }]);
-        user::draw_text(dc, &units(&item.text), &mut at.clone(), 0x25 | if marks { 0 } else { 0x10_0000 });
+        user::draw_text(dc, &units(word(item)), &mut at.clone(), 0x25 | if marks { 0 } else { 0x10_0000 });
     }
     let _ = window;
 }
@@ -1007,6 +1011,17 @@ pub extern "win64" fn load_keys_w(module: Word, name: Word) -> Word {
 pub extern "win64" fn create_keys(from: *const u8, count: i32) -> Word {
     let all = bytes(from, count.max(0) as usize * 6);
     add_keys(all.chunks_exact(6).map(|k| (k[0] & 0x1f, u16::from_le_bytes([k[2], k[3]]), u16::from_le_bytes([k[4], k[5]]))).collect())
+}
+pub extern "win64" fn copy_keys(keys: Word, to: *mut [u16; 3], most: i32) -> i32 {
+    let table = MENUS.get().keys.get(&keys).cloned().unwrap_or_default();
+    if to.is_null() {
+        return table.len() as i32;
+    }
+    let some = &table[..table.len().min(most.max(0) as usize)];
+    for (n, &(flags, key, id)) in some.iter().enumerate() {
+        put(to.wrapping_add(n), [flags.into(), key, id]);
+    }
+    some.len() as i32
 }
 pub extern "win64" fn destroy_keys(keys: Word) -> u32 {
     MENUS.get().keys.remove(&keys).is_some().into()

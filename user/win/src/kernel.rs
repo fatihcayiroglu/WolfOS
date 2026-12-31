@@ -61,7 +61,7 @@ pub extern "win64" fn exit_thread(code: u32) {
     fls_over();
     thread::end(code)
 }
-fn thread_of(handle: Word) -> Option<u32> {
+pub fn thread_of(handle: Word) -> Option<u32> {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::Thread(id)) => Some(*id),
         _ => {
@@ -822,7 +822,7 @@ pub extern "win64" fn long_path_w(path: *const u16, to: *mut u16, room: u32) -> 
     give_wide(&files::spelled(&full), to, room as usize)
 }
 /// Bytes of the disk a path is on: all, and free.
-fn room(path: Option<String>) -> Result<(u64, u64), u32> {
+pub fn room(path: Option<String>) -> Result<(u64, u64), u32> {
     files::info(&path.map_or_else(files::current, |path| files::full(&path)))?;
     wolfos::volume_room().map(|(all, free)| (all * 1024, free * 1024)).map_err(files::told)
 }
@@ -842,14 +842,19 @@ pub extern "win64" fn room_ex_w(path: *const u16, mine: *mut u64, all: *mut u64,
     }))
 }
 /// `GetDiskFreeSpaceW`: in clusters of eight sectors of 512 bytes.
-pub extern "win64" fn room_w(path: *const u16, sectors: *mut u32, bytes: *mut u32, free: *mut u32, all: *mut u32) -> u32 {
+fn clusters(path: Option<String>, to: [*mut u32; 4]) -> u32 {
     let clusters = |bytes: u64| u32::try_from(bytes / 4096).unwrap_or(u32::MAX);
-    answer(room(maybe_wide(path)).map(|(most, left)| {
-        tell(sectors, 8);
-        tell(bytes, 512);
-        tell(free, clusters(left));
-        tell(all, clusters(most));
+    answer(room(path).map(|(most, left)| {
+        for (to, value) in to.into_iter().zip([8, 512, clusters(left), clusters(most)]) {
+            tell(to, value);
+        }
     }))
+}
+pub extern "win64" fn room_w(path: *const u16, sectors: *mut u32, bytes: *mut u32, free: *mut u32, all: *mut u32) -> u32 {
+    clusters(maybe_wide(path), [sectors, bytes, free, all])
+}
+pub extern "win64" fn room_a(path: *const u8, sectors: *mut u32, bytes: *mut u32, free: *mut u32, all: *mut u32) -> u32 {
+    clusters(maybe_narrow(path), [sectors, bytes, free, all])
 }
 /// 3 a disk; 1 there is none.
 fn drive(path: Option<String>) -> u32 {
@@ -991,6 +996,11 @@ fn say_name(text: &str, to: *mut u16, room: *mut u32) -> u32 {
 }
 pub extern "win64" fn computer_name_w(to: *mut u16, room: *mut u32) -> u32 {
     say_name("WOLFOS", to, room)
+}
+pub extern "win64" fn user_name_a(to: *mut u8, room: *mut u32) -> u32 {
+    let done = crate::text::give_narrow("wolf", to, crate::raw::get(room) as usize) < crate::raw::get(room);
+    crate::raw::put(room, 5);
+    done.into()
 }
 pub extern "win64" fn user_name_w(to: *mut u16, room: *mut u32) -> u32 {
     let done = say_name("wolf", to, room);
