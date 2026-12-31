@@ -68,6 +68,7 @@ mod nt;
 mod object;
 mod ole;
 mod pages;
+mod part;
 mod pool;
 mod process;
 mod profile;

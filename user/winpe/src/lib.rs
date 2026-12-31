@@ -11,6 +11,7 @@ pub mod dib;
 pub mod digest;
 pub mod draw;
 pub mod format;
+pub mod glyph;
 pub mod ini;
 pub mod listing;
 pub mod pages;

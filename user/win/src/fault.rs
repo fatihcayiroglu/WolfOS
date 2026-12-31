@@ -512,6 +512,11 @@ pub extern "C" fn dispatch(context: *mut Context, record: *mut Record) -> ! {
         if record.code == ACCESS_VIOLATION {
             let how = match record.information[0] { 0 => "read", 1 => "written", _ => "run" };
             println!("win: {:#x} can not be {how}", record.information[1]);
+            // SAFETY: as above.
+            let top = unsafe { (*context).general[RSP] };
+            if let Some(from) = Some(record.information[0]).filter(|&how| how == 8).and_then(|_| unwind::Memory::word(&Stack::mine(), top)) {
+                println!("win: it was called before {:#x}", load::place(from));
+            }
         }
     }
     crate::process::end(record.code)

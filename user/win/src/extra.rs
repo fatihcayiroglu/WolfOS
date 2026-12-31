@@ -32,6 +32,10 @@ pub extern "win64" fn denied<const N: usize>(_: Unread<N>) -> u32 {
 pub extern "win64" fn policy_denied<const N: usize>(_: Unread<N>) -> u32 {
     0xc000_0022
 }
+/// 0: it is taken, and there is nobody to tell.
+pub extern "win64" fn unheard<const N: usize>(_: Unread<N>) -> u32 {
+    0
+}
 pub extern "win64" fn no_change<const N: usize>(_: Unread<N>) {}
 pub extern "win64" fn is_so<const N: usize>(_: Unread<N>) -> u32 {
     1

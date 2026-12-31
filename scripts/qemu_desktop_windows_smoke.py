@@ -32,7 +32,7 @@ import terminal_keys
 from wolffs_image import Volume
 
 ROOT = Path(__file__).resolve().parent.parent
-PROGRAMS = ["check.exe", "part.dll", "more.dll", "throw.exe", "solid.exe", "typed.exe", "play.exe", "real.exe", "SDL2.dll", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe", "7za.exe"]
+PROGRAMS = ["check.exe", "part.dll", "more.dll", "throw.exe", "solid.exe", "typed.exe", "play.exe", "plus.exe", "real.exe", "SDL2.dll", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe", "7za.exe"]
 # What is run, how it ends, and how those end that it starts.
 RUNS = [
     ("win check", 0, [42]),
@@ -40,6 +40,7 @@ RUNS = [
     ("win solid", 0, []),
     ("win play", 0, []),
     ("win real", 0, []),
+    ("win plus", 0, []),
     # Each part has a child, and one waits for Ctrl-C, which ends it.
     ("win typed", terminal_keys.END, [*[0] * 8, 0xC000013A, 0, 0, 0]),
     ("win yasm --version", 0, []),
