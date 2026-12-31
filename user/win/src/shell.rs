@@ -9,7 +9,7 @@ use crate::message::give_text;
 use crate::raw::{get, give, length, maybe, put};
 use crate::text::{maybe_narrow, maybe_wide, narrow, wide};
 use crate::thread::set_error;
-use crate::{common, io, memory, process};
+use crate::{common, io, memory, process, window};
 
 /// Where the user's things are, by the names the registry has for them.
 pub const FOLDERS: [(&str, &str); 13] = [
@@ -384,15 +384,57 @@ pub extern "win64" fn operation_w(at: *mut u8) -> u32 {
     done.err().unwrap_or(0)
 }
 
-// Files that are dropped on a window. None come from WolfOS; a program can
-// have a list of them in its clipboard.
+// Files that are dropped on a window (ADR-0585), or that a program has a list of in its
+// clipboard.
 
-pub extern "win64" fn drag_accept(_window: Word, _on: u32) {}
+pub extern "win64" fn drag_accept(window: Word, on: u32) {
+    window::with(window, |w| {
+        let takes = if on != 0 { window::ws::EX_ACCEPTFILES } else { 0 };
+        w.ex = w.ex & !window::ws::EX_ACCEPTFILES | takes;
+    });
+}
+/// The list of files that a window gets, dropped at a place of it: paths of WolfOS, one a
+/// line.
+pub fn list_dropped(paths: &str, at: (i32, i32)) -> Word {
+    let mut list: Vec<u8> = [20, at.0, at.1, 0, 1].into_iter().flat_map(i32::to_le_bytes).collect();
+    for path in paths.lines() {
+        list.extend(files::from_native(path).encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    }
+    list.extend([0; 2]);
+    let to = memory::take(list.len(), 0);
+    if to != 0 {
+        crate::raw::room(to as *mut u8, list.len()).copy_from_slice(&list);
+    }
+    to
+}
+/// The files of such a list that are on the volume, as paths there, one a line.
+pub fn listed(list: Word) -> String {
+    let drop = list as *const u8;
+    let mut paths = String::new();
+    for name in dropped_names(drop) {
+        if let Some(path) = files::on_volume(&String::from_utf16_lossy(&name)) {
+            paths += &path;
+            paths.push('\n');
+        }
+    }
+    paths
+}
 /// DROPFILES: where the names are, a point, two flags; the last: UTF-16.
 pub extern "win64" fn dropped_w(drop: *const u8, which: u32, to: *mut u16, room: u32) -> u32 {
     if drop.is_null() {
         return 0;
     }
+    let names = dropped_names(drop);
+    if which == u32::MAX {
+        return names.len() as u32;
+    }
+    match names.get(which as usize) {
+        Some(name) if to.is_null() => name.len() as u32,
+        Some(name) => give_text(name, to, room as usize) as u32,
+        None => 0,
+    }
+}
+fn dropped_names(drop: *const u8) -> Vec<Vec<u16>> {
     let at = drop.wrapping_add(get(drop.cast::<u32>()) as usize);
     let mut names: Vec<Vec<u16>> = Vec::new();
     if get(drop.wrapping_add(16).cast::<u32>()) != 0 {
@@ -408,14 +450,7 @@ pub extern "win64" fn dropped_w(drop: *const u8, which: u32, to: *mut u16, room:
             at = at.wrapping_add(length(at, usize::MAX) + 1);
         }
     }
-    if which == u32::MAX {
-        return names.len() as u32;
-    }
-    match names.get(which as usize) {
-        Some(name) if to.is_null() => name.len() as u32,
-        Some(name) => give_text(name, to, room as usize) as u32,
-        None => 0,
-    }
+    names
 }
 pub extern "win64" fn dropped_at(drop: *const u8, to: *mut [i32; 2]) -> u32 {
     put(to, get(drop.wrapping_add(4).cast()));

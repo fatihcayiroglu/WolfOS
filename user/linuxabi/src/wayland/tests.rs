@@ -20,6 +20,9 @@ struct Screen {
     windows: BTreeMap<u32, Shown>,
     opened: u32,
     clipboard: String,
+    /// What was dragged out of a window, and what was let go over one.
+    dragged: Vec<(u32, bool, String)>,
+    dropped: Option<(u32, bool, String)>,
     /// No size but this.
     only: Option<(i32, i32)>,
 }
@@ -110,6 +113,12 @@ impl Desk for Fake {
     }
     fn paste(&mut self, _: &Window) -> Option<String> {
         Some(self.0.borrow().clipboard.clone())
+    }
+    fn drag(&mut self, window: &Window, files: bool, text: &str) {
+        self.0.borrow_mut().dragged.push((window.0, files, text.into()));
+    }
+    fn dropped(&mut self, window: &Window, files: bool) -> Option<String> {
+        self.0.borrow().dropped.as_ref().filter(|dropped| (dropped.0, dropped.1) == (window.0, files)).map(|dropped| dropped.2.clone())
     }
 }
 
@@ -698,6 +707,116 @@ fn what_nobody_wants_is_not_dropped() {
     program.is_fine();
 }
 
+/// What is written into the pipe of a `wl_data_source.send`.
+fn give(program: &mut Program, text: &str) {
+    let pipe = program.files.pop().unwrap();
+    program.files.clear();
+    pipe.borrow_mut().extend(text.as_bytes());
+}
+
+#[test]
+fn a_text_can_be_dragged_out_to_another_window() {
+    let mut program = dragging();
+    program.turn();
+    assert_eq!(codes(&program.hear(), 140), [1]);
+    give(&mut program, "söz");
+    program.turn();
+    assert_eq!(program.screen.borrow().dragged, [(1, false, "söz".into())]);
+    program.person(1, Event::Pointer(500, 30));
+    program.turn();
+    assert_eq!(codes(&program.hear(), DEVICE), [2]);
+    // Let go over nothing: the program learns it in its own window.
+    program.person(1, Event::Ended { given: false });
+    program.turn();
+    assert!(program.server.is_dragging());
+    program.person(1, Event::Ended { given: true });
+    program.person(1, Event::Button { button: 0, down: false, at: (500, 30) });
+    program.turn();
+    let told = program.hear();
+    assert_eq!((codes(&told, 140), Program::numbers(&told, 140, 5)), (vec![5, 3, 4], vec![vec![1]]));
+    assert!(!program.server.is_dragging() && program.server.buttons == 0);
+    program.is_fine();
+
+    // Files are files, what can only be moved is not given out, and what was let go
+    // before the program said what it is.
+    let mut program = dragging();
+    program.say(140, 0, |m| m.text("text/uri-list"));
+    program.person(1, Event::Button { button: 0, down: false, at: (20, 30) });
+    program.turn();
+    program.person(1, Event::Button { button: 0, down: true, at: (20, 30) });
+    program.turn();
+    program.hear();
+    give(&mut program, "late");
+    program.say(DEVICE, 0, |m| m.number(140).number(100).number(0).number(2));
+    program.hear();
+    give(&mut program, "file:///a");
+    program.turn();
+    assert_eq!(program.screen.borrow().dragged, [(1, true, "file:///a".into())]);
+    for down in [false, true] {
+        program.person(1, Event::Button { button: 0, down, at: (20, 30) });
+        program.turn();
+    }
+    program.hear();
+    program.say(140, 2, |m| m.number(2));
+    program.say(DEVICE, 0, |m| m.number(140).number(100).number(0).number(3));
+    assert!(codes(&program.hear(), 140).is_empty() && program.server.is_dragging());
+    program.is_fine();
+}
+
+#[test]
+fn what_another_window_has_can_be_dropped_and_read() {
+    for asks_early in [false, true] {
+        let mut program = Program::new();
+        program.window(100, (200, 100), RED);
+        program.person(1, Event::Pointer(10, 10));
+        program.turn();
+        program.hear();
+        program.person(1, Event::Over { files: true, at: (20, 30) });
+        program.person(1, Event::Over { files: true, at: (25, 30) });
+        program.turn();
+        let told = program.hear();
+        assert_eq!((codes(&told, POINTER), codes(&told, DEVICE)), (vec![1, 5], vec![0, 1, 3]));
+        let offer = Program::numbers(&told, DEVICE, 1)[0][4];
+        assert_eq!((codes(&told, offer), Program::numbers(&told, offer, 1)), (vec![0, 1], vec![vec![1]]));
+        assert!(told.iter().any(|t| t.0 == offer && t.2.windows(13).any(|part| part == b"text/uri-list")));
+        program.say(offer, 4, |m| m.number(3).number(2));
+        program.say(offer, 0, |m| m.number(1).text("text/uri-list"));
+        assert_eq!(Program::numbers(&program.hear(), offer, 2), [[1]], "it is copied");
+        let file = Bytes::default();
+        if asks_early {
+            program.say_with(offer, 1, |m| m.text("text/uri-list"), Some(file.clone()));
+            program.turn();
+            assert!(file.borrow().is_empty() && Rc::strong_count(&file) > 1, "nobody knows yet");
+        }
+        program.screen.borrow_mut().dropped = Some((1, true, "file:///wolfos/a\r\n".into()));
+        program.person(1, Event::Given { files: true, at: (25, 30) });
+        program.turn();
+        assert_eq!(codes(&program.hear(), DEVICE), [4]);
+        if !asks_early {
+            program.say_with(offer, 1, |m| m.text("text/uri-list"), Some(file.clone()));
+        }
+        (0..9).for_each(|_| program.turn());
+        assert_eq!((&file.borrow()[..], Rc::strong_count(&file)), (&b"file:///wolfos/a\r\n"[..], 1));
+        program.say(offer, 3, |m| m);
+        program.say(offer, 2, |m| m);
+        assert!(program.server.drag.is_none());
+        program.is_fine();
+    }
+    // Not wanted, gone again, and nothing there to read.
+    for end in [Event::Given { files: false, at: (20, 30) }, Event::Left, Event::Given { files: true, at: (20, 30) }] {
+        let mut program = Program::new();
+        program.window(100, (200, 100), RED);
+        program.person(1, Event::Over { files: matches!(end, Event::Given { files: true, .. }), at: (20, 30) });
+        program.turn();
+        program.hear();
+        program.person(1, end);
+        program.turn();
+        assert_eq!(codes(&program.hear(), DEVICE), [2]);
+        assert!(program.server.drag.is_none());
+        program.is_fine();
+    }
+}
+
 /// Whatever a program says, nothing breaks.
 #[test]
 fn any_requests_are_survived() {
@@ -729,7 +848,10 @@ fn any_requests_are_survived() {
             if !windows.is_empty() {
                 let window = windows[any(windows.len() as u32) as usize];
                 let at = (any(400) as i32 - 100, any(400) as i32 - 100);
-                program.person(window, match any(7) {
+                program.person(window, match any(10) {
+                    7 => Event::Over { files: any(2) == 0, at },
+                    8 => Event::Given { files: any(2) == 0, at },
+                    9 => [Event::Left, Event::Ended { given: any(2) == 0 }][any(2) as usize],
                     0 => key(any(0x100) as u16, any(2) == 0, ["", "a", "Ğ", "1"][any(4) as usize]),
                     1 => Event::Pointer(at.0, at.1),
                     2 => Event::Button { button: any(9) as u16, down: any(2) == 0, at },

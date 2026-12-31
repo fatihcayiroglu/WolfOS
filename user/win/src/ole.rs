@@ -12,7 +12,7 @@ use crate::message::{self, focused};
 use crate::raw::{bytes, get, give, length, maybe, put};
 use crate::text::wide;
 use crate::window::{self, wm};
-use crate::{com, dsound, kernel, memory, wasapi};
+use crate::{com, dsound, kernel, memory, older, wasapi};
 use wolfos_winpe::draw::Point;
 
 use com::NO_CLASS as NOT_REGISTERED;
@@ -24,8 +24,13 @@ struct State {
     begun: u32,
     /// Windows that take what is dropped, and their IDropTarget.
     targets: Vec<(Word, Word)>,
+    /// What is dragged here from another window of the desktop: its object, and the
+    /// IDropTarget that it is over.
+    guest: Option<(Word, Word)>,
+    /// Another window has what was dragged out of one of ours.
+    given: bool,
 }
-static STATE: Global<State> = Global::new(State { begun: 0, targets: Vec::new() });
+static STATE: Global<State> = Global::new(State { begun: 0, targets: Vec::new(), guest: None, given: false });
 
 /// Call a function of an object by its number: `this` and up to five words.
 macro_rules! method {
@@ -158,7 +163,7 @@ pub extern "win64" fn new_guid(to: *mut u8) -> u32 {
     0
 }
 
-// Dragging. What comes from WolfOS' other windows does not come here.
+// Dragging, within the program and between it and the desktop's other windows (ADR-0585).
 
 const ALREADY: u32 = 0x8004_0101;
 const NOT_THERE: u32 = 0x8004_0100;
@@ -204,6 +209,81 @@ fn keys() -> u32 {
     // MK_LBUTTON 1, MK_RBUTTON 2, MK_SHIFT 4, MK_CONTROL 8, MK_MBUTTON 16, MK_ALT 32
     [(1, 1), (2, 2), (0x10, 4), (0x11, 8), (4, 16), (0x12, 32)].into_iter().filter(|(key, _)| message::key_state(*key) < 0).map(|(_, bit)| bit).sum()
 }
+/// The window at a place, or one it is in, that takes files by WM_DROPFILES.
+fn takes_files(at: Point) -> Word {
+    let mut window = window::at_point(0, at, true);
+    while window != 0 && window != window::DESKTOP {
+        if window::with(window, |w| w.ex & window::ws::EX_ACCEPTFILES != 0) == Some(true) {
+            return window;
+        }
+        window = window::get_ancestor(window, 1);
+    }
+    0
+}
+const COPY: u32 = 1;
+/// Something of another window of the desktop is dragged over `top`, or was let go there.
+pub fn dragged(top: Word, how: wolfos::Dragged, at: Point) {
+    use wolfos::Dragged::*;
+    let (files, dropped) = match how {
+        Over { files } => (files, false),
+        Given { files } => (files, true),
+        Left => return guest_leaves(),
+        Ended { given } => {
+            STATE.get().given = given;
+            return;
+        }
+    };
+    let (keys, place) = (keys() | 1, crate::joined(at.0 as u32, at.1 as u32));
+    let guest = STATE.get().guest;
+    let (object, over) = guest.unwrap_or_else(|| (older::carried(files), 0));
+    let now = target_at(at);
+    let mut effect = COPY;
+    if now != over {
+        if over != 0 {
+            method!(over, 5, ());
+            release(over);
+        }
+        if now != 0 {
+            add_ref(now);
+            method!(now, 3, (Word, u32, u64, *mut u32), object, keys, place, &raw mut effect);
+        }
+    } else if now != 0 {
+        method!(now, 4, (u32, u64, *mut u32), keys, place, &raw mut effect);
+    }
+    STATE.get().guest = Some((object, now));
+    if !dropped {
+        return;
+    }
+    let text = window::dropped(top);
+    let window = takes_files(at);
+    if let Some(text) = &text
+        && now == 0
+        && files
+        && window != 0
+    {
+        let list = crate::shell::list_dropped(text, window::screen_to_client(window, at));
+        message::put_message(window, 0x233, list, 0);
+    }
+    if text.is_none() || now == 0 || effect & COPY == 0 {
+        return guest_leaves();
+    }
+    older::carried_is(object, text);
+    effect = COPY;
+    // Its button is up.
+    method!(now, 6, (Word, u32, u64, *mut u32), object, keys & !1, place, &raw mut effect);
+    STATE.get().guest = None;
+    release(now);
+    release(object);
+}
+fn guest_leaves() {
+    let Some((object, over)) = STATE.get().guest.take() else { return };
+    if over != 0 {
+        method!(over, 5, ());
+        release(over);
+    }
+    release(object);
+}
+
 const DROP: u32 = 0x0004_0100;
 const CANCEL: u32 = 0x0004_0101;
 /// DoDragDrop: until the source says that it is dropped or not.
@@ -212,6 +292,10 @@ pub extern "win64" fn drag(data: Word, source: Word, allowed: u32, done: *mut u3
     let window = focused();
     message::set_capture(window);
     let mut answer = 0;
+    // Other windows of the desktop can have a copy.
+    STATE.get().given = false;
+    let shown = window::shown_in(window);
+    let out = allowed & COPY != 0 && older::for_others(data).is_some_and(|(files, text)| window::drag(shown, files, &text));
     message::modal(|m| {
         let esc = m.what == wm::KEYDOWN && m.w == 0x1b;
         if !esc && !matches!(m.what, wm::MOUSEMOVE | wm::LBUTTONUP | 0x205 | wm::KEYDOWN | wm::KEYUP) && message::captured() == window {
@@ -255,6 +339,11 @@ pub extern "win64" fn drag(data: Word, source: Word, allowed: u32, done: *mut u3
     });
     if message::captured() == window {
         message::release_capture();
+    }
+    if mem::take(&mut STATE.get().given) {
+        effect = COPY;
+    } else if out {
+        window::drag(shown, false, "");
     }
     maybe(done, if answer == DROP { effect & allowed } else { 0 });
     answer
