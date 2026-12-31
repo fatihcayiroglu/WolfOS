@@ -134,7 +134,7 @@ def windows(desktop, printer: Printer, folder: Path, name: str) -> None:
 
     at = len(desktop.output)
     pid = begin(desktop, f"run {name} notepad2{name[3:]}", name)
-    title(desktop, "Untitled - Notepad2", at)
+    title(desktop, "Untitled - Notepad2-mod", at)
     person = Person(desktop, folder)
     time.sleep(1)
     person.write("kurt ulur")
@@ -145,7 +145,7 @@ def windows(desktop, printer: Printer, folder: Path, name: str) -> None:
     until("a job", lambda: len(printer.jobs) == before + 2 and printer.jobs[-1].state() == 9)
     time.sleep(1)
     person.press("alt", "f4")
-    title(desktop, "Notepad2", at)
+    title(desktop, "Notepad2-mod", at)
     time.sleep(1)
     person.press("alt", "n")
     finish(desktop, at, name, pid, 0)

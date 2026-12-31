@@ -63,8 +63,8 @@ unsafe extern "system" {
     fn StartPage(dc: Handle) -> i32;
     fn TextOutW(dc: Handle, x: i32, y: i32, text: *const u16, count: i32) -> i32;
 }
-#[cfg_attr(target_arch = "x86", link(name = "winspool.drv", kind = "raw-dylib", import_name_type = "undecorated"))]
-#[cfg_attr(not(target_arch = "x86"), link(name = "winspool.drv", kind = "raw-dylib"))]
+#[cfg_attr(target_arch = "x86", link(name = "winspool.drv", kind = "raw-dylib", modifiers = "+verbatim", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "winspool.drv", kind = "raw-dylib", modifiers = "+verbatim"))]
 unsafe extern "system" {
     fn ClosePrinter(printer: Handle) -> i32;
     fn DeviceCapabilitiesW(name: *const u16, port: *const u16, what: u16, to: *mut u8, mode: usize) -> i32;
