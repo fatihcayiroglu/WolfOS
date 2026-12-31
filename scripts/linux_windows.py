@@ -11,12 +11,13 @@ from pathlib import Path
 import tempfile
 import time
 
+import desktop_look as look
 from qemu_desktop_windows_smoke import Person, colour, count, until
 from terminal_keys import begin, finish
 
 END = 45
 # Where the first window's inside is.
-LEFT, TOP = 69, 96
+LEFT, TOP = look.PROGRAM
 RED, BLUE, YELLOW = "cc2020", "2040cc", "e0c020"
 
 

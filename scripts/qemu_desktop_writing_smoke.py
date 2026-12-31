@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 
+import desktop_look as look
 from qemu_desktop_pictures_smoke import command
 from qemu_desktop_screens_smoke import READY, Guest
 from wolffs_image import Volume
@@ -122,15 +123,18 @@ def run(iso, work):
         print("PASS: Shift let go before the next key wrote Ab, the desktop turned black, and the pointer twice as large")
 
         # The light theme and back (ADR-0496).
-        for name, want in (("light", "b9cbe0"), ("dark", "1b2433")):
+        for name, want in (("light", look.DAY), ("dark", look.NIGHT)):
             start = guest.mark()
             command(guest, f"access theme {name}")
             guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED", start)
             time.sleep(0.5)
             width, height, pixels = guest.capture("one")
             at = 3 * (width * (height - 40) + 40)
-            if pixels[at:at + 3].hex() != want:
-                raise ValueError(f"the desktop is {pixels[at:at + 3].hex()} in the {name} theme")
+            bar = 3 * (width * (height - 4) + width // 2)
+            # The land, and the taskbar over it, through which a little of it is seen.
+            glass = look.between(tuple(pixels[at:at + 3]), want["bar"], look.GLASS)
+            if not look.near(tuple(pixels[bar:bar + 3]), glass, 8) or (sum(pixels[at:at + 3]) > 3 * 128) != (name == "light"):
+                raise ValueError(f"the desktop is {pixels[at:at + 3].hex()} with {pixels[bar:bar + 3].hex()} below it in the {name} theme")
         print("PASS: the light theme was light, and the dark one as before")
 
         command(guest, "edit text")

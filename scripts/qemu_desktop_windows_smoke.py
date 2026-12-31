@@ -27,10 +27,13 @@ import sys
 import tempfile
 import time
 
+import desktop_look as look
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 import terminal_keys
 from wolffs_image import Volume
 
+# Where the first window's inside is.
+LEFT, TOP = look.PROGRAM
 ROOT = Path(__file__).resolve().parent.parent
 PROGRAMS = ["check.exe", "part.dll", "more.dll", "throw.exe", "solid.exe", "typed.exe", "play.exe", "real.exe", "SDL2.dll", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe", "7za.exe"]
 # What is run, how it ends, and how those end that it starts.
@@ -184,9 +187,9 @@ def use_gui(person: Person) -> str:
     for group in GROUPS:
         says(group, 0)
     # Its picture, the paper round it, and letters.
-    until("its picture", lambda: colour(person.look(), 129, 216) == "f0a030")
+    until("its picture", lambda: colour(person.look(), LEFT + 60, TOP + 120) == "f0a030")
     screen = person.look()
-    if colour(screen, 81, 168) != "ffffff" or not 100 < count(screen, (198, 167, 360, 197), "000000") < 2000:
+    if colour(screen, LEFT + 12, TOP + 72) != "ffffff" or not 100 < count(screen, (LEFT + 129, TOP + 71, LEFT + 291, TOP + 101), "000000") < 2000:
         raise ValueError("gui.exe's window does not look as it should")
     begun = len(desktop.output)
     person.write("wolf")
@@ -200,16 +203,16 @@ def use_gui(person: Person) -> str:
     person.press("shift", "home")
     person.press("ctrl", "c")
     begun = len(desktop.output)
-    person.click(280, 235)
+    person.click(LEFT + 211, TOP + 139)
     says("clicked", begun)
     begun = len(desktop.output)
-    person.click(280, 235, "right")
+    person.click(LEFT + 211, TOP + 139, "right")
     time.sleep(0.5)
     person.press("s")
     says("menu=100", begun)
     # Its dialog, by the mouse and then by keys.
     begun = len(desktop.output)
-    person.click(323, 138)
+    person.click(LEFT + 254, TOP + 42)
     desktop.wait("title=Asking", begun)
     time.sleep(0.5)
     person.write("Ada")
@@ -241,13 +244,13 @@ def use_solid(person: Person) -> None:
     """See solid.exe's box, turn it and close it; what it saw itself is in how it ends."""
     def front() -> bool:
         screen = person.look()
-        places = [(169, 146, "ff0000"), (368, 146, "00ff00"), (169, 345, "0000ff"), (368, 345, "ffffff"), (219, 206, "ff8080"), (168, 146, "003366")]
-        return all(colour(screen, x, y) == wanted for x, y, wanted in places)
+        places = [(100, 50, "ff0000"), (299, 50, "00ff00"), (100, 249, "0000ff"), (299, 249, "ffffff"), (150, 110, "ff8080"), (99, 50, "003366")]
+        return all(colour(screen, LEFT + x, TOP + y) == wanted for x, y, wanted in places)
 
     until("the box", front)
     person.write(" ")
     # Its other sides are not lit.
-    until("another side", lambda: colour(person.look(), 240, 160) == "400000")
+    until("another side", lambda: colour(person.look(), LEFT + 171, TOP + 64) == "400000")
     until("the box again", front)
     person.press("alt", "f4")
 
@@ -260,12 +263,12 @@ def use_play(person: Person) -> None:
         screen = person.look()
         places = [(25, 25, "ff8000"), (110, 30, "ff0000"), (150, 30, "00ff00"), (60, 110, "1020b0"), (150, 150, "ffffff"), (230, 116, "ff0000"), (5, 5, "204060"),
                   (square, 170, "ffffff"), (square + 19, 189, "ffffff"), (square - 1, 180, "204060"), (square + 20, 180, "204060")]
-        return all(colour(screen, 69 + x, 96 + y) == wanted for x, y, wanted in places)
+        return all(colour(screen, LEFT + x, TOP + y) == wanted for x, y, wanted in places)
 
     until("SDL's picture", lambda: drawn(10))
     person.press("right")
     until("its square further right", lambda: drawn(60))
-    person.click(69 + 200, 96 + 60)
+    person.click(LEFT + 200, TOP + 60)
     until("its square where it was clicked", lambda: drawn(200))
     person.press("alt", "f4")
 
@@ -290,7 +293,7 @@ def write_with_notepad2(person: Person) -> None:
 
 def read_with_notepad2(person: Person) -> None:
     # A word of the language and a number, in the colours of its scheme.
-    text = (68, 115, 360, 165)
+    text = (LEFT - 1, TOP + 19, LEFT + 291, TOP + 69)
     until("the word in its colour", lambda: count(person.look(), text, "0a246a") > 10)
     until("the number in its colour", lambda: count(person.look(), text, "ff0000") > 5)
     person.press("alt", "f4")

@@ -16,11 +16,11 @@ import sys
 import tempfile
 import time
 
+import desktop_look as look
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 from qemu_desktop_linux_smoke import stranger
 from qemu_desktop_mac_smoke import PROCESSOR
 from qemu_desktop_questions_smoke import key
-from qemu_desktop_session_smoke import BELOW_STATUS, CELL, FRAME_OFFSET
 from wolffs_image import Volume
 import wolfos_sign
 import wolfpkg
@@ -42,7 +42,8 @@ def press_row(desktop, row: int) -> None:
     # No more at once than a mouse says in one message, or the rest comes with the next.
     for _ in range(16):
         move(-100, -100)
-    x, y = FRAME_OFFSET[0] + 5 * CELL[0], BELOW_STATUS + FRAME_OFFSET[1] + CELL[1] // 2 + row * CELL[1]
+    cell = look.AIRY
+    x, y = look.BORDER + (look.FILES_SIDE + 5) * cell[0], look.SCREEN_TOP + cell[1] // 2 + row * cell[1]
     while x or y:
         step = min(x, 100), min(y, 100)
         move(*step)

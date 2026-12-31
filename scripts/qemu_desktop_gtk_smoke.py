@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 
+import desktop_look as look
+from linux_windows import LEFT, TOP
 from mac_windows import FRONT, Window
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 from qemu_desktop_linux_smoke import check
@@ -23,8 +25,9 @@ from wolffs_image import Volume
 
 SCHEMAS = "linux glib-compile-schemas /usr/share/glib-2.0/schemas"
 TEXT = "wolves write"
-# A line of the title of a window that is as high as the screen lets it.
-TITLE = 34
+# A line of the title of a window that is as high as the screen lets it, below the
+# round corners.
+TITLE = look.STATUS_H + look.TITLE_H // 2
 # Inside a window as large as the screen.
 WIDE = 1278
 
@@ -71,7 +74,7 @@ def edit(desktop, start: str, name: str) -> None:
         window.press("ctrl", "s")
         desktop.wait(" title=Save As\r\n", at)
         # The folder is listed, and the keys go to the name.
-        dialog = Window(window.person, 1096, 734, 109, 48)
+        dialog = Window(window.person, 1096, look.whole_window(800), LEFT + 40, look.SCREEN_TOP)
         rows = (160, 130, 400, 300)
         still("the folder's files", lambda: dialog.count(rows, "ffffff"), lambda white: 0.8 < white / (240 * 170) < 0.999)
         with dialog.changes("the file's name", (60, 12, 300, 40)):
@@ -103,7 +106,7 @@ def use_controls(desktop, start: str, name: str) -> None:
         # is to be clicked moves with it. As large as the screen it stays where it is.
         person.press("meta_l", "up")
         left, right = still("the controls", lambda: across(person), lambda ends: ends[1] - ends[0] == WIDE)
-        window = Window(person, right - left, 727, left, 48)
+        window = Window(person, right - left, look.whole_window(800), left, look.SCREEN_TOP)
         with window.changes("what is typed", (12, 238, 150, 262)):
             window.click(250, 250)
             window.write("wolf")

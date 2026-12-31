@@ -71,6 +71,10 @@ def between(low: tuple[int, int, int], high: tuple[int, int, int], part: int) ->
     return tuple((a * (255 - part) + b * part + 127) // 255 for a, b in zip(low, high))
 
 
+# How far from a window its shadow is seen.
+SHADOW = sum(map(int, re.findall(r"^pub const SHADOW: \(\w+, \w+\) = \((\d+), (\d+)\);", THEME, re.MULTILINE)[0])) + 2
+# How much of a bar's own colour is seen, of 255.
+GLASS = int(re.findall(r"clear\(bar, 0x([0-9a-f]+)\)", THEME)[0], 16)
 NIGHT, DAY, STRONG = (tokens(name) for name in ("NIGHT", "DAY", "STRONG"))
 AMBER = accent("Amber")
 DANGER = danger("NIGHT")
@@ -111,6 +115,17 @@ SETTINGS_COLS = number(SETTINGS, "COLS")
 MENU_MARGIN = 4
 # The columns WolfFiles has for its places, left of the list.
 FILES_SIDE = number(FILES, "SIDE")
+
+
+# Where the inside of a program's first window begins, and that of a window
+# over another one: so far from the edge and below the bar at the top.
+PROGRAM = (68 + BORDER, STATUS_H + 48 + TITLE_H)
+SCREEN_TOP = STATUS_H + TITLE_H
+
+
+def whole_window(height: int) -> int:
+    """How high the inside of a window is that is as large as the screen."""
+    return height - STATUS_H - TASKBAR_H - TITLE_H - GRIP
 
 
 def launcher_entries(source: str = LAUNCHER) -> int:
