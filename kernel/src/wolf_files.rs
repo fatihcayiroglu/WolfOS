@@ -49,6 +49,7 @@ const fn is_key(_path: &str) -> bool {
 }
 use core::cell::{Ref, RefCell};
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicU64, Ordering};
 use wolfos_model::icons::Icon;
 use wolfos_model::marks::{Row, sign_of};
 use wolfos_model::line_edit::{Did, Line};
@@ -202,6 +203,13 @@ pub struct Medium {
     pub seed: [u8; 16],
 }
 
+/// Bytes WolfFS read from what it is on, and wrote there.
+static MOVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn count(moved: &AtomicU64, block: &[u8]) {
+    moved.fetch_add(block.len() as u64, Ordering::Relaxed);
+}
+
 impl Disk for Store<'_> {
     fn block_size(&self) -> usize {
         match self {
@@ -221,7 +229,9 @@ impl Disk for Store<'_> {
             Store::Ram(ram) => ram.read(lba, block),
             Store::Disk(disk) => disk.read(lba, block),
             Store::System(disk, data) => disk.read(inside(data, lba)?, block),
-        }
+        }?;
+        count(&MOVED[0], block);
+        Ok(())
     }
     fn progress(&self) -> Progress {
         match self {
@@ -244,7 +254,9 @@ impl Disk for Store<'_> {
             Store::Ram(ram) => ram.write(lba, block),
             Store::Disk(disk) => disk.write(lba, block),
             Store::System(disk, data) => disk.write(inside(data, lba)?, block),
-        }
+        }?;
+        count(&MOVED[1], block);
+        Ok(())
     }
     fn flush(&mut self) -> Result<(), IoError> {
         match self {
@@ -881,6 +893,11 @@ impl<'a> Files<'a> {
             Store::Ram(ram) => ram.bytes,
             Store::Disk(_) | Store::System(..) => &mut [],
         }
+    }
+
+    /// Bytes read from the disk and written to it since the start.
+    pub fn moved(&self) -> (u64, u64) {
+        (MOVED[0].load(Ordering::Relaxed), MOVED[1].load(Ordering::Relaxed))
     }
 
     /// Whether the volume is on a persistent disk.

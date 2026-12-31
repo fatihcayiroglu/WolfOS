@@ -407,6 +407,18 @@ const TURKISH: &[(&str, &str)] = &[
     ("Not possible", "Olamıyor"),
     ("(charging)", "(doluyor)"),
     ("Virtual:", "Sanal:"),
+    // WolfMonitor's last minute and programs.
+    ("The last minute", "Son bir dakika"),
+    (", all:", ", tümü:"),
+    ("in,", "gelen,"),
+    ("out KiB/s", "giden KiB/s"),
+    ("read,", "okunan,"),
+    ("written KiB/s", "yazılan KiB/s"),
+    ("Graphics", "Grafik"),
+    ("Its load is not measured", "Yükü ölçülmüyor"),
+    ("Name", "Ad"),
+    (": Delete again ends it", ": bitirmek için yine Delete"),
+    ("Space: order  Delete: end", "Boşluk: sırala  Delete: bitir"),
     // The menus about something.
     ("Start", "Başlat"),
     ("Programs", "Programlar"),

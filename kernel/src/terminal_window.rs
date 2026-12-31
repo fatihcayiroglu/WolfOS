@@ -40,6 +40,9 @@ mod wolf_settings;
 #[cfg(test)]
 #[path = "launcher.rs"]
 mod launcher;
+#[cfg(any(test, wolfos_desktop))]
+#[path = "usage.rs"]
+mod usage;
 
 #[cfg(any(test, wolfos_desktop))]
 #[path = "lock_screen.rs"]
@@ -845,6 +848,7 @@ pub mod desk {
     use core::cell::RefCell;
     use wolfos_model::paint::{Covers, Glyphs, Map, Painter, detailed};
     use super::hid_keymap::{CAPS_LOCK, Layout};
+    use super::usage::{self, List, Usage};
     use super::launcher::{self, Choice, Entry, Menu};
     use super::taskbar::{self, State};
     use super::window_frame::{self, OFFSET, Part};
@@ -1133,9 +1137,14 @@ pub mod desk {
     const LEFT: u16 = 0x50;
     const RIGHT: u16 = 0x4f;
     /// WolfMonitor's pages.
-    const MONITOR_PAGES: u8 = 6;
+    const MONITOR_PAGES: u8 = 8;
     const DEVICE_PAGE: u8 = 3;
     const RADIO_PAGE: u8 = 5;
+    const USAGE_PAGE: u8 = 6;
+    const PROGRAMS_PAGE: u8 = 7;
+    /// Rows of the list of programs, and the columns its headings begin in.
+    const LISTED: usize = MONITOR_ROWS - 3;
+    const LIST_COLS: [usize; 4] = [0, 6, 20, 25];
     /// Devices shown at once, between a head of two rows and the last row.
     const DEVICE_ROWS: usize = MONITOR_ROWS - 3;
 
@@ -1367,6 +1376,9 @@ pub mod desk {
         menu: Menu,
         /// What its entries do if it is about something, and what of.
         acts: [Do; launcher::ACTS],
+        usage: Usage,
+        list: List,
+        cpu: CpuSample,
         about: (u32, i32, i32),
         patience: Patience,
         /// The outline on its way (ADR-0501), and where each window shown
@@ -1488,6 +1500,9 @@ pub mod desk {
                 notices: Notices::new(wolf_settings::QUICK.len()),
                 menu: Menu::new(),
                 acts: [Do::Lock; launcher::ACTS],
+                usage: Usage::new(),
+                list: List::new(),
+                cpu: CpuSample::new(),
                 about: (0, 0, 0),
                 patience: Patience::NEW,
                 glide: None,
@@ -1815,7 +1830,6 @@ pub mod desk {
         /// CPU use per process: the ticks each had at the last sample,
         /// the tick that sample was taken at, and the share each used
         /// since the one before, in percent.
-        cpu: CpuSample,
         cores: CoreSample,
         /// The clock tick of the last process sample.
         now: u64,
@@ -2462,7 +2476,6 @@ pub mod desk {
                 finding: None,
                 charge: None,
                 watching: None,
-                cpu: CpuSample::new(),
                 cores: CoreSample::new(),
                 now: 0,
                 notice: None,
@@ -2719,8 +2732,11 @@ pub mod desk {
         /// After processes ran: WolfMonitor again, and what to repaint.
         pub fn after_processes(&mut self, now: u64, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
             if let Some(procs) = self.procs.as_deref_mut() {
-                self.cpu.take(now, procs);
+                self.helper.cpu.take(now, procs);
                 self.cores.take(procs.cores());
+            }
+            if self.helper.usage.due(now) {
+                self.count_usage(now);
             }
             self.now = now;
             match self.trying.as_ref().map(|trying| (trying.trial.left(now), trying.left)) {
@@ -2769,6 +2785,10 @@ pub mod desk {
                 _ if self.monitor_page == RADIO_PAGE => {
                     let ask = self.radio().and_then(|now| self.radio_page.key(code, &now));
                     return self.ask_radio(ask);
+                }
+                _ if self.monitor_page == PROGRAMS_PAGE => {
+                    let ask = self.helper.list.key(code, b"");
+                    return self.list_asks(ask);
                 }
                 _ if self.monitor_page != 0 => return Ok(()),
                 _ => {}
@@ -3782,8 +3802,13 @@ pub mod desk {
             let page = self.monitor_page;
             let pages = |n: usize| if n == 0 { Row { mark: Mark::Pages(page, MONITOR_PAGES), ..Row::default() } } else { Row::default() };
             if page != 0 {
-                let plan = Plan { ends: usize::MAX, card: (1, MONITOR_ROWS), values: true, ..Plan::default() };
-                return self.monitor.paint_sheet(self.style(), plan, &pages, painter);
+                let card = if page == USAGE_PAGE { (0, 0) } else { (1, MONITOR_ROWS) };
+                let plan = Plan { ends: usize::MAX, card, values: true, ..Plan::default() };
+                self.monitor.paint_sheet(self.style(), plan, &pages, painter);
+                if page == USAGE_PAGE {
+                    self.paint_usage(painter);
+                }
+                return;
             }
             let share = |part: u64, all: u64| (part * 100).checked_div(all).unwrap_or(0).min(100) as u8;
             let row = |n: usize| match n {
@@ -4668,8 +4693,11 @@ pub mod desk {
             match delivery {
                 Some(Delivery::Key { id: MONITOR_ID, code, down }) => {
                     // Its keymap still follows the modifiers.
-                    let _ = delivery.and_then(|d| self.monitor.deliver(d));
-                    if down {
+                    let typed = delivery.and_then(|d| self.monitor.deliver(d));
+                    if down && self.monitor_page == PROGRAMS_PAGE && !self.gui && !matches!(code as u16, LEFT | RIGHT) {
+                        let ask = self.helper.list.key(code as u16, typed.as_ref().map_or(b"", super::Encoded::as_bytes));
+                        self.list_asks(ask)?;
+                    } else if down {
                         self.monitor_key(code as u16)?;
                     }
                 }
@@ -4913,7 +4941,7 @@ pub mod desk {
                     };
                     self.settings_change(change)?;
                 }
-                MONITOR_ID if down => self.monitor_click(at.0, back)?,
+                MONITOR_ID if down => self.monitor_click(at, back)?,
                 TASKBAR_ID if back => self.toggle_view()?,
                 PANEL_ID if back => self.panel_press(y, true)?,
                 VIEW_ID if back => {
@@ -4990,7 +5018,7 @@ pub mod desk {
 
         /// WolfMonitor's heading turns its pages; a process is chosen, as the
         /// arrow keys do it.
-        fn monitor_click(&mut self, row: i32, back: bool) -> Result<(), DeskError> {
+        fn monitor_click(&mut self, (row, col): (i32, i32), back: bool) -> Result<(), DeskError> {
             if row == 0 {
                 return self.monitor_key(if back { LEFT } else { RIGHT });
             }
@@ -5012,6 +5040,7 @@ pub mod desk {
                     return self.show_devices();
                 }
                 (DEVICE_PAGE, _) if back => return self.device_key(ESCAPE),
+                (PROGRAMS_PAGE, _) if !back => return self.list_press(row as usize, col as usize),
                 (0, _) if !back => {}
                 _ => return Ok(()),
             }
@@ -6211,6 +6240,9 @@ pub mod desk {
             }
             self.desktop.set_hidden(app + FRAME, false)?;
             self.desktop.set_hidden(app, false)?;
+            if app == MONITOR_ID {
+                self.show_monitor()?;
+            }
             self.focus_app(app)
         }
 
@@ -9253,6 +9285,10 @@ pub mod desk {
         /// WolfMonitor: the machine at a glance, refreshed after commands;
         /// its processors, or where each program runs, on its other pages.
         fn show_monitor(&mut self) -> Result<(), DeskError> {
+            // Nobody sees it: it is written again when it is shown.
+            if self.desktop.hidden(MONITOR_ID) == Ok(true) {
+                return Ok(());
+            }
             let own = self.setup.words;
             match self.monitor_page {
                 1 => return self.show_processors(),
@@ -9260,6 +9296,8 @@ pub mod desk {
                 DEVICE_PAGE => return self.show_devices(),
                 4 => return self.show_sensors(),
                 RADIO_PAGE => return self.show_radio(),
+                USAGE_PAGE => return self.show_usage(),
+                PROGRAMS_PAGE => return self.show_programs(),
                 _ => {}
             }
             let facts = self.facts;
@@ -9376,7 +9414,7 @@ pub mod desk {
                     ProcState::Ended(_) => b"ended    ",
                 }, own);
                 // CPU share since the last sample, then memory in use.
-                let percent = self.cpu.percent(info.pid);
+                let percent = self.helper.cpu.percent(info.pid);
                 text.put(&b"  "[..usize::from(percent < 10) + usize::from(percent < 100)]);
                 text.number(u64::from(percent));
                 text.put(b"%  ");
@@ -9385,6 +9423,165 @@ pub mod desk {
             }
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
+        }
+
+        /// The page of what was used in the last minute (ADR-0624).
+        #[inline(never)]
+        fn show_usage(&mut self) -> Result<(), DeskError> {
+            let own = self.setup.words;
+            let card = self.procs.as_deref_mut().map_or_else(Default::default, |procs| procs.gpu(0));
+            let mut text = Line::<768>::new();
+            let usage = &self.helper.usage;
+            text.say(b"\x1b[?25l\x1b[H\x1b[2J The last minute", own);
+            let kib = |bytes: u64| bytes.div_ceil(1024);
+            let mut pair = |row: usize, name: &[u8], values: Option<(u64, &[u8], u64, &[u8])>| {
+                text.put(b"\x1b[");
+                text.number(row as u64 + 1);
+                text.put(b";1H ");
+                text.say(name, own);
+                match values {
+                    Some((one, between, other, after)) => {
+                        text.number(one);
+                        text.say(between, own);
+                        text.number(other);
+                        text.say(after, own);
+                    }
+                    None => text.say(b"none", own),
+                }
+            };
+            let (count, mean) = usage.processors();
+            pair(1, b"Processors  ", (count > 0).then_some((count as u64, b", all: ", mean.into(), b"%")));
+            pair(7, b"Memory  ", (usage.now.memory.1 > 0).then_some((usage.now.memory.0, b" of ", usage.now.memory.1, b" MiB")));
+            let (net, disk) = (usage.network_rate, usage.disk_rate);
+            pair(10, b"Network  ", usage.now.network.map(|_| (kib(net.0), &b" in, "[..], kib(net.1), &b" out KiB/s"[..])));
+            pair(13, b"Disk  ", usage.now.disk.map(|_| (kib(disk.0), &b" read, "[..], kib(disk.1), &b" written KiB/s"[..])));
+            text.put(b"\r\n\r\n ");
+            text.say(b"Graphics  ", own);
+            let name = if card.name.is_empty() { self.own("none") } else { card.name.as_bytes() };
+            text.put(&name[..name.len().min(12)]);
+            if card.memory > 0 {
+                text.put(b", ");
+                text.number(card.memory >> 20);
+                text.put(b" MiB");
+            }
+            text.put(b"\r\n ");
+            // Neither its own load nor its memory in use is told by any.
+            text.say(b"Its load is not measured", own);
+            self.monitor.write(&mut self.desktop, text.as_bytes())?;
+            // The graphs are not text.
+            let (_, _, width, height) = self.desktop.bounds(MONITOR_ID)?;
+            Ok(self.desktop.changed(MONITOR_ID, Rect { x: 0, y: 0, width, height })?)
+        }
+
+        #[inline(never)]
+        fn paint_usage(&self, painter: &mut Painter<'_, '_>) {
+            let (style, usage, (cw, ch)) = (self.style(), &self.helper.usage, self.monitor.pitch);
+            let width = MONITOR_COLS as u32 * cw - 16;
+            let at = |from: usize, rows: usize| (8, (from as u32 * ch) as i32 + 2, width, rows as u32 * ch - 4);
+            usage.paint_cores(at(2, 5), style, painter);
+            usage.paint_memory(at(8, 2), style, painter);
+            usage.paint_network(at(11, 2), style, painter);
+            usage.paint_disk(at(14, 1), style, painter);
+        }
+
+        /// Add what was counted by tick `now` to the last minute's.
+        #[inline(never)]
+        fn count_usage(&mut self, now: u64) {
+            let all = self.facts.total_frames as u64 / 256;
+            let mut counts = usage::Counts { clock: now, memory: (all.saturating_sub(free_mib(&self.facts)), all), ..Default::default() };
+            if let Some(procs) = self.procs.as_deref_mut() {
+                if let Some(cores) = procs.cores() {
+                    counts.busy = cores.busy;
+                }
+                counts.network = procs.network(&mut |_| {}).map(|network| network.moved);
+            }
+            counts.disk = self.files.on_disk().then(|| self.files.moved());
+            self.helper.usage.take(counts);
+        }
+
+        /// The page of the programs there are (ADR-0624).
+        #[inline(never)]
+        fn show_programs(&mut self) -> Result<(), DeskError> {
+            let own = self.setup.words;
+            let Helper { list, cpu, .. } = &mut *self.helper;
+            let procs = &mut self.procs;
+            list.set(&mut |each| {
+                if let Some(procs) = procs.as_deref_mut() {
+                    procs.each(&mut |info| {
+                        let ended = matches!(info.state, ProcState::Ended(_));
+                        let mut row = usage::Row { pid: info.pid, percent: cpu.percent(info.pid), kib: if ended { 0 } else { info.frames as u64 * 4 }, ended, ..usage::Row::NONE };
+                        row.set_name(info.name.as_str());
+                        each(row);
+                    });
+                }
+            });
+            let mut text = Line::<1024>::new();
+            text.put(b"\x1b[?25l\x1b[H\x1b[2J ");
+            if list.query().is_empty() {
+                text.say(b"Programs ", own);
+                text.number(list.rows().len() as u64);
+            } else {
+                text.put(b"> ");
+                text.put(list.query().as_bytes());
+                text.put(b"\x1b[7m \x1b[m");
+            }
+            for ((sort, name), col) in [(usage::Sort::Pid, &b"PID"[..]), (usage::Sort::Name, b"Name"), (usage::Sort::Cpu, b"CPU"), (usage::Sort::Memory, b"Memory")].into_iter().zip(LIST_COLS) {
+                text.put(b"\x1b[2;");
+                text.number(col as u64 + 2);
+                text.put(if sort == list.sort { b"H\x1b[1m" } else { b"H\x1b[90m" });
+                text.say(name, own);
+                text.put(b"\x1b[m");
+            }
+            let first = list.first(LISTED);
+            for (n, row) in list.rows().iter().enumerate().skip(first).take(LISTED) {
+                text.put(if Some(n) == list.at() { b"\r\n\x1b[7m>" } else { b"\r\n " });
+                let _ = core::fmt::write(&mut text, format_args!("{:<5} {:13.13} ", row.pid, row.name()));
+                if row.ended {
+                    text.say(b"ended", own);
+                } else {
+                    let _ = core::fmt::write(&mut text, format_args!("{:3}% {:>5}K", row.percent, row.kib));
+                }
+                text.put(b"\x1b[m");
+            }
+            if list.rows().is_empty() {
+                text.say(b"\r\n no programs running", own);
+            }
+            text.put(b"\x1b[17;1H ");
+            match list.ending.and_then(|pid| list.rows().iter().find(|row| row.pid == pid)) {
+                Some(row) => {
+                    text.put(b"\x1b[7m ");
+                    text.put(cells(row.name(), 10).as_bytes());
+                    text.say(b": Delete again ends it", own);
+                    text.put(b" \x1b[m");
+                }
+                None => text.say(b"Space: order  Delete: end", own),
+            }
+            self.monitor.write(&mut self.desktop, text.as_bytes())?;
+            Ok(())
+        }
+
+        fn list_asks(&mut self, ask: usage::Ask) -> Result<(), DeskError> {
+            if let usage::Ask::End(pid) = ask
+                && let Some(procs) = self.procs.as_deref_mut()
+                && let Err(why) = procs.kill(pid)
+            {
+                self.notify(why.as_bytes())?;
+            }
+            if ask == usage::Ask::None { Ok(()) } else { self.show_monitor() }
+        }
+
+        /// The list's headings put it in their order; a program is chosen.
+        fn list_press(&mut self, row: usize, col: usize) -> Result<(), DeskError> {
+            let list = &mut self.helper.list;
+            match row {
+                1 => {
+                    let at = LIST_COLS.iter().rposition(|&from| from <= col).unwrap_or(0);
+                    list.sort = [usage::Sort::Pid, usage::Sort::Name, usage::Sort::Cpu, usage::Sort::Memory][at];
+                }
+                _ if (2..2 + LISTED).contains(&row) => list.choose(list.first(LISTED) + row - 2),
+                _ => {}
+            }
+            self.show_monitor()
         }
 
         /// WolfMonitor's second page (ADR-0366): each processor's state,
@@ -9499,7 +9696,7 @@ pub mod desk {
                     text.put(b" ");
                 }
                 text.padded(u64::from(info.migrations), 5);
-                text.padded(u64::from(self.cpu.percent(info.pid)), 4);
+                text.padded(u64::from(self.helper.cpu.percent(info.pid)), 4);
                 text.put(b"%");
             }
             if live == 0 {
@@ -10039,13 +10236,13 @@ pub mod desk {
     /// the last sample, and its share of the ticks between the last two.
     struct CpuSample {
         at: u64,
-        ticks: [(u64, u64); MONITOR_PROCS],
-        shown: [(u64, u8); MONITOR_PROCS],
+        ticks: [(u64, u64); usage::MOST],
+        shown: [(u64, u8); usage::MOST],
     }
 
     impl CpuSample {
         const fn new() -> Self {
-            Self { at: 0, ticks: [(0, 0); MONITOR_PROCS], shown: [(0, 0); MONITOR_PROCS] }
+            Self { at: 0, ticks: [(0, 0); usage::MOST], shown: [(0, 0); usage::MOST] }
         }
 
         /// Sample at tick `now`. A process first seen counts every tick it
@@ -10055,10 +10252,10 @@ pub mod desk {
             if window == 0 {
                 return;
             }
-            let (mut ticks, mut shown) = ([(0, 0); MONITOR_PROCS], [(0, 0); MONITOR_PROCS]);
+            let (mut ticks, mut shown) = ([(0, 0); usage::MOST], [(0, 0); usage::MOST]);
             let mut n = 0;
             procs.each(&mut |info| {
-                if n < MONITOR_PROCS {
+                if n < usage::MOST {
                     let before = self.ticks.iter().find(|(pid, _)| *pid == info.pid).map_or(0, |(_, t)| *t);
                     let used = info.ticks.saturating_sub(before);
                     ticks[n] = (info.pid, info.ticks);
@@ -13017,7 +13214,7 @@ pub mod desk {
                     if change(&mut policy) { self.policy = policy; }
                 }
             }
-            let online = super::super::desktop_shell::NetInfo { link: true, address: Some([10, 0, 2, 15]), gateway: None, dns: None, address6: None, gateway6: None, dns6: None };
+            let online = super::super::desktop_shell::NetInfo { link: true, address: Some([10, 0, 2, 15]), gateway: None, dns: None, address6: None, gateway6: None, dns6: None, moved: (0, 0) };
             let decided = |desk: &mut Desk<'_>| {
                 let mut seen = Policy::new();
                 desk.procs.as_deref_mut().unwrap().net_policy(&mut |policy| { seen = *policy; false });

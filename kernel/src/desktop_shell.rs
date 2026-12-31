@@ -1479,6 +1479,8 @@ pub struct NetInfo {
     pub address6: Option<[u8; 16]>,
     pub gateway6: Option<[u8; 16]>,
     pub dns6: Option<[u8; 16]>,
+    /// Bytes that came and went, with what the network needs around them.
+    pub moved: (u64, u64),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5148,7 +5150,7 @@ mod tests {
             String::from_utf8(reply.as_bytes().to_vec()).unwrap()
         };
         assert!(run("net", &mut procs).contains("no network device; everything else works without one\r\n"));
-        let mut network = NetInfo { link: false, address: None, gateway: None, dns: None, address6: None, gateway6: None, dns6: None };
+        let mut network = NetInfo { link: false, address: None, gateway: None, dns: None, address6: None, gateway6: None, dns6: None, moved: (0, 0) };
         procs.network = Some(network);
         assert!(run("net", &mut procs).contains("the cable is unplugged\r\n"));
         network.link = true;

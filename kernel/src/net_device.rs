@@ -40,6 +40,8 @@ struct Online<'a, N: Nic> {
     /// The last poll ended at its budget, and no more than frames may be
     /// waited for from this time on.
     more: bool,
+    /// Bytes of the frames that came and went.
+    moved: (u64, u64),
     settled: u64,
 }
 
@@ -84,7 +86,9 @@ impl<N: Nic> Online<'_, N> {
         self.nic.send(|out| {
             out.get_mut(..frame.len()).ok_or(net::Error::NoRoom)?.copy_from_slice(frame);
             Ok(frame.len())
-        })
+        })?;
+        self.moved.1 += frame.len() as u64;
+        Ok(())
     }
 
     fn step(&mut self) -> Result<(), &'static str> {
@@ -114,6 +118,7 @@ impl<N: Nic> Online<'_, N> {
         while came < RECEIVE_BUDGET {
             let Some(length) = self.nic.receive(&mut frame)? else { break };
             came += 1;
+            self.moved.0 += length as u64;
             if !self.stack.link() {
                 continue;
             }
@@ -166,6 +171,7 @@ impl<N: Nic> Backend for Online<'_, N> {
         let dns6 = self.stack.servers().find_map(|ip| if let IpAddr::V6(ip) = ip { Some(ip.0) } else { None });
         Network {
             device: true,
+            moved: self.moved,
             link,
             address: lease.map(|lease| lease.address.0),
             gateway: lease.and_then(|lease| lease.router).map(|ip| ip.0),
@@ -330,7 +336,7 @@ pub(crate) fn run<N: Nic>(
         // SAFETY: as above, and only the first call takes them.
         stack.start(mac.unwrap_or(Mac([0; 6])), number, unsafe { &mut *(&raw mut BUFFERS) });
     }
-    let mut online = Online { nic, stack, random, now, spread: 0, off: false, fault: None, more: false, settled: now + SETTLING_MS };
+    let mut online = Online { nic, stack, random, now, spread: 0, off: false, fault: None, more: false, moved: (0, 0), settled: now + SETTLING_MS };
     desktop(&mut online)?;
     if let Some(why) = online.fault {
         return Err(why);

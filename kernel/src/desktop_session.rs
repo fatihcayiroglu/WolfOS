@@ -789,7 +789,7 @@ impl Processes for KernelProcs<'_, '_> {
         });
         now.device.then_some(NetInfo {
             link: now.link, address: now.address, gateway: now.gateway, dns: now.dns,
-            address6: now.address6, gateway6: now.gateway6, dns6: now.dns6,
+            address6: now.address6, gateway6: now.gateway6, dns6: now.dns6, moved: now.moved,
         })
     }
     fn allow_network(&mut self, pid: u64, consent: NetConsent) -> Result<(), &'static str> {

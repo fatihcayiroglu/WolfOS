@@ -107,6 +107,8 @@ pub struct Network {
     pub address6: Option<[u8; 16]>,
     pub gateway6: Option<[u8; 16]>,
     pub dns6: Option<[u8; 16]>,
+    /// Bytes of the frames that came and went since the device was started.
+    pub moved: (u64, u64),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
