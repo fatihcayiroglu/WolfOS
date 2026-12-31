@@ -71,6 +71,8 @@ def carry(window: Window, seen: tuple[int, int, int, int], line: int, by: int) -
         person.send(("btn", {"button": "left", "down": True}))
         person.move(window.left + by, window.top + line + 9)
     person.move(window.left + 200, window.top + line)
+    # The program says whether it takes it there, which a hand that lets go waits for too.
+    time.sleep(0.5)
     # Where it came from is free once it was moved.
     with window.changes("what was dropped", (0, line - 8, 14, line + 8)):
         person.send(("btn", {"button": "left", "down": False}))
