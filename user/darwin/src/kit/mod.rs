@@ -8,6 +8,7 @@ pub mod boxes;
 pub mod colour;
 pub mod control;
 pub mod desk;
+pub mod document;
 pub mod dates;
 pub mod event;
 pub mod field;
@@ -25,11 +26,11 @@ pub mod segments;
 
 pub const CLASSES: &[&[Own]] = &[
     colour::CLASSES, event::CLASSES, view::CLASSES, app::CLASSES, window::CLASSES, layout::CLASSES, menu::CLASSES, control::CLASSES, field::CLASSES, writing::CLASSES, bars::CLASSES, boxes::CLASSES, dates::CLASSES,
-    table::CLASSES, panel::CLASSES, nib::CLASSES, bind::CLASSES, segments::CLASSES, holders::CLASSES,
+    table::CLASSES, panel::CLASSES, nib::CLASSES, bind::CLASSES, segments::CLASSES, holders::CLASSES, document::CLASSES,
 ];
 
 pub fn find_name(name: &str) -> Option<*const ()> {
-    colour::find_name(name).or_else(|| app::find_name(name)).or_else(|| layout::find_name(name))
+    colour::find_name(name).or_else(|| app::find_name(name)).or_else(|| layout::find_name(name)).or_else(|| bind::find_name(name))
 }
 
 /// Messages that tell and set what objects keep: `get set field kind`.

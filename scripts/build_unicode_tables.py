@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Make model/src/unicode_tables.rs from the Unicode Character Database.
 
-    python3 scripts/build_unicode_tables.py UCD_DIR OUT
+    python3 scripts/build_unicode_tables.py UCD_DIR OUT [ALIKE]
 
 UCD_DIR holds the files of Unicode 15.1.0, as Ubuntu's `unicode-data`
 15.1.0-1 has them. Each property is a sorted array of runs: the first
-character of a run in the high 24 bits, its value in the low 8."""
+character of a run in the high 24 bits, its value in the low 8. ALIKE
+(user/cocoa/src/alike.txt) gets a line for each character that is there only
+for compatibility: itself, and what stands for the same."""
 import argparse
 from pathlib import Path
 
@@ -168,6 +170,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ucd", type=Path)
     parser.add_argument("out", type=Path)
+    parser.add_argument("alike", type=Path, nargs="?")
     args = parser.parse_args()
     ucd = args.ucd
     out = ["//! Properties of Unicode 15.1.0, made by scripts/build_unicode_tables.py from",
@@ -206,7 +209,7 @@ def main():
     scripts = prop(ucd / "Scripts.txt", SCRIPTS, SCRIPTS.index("Unknown"))
     emit(out, "SCRIPT", "Scripts, of those the desktop has a font for.", scripts)
     combining = bytearray(0x110000)
-    decomposed, general = {}, {}
+    decomposed, general, alike = {}, {}, []
     first = None
     for row in rows(ucd / "UnicodeData.txt"):
         # A large block has a row for its first character and its last.
@@ -218,6 +221,8 @@ def main():
         general[int(row[0], 16)] = row[2]
         if row[5] and not row[5].startswith("<"):
             decomposed[int(row[0], 16)] = [int(c, 16) for c in row[5].split()]
+        elif row[5]:
+            alike.append("".join(chr(int(c, 16)) for c in [row[0], *row[5].split()[1:]]) + "\n")
     emit(out, "COMBINING", "Canonical combining classes.", combining)
 
     syllabic = prop(ucd / "IndicSyllabicCategory.txt", SYLLABIC)
@@ -274,6 +279,8 @@ def main():
     wide = prop(ucd / "EastAsianWidth.txt", ["N", "W", "F"])
     emit(out, "WIDE", "Whether a character is as wide as an ideograph.", bytearray(map(bool, wide)))
     args.out.write_text("\n".join(out), encoding="utf-8")
+    if args.alike:
+        args.alike.write_text("".join(alike), encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -231,7 +231,7 @@ fn global_of(place: &core::sync::atomic::AtomicPtr<u8>, kind: u32) -> Id {
     kept::<Queue>(queue).kind.store(kind, Relaxed);
     queue
 }
-extern "C" fn global_queue(_: isize, _: usize) -> Id {
+pub extern "C" fn global_queue(_: isize, _: usize) -> Id {
     static ALL: core::sync::atomic::AtomicPtr<u8> = core::sync::atomic::AtomicPtr::new(null_mut());
     global_of(&ALL, 1)
 }

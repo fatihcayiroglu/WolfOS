@@ -1,7 +1,7 @@
 //! Panels: `NSAlert`, `NSOpenPanel` and `NSSavePanel`, the panels for colours and
 //! fonts with `NSFontManager`, and what is told about a program.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
     ptr::null_mut,
@@ -138,7 +138,7 @@ pub const CLASSES: &[Own] = &[
     Own { name: "NSFontManager", parent: "NSObject", keeps: keeping::<Manager>(), does: does! {
         "selectedFont" manager_font; "setSelectedFont:isMultiple:" manager_set_font; "isMultiple" manager_many; "convertFont:" convert; "fontPanel:" manager_panel; "orderFrontFontPanel:" manager_front; "target" manager_target;
         "setTarget:" manager_set_target; "action" manager_action; "setAction:" manager_set_action; "sendAction" manager_act; "addFontTrait:" manager_with; "removeFontTrait:" manager_without; "modifyFont:" manager_change;
-        "availableFontFamilies" all_families; "availableFonts" all_families; "availableMembersOfFontFamily:" members; "traitsOfFont:" traits; "weightOfFont:" weight; "fontWithFamily:traits:weight:size:" font_with;
+        "availableFontFamilies" all_families; "availableFonts" all_families; "availableFontNamesWithTraits:" names_with; "availableMembersOfFontFamily:" members; "traitsOfFont:" traits; "weightOfFont:" weight; "fontWithFamily:traits:weight:size:" font_with;
         "convertFont:toSize:" to_size; "convertFont:toHaveTrait:" to_have; "convertFont:toNotHaveTrait:" to_lose; "convertFont:toFamily:" to_family; "convertFont:toFace:" to_family; "convertWeight:ofFont:" to_weight; "setEnabled:" manager_set_enabled;
         "isEnabled" manager_enabled; "setDelegate:" view::say_no; "delegate" found::none; "localizedNameForFamily:face:" local_name; "setSelectedAttributes:isMultiple:" manager_looks;
     }, class_does: does! { "sharedFontManager" shared_manager; "setFontPanelFactory:" set_panel_kind; "setFontManagerFactory:" set_manager_kind; } },
@@ -198,6 +198,11 @@ extern "C" fn of_error(_: Id, _: Sel, error: Id) -> Id {
     let new = objc::autorelease(objc::new("NSAlert"));
     if !error.is_null() {
         alert(new).title.set(send!(error, "localizedDescription"));
+        alert(new).info.set(send!(error, "localizedRecoverySuggestion"));
+        let options = send!(error, "localizedRecoveryOptions");
+        for one in if options.is_null() { Vec::new() } else { list::items(options) } {
+            add(new, core::ptr::null(), one);
+        }
     }
     new
 }
@@ -341,6 +346,64 @@ extern "C" fn begin(object: Id, name: Sel, parent: Id, then: Id) {
     // It is there as long as its sheet.
     objc::set_bound(its_window(object, name), pressed as *const () as usize, object, 1);
     window::begin_sheet(parent, its_window(object, name), window::Then::Block(then as usize));
+}
+text::with_words! { run_plain run_plain_words 5 "r9"; }
+/// Which of three it was: 1, 0, or -1 for the last.
+extern "C" fn run_plain_words(title: Id, form: Id, first: Id, second: Id, third: Id, words: *mut crate::stdio::Rest) -> isize {
+    let new = objc::autorelease(objc::new("NSAlert"));
+    alert(new).title.set(if title.is_null() { text::make("Alert") } else { title });
+    if !form.is_null() {
+        alert(new).info.set(text::format(form, words));
+    }
+    add(new, core::ptr::null(), if first.is_null() { text::make("OK") } else { first });
+    for one in [second, third] {
+        if !one.is_null() {
+            add(new, core::ptr::null(), one);
+        }
+    }
+    match run(new, core::ptr::null()) {
+        1000 => 1,
+        1001 if !second.is_null() => 0,
+        1001 | 1002 => -1,
+        other => other,
+    }
+}
+/// Ask on a window, or alone if there is none that can be asked on; `then` is told which
+/// button it was: the first is 1000.
+pub fn ask(parent: Id, title: &str, info: &str, buttons: &[&str], then: impl FnOnce(isize) + 'static) {
+    let new = objc::autorelease(objc::new("NSAlert"));
+    alert(new).info.set(text::make(info));
+    ask_by(new, parent, title, buttons, then);
+}
+/// The same with a view of one's own under the words.
+pub fn ask_for(parent: Id, title: &str, more: Id, buttons: &[&str], then: impl FnOnce(isize) + 'static) {
+    let new = objc::autorelease(objc::new("NSAlert"));
+    send!(new, "setAccessoryView:", more; ());
+    ask_by(new, parent, title, buttons, then);
+}
+fn ask_by(new: Id, parent: Id, title: &str, buttons: &[&str], then: impl FnOnce(isize) + 'static) {
+    alert(new).title.set(text::make(title));
+    for one in buttons {
+        add(new, core::ptr::null(), text::make(one));
+    }
+    if !can_have(parent) {
+        return then(run(new, core::ptr::null()));
+    }
+    lay(new, core::ptr::null());
+    let window = its_window(new, core::ptr::null());
+    objc::set_bound(window, pressed as *const () as usize, new, 1);
+    window::begin_sheet(parent, window, window::Then::Own(Box::new(then)));
+}
+fn can_have(parent: Id) -> bool {
+    !parent.is_null() && window::is_shown(parent) && send!(parent, "attachedSheet").is_null()
+}
+/// The same for a panel that chooses files.
+pub fn choose(parent: Id, panel: Id, then: impl FnOnce(isize) + 'static) {
+    if !can_have(parent) {
+        return then(send!(panel, "runModal"; isize));
+    }
+    files_build(panel);
+    window::begin_sheet(parent, panel, window::Then::Own(Box::new(then)));
 }
 extern "C" fn begin_so(object: Id, name: Sel, parent: Id, who: Id, what: Sel, with: usize) {
     lay(object, name);
@@ -1052,6 +1115,10 @@ extern "C" fn convert(object: Id, name: Sel, font: Id) -> Id {
         Change::With(bits) => with_traits(font, bits, true),
         Change::Without(bits) => with_traits(font, bits, false),
     }
+}
+/// 1 slanted, 2 bold, 0x400 with letters that are all as wide.
+extern "C" fn names_with(_: Id, _: Sel, traits: usize) -> Id {
+    list::make(&[send!(letters::font(wolfos_cocoa::letters::Look { em: 12., slanted: traits & 1 != 0, bold: traits & 2 != 0, fixed: traits & 0x400 != 0, ..Default::default() }), "fontName")])
 }
 extern "C" fn all_families(_: Id, _: Sel) -> Id {
     letters::family_list()

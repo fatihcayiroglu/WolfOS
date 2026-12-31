@@ -26,7 +26,7 @@ keeps!(Order);
 
 pub const CLASSES: &[Own] = &[
     Own { name: "NSURL", parent: "NSObject", keeps: keeping::<Url>(), does: does! {
-        "initWithString:" init; "initFileURLWithPath:" init_file; "absoluteString" written; "relativeString" written; "description" written; "path" path; "relativePath" path; "scheme" scheme; "host" host; "query" query;
+        "initWithString:" init; "initFileURLWithPath:" init_file; "absoluteString" written; "relativeString" written; "description" written; "path" path; "filePathURL" crate::block::same; "relativePath" path; "scheme" scheme; "host" host; "query" query;
         "lastPathComponent" last; "pathExtension" ending; "isFileURL" is_file; "fileSystemRepresentation" bytes; "URLByAppendingPathComponent:" with; "URLByAppendingPathComponent:isDirectory:" with_kind;
         "URLByDeletingLastPathComponent" without; "standardizedURL" crate::block::same; "absoluteURL" crate::block::same; "isEqual:" is_equal; "hash" hash; "copyWithZone:" super::copy_is_itself;
         "startAccessingSecurityScopedResource" there; "stopAccessingSecurityScopedResource" crate::block::nothing; "getResourceValue:forKey:error:" resource;
@@ -34,7 +34,7 @@ pub const CLASSES: &[Own] = &[
     Own { name: "NSFileManager", parent: "NSObject", keeps: None, does: does! {
         "fileExistsAtPath:" exists; "fileExistsAtPath:isDirectory:" exists_as; "isReadableFileAtPath:" can::<4>; "isWritableFileAtPath:" can::<2>; "isExecutableFileAtPath:" can::<1>; "contentsOfDirectoryAtPath:error:" inside;
         "contentsAtPath:" contents; "createFileAtPath:contents:attributes:" create; "createDirectoryAtPath:withIntermediateDirectories:attributes:error:" create_folder; "removeItemAtPath:error:" remove;
-        "moveItemAtPath:toPath:error:" rename; "copyItemAtPath:toPath:error:" copy; "createSymbolicLinkAtPath:withDestinationPath:error:" make_link; "destinationOfSymbolicLinkAtPath:error:" where_to; "currentDirectoryPath" here; "attributesOfItemAtPath:error:" facts; "attributesOfFileSystemForPath:error:" volume_facts; "homeDirectoryForCurrentUser" home; "displayNameAtPath:" shown;
+        "moveItemAtPath:toPath:error:" rename; "copyItemAtPath:toPath:error:" copy; "createSymbolicLinkAtPath:withDestinationPath:error:" make_link; "destinationOfSymbolicLinkAtPath:error:" where_to; "currentDirectoryPath" here; "attributesOfItemAtPath:error:" facts; "setAttributes:ofItemAtPath:error:" set_facts; "attributesOfFileSystemForPath:error:" volume_facts; "homeDirectoryForCurrentUser" home; "displayNameAtPath:" shown;
         "stringWithFileSystemRepresentation:length:" from_bytes; "URLsForDirectory:inDomains:" places;
     }, class_does: does! { "defaultManager" manager; } },
     Own { name: "NSSortDescriptor", parent: "NSObject", keeps: keeping::<Order>(), does: does! {
@@ -199,6 +199,15 @@ fn link_to(to: &str, path: &str) -> bool {
     let path = cut(path);
     sys!(88, to.as_ptr(), path.as_ptr()).is_ok()
 }
+pub fn remove_file(path: &str) {
+    let _ = ask(87, path, 0, 0);
+}
+/// The second may be read and written by whom the first may.
+pub fn same_rights(from: &str, to: &str) {
+    if let Some((mode, ..)) = told(from, false) {
+        let _ = ask(90, to, (mode & 0o7777) as usize, 0);
+    }
+}
 /// The new file is there instead of the old one.
 pub fn put_in_place(new: &str, path: &str) -> bool {
     let [new, path] = [new, path].map(|path| [path.as_bytes(), b"\0"].concat());
@@ -357,6 +366,26 @@ extern "C" fn facts(_: Id, _: Sel, path: Id, error: *mut Id) -> Id {
         (text::make("NSFilePosixPermissions"), number::whole((mode & 0o7777).into())),
         (text::make("NSFileModificationDate"), dates::make(time as f64 - dates::FROM)),
     ])
+}
+/// Who may do what with it, and when it was changed; the rest is not kept here.
+extern "C" fn set_facts(_: Id, _: Sel, all: Id, path: Id, error: *mut Id) -> bool {
+    let path = text::shown(path);
+    let said = |key: &str| if all.is_null() { all } else { send!(all, "objectForKey:", text::make(key)) };
+    let (mode, time) = (said("NSFilePosixPermissions"), said("NSFileModificationDate"));
+    let mut good = told(&path, true).is_some();
+    if !mode.is_null() {
+        good &= ask(90, &path, send!(mode, "unsignedIntegerValue"; usize) & 0o7777, 0).is_ok();
+    }
+    if !time.is_null() {
+        let at = dates::seconds(time) + dates::FROM;
+        let whole = libm::floor(at);
+        let time = [whole as i64, ((at - whole) * 1e6) as i64];
+        good &= crate::file::utimes(cut(&path).as_ptr(), &[time, time]) == 0;
+    }
+    if !good {
+        failed(error, 512);
+    }
+    good
 }
 extern "C" fn volume_facts(_: Id, _: Sel, path: Id, error: *mut Id) -> Id {
     let mut path = text::shown(path).into_bytes();

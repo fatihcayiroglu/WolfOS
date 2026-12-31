@@ -623,6 +623,18 @@ pub fn has_text() -> bool {
 pub fn copied() -> isize {
     with(|desk| desk.changes).unwrap_or(0)
 }
+/// Whose the clipboard is: another number for each that got it.
+pub fn whose() -> (u32, isize) {
+    with(|desk| desk.source.as_ref().map_or((0, desk.changes), |source| (source.0, 0))).unwrap_or_default()
+}
+/// What this program had put there is there no more.
+pub fn take_back() {
+    with(|desk| {
+        if let Some((old, _)) = desk.source.take() {
+            desk.out.ask(old, 1);
+        }
+    });
+}
 pub fn paste() -> Option<String> {
     let file = with(|desk| {
         if let Some((_, text)) = &desk.source {

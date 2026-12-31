@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-use crate::{block, cxx, cxxcount, cxxlib, cxxthread, dispatch, file, folder, found, lookup, math, memory, objc, options, parts, person, process, queue, signal, socket, spawn, stdio, stream, string, system, terminal, thread, time, unwind};
+use crate::{block, cxx, cxxcount, cxxlib, cxxthread, dispatch, file, folder, found, lookup, math, memory, objc, old, options, parts, person, process, queue, signal, socket, spawn, stdio, stream, string, system, terminal, thread, time, unwind};
 
 /// Something at an address of this program.
 struct Place(*const ());
@@ -249,7 +249,7 @@ fn modern(name: &str) -> Option<*const ()> {
 
 /// Where it is; None for what is not there.
 pub fn find(name: &str) -> Option<*const ()> {
-    let known = |name: &str| NAMES.iter().find(|n| n.0 == name).map(|n| n.1.0).or_else(|| thing(name)).or_else(|| cxx::find(name)).or_else(|| cxxlib::find(name)).or_else(|| cxxthread::find(name)).or_else(|| cxxcount::find(name)).or_else(|| stream::find(name)).or_else(|| modern(name));
+    let known = |name: &str| NAMES.iter().find(|n| n.0 == name).map(|n| n.1.0).or_else(|| thing(name)).or_else(|| cxx::find(name)).or_else(|| cxxlib::find(name)).or_else(|| cxxthread::find(name)).or_else(|| cxxcount::find(name)).or_else(|| stream::find(name)).or_else(|| old::find(name)).or_else(|| modern(name));
     // What is behind `$` says which of its kinds is meant. Here is only the
     // newest, but for those whose older records are others: these have it in
     // their name above.

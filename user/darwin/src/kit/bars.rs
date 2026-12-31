@@ -62,14 +62,18 @@ pub const CLASSES: &[Own] = &[
         "setScrollerStyle:" set_zero; "scrollerKnobStyle" zero; "setScrollerKnobStyle:" set_zero; "setHasHorizontalRuler:" ignored; "setHasVerticalRuler:" ignored; "setRulersVisible:" ignored; "rulersVisible" view::no;
         "setHorizontalScrollElasticity:" set_zero; "setVerticalScrollElasticity:" set_zero; "setUsesPredominantAxisScrolling:" ignored; "setAllowsMagnification:" ignored; "allowsMagnification" view::no; "magnification" one;
         "setFindBarPosition:" set_zero; "setAutomaticallyAdjustsContentInsets:" ignored; "setDocumentCursor:" view::say_no;
-    }, class_does: &[] },
+    }, class_does: does! {
+        "frameSizeForContentSize:hasHorizontalScroller:hasVerticalScroller:borderType:" size_around; "contentSizeForFrameSize:hasHorizontalScroller:hasVerticalScroller:borderType:" size_within;
+        "frameSizeForContentSize:horizontalScrollerClass:verticalScrollerClass:borderType:controlSize:scrollerStyle:" size_around_classes;
+        "contentSizeForFrameSize:horizontalScrollerClass:verticalScrollerClass:borderType:controlSize:scrollerStyle:" size_within_classes;
+    } },
     Own { name: "NSClipView", parent: "NSView", keeps: keeping::<Clip>(), does: does! {
         "isFlipped" clip_flipped; "documentView" clip_document; "setDocumentView:" clip_set_document; "documentRect" clip_all; "documentVisibleRect" clip_seen; "scrollToPoint:" clip_go; "constrainScrollPoint:" clip_near;
         "constrainBoundsRect:" clip_near_rect; "drawsBackground" clip_draws; "setDrawsBackground:" clip_set_draws; "backgroundColor" clip_behind; "setBackgroundColor:" clip_set_behind; "copiesOnScroll" clip_copies;
         "setCopiesOnScroll:" clip_set_copies; "drawRect:" clip_draw; "setFrameSize:" clip_set_size; "setDocumentCursor:" view::say_no; "autoscroll:" clip_follow;
     }, class_does: &[] },
     Own { name: "NSScroller", parent: "NSControl", keeps: keeping::<Bar>(), does: does! {
-        "knobProportion" bar_part; "setKnobProportion:" bar_set_part; "doubleValue" bar_at; "setDoubleValue:" bar_set_at; "drawRect:" bar_draw; "mouseDown:" bar_pressed; "acceptsFirstResponder" view::no; "isVertical" bar_down;
+        "knobProportion" bar_part; "setKnobProportion:" bar_set_part; "doubleValue" bar_at; "setDoubleValue:" bar_set_at; "drawRect:" bar_draw; "mouseDown:" bar_pressed; "acceptsFirstResponder" view::no; "isVertical" bar_down; "hitPart" bar_part_held;
     }, class_does: does! { "scrollerWidth" bar_wide; "scrollerWidthForControlSize:scrollerStyle:" bar_wide_for; "preferredScrollerStyle" zero; } },
 ];
 
@@ -148,6 +152,25 @@ pub fn heads(object: Id) {
 }
 extern "C" fn seen(object: Id, name: Sel) -> Rect {
     clip_seen(scroll(object).clip.get(), name)
+}
+/// What its edges and bars take.
+fn taken(across: bool, down: bool, border: usize) -> Size {
+    let edge = if border == 0 { 0. } else { 2. };
+    Size { width: edge + if down { WIDE } else { 0. }, height: edge + if across { WIDE } else { 0. } }
+}
+extern "C" fn size_around(_: Id, _: Sel, own: Size, across: bool, down: bool, border: usize) -> Size {
+    let more = taken(across, down, border);
+    Size { width: own.width + more.width, height: own.height + more.height }
+}
+extern "C" fn size_within(_: Id, _: Sel, own: Size, across: bool, down: bool, border: usize) -> Size {
+    let less = taken(across, down, border);
+    Size { width: (own.width - less.width).max(0.), height: (own.height - less.height).max(0.) }
+}
+extern "C" fn size_around_classes(object: Id, name: Sel, own: Size, across: Id, down: Id, border: usize) -> Size {
+    size_around(object, name, own, !across.is_null(), !down.is_null(), border)
+}
+extern "C" fn size_within_classes(object: Id, name: Sel, own: Size, across: Id, down: Id, border: usize) -> Size {
+    size_within(object, name, own, !across.is_null(), !down.is_null(), border)
 }
 extern "C" fn room(object: Id, _: Sel) -> Size {
     view::size(scroll(object).clip.get())
@@ -479,6 +502,10 @@ extern "C" fn bar_draw(object: Id, _: Sel, _: Rect) {
     let (at, long, _) = handle(object);
     let r = if it.across.get() { Rect::new(at, 3., long, r.size.height - 6.) } else { Rect::new(3., at, r.size.width - 6., long) };
     colour::fill(&colour::round(r, 3.5), Colour::of(if control::control(object).down.get() { 0x7f8896 } else { 0xa9b1bd }));
+}
+/// Its handle (2), while it is held.
+extern "C" fn bar_part_held(object: Id, _: Sel) -> usize {
+    if control::control(object).down.get() { 2 } else { 0 }
 }
 extern "C" fn bar_pressed(object: Id, _: Sel, event: Id) {
     let it = bar_of(object);

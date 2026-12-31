@@ -17,6 +17,7 @@ They only ever run inside WolfOS.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 import os
 import shutil
@@ -105,16 +106,32 @@ def build_brought(out: Path) -> None:
     (fang / "Versions/A/Resources/fang.txt").write_text("sharp\n")
 
 
-def build_hut(out: Path) -> None:
+def build_app(out: Path, name: str, nibs: dict[str, Callable[[], bytes]], more: str = "") -> None:
     """An application whose windows are in nib files (ADR-0581)."""
-    contents = out / "hut.app/Contents"
+    contents = out / f"{name}.app/Contents"
     shutil.rmtree(contents.parent, ignore_errors=True)
     for folder in ("MacOS", "Resources/Base.lproj"):
         (contents / folder).mkdir(parents=True)
-    build(contents / "MacOS", "hut", "hut/hut.m", "10.15")
-    mac_nibs.write(contents / "Resources/Base.lproj")
-    (contents / "Info.plist").write_text('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>hut</string><key>CFBundleIdentifier</key>'
-                                         "<string>org.wolfos.hut</string><key>NSMainNibFile</key><string>MainMenu</string><key>NSPrincipalClass</key><string>NSApplication</string></dict></plist>\n")
+    build(contents / "MacOS", name, f"{name}/{name}.m", "10.15")
+    mac_nibs.write(contents / "Resources/Base.lproj", nibs)
+    (contents / "Info.plist").write_text('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>'
+                                         f"<key>CFBundleExecutable</key><string>{name}</string><key>CFBundleIdentifier</key><string>org.wolfos.{name}</string>"
+                                         f"<key>NSMainNibFile</key><string>MainMenu</string><key>NSPrincipalClass</key><string>NSApplication</string>{more}</dict></plist>\n")
+
+
+def build_hut(out: Path) -> None:
+    build_app(out, "hut", mac_nibs.HUT)
+
+
+def build_paper(out: Path) -> None:
+    """One whose windows are of files, which it opens and saves (ADR-0582)."""
+    def kind(shown: str, name: str) -> str:
+        return (f"<dict><key>CFBundleTypeName</key><string>{shown}</string><key>CFBundleTypeRole</key><string>Editor</string><key>NSDocumentClass</key><string>Paper</string>"
+                f"<key>LSItemContentTypes</key><array><string>{name}</string></array></dict>")
+    build_app(out, "paper", mac_nibs.PAPER,
+              f"<key>CFBundleDocumentTypes</key><array>{kind('Wolf Paper', 'org.wolfos.paper')}{kind('Plain Text', 'public.plain-text')}</array>"
+              "<key>UTExportedTypeDeclarations</key><array><dict><key>UTTypeIdentifier</key><string>org.wolfos.paper</string>"
+              "<key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>paper</string></array></dict></dict></array>")
 
 
 def build_kit(out: Path) -> None:
@@ -149,6 +166,7 @@ def main() -> int:
         build(out, "windows", "windows.m", "10.15")
         build_brought(out)
         build_hut(out)
+        build_paper(out)
         build_kit(out)
         url, sha256 = LIBUI
         examples = checked(fetch(url), sha256, None)

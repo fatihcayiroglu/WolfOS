@@ -1,5 +1,14 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme (35)
+
+- PR #717 birleşti (`f9065906`). Yerel dal `rpm` artık main'in üzerinde doğrusal: ADR-0575…0581, her biri bir commit.
+  0581 için `make test` ve mac smoke (1 ve 2 işlemci) geçti; uyarı denetimi ve geniş masaüstü koşuları henüz yapılmadı.
+- **ADR-0582 sürüyor (bu yedekte, commit'lenmemiş hâliyle):** ileti yönlendirme/NSInvocation, geri alma, iş kuyrukları, C/CF
+  işlevleri, belge sınıfları, gölge ve saydam katman, adlandırılmış panolar, metinde bulma. Sınama uygulaması `tests/mac/paper` geliştirme makinesinde
+  56 ile bitiyor; WolfOS içindeki pencere adımları (`use_paper`) henüz geçmedi.
+- Sırada: `use_paper`, Hex Fiend 2.6'yı WolfOS'ta açmak, ADR-0582 + yol haritası, commit, main'e taşıma, yeni taslak PR.
+
 ## Güncelleme (34) — 2026-12-31, 06.50 UTC: #717 birleşti; macOS paketleri ve nib dosyaları (ADR-0580, 0581)
 
 - **#717 main'de** (`f9065906`, ADR-0565 … 0574). Main P0 sürüyor; yeşil olmadan yeni birleştirme yapılmaz.

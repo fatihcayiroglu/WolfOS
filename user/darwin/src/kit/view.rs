@@ -48,6 +48,8 @@ pub struct View {
     pub tag: Cell<isize>,
     ring: Cell<usize>,
     next_key: Known,
+    /// Its frame may change without anyone hearing of it.
+    quiet: Cell<bool>,
 }
 impl Default for View {
     fn default() -> Self {
@@ -63,6 +65,7 @@ impl Default for View {
             resist: [const { Cell::new(750.) }; 2],
             mask: Cell::default(),
             by_frame: Cell::new(true),
+            quiet: Cell::default(),
             inside: Cell::default(),
             resizes: Cell::new(true),
             areas: RefCell::default(),
@@ -109,7 +112,7 @@ pub const CLASSES: &[Own] = &[
         "mouseDown:" pass::<0>; "mouseUp:" pass::<1>; "mouseDragged:" pass::<2>; "rightMouseDown:" pass::<3>; "rightMouseUp:" pass::<4>; "rightMouseDragged:" pass::<5>; "otherMouseDown:" pass::<6>;
         "otherMouseUp:" pass::<7>; "otherMouseDragged:" pass::<8>; "mouseMoved:" pass::<9>; "scrollWheel:" pass::<10>; "keyDown:" pass::<11>; "keyUp:" pass::<12>; "flagsChanged:" pass::<13>;
         "mouseEntered:" pass::<14>; "mouseExited:" pass::<15>; "performKeyEquivalent:" no_with; "interpretKeyEvents:" super::field::interpret; "doCommandBySelector:" command; "insertText:" say_no; "noResponderFor:" say_no;
-        "undoManager" crate::found::none; "cursorUpdate:" say_no;
+        "undoManager" undo_manager; "presentError:" present; "willPresentError:" crate::block::same_with; "cursorUpdate:" say_no;
     }, class_does: &[] },
     Own { name: "NSView", parent: "NSResponder", keeps: keeping::<View>(), does: does! {
         "init" init; "initWithFrame:" init_frame; "nextResponder" next; "frame" frame; "setFrame:" set_frame; "setFrameSize:" set_frame_size; "setFrameOrigin:" set_frame_at; "bounds" bounds;
@@ -131,8 +134,8 @@ pub const CLASSES: &[Own] = &[
         "updateConstraintsForSubtreeIfNeeded" block::nothing; "needsUpdateConstraints" no; "exerciseAmbiguityInLayout" block::nothing; "hasAmbiguousLayout" no;
         "addTrackingArea:" add_area; "removeTrackingArea:" remove_area; "trackingAreas" areas; "updateTrackingAreas" block::nothing; "discardCursorRects" block::nothing; "resetCursorRects" block::nothing; "addCursorRect:cursor:" no_cursor;
         "scrollRectToVisible:" scroll_to; "scrollPoint:" scroll_point; "enclosingScrollView" scroller; "viewWillDraw" block::nothing; "viewDidMoveToWindow" block::nothing; "viewDidMoveToSuperview" block::nothing;
-        "viewWillMoveToWindow:" say_no; "viewWillMoveToSuperview:" say_no; "didAddSubview:" say_no; "willRemoveSubview:" say_no; "viewWithTag:" with_tag; "tag" tag; "identifier" name; "setIdentifier:" set_name;
-        "toolTip" tip; "setToolTip:" set_tip; "wantsLayer" no; "setWantsLayer:" say_no_bool; "layer" crate::found::none; "wantsDefaultClipping" yes; "canDrawConcurrently" no; "inLiveResize" no; "lockFocus" lock;
+        "viewWillMoveToWindow:" say_no; "viewWillMoveToSuperview:" say_no; "didAddSubview:" say_no; "willRemoveSubview:" say_no; "viewWithTag:" with_tag; "tag" tag; "identifier" name; "setIdentifier:" set_name; "userInterfaceItemIdentifier" name; "setUserInterfaceItemIdentifier:" set_name;
+        "postsFrameChangedNotifications" tells_frame; "setPostsFrameChangedNotifications:" set_tells_frame; "enclosingMenuItem" crate::found::none; "toolTip" tip; "setToolTip:" set_tip; "wantsLayer" no; "setWantsLayer:" say_no_bool; "layer" crate::found::none; "wantsDefaultClipping" yes; "canDrawConcurrently" no; "inLiveResize" no; "lockFocus" lock;
         "unlockFocus" unlock; "lockFocusIfCanDraw" lock_if; "canDraw" can_draw; "nextKeyView" next_key; "setNextKeyView:" set_next_key; "nextValidKeyView" next_key; "canBecomeKeyView" can_be_key; "focusRingType" ring;
         "setFocusRingType:" set_ring; "performKeyEquivalent:" key_goes_in; "menuForEvent:" menu_for; "menu" its_menu; "setMenu:" set_its_menu; "sortSubviewsUsingFunction:context:" say_no; "registerForDraggedTypes:" say_no;
         "unregisterDraggedTypes" block::nothing; "userInterfaceLayoutDirection" zero_whole; "effectiveAppearance" crate::found::none; "setAppearance:" say_no; "rightMouseDown:" show_menu; "alphaValue" one;
@@ -202,6 +205,15 @@ extern "C" fn next(object: Id, _: Sel) -> Id {
 }
 extern "C" fn set_next(object: Id, _: Sel, other: Id) {
     kept::<Responder>(object).next.set(other);
+}
+extern "C" fn undo_manager(object: Id, _: Sel) -> Id {
+    let next = send!(object, "nextResponder");
+    if next.is_null() { next } else { send!(next, "undoManager") }
+}
+extern "C" fn present(object: Id, _: Sel, error: Id) -> bool {
+    let error = send!(object, "willPresentError:", error);
+    let next = send!(object, "nextResponder");
+    if next.is_null() { super::app::present(error) } else { send!(next, "presentError:", error; bool) }
 }
 /// What this one does not do goes to the next.
 extern "C" fn pass<const N: usize>(object: Id, _: Sel, event: Id) {
@@ -391,7 +403,15 @@ fn moved(object: Id) {
         layout::wanted(object);
     }
     super::bars::moved(object);
-    crate::found::note::say("NSViewFrameDidChangeNotification", object);
+    if !view(object).quiet.get() {
+        crate::found::note::say("NSViewFrameDidChangeNotification", object);
+    }
+}
+extern "C" fn tells_frame(object: Id, _: Sel) -> bool {
+    !view(object).quiet.get()
+}
+extern "C" fn set_tells_frame(object: Id, _: Sel, is: bool) {
+    view(object).quiet.set(!is);
 }
 extern "C" fn bounds(object: Id, _: Sel) -> Rect {
     area(object)
