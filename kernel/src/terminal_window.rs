@@ -890,7 +890,7 @@ pub mod desk {
     use wolfos_model::lens::{self, Glass, Look, ZOOMS};
     use wolfos_model::narrator::{Kind, Narrator, Place, lines};
     use wolfos_model::snap::{self, Next, Way, Zone};
-    use wolfos_model::motion::{Area, Glide, Step};
+    use wolfos_model::motion::{Area, Glide, Pace, Slip, Step};
     use wolfos_model::notices::{self, Notices};
     use wolfos_model::questions::{self, Question, Questions};
     use wolfos_model::arrangement::{self, Stood, Watch};
@@ -1118,6 +1118,7 @@ pub mod desk {
     const INSERT: u16 = 0x49;
     const L: u16 = 0x0f;
     const N: u16 = 0x11;
+    const F1: u16 = 0x3a;
     const Y: u16 = 0x1c;
     const F2: u16 = 0x3b;
     const BACKSPACE: u16 = 0x2a;
@@ -1384,6 +1385,11 @@ pub mod desk {
         /// The outline on its way (ADR-0501), and where each window shown
         /// stood last, and whether as a part of the screen.
         glide: Option<Glide>,
+        /// How much moves, the application whose window is seen once the card
+        /// is there, and the desktop that comes in from a side (ADR-0625).
+        motion: Pace,
+        veiled: Option<u32>,
+        sliding: Option<(u8, Slip)>,
         stood: [Option<(Area, bool)>; APPS.len()],
         flash: Option<u64>,
         launcher_window: LauncherWindow,
@@ -1506,6 +1512,9 @@ pub mod desk {
                 about: (0, 0, 0),
                 patience: Patience::NEW,
                 glide: None,
+                motion: Pace::NEW,
+                veiled: None,
+                sliding: None,
                 stood: [None; APPS.len()],
                 flash: None,
                 panel: PanelWindow::small(Layout::Us),
@@ -1547,6 +1556,15 @@ pub mod desk {
         Close(u32),
         View,
         Lock,
+        /// Another window, desktop or place for the keyboard.
+        Next,
+        Beside,
+        Panel,
+        Bar,
+        /// All of the screen larger.
+        Larger,
+        /// On the taskbar also while it is closed, or not.
+        Pin(u32),
     }
 
     /// What decides what the keys of the keyboard on the screen show: Shift,
@@ -3004,7 +3022,7 @@ pub mod desk {
                 return self.show_settings();
             }
             self.lay_out()?;
-            let safe = Setup { scales: before.scales, letters: before.letters, typed: before.typed, ease: before.ease, device: before.device, apart: before.apart, keep: before.keep, quiet: before.quiet, power: before.power, lid: before.lid, bright: before.bright, words: before.words, exposed: before.exposed, vault: before.vault, patient: before.patient, ..setup } == before;
+            let safe = Setup { scales: before.scales, letters: before.letters, typed: before.typed, ease: before.ease, device: before.device, apart: before.apart, keep: before.keep, quiet: before.quiet, power: before.power, lid: before.lid, bright: before.bright, words: before.words, exposed: before.exposed, vault: before.vault, patient: before.patient, off_bar: before.off_bar, known: before.known, ..setup } == before;
             if safe {
                 self.store_settings()?;
             } else {
@@ -3106,7 +3124,7 @@ pub mod desk {
         /// a passphrase being tried.
         pub fn wakes(&self) -> Option<u64> {
             let held = self.helper.patience.until(self.setup.ease.slow).map(|at| at.div_ceil(TICK_MS));
-            let moves = self.helper.glide.map(|_| self.now + 1);
+            let moves = (self.helper.glide.is_some() || self.helper.sliding.is_some()).then_some(self.now + 1);
             let tries = self.to_try().map(|_| self.now + 1);
             [held, moves, tries, self.helper.flash].into_iter().flatten().min().map(|at| at.max(self.now + 1))
         }
@@ -3459,6 +3477,11 @@ pub mod desk {
         fn hides(&self, id: u32, (x, y, w, h): (i32, i32, u32, u32), painter: &Painter<'_, '_>) -> Covers {
             let style = self.style();
             let radius = if casts(id) { style.corner() } else { 0 };
+            // What is not seen yet, or lets the ground show, hides nothing.
+            let gone = app_of(id).is_some_and(|app| self.helper.veiled == Some(app) || self.aside(app) != 0);
+            if gone || SNAP_IDS.contains(&id) && self.helper.motion.carded() {
+                return Covers::Nothing;
+            }
             match painter.covers_round(x, y, w, h, radius) {
                 Covers::All if style.rich() && (matches!(id, TASKBAR_ID | STATUS_ID) || SHEETS.contains(&id)) => Covers::Some,
                 covers => covers,
@@ -3509,6 +3532,12 @@ pub mod desk {
             let style = self.style();
             for window in self.desktop.shown().skip(first) {
                 let (id, x, y, width, height) = window;
+                let aside = match app_of(id) {
+                    Some(app) if self.helper.veiled == Some(app) => continue,
+                    Some(app) => self.aside(app),
+                    None => 0,
+                };
+                let x = x + aside;
                 if style.rich() && casts(id) {
                     let more = SHADOW_REACH as i32;
                     if painter.covers(x - more, y - more, width + 2 * more as u32, height + 2 * more as u32) != Covers::Nothing
@@ -3527,7 +3556,7 @@ pub mod desk {
                     {
                         // Only there: twice elsewhere its corners were darker.
                         painter.enter(x, y, width, height);
-                        painter.start_at(left, top);
+                        painter.start_at(left + aside, top);
                         let (width, height) = (wide, high);
                         window_frame::edge(painter, width, height, (self.active == Some(app), style));
                     }
@@ -3590,7 +3619,10 @@ pub mod desk {
                         self.paint_board((x, y), (width, height), painter);
                     }
                 }
-                _ if SNAP_IDS.contains(&id) => window_frame::strip(painter, width, height, style),
+                _ if SNAP_IDS.contains(&id) => match self.helper.motion.card {
+                    Some(app) => window_frame::card(painter, width, height, icon(app), style),
+                    None => window_frame::strip(painter, width, height, style),
+                },
                 INPUT_ID => {
                     // The words offered are told apart by their strokes: they
                     // stay in their cells.
@@ -3831,7 +3863,8 @@ pub mod desk {
                 }),
                 n => pages(n),
             };
-            let plan = Plan { columns: &[MONITOR_VALUES], ends: usize::MAX, card: (PROCESS_ROW, MONITOR_ROWS), values: true, ..Plan::default() };
+            let live = (PROCESS_ROW..MONITOR_ROWS).filter(|&row| self.monitor.term.cell(row, 2).ch().is_ascii_digit()).count();
+            let plan = Plan { columns: &[MONITOR_VALUES], ends: usize::MAX, card: (PROCESS_ROW, PROCESS_ROW + live), values: true, ..Plan::default() };
             self.monitor.paint_sheet(self.style(), plan, &row, painter);
         }
 
@@ -4022,7 +4055,7 @@ pub mod desk {
                 painter.round(x, y, w, h, style.corner(), if marked { style.tinted(t.raised, 60) } else { t.surface });
                 painter.ring(x, y, w, h, style.corner(), if marked { (2, style.accent()) } else { (1, t.line) });
                 painter.enter(left + px, top + py, pw, ph);
-                painter.shrink(grid.percent);
+                painter.shrink(grid.percent(n));
                 painter.fill(0, 0, wide, high, t.surface);
                 self.paint_content(app, wide, high, painter);
                 painter.enter(left, top, width, height);
@@ -6172,6 +6205,7 @@ pub mod desk {
             self.close_view(true)?;
             self.close_launcher(true)?;
             let focused = self.focused().and_then(app_of).map(slot);
+            let before = self.helper.spaces.now(screen);
             let last = self.helper.spaces.go(screen, to, focused);
             self.helper.screen = Some(screen);
             for app in APPS {
@@ -6182,6 +6216,10 @@ pub mod desk {
                 None => self.desktop.unfocus(),
             }
             let now = self.helper.spaces.now(screen);
+            if now != before {
+                self.end_glide()?;
+                self.slide_in(screen, now > before);
+            }
             let mut line = Line::<80>::new();
             line.put(b"desktop ");
             line.number(u64::from(now) + 1);
@@ -6623,6 +6661,37 @@ pub mod desk {
             Ok(())
         }
 
+        /// The keys, each with what it does: chosen, it is done.
+        #[inline(never)]
+        fn show_keys(&mut self) -> Result<(), DeskError> {
+            let app = self.topmost().unwrap_or(TERMINAL_ID);
+            let keys = [
+                ("GUI+1..5  applications", Do::Go(TERMINAL_ID)),
+                ("Alt+Tab  another window", Do::Next),
+                ("GUI+Tab  all windows", Do::View),
+                ("GUI+Left  half the screen", Do::Side(app, Way::Left)),
+                ("GUI+Up  the whole screen", Do::Side(app, Way::Up)),
+                ("GUI+Ctrl+Right  desktop", Do::Beside),
+                ("GUI+N  notices and more", Do::Panel),
+                ("GUI+T  the taskbar", Do::Bar),
+                ("GUI and +  larger", Do::Larger),
+                ("GUI+L  lock the screen", Do::Lock),
+            ];
+            self.close_view(true)?;
+            self.close_launcher(true)?;
+            let (_, _, wide, high) = self.work(self.main);
+            self.helper.acts = [Do::View; launcher::ACTS];
+            self.helper.acts[..keys.len()].copy_from_slice(&keys.map(|key| key.1));
+            self.helper.menu.about(words::own("The keys: Enter does it", self.setup.words), &keys.map(|key| key.0));
+            self.helper.about = (0, (wide / 3) as i32, (high / 4) as i32);
+            self.show_menu()?;
+            if !self.setup.known {
+                self.change_setup(Setup { known: true, ..self.setup })?;
+                self.show_status()?;
+            }
+            Ok(())
+        }
+
         fn open_launcher(&mut self) -> Result<(), DeskError> {
             self.close_panel(true)?;
             self.find_programs();
@@ -6681,6 +6750,10 @@ pub mod desk {
                 }
                 Entry::Program(n) => {
                     self.launch_program(n)?;
+                    (None, Action::None)
+                }
+                Entry::Keys => {
+                    self.show_keys()?;
                     (None, Action::None)
                 }
                 Entry::SignOut => (Some("signout"), self.leave(Action::SignOut, false)?),
@@ -6790,6 +6863,8 @@ pub mod desk {
                     let Some(app) = taskbar::button_at(px - wx, py - wy, count).map(|n| apps[n]) else { return Ok(false) };
                     title.put(label(self.windows, app));
                     self.window_acts(app, &mut add);
+                    let kept = self.setup.off_bar & 1 << slot(app) == 0;
+                    add(program(app).is_none(), if kept { "Take off the taskbar" } else { "Keep on the taskbar" }, Do::Pin(app));
                     add(true, "All windows", Do::View);
                 }
                 Some(id) if id.checked_sub(FRAME).is_some_and(|app| APPS.contains(&app)) => {
@@ -6894,8 +6969,22 @@ pub mod desk {
                 Do::Close(app) => self.close_button(app)?,
                 Do::View => self.toggle_view()?,
                 Do::Lock => self.lock()?,
+                Do::Next => self.switch(false)?,
+                Do::Beside => self.gui_key(RIGHT, true)?,
+                Do::Panel => self.gui_key(N, false)?,
+                Do::Bar => self.gui_key(T, false)?,
+                Do::Larger => self.gui_key(PLUS[0], false)?,
+                Do::Pin(app) => self.change_setup(Setup { off_bar: self.setup.off_bar ^ 1 << slot(app), ..self.setup })?,
             }
             Ok((None, Action::None))
+        }
+
+        /// What Left GUI with this key does, and Ctrl.
+        fn gui_key(&mut self, usage: u16, with: bool) -> Result<(), DeskError> {
+            let ctrl = core::mem::replace(&mut self.ctrl, with);
+            let done = self.help_key(usage);
+            self.ctrl = ctrl;
+            done.map(|_| ())
         }
 
         /// WolfEditor hears what was typed.
@@ -7796,6 +7885,7 @@ pub mod desk {
                 TAB => self.toggle_view()?,
                 L => self.lock_or_say()?,
                 N => self.toggle_panel()?,
+                F1 => self.show_keys()?,
                 Y => self.to_question()?,
                 T => {
                     self.close_view(true)?;
@@ -8081,7 +8171,7 @@ pub mod desk {
             let Some((on, zone)) = to else {
                 return SNAP_IDS.into_iter().try_for_each(|id| Ok(self.desktop.set_hidden(id, true)?));
             };
-            self.helper.glide = None;
+            self.end_glide()?;
             self.strips(zone.of(self.work(on)))
         }
 
@@ -8122,8 +8212,8 @@ pub mod desk {
                 }
             }
             let (Some((app, from, to)), 1) = (only, count) else { return Ok(()) };
-            let busy = self.drag.is_some() || self.helper.snap_to.is_some() || self.helper.view.is_some() || self.trying.is_some();
-            if self.setup.ease.calm || busy {
+            let busy = self.drag.is_some() || self.helper.snap_to.is_some() || self.helper.view.is_some() || self.trying.is_some() || self.helper.sliding.is_some();
+            if self.setup.ease.calm || busy || self.helper.motion.still() {
                 return Ok(());
             }
             let (apps, count) = self.bar_apps();
@@ -8133,9 +8223,62 @@ pub mod desk {
                 (bx + x as i32, by, w, height)
             });
             if let (Some(from), Some(to)) = (from.or(button), to.or(button)) {
+                self.end_glide()?;
                 self.helper.glide = Some(Glide::new(from, to, self.now));
+                if self.helper.motion.begin(app) {
+                    // The card stands for it until it is there.
+                    self.helper.veiled = (self.desktop.hidden(app) == Ok(false)).then_some(app);
+                    self.card(from)?;
+                }
             }
             Ok(())
+        }
+
+        /// How far from its place a window is drawn, while its desktop comes
+        /// in.
+        fn aside(&self, app: u32) -> i32 {
+            match self.helper.sliding {
+                Some((on, slip)) if self.home(app).is_ok_and(|home| home == on) => slip.by,
+                _ => 0,
+            }
+        }
+
+        /// Have the card there that a window on its way is drawn as.
+        fn card(&mut self, (x, y, w, h): Area) -> Result<(), DeskError> {
+            let id = SNAP_IDS[0];
+            self.desktop.set_hidden(id, true)?;
+            self.desktop.resize_painted(id, w, h)?;
+            self.desktop.move_to(id, x, y)?;
+            self.desktop.set_hidden(id, false)?;
+            Ok(self.desktop.raise(id)?)
+        }
+
+        /// Nothing is on its way any more: what it stood for is seen.
+        fn end_glide(&mut self) -> Result<(), DeskError> {
+            if self.helper.glide.take().is_none() {
+                return Ok(());
+            }
+            SNAP_IDS.into_iter().try_for_each(|id| self.desktop.set_hidden(id, true))?;
+            self.helper.motion.over();
+            if let Some(app) = self.helper.veiled.take() {
+                for id in [app + FRAME, app] {
+                    let (_, _, width, height) = self.desktop.bounds(id)?;
+                    self.desktop.changed(id, Rect { x: 0, y: 0, width, height })?;
+                }
+                self.desktop.set_margin(app + FRAME, 0)?;
+                self.set_margins()?;
+            }
+            Ok(())
+        }
+
+        /// A desktop comes in from the side it is at.
+        fn slide_in(&mut self, screen: u8, after: bool) {
+            if self.setup.ease.calm || !self.helper.motion.cards() {
+                return;
+            }
+            let wide = self.outputs.area(screen).map_or(0, |area| area.w as i32 / 8);
+            self.helper.sliding = Some((screen, Slip::new(if after { wide } else { -wide }, self.now)));
+            self.desktop.damage_all();
         }
 
         /// Show what moves by itself where it is at `now`.
@@ -8144,14 +8287,28 @@ pub mod desk {
             if self.count_down() {
                 return self.compose(screen);
             }
+            self.helper.motion.follow();
+            if let Some((on, mut slip)) = self.helper.sliding {
+                match slip.step(now) {
+                    Some(true) => self.helper.sliding = Some((on, slip)),
+                    Some(false) => {
+                        self.helper.sliding = None;
+                        self.helper.motion.over();
+                    }
+                    None => return Ok(None),
+                }
+                self.helper.motion.seen();
+                self.desktop.damage_all();
+                return self.compose(screen);
+            }
             let Some(glide) = self.helper.glide.as_mut() else { return Ok(None) };
             match glide.step(now) {
                 Step::Rest => return Ok(None),
-                Step::At(area) => self.strips(area)?,
-                Step::Over => {
-                    self.helper.glide = None;
-                    SNAP_IDS.into_iter().try_for_each(|id| self.desktop.set_hidden(id, true))?;
+                Step::At(area) => {
+                    self.helper.motion.seen();
+                    if self.helper.motion.carded() { self.card(area)? } else { self.strips(area)? }
                 }
+                Step::Over => self.end_glide()?,
             }
             self.compose(screen)
         }
@@ -8278,7 +8435,7 @@ pub mod desk {
             let mut apps = [TERMINAL_ID; APPS.len()];
             let mut count = 0;
             for app in APPS {
-                if count < room && (program(app).is_none() || self.running[slot(app)]) {
+                if count < room && (program(app).is_none() && self.setup.off_bar & 1 << slot(app) == 0 || self.running[slot(app)]) {
                     apps[count] = app;
                     count += 1;
                 }
@@ -9301,7 +9458,9 @@ pub mod desk {
                     line.put(b" \x1b[m ");
                     line.put(notice.as_bytes());
                 }
-                None => line.say(b"\r\n\x1b[2K Alt-Tab switches windows, drag a title bar to move one, Wolf or Left GUI opens the launcher", own),
+                // Until the keys were looked at once, it says how to.
+                None if !self.setup.known => line.say(b"\r\n\x1b[2K Left GUI with F1 shows the keys", own),
+                None => line.put(b"\r\n\x1b[2K"),
             }
             self.status.write(&mut self.desktop, line.as_bytes())?;
             // Its text is not at the window's corner, where `write` takes it
@@ -14150,7 +14309,7 @@ pub mod desk {
             assert!(!desk.launcher_open());
             // The status bar says how to open it.
             let hint = String::from_utf8_lossy(&desk.status().row_text(1)).to_string();
-            assert!(hint.contains("Wolf or Left GUI opens the launcher"), "{hint}");
+            assert!(hint.contains("Left GUI with F1 shows the keys"), "{hint}");
             press(&mut desk, LEFT_GUI, &mut b.screen);
             assert!(desk.launcher_open());
             assert_eq!(desk.focused(), Some(LAUNCHER_ID));
@@ -14238,7 +14397,7 @@ pub mod desk {
             // On its button of the taskbar it can come back.
             let (from, _) = taskbar::span(1, 5, 800);
             right(&mut desk, from as i32 + 8, 600 - 10, &mut b.screen);
-            assert_eq!(labels(&desk), ["WolfMonitor", "Bring up", "Close", "All windows"]);
+            assert_eq!(labels(&desk), ["WolfMonitor", "Bring up", "Close", "Take off the taskbar", "All windows"]);
             press(&mut desk, ENTER, &mut b.screen);
             assert_eq!(desk.state(MONITOR_ID), State::Focused);
             // With the menu key, about the file chosen; Escape leaves it.
@@ -14442,7 +14601,7 @@ pub mod desk {
             let h = h - 6;
             let own = part(&b.screen, (tx, ty), w as usize, h as usize);
             task_view(&mut desk, &mut b.screen);
-            assert_eq!(desk.view_grid().0.percent, 100);
+            assert_eq!(desk.view_grid().0.percent(0), 100);
             let (mx, my) = picture_of(&desk, TERMINAL_ID);
             let corner = (mx - w as i32 / 2, my - (h + 6) as i32 / 2);
             assert!(part(&b.screen, corner, w as usize, h as usize) == own);
@@ -14632,24 +14791,94 @@ pub mod desk {
         }
 
         #[test]
+        fn the_keys_are_shown_and_do_what_they_say() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let hint = |desk: &Desk<'_>| latin5(&desk.status().row_text(1)).trim().to_string();
+            assert_eq!(hint(&desk), "Left GUI with F1 shows the keys");
+            // Whole rows, in both languages.
+            for words in Language::ALL {
+                desk.change_setup(Setup { words, ..desk.setup }).unwrap();
+                chord(&mut desk, &[LEFT_GUI], F1, &mut b.screen);
+                for (row, act) in desk.helper.menu.labels().into_iter().enumerate() {
+                    assert!(launcher_row(&desk, 1 + row).contains(super::words::own(act, words)), "{act}: {:?}", launcher_row(&desk, 1 + row));
+                }
+                press(&mut desk, ESCAPE, &mut b.screen);
+            }
+            desk.change_setup(Setup { words: Language::English, ..desk.setup }).unwrap();
+            chord(&mut desk, &[LEFT_GUI], F1, &mut b.screen);
+            for (row, name) in [(0, "applications"), (2, "all windows"), (6, "notices"), (7, "taskbar"), (9, "lock")] {
+                assert!(launcher_row(&desk, 1 + row).contains(name), "{name}: {:?}", launcher_row(&desk, 1 + row));
+            }
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(!desk.menu_open());
+            // It was looked at: the hint does not come back.
+            assert_eq!((hint(&desk).as_str(), read(&mut desk, "settings.conf").ends_with(b"known=1\n")), ("", true));
+            let screen = &mut b.screen;
+            let mut choose = |desk: &mut Desk<'_>, row: usize| {
+                chord(desk, &[LEFT_GUI], F1, screen);
+                for _ in 0..row { press(desk, DOWN, screen); }
+                press(desk, ENTER_KEY, screen);
+            };
+            let before = desk.focused();
+            choose(&mut desk, 1);
+            assert_ne!(desk.focused(), before);
+            choose(&mut desk, 2);
+            assert!(desk.helper.view.is_some());
+            choose(&mut desk, 6);
+            assert!(desk.helper.view.is_none() && desk.focused() == Some(PANEL_ID));
+            choose(&mut desk, 7);
+            assert_eq!(desk.helper.bar, Some(0));
+            desk.helper.bar = None;
+            let zoom = desk.setup.ease.zoom;
+            choose(&mut desk, 8);
+            assert!(desk.setup.ease.zoom > zoom);
+        }
+
+        #[test]
+        fn an_application_can_leave_the_taskbar() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let shown = |desk: &Desk<'_>| { let (apps, count) = desk.bar_apps(); apps[..count].to_vec() };
+            assert_eq!(shown(&desk), APPS[..5]);
+            for app in [SETTINGS_ID, TERMINAL_ID] {
+                desk.do_act(Do::Pin(app)).unwrap();
+            }
+            // One that runs stays as long as it does.
+            assert_eq!(shown(&desk), [TERMINAL_ID, MONITOR_ID, FILES_ID, EDITOR_ID]);
+            desk.close(TERMINAL_ID).unwrap();
+            assert_eq!(shown(&desk), [MONITOR_ID, FILES_ID, EDITOR_ID]);
+            chord(&mut desk, &[LEFT_GUI], 0x20, &mut b.screen);
+            assert_eq!((desk.focused(), shown(&desk)), (Some(SETTINGS_ID), vec![MONITOR_ID, SETTINGS_ID, FILES_ID, EDITOR_ID]));
+            assert!(read(&mut desk, "settings.conf").ends_with(b"offbar=005\n"));
+            desk.do_act(Do::Pin(TERMINAL_ID)).unwrap();
+            assert_eq!(shown(&desk)[0], TERMINAL_ID);
+        }
+
+        #[test]
         fn an_outline_goes_with_a_window_that_comes_goes_or_fills_a_part() {
             let mut b = bufs();
             let mut desk = open!(1280, 800, b).unwrap();
             desk.start(facts(), &mut b.screen).unwrap();
-            let mut now = 5000;
+            let clock = std::cell::Cell::new(5000);
             // Where the outline is at each tick until it is gone.
-            let mut path = |desk: &mut Desk<'_>, screen: &mut dyn Output| {
+            let path = |desk: &mut Desk<'_>, screen: &mut dyn Output| {
                 let mut path = vec![];
                 loop {
-                    now += 1;
+                    clock.set(clock.get() + 1);
+                    let now = clock.get();
                     desk.step_motion(now, screen).unwrap();
                     let lit = SNAP_IDS.map(|id| !desk.desktop.hidden(id).unwrap());
-                    assert!(lit == [lit[0]; 4]);
+                    // A card, or an outline of four strips.
+                    let card = desk.helper.motion.carded();
+                    assert_eq!(lit[1..], [lit[0] && !card; 3]);
                     if !lit[0] {
                         desk.tell_ticks(now);
                         return path;
                     }
-                    let ((x, y, w, _), (_, _, _, h)) = (desk.window(SNAP_IDS[0]).unwrap(), desk.window(SNAP_IDS[2]).unwrap());
+                    let ((x, y, w, _), (_, _, _, h)) = (desk.window(SNAP_IDS[0]).unwrap(), desk.window(SNAP_IDS[if card { 0 } else { 2 }]).unwrap());
                     path.push((x, y, w, h));
                 }
             };
@@ -14684,8 +14913,39 @@ pub mod desk {
             assert_eq!(path(&mut desk, &mut b.screen), []);
             chord(&mut desk, &[0xe0, LEFT_GUI], RIGHT, &mut b.screen);
             assert_eq!(path(&mut desk, &mut b.screen), []);
+            // They come in from the side their desktop is at, and stand where
+            // they did all the while.
+            let mut sides = vec![];
             chord(&mut desk, &[0xe0, LEFT_GUI], LEFT, &mut b.screen);
-            path(&mut desk, &mut b.screen);
+            let (place, mut at) = (desk.window(TERMINAL_ID + FRAME).unwrap(), desk.now);
+            assert!(desk.wakes().is_some());
+            while desk.helper.sliding.is_some() {
+                sides.push(desk.aside(TERMINAL_ID));
+                at += 1;
+                desk.step_motion(at, &mut b.screen).unwrap();
+                assert_eq!(desk.window(TERMINAL_ID + FRAME).unwrap(), place);
+            }
+            assert!(sides[0] < 0 && sides.is_sorted() && sides.len() > 8 && desk.aside(TERMINAL_ID) == 0, "{sides:?}");
+            let slid = b.screen.clone();
+            desk.desktop.damage_all();
+            desk.compose(&mut b.screen).unwrap();
+            assert!(slid == b.screen);
+            clock.set(clock.get().max(at));
+            desk.tell_ticks(clock.get());
+            // Where only few places are seen in the time it takes, there is
+            // an outline, and then nothing.
+            for level in [2, 2, 1, 1, 0, 0] {
+                assert_eq!(desk.helper.motion.level(), level);
+                taskbar_button(&mut desk, 0, &mut b.screen);
+                assert_eq!((desk.helper.motion.carded(), desk.helper.glide.is_some()), (level == 2, level > 0));
+                clock.set(clock.get() + 40);
+                let now = clock.get();
+                desk.step_motion(now, &mut b.screen).unwrap();
+                desk.tell_ticks(now);
+                assert!(desk.helper.glide.is_none() && desk.helper.veiled.is_none());
+                assert!(SNAP_IDS.iter().all(|&id| desk.desktop.hidden(id) == Ok(true)));
+            }
+            desk.helper.motion = Pace::NEW;
             // None at all if they are not wanted.
             desk.change_setup(Setup { ease: Ease { calm: true, ..Ease::PLAIN }, ..desk.setup }).unwrap();
             assert!(read(&mut desk, "settings.conf").ends_with(b"motion=0\n"));
@@ -16980,7 +17240,7 @@ pub mod desk {
             let status = |desk: &Desk<'_>| String::from_utf8_lossy(&desk.status().row_text(1)).trim_end().to_string();
             let ended = list.borrow()[1];
             desk.process_ended(&ended, false).unwrap();
-            assert!(status(&desk).starts_with(" Alt-Tab switches windows"), "{}", status(&desk));
+            assert!(status(&desk).starts_with(" Left GUI with F1 shows the keys"), "{}", status(&desk));
             while desk.focused() != Some(TERMINAL_ID) {
                 alt_tab(&mut desk, &mut b.screen);
             }
@@ -17002,7 +17262,7 @@ pub mod desk {
             desk.after_processes(60 + NOTICE_TICKS - 1, &mut b.screen).unwrap();
             assert!(status(&desk).contains("Notice"));
             desk.after_processes(60 + NOTICE_TICKS, &mut b.screen).unwrap();
-            assert!(status(&desk).starts_with(" Alt-Tab switches windows"), "{}", status(&desk));
+            assert!(status(&desk).starts_with(" Left GUI with F1 shows the keys"), "{}", status(&desk));
         }
     }
 }

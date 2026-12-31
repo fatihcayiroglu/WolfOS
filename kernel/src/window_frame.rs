@@ -318,6 +318,17 @@ pub fn strip(painter: &mut Painter<'_, '_>, width: u32, height: u32, style: Styl
     painter.fill(0, 0, width, height, style.accent());
 }
 
+/// Draw what a window on its way is seen as: its colours and its sign, with
+/// the ground behind it (ADR-0625).
+pub fn card(painter: &mut Painter<'_, '_>, width: u32, height: u32, sign: wolfos_model::icons::Icon, style: Style) {
+    let t = style.tokens();
+    let radius = style.corner().min(height / 3).min(width / 3);
+    painter.round(0, 0, width, height, radius, wolfos_model::paint::shape::clear(t.surface, 0xd8));
+    painter.ring(0, 0, width, height, radius, (1, style.accent()));
+    let size = (width.min(height) / 3).clamp(12, 72).min(width).min(height);
+    sign.draw(painter, ((width - size) as i32 / 2, (height - size) as i32 / 2), size, (t.soft, style.accent()));
+}
+
 /// Draw a frame's outer edge alone.
 pub fn edge(painter: &mut Painter<'_, '_>, width: u32, height: u32, look: (bool, Style)) {
     painter.round_edge(0, 0, width, height, look.1.corner(), colours(look.0, look.1).edge);

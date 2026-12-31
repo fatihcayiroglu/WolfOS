@@ -22,6 +22,8 @@ pub enum Entry {
     /// The program at this place in the menu's own list.
     Program(usize),
     /// Have somebody else at the machine (ADR-0531).
+    /// Show the keys.
+    Keys,
     SignOut,
     Restart,
     PowerOff,
@@ -30,12 +32,13 @@ pub enum Entry {
 }
 
 /// The menu's entries, top to bottom, with their labels.
-pub const ENTRIES: [(&[u8], Entry); 8] = [
+pub const ENTRIES: [(&[u8], Entry); 9] = [
     (b"WolfTerminal", Entry::App(0)),
     (b"WolfMonitor", Entry::App(1)),
     (b"WolfSettings", Entry::App(2)),
     (b"WolfFiles", Entry::App(3)),
     (b"WolfEditor", Entry::App(4)),
+    (b"Keys", Entry::Keys),
     (b"Sign out", Entry::SignOut),
     (b"Restart", Entry::Restart),
     (b"Power off", Entry::PowerOff),
@@ -54,7 +57,7 @@ pub const COLS: usize = 30;
 /// Columns before a label: the mark of the chosen one, and its sign.
 const INDENT: usize = 5;
 /// The first of the entries that act on the machine, apart from the rest.
-const MACHINE: usize = 5;
+const MACHINE: usize = 6;
 
 /// The row of the text above which they begin, 0 where they are not apart.
 pub fn rule(menu: &Menu) -> usize {
@@ -77,6 +80,7 @@ pub fn sign(menu: &Menu, n: usize) -> Row {
         Entry::App(3) => Icon::Files,
         Entry::App(4) => Icon::Editor,
         Entry::App(_) | Entry::Program(_) => Icon::Program,
+        Entry::Keys => Icon::Keyboard,
         Entry::SignOut => Icon::Leave,
         Entry::Restart => Icon::Restart,
         Entry::PowerOff => Icon::Power,
@@ -160,6 +164,12 @@ impl Menu {
         self.about = acts.len().min(ACTS);
         self.typed = end;
         self.acts[..self.about].copy_from_slice(&acts[..self.about]);
+    }
+
+    /// What it says can be done.
+    #[cfg(test)]
+    pub fn labels(&self) -> Vec<&'static str> {
+        self.acts[..self.about].to_vec()
     }
 
     /// Whether it is about something.
@@ -426,11 +436,12 @@ mod tests {
         assert_eq!(menu.click(0, 5), Choice::None, "the heading");
         assert_eq!(menu.click(4, 5), Choice::Chosen(Entry::App(3)));
         assert_eq!(menu.click(5, 5), Choice::Chosen(Entry::App(4)));
-        assert_eq!(menu.click(6, 5), Choice::Chosen(Entry::SignOut));
-        assert_eq!(menu.click(7, 5), Choice::Chosen(Entry::Restart));
-        assert_eq!(menu.selected, 6);
+        assert_eq!(menu.click(6, 5), Choice::Chosen(Entry::Keys));
+        assert_eq!(menu.click(7, 5), Choice::Chosen(Entry::SignOut));
+        assert_eq!(menu.click(8, 5), Choice::Chosen(Entry::Restart));
+        assert_eq!(menu.selected, 7);
         assert_eq!(menu.click(ROWS, 5), Choice::None);
-        assert_eq!(menu.selected, 6);
+        assert_eq!(menu.selected, 7);
         assert_eq!(menu.click(1, 5), Choice::Chosen(Entry::App(0)));
         // The pointer alone only marks an entry.
         assert!(menu.point(3) && !menu.point(3) && !menu.point(0) && !menu.point(ROWS));
@@ -451,7 +462,7 @@ mod tests {
         assert!(ENTRIES.iter().all(|(label, _)| label.len() + INDENT <= COLS));
         // Too small a buffer is refused, not cut.
         assert_eq!(menu.text(&mut out[..n - 1]), None);
-        assert!(matches!(ENTRIES[MACHINE].1, Entry::SignOut) && matches!(ENTRIES[MACHINE - 1].1, Entry::App(_)));
+        assert!(matches!(ENTRIES[MACHINE].1, Entry::SignOut) && matches!(ENTRIES[MACHINE - 1].1, Entry::Keys));
         // Every entry is reachable and distinct.
         let entries: Vec<Entry> = ENTRIES.iter().map(|e| e.1).collect();
         for (i, a) in entries.iter().enumerate() {
@@ -504,7 +515,7 @@ mod tests {
         menu.key(LEFT, true);
         for _ in 0..12 { menu.key(DOWN, true); }
         assert_eq!((labels(&menu).len(), labels(&menu).last().unwrap().as_str()), (SHOWN, "own09"));
-        assert_eq!(menu.click(1, 5), Choice::Chosen(Entry::Program(6)));
+        assert_eq!(menu.click(1, 5), Choice::Chosen(Entry::Program(5)));
         for words in Language::ALL {
             menu.words = words;
             assert!(menu.tab_at(2).1 <= COLS);
