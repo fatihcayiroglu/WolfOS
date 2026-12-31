@@ -1,4 +1,4 @@
-//! Installing and removing packages of Debian (ADR-0571), kept in the way dpkg does it:
+//! Installing and removing packages of Debian (ADR-0571) and Fedora (ADR-0577), kept in the way dpkg does it:
 //! `/var/lib/dpkg/status` and `info/NAME.list`. Paths there are without links in them, so
 //! that a file has one name and one owner.
 //!
@@ -13,8 +13,10 @@ use alloc::{
 };
 
 use crate::{
+    elf, libraries,
     package::{self, Piece, Tar, Words},
     path,
+    rpm::{self, Cpio, Want},
     unpack::{self, How},
 };
 
@@ -25,6 +27,8 @@ pub trait Root {
     /// The path without links in the folders it is in, and if `last`, itself.
     fn real(&mut self, path: &str, last: bool) -> Result<String, u64>;
     fn read(&mut self, path: &str) -> Option<Vec<u8>>;
+    /// Whether a file begins with so many bytes, and which.
+    fn head(&mut self, path: &str, to: &mut [u8]) -> bool;
     fn names(&mut self, folder: &str) -> Vec<String>;
     /// A file that is written from the front, and is there with `end`, in place of the
     /// file or link that was.
@@ -100,7 +104,7 @@ pub struct Installed(BTreeMap<String, Words>);
 impl Installed {
     pub fn read(root: &mut dyn Root) -> Self {
         let text = root.read(STATUS).and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_default();
-        Self(package::paragraphs(&text).into_iter().filter_map(|words| Some((words.get("Package").filter(|name| package::is_name(name))?.clone(), words))).collect())
+        Self(package::paragraphs(&text).into_iter().filter_map(|words| Some((words.get("Package").filter(|name| rpm::is_name(name))?.clone(), words))).collect())
     }
     fn write(&self, root: &mut dyn Root) -> Result<(), No> {
         put(root, STATUS, self.0.values().map(package::written).collect::<String>().as_bytes())
@@ -153,10 +157,35 @@ pub struct Package {
     /// Whether it has programs of its own to run before or after.
     pub scripts: bool,
     data: (u64, u64, How),
+    /// Whether its files come as `cpio` and not as `tar`.
+    is_rpm: bool,
     /// In the order they come.
     things: Vec<(String, Thing)>,
 }
 pub type From<'a> = unpack::From<'a>;
+
+/// The files of a package, in either form.
+enum Files {
+    Tar(Tar),
+    Cpio(Cpio),
+}
+impl Files {
+    fn new(is_rpm: bool) -> Self {
+        if is_rpm { Self::Cpio(Cpio::default()) } else { Self::Tar(Tar::default()) }
+    }
+    fn give(&mut self, bytes: &[u8], each: &mut dyn FnMut(Piece<'_>) -> bool) -> bool {
+        match self {
+            Self::Tar(tar) => tar.give(bytes, each),
+            Self::Cpio(cpio) => cpio.give(bytes, each),
+        }
+    }
+    fn is_whole(&self) -> bool {
+        match self {
+            Self::Tar(tar) => tar.is_whole(),
+            Self::Cpio(cpio) => cpio.is_whole(),
+        }
+    }
+}
 
 impl Package {
     pub fn name(&self) -> &str {
@@ -171,6 +200,11 @@ impl Package {
     }
 
     pub fn open(from: From<'_>, size: u64) -> Result<Self, No> {
+        let mut begin = [0; 4];
+        if from(0, &mut begin) && rpm::is_rpm(&begin) {
+            let rpm::Opened { words, settings, scripts, data } = rpm::open(from, size)?;
+            return Self { words, settings: settings.into_iter().collect(), scripts, data, is_rpm: true, things: Vec::new() }.with_things(from);
+        }
         let parts = package::parts(from, size).ok_or(No::Damaged)?;
         let part = |begins: &str| parts.iter().find_map(|(name, at, long)| name.strip_prefix(begins).filter(|rest| rest.is_empty() || rest.starts_with('.')).and_then(|_| Some((*at, *long, How::of(name)?))));
         if parts.first().is_none_or(|part| part.0 != "debian-binary") {
@@ -209,12 +243,15 @@ impl Package {
         }
         let settings = text("/conffiles").unwrap_or_default().lines().filter(|line| line.starts_with('/')).map(|line| line.trim_end().into()).collect();
         let scripts = ["/preinst", "/postinst", "/prerm", "/postrm", "/config"].iter().any(|name| told.contains_key(*name));
-
+        Self { words, settings, scripts, data, is_rpm: false, things: Vec::new() }.with_things(from)
+    }
+    /// Look at all its files, and whether they can be beside each other.
+    fn with_things(mut self, from: From<'_>) -> Result<Self, No> {
         let mut things: Vec<(String, Thing)> = Vec::new();
         let mut kinds: BTreeMap<String, bool> = BTreeMap::new();
-        let mut tar = Tar::default();
-        unpack::unpack(from, data.0, data.1, data.2, &mut |bytes| {
-            tar.give(bytes, &mut |piece| {
+        let mut files = Files::new(self.is_rpm);
+        unpack::unpack(from, self.data.0, self.data.1, self.data.2, &mut |bytes| {
+            files.give(bytes, &mut |piece| {
                 let (name, thing) = match piece {
                     Piece::Bytes(_) => return true,
                     Piece::Folder(name) => (name, Thing::Folder),
@@ -245,24 +282,27 @@ impl Package {
                 fits && is_new
             })
         })
-        .filter(|()| tar.is_whole())
+        .filter(|()| files.is_whole())
         .ok_or(No::Damaged)?;
         // A folder after what is in it would say it was a file.
-        if things.iter().any(|(name, thing)| *thing != Thing::Folder && things.iter().any(|(other, _)| other.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('/')))) {
+        let has_inside = |name: &str| kinds.range(format!("{name}/")..).next().is_some_and(|(other, _)| other.strip_prefix(name).is_some_and(|rest| rest.starts_with('/')));
+        if things.iter().any(|(name, thing)| *thing != Thing::Folder && has_inside(name)) {
             return Err(No::Damaged);
         }
-        Ok(Self { words, settings, scripts, data, things })
+        self.things = things;
+        Ok(self)
     }
 }
 
 /// Whether these can be installed together with what is there; in the order they are given.
-pub fn check(packages: &[Package], installed: &Installed) -> Result<(), No> {
+pub fn check(root: &mut dyn Root, packages: &[Package], installed: &Installed) -> Result<(), No> {
     let after = || packages.iter().map(|package| &package.words).chain(installed.0.values().filter(|words| Installed::is_whole(words) && !packages.iter().any(|package| package.name() == words["Package"])));
     let mut missing = Vec::new();
     for package in packages {
         for key in ["Pre-Depends", "Depends"] {
             missing.extend(package.words.get(key).into_iter().flat_map(|wants| package::missing(wants, &|name| versions(after(), name))));
         }
+        missing.extend(unmet(&package.words, &mut Seen { root: &mut *root, all: after().collect(), packages, gone: &BTreeSet::new() }));
     }
     if !missing.is_empty() {
         missing.sort();
@@ -277,8 +317,71 @@ pub fn check(packages: &[Package], installed: &Installed) -> Result<(), No> {
                 return Err(No::Against(format!("{}: {words}", one["Package"])));
             }
         }
+        let others = || after().filter(|other| other["Package"] != one["Package"]);
+        let is_against = |want: &Want<'_>| provided(others(), want);
+        let is_replaced = |want: &Want<'_>| others().any(|other| other["Package"] == want.name && want.takes(other.get("Version").map(String::as_str)));
+        let field = |key| one.get(key).into_iter().flat_map(|field| rpm::wants(field));
+        if let Some(want) = field(rpm::AGAINST).find(is_against).or_else(|| field(rpm::IN_PLACE_OF).find(is_replaced)) {
+            return Err(No::Against(format!("{}: {want}", one["Package"])));
+        }
     }
     Ok(())
+}
+
+/// Whether one of these gives what is wanted, by its name or as something it provides.
+fn provided<'a>(mut all: impl Iterator<Item = &'a Words>, want: &Want<'_>) -> bool {
+    all.any(|words| {
+        words.get(rpm::GIVES).is_some_and(|field| rpm::wants(field).any(|gives| gives.name == want.name && want.takes(Some(gives.version).filter(|version| !version.is_empty()))))
+            || versions(core::iter::once(words), want.name).iter().any(|version| want.takes(version.as_deref()))
+    })
+}
+/// Where a package of Fedora finds what it needs: what other packages say, and, as those
+/// of Debian do not name libraries, the files there are.
+struct Seen<'a> {
+    root: &'a mut dyn Root,
+    all: Vec<&'a Words>,
+    /// Those that are not installed yet.
+    packages: &'a [Package],
+    /// Files that will not be there.
+    gone: &'a BTreeSet<String>,
+}
+impl Seen<'_> {
+    /// The file at a path, without links, if it stays.
+    fn file(&mut self, path: &str) -> Option<String> {
+        let (named, real) = (self.root.real(path, false).ok()?, self.root.real(path, true).ok()?);
+        (self.root.kind(&real).is_some() && !self.gone.contains(&named) && !self.gone.contains(&real)).then_some(real)
+    }
+    /// The versions of its functions that a library has, if it is there.
+    fn library(&mut self, name: &str) -> Option<Vec<String>> {
+        let file = libraries::folders(self.root).iter().find_map(|folder| self.file(&format!("{folder}/{name}")))?;
+        Some(elf::versions(&self.root.read(&file)?).into_iter().map(String::from).collect())
+    }
+    fn has(&mut self, want: &Want<'_>) -> bool {
+        if want.name.starts_with("rpmlib(") {
+            return rpm::is_known(want.name);
+        }
+        if provided(self.all.iter().copied(), want) {
+            return true;
+        }
+        if want.name.starts_with('/') {
+            // A package may name it by the other name of a folder that has two.
+            let one = |path: &str| TWICE.iter().find_map(|(name, to)| path.strip_prefix(name).filter(|rest| rest.starts_with('/')).map(|rest| format!("/{to}{rest}"))).unwrap_or_else(|| path.into());
+            let name = one(want.name);
+            return self.packages.iter().any(|package| package.things.iter().any(|(path, _)| one(path) == name)) || self.file(want.name).is_some();
+        }
+        if want.name == "rtld(GNU_HASH)" {
+            return self.file("/lib64/ld-linux-x86-64.so.2").is_some();
+        }
+        if want.name == "glibc" {
+            // Debian's has another name; which it is, its functions say.
+            return self.library("libc.so.6").is_some_and(|all| all.iter().filter_map(|version| version.strip_prefix("GLIBC_")).filter(|version| version.starts_with(|c: char| c.is_ascii_digit())).max_by(|a, b| rpm::compare(a, b)).is_some_and(|version| want.takes(Some(version))));
+        }
+        rpm::library(want.name).is_some_and(|(name, version)| self.library(name).is_some_and(|all| version.is_none_or(|version| all.iter().any(|own| own == version))))
+    }
+}
+/// What such a package needs that is not there.
+fn unmet(words: &Words, seen: &mut Seen<'_>) -> Vec<String> {
+    words.get(rpm::NEEDS).into_iter().flat_map(|field| rpm::wants(field)).filter(|want| rpm::is_met(*want, &mut |want| seen.has(&want)) != Some(true)).map(|want| want.to_string()).collect()
 }
 
 /// What went otherwise than one might think.
@@ -369,9 +472,9 @@ pub fn install(root: &mut dyn Root, installed: &mut Installed, package: &Package
     let mut problem = None;
     let mut open: Option<(String, u64)> = None;
     let whole = package.size();
-    let mut tar = Tar::default();
+    let mut files = Files::new(package.is_rpm);
     let went = unpack::unpack(from, package.data.0, package.data.1, package.data.2, &mut |bytes| {
-        tar.give(bytes, &mut |piece| {
+        files.give(bytes, &mut |piece| {
             let mut one = |piece: Piece<'_>| -> Result<(), No> {
                 if let Piece::Bytes(bytes) = piece {
                     let Some((path, left)) = &mut open else { return Err(No::Damaged) };
@@ -457,7 +560,7 @@ pub fn install(root: &mut dyn Root, installed: &mut Installed, package: &Package
     if let Some(why) = problem {
         return Err(why);
     }
-    if went.is_none() || !tar.is_whole() || count != package.things.len() {
+    if went.is_none() || !files.is_whole() || count != package.things.len() {
         return Err(No::Damaged);
     }
 
@@ -507,13 +610,17 @@ fn take_away(root: &mut dyn Root, path: &str, own: &BTreeSet<&String>, others: &
 /// Take a package away; the settings that the person changed stay and are said.
 pub fn remove(root: &mut dyn Root, installed: &mut Installed, name: &str) -> Result<Notes, No> {
     let Some(words) = installed.0.get(name).cloned() else { return Err(No::NotThere(name.into())) };
+    let own: BTreeSet<String> = listed(root, name).into_iter().collect();
     let rest = || installed.0.values().filter(|words| words["Package"] != name && Installed::is_whole(words));
     let needed: Vec<String> = rest().filter(|other| {
         ["Pre-Depends", "Depends"].iter().filter_map(|key| other.get(*key)).any(|wants| {
             // Only what is missing by this one's going.
             let with = |want: &str| versions(installed.0.values(), want);
             package::missing(wants, &|want| versions(rest(), want)).len() > package::missing(wants, &with).len()
-        })
+        }) || {
+            let mut without = |gone: &BTreeSet<String>, all| unmet(other, &mut Seen { root: &mut *root, all, packages: &[], gone }).len();
+            other.contains_key(rpm::NEEDS) && without(&own, rest().collect()) > without(&BTreeSet::new(), installed.0.values().collect())
+        }
     }).map(|other| other["Package"].clone()).collect();
     if !needed.is_empty() {
         return Err(No::Needed(needed));
@@ -702,6 +809,9 @@ mod tests {
         fn read(&mut self, path: &str) -> Option<Vec<u8>> {
             if let At::File(bytes) = self.all.get(path)? { Some(bytes.clone()) } else { None }
         }
+        fn head(&mut self, path: &str, to: &mut [u8]) -> bool {
+            self.read(path).and_then(|bytes| Some(to.copy_from_slice(bytes.get(..to.len())?))).is_some()
+        }
         fn names(&mut self, folder: &str) -> Vec<String> {
             let folder = format!("{folder}/");
             self.all.keys().filter_map(|path| path.strip_prefix(&folder)).map(String::from).collect()
@@ -779,7 +889,7 @@ mod tests {
     fn put_all(disk: &mut Disk, all: &[&[u8]]) -> Result<Vec<Notes>, No> {
         let packages = all.iter().map(|bytes| Package::open(&mut from(bytes), bytes.len() as u64)).collect::<Result<Vec<_>, _>>()?;
         let mut installed = Installed::read(disk);
-        check(&packages, &installed)?;
+        check(disk, &packages, &installed)?;
         packages.iter().zip(all).map(|(package, bytes)| {
             let mut last = 0;
             let notes = install(disk, &mut installed, package, &mut from(bytes), &mut |done, all| {
@@ -902,6 +1012,51 @@ mod tests {
         assert_eq!(disk.text("/usr/bin/a"), "b");
         assert_eq!(put_all(&mut disk, &[&other("cc", "Provides: dd\nConflicts: dd\n", &[])]).map(|all| all.len()), Ok(1));
         assert_eq!(put_all(&mut disk, &[&other("ee", "Provides: dd\n", &[])]), Err(No::Against("cc: dd".into())));
+    }
+
+    #[test]
+    fn packages_of_fedora_come_and_go() {
+        use rpm::tests::Made;
+        // The library that this test itself uses stands for the one there is.
+        let own = std::fs::read("/lib/x86_64-linux-gnu/libc.so.6").or_else(|_| std::fs::read("/lib64/libc.so.6")).unwrap();
+        for packed in ["gzip", "xz", "zstd"] {
+            let mut disk = Disk::default();
+            for folder in ["/usr", "/usr/lib", "/usr/lib/x86_64-linux-gnu"] {
+                disk.all.insert(folder.into(), At::Folder);
+            }
+            disk.all.insert("/usr/lib/x86_64-linux-gnu/libc.so.6".into(), At::File(own.clone()));
+            let elf = "\u{7f}ELF\u{2}\u{1}\u{1}\0\0\0\0\0\0\0\0\0\u{3}\0\u{3e}\0";
+            let lib = Made { name: "Wolf_libs", version: "2.0-1.fc40", gives: "= 2.0-1.fc40 Wolf_libs\n* * libwolf.so.2()(64bit)", packed, ..Made::default() }.with(&[("usr/lib64/libwolf.so.2.0", elf), ("usr/lib64/libwolf.so.2", "->libwolf.so.2.0")]);
+            let needs = "* * libwolf.so.2()(64bit)\n>= 2.17 glibc\n* * libc.so.6(GLIBC_2.14)(64bit)\n* * (Wolf_libs < 3 or other)\n* * /usr/bin/wolf2\n<= 4.0-1 rpmlib(CompressedFileNames)";
+            let tool = Made { name: "wolf", version: "2.0-1", needs, settings: &["/etc/wolf"], packed, ..Made::default() }.with(&[("bin/wolf", "=bin/wolf2"), ("bin/wolf2", "tool"), ("etc/wolf", "a = 1")]);
+            assert_eq!(put_all(&mut disk, &[&tool]), Err(No::Missing(vec!["(Wolf_libs < 3 or other)".into(), "libwolf.so.2()(64bit)".into()])));
+            assert_eq!(put_all(&mut disk, &[&tool, &lib]), Ok(vec![Notes::default(), Notes::default()]), "{packed}");
+            libraries::renew(&mut disk).unwrap();
+            assert_eq!([disk.text("/usr/bin/wolf"), disk.text("/bin/wolf2"), disk.text("/lib64/libwolf.so.2")], ["tool", "tool", elf]);
+            let list = disk.read("/etc/ld.so.cache").unwrap();
+            assert!(list.windows(24).any(|part| part == b"/usr/lib64/libwolf.so.2\0"));
+
+            // What functions a library has is known from itself.
+            let asks = |needs| Made { name: "asks", needs, ..Made::default() }.with(&[]);
+            assert_eq!(put_all(&mut disk, &[&asks("* * libc.so.6(GLIBC_9.99)(64bit)\n>= 9.99 glibc\n* * rpmlib(Other)\n* * /usr/bin/none\n> 2.0 Wolf_libs")]).map_err(|no| if let No::Missing(all) = no { all.len() } else { 0 }), Err(5));
+            let against = Made { name: "asks", against: "< 3 Wolf_libs", ..Made::default() }.with(&[]);
+            assert_eq!(put_all(&mut disk, &[&against]), Err(No::Against("asks: Wolf_libs < 3".into())));
+            let instead = Made { name: "asks", in_place_of: "<= 2.0-1 wolf", ..Made::default() }.with(&[]);
+            assert_eq!(put_all(&mut disk, &[&instead]), Err(No::Against("asks: wolf <= 2.0-1".into())));
+
+            let mut installed = Installed::read(&mut disk);
+            assert_eq!(installed.all().collect::<Vec<_>>(), [("Wolf_libs", "2.0-1.fc40", true), ("wolf", "2.0-1", true)]);
+            assert_eq!(remove(&mut disk, &mut installed, "Wolf_libs"), Err(No::Needed(vec!["wolf".into()])));
+            // A package of Debian can stand beside them, and be asked for one.
+            put_all(&mut disk, &[&package("Package: deb\nVersion: 1\nArchitecture: all\nDepends: wolf (>= 2)\n", &[], &[("usr/share/deb", "x")], "")]).unwrap();
+            let mut installed = Installed::read(&mut disk);
+            assert_eq!(remove(&mut disk, &mut installed, "wolf"), Err(No::Needed(vec!["deb".into()])));
+            for name in ["deb", "wolf", "Wolf_libs"] {
+                assert_eq!(remove(&mut disk, &mut installed, name), Ok(Notes::default()));
+            }
+            libraries::renew(&mut disk).unwrap();
+            assert!(!disk.read("/etc/ld.so.cache").unwrap().windows(7).any(|part| part == b"libwolf") && !disk.all.contains_key("/etc/wolf") && !disk.all.contains_key("/usr/lib64/libwolf.so.2"));
+        }
     }
 
     #[test]
