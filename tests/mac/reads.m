@@ -184,6 +184,29 @@ extern NSString *const NSLocaleCountryCode, *const NSLocaleLanguageCode;
 - (void)addObject:(id)one;
 - (void)removeObject:(id)one;
 @end
+@interface NSXMLParser : NSObject
+- (id)initWithData:(NSData *)data;
+- (void)setDelegate:(id)to;
+- (void)setShouldProcessNamespaces:(BOOL)does;
+- (void)setShouldReportNamespacePrefixes:(BOOL)does;
+- (BOOL)parse;
+- (void)abortParsing;
+- (NSError *)parserError;
+- (NSInteger)lineNumber;
+- (NSInteger)columnNumber;
+@end
+@interface NSPersonNameComponents : NSObject
+- (void)setGivenName:(NSString *)name;
+- (void)setFamilyName:(NSString *)name;
+- (void)setNickname:(NSString *)name;
+@end
+@interface NSPersonNameComponentsFormatter : NSObject
++ (NSString *)localizedStringFromPersonNameComponents:(id)person style:(NSInteger)style options:(NSUInteger)how;
+@end
+@interface NSData (Lent)
++ (id)dataWithBytes:(const void *)at length:(NSUInteger)count;
+- (id)initWithBytesNoCopy:(void *)at length:(NSUInteger)count deallocator:(void (^)(void *, NSUInteger))end;
+@end
 @interface NSOrderedSet : NSObject
 - (NSUInteger)countByEnumeratingWithState:(void *)state objects:(id *)room count:(NSUInteger)most;
 + (id)orderedSetWithArray:(NSArray *)all;
@@ -584,6 +607,71 @@ static void drawn(void)
     free(said);
 }
 
+/* Writes down what it is told. */
+@interface Hearer : NSObject {
+@public
+    NSMutableString *said;
+    NSString *stop;
+}
+@end
+@implementation Hearer
+- (void)parserDidStartDocument:(NSXMLParser *)parser { (void)parser; said = [NSMutableString new]; }
+- (void)parserDidEndDocument:(NSXMLParser *)parser { (void)parser; [said appendString:@"."]; }
+- (void)parser:(NSXMLParser *)parser didStartElement:(NSString *)name namespaceURI:(NSString *)space qualifiedName:(NSString *)full attributes:(NSDictionary *)all
+{
+    [said appendFormat:@"<%@ %@ %@ %lu %@>", name, space, full, [all count], all[@"n"]];
+    if (SAME(name, stop))
+        [parser abortParsing];
+}
+- (void)parser:(NSXMLParser *)parser didEndElement:(NSString *)name namespaceURI:(NSString *)space qualifiedName:(NSString *)full { (void)parser, (void)space, (void)full; [said appendFormat:@"</%@>", name]; }
+- (void)parser:(NSXMLParser *)parser foundCharacters:(NSString *)words { (void)parser; [said appendString:words]; }
+- (void)parser:(NSXMLParser *)parser didStartMappingPrefix:(NSString *)prefix toURI:(NSString *)to { (void)parser; [said appendFormat:@"[%@=%@]", prefix, to]; }
+- (void)parser:(NSXMLParser *)parser didEndMappingPrefix:(NSString *)prefix { (void)parser; [said appendFormat:@"[/%@]", prefix]; }
+- (void)parser:(NSXMLParser *)parser parseErrorOccurred:(NSError *)wrong { [said appendFormat:@"!%ld at %ld,%ld", (long)[wrong code], (long)[parser lineNumber], (long)[parser columnNumber]]; }
+@end
+
+static NSString *xml(const char *text, BOOL spaces, NSString *stop, BOOL *good)
+{
+    Hearer *to = OWN([Hearer new]);
+    to->stop = stop;
+    NSXMLParser *parser = OWN([[NSXMLParser alloc] initWithData:[NSData dataWithBytes:text length:strlen(text)]]);
+    [parser setDelegate:to];
+    [parser setShouldProcessNamespaces:spaces];
+    [parser setShouldReportNamespacePrefixes:spaces];
+    *good = [parser parse];
+    MUST(*good == ![parser parserError] && (!stop || [[parser parserError] code] == 512));
+    return OWN(to->said);
+}
+
+static void marked(void)
+{
+    BOOL good;
+    const char *den = "<den xmlns='urn:den' xmlns:w='urn:wolf' n='1'><w:wolf n='&amp;2'>a &lt; b<![CDATA[ & c]]></w:wolf><in xmlns=''/></den>";
+    MUST(SAME(xml(den, YES, nil, &good), @"[=urn:den][w=urn:wolf]<den urn:den den 1 1><wolf urn:wolf w:wolf 1 &2>a < b & c</wolf>[=]<in  in 0 (null)></in>[/]</den>[/w][/].") && good);
+    MUST(SAME(xml("<w:a n='x' xmlns:w='u'>é</w:a>", NO, nil, &good), @"<w:a (null) (null) 2 x>é</w:a>.") && good);
+    MUST(SAME(xml("<a>\n<b n='1'></a>", NO, nil, &good), @"<a (null) (null) 0 (null)>\n<b (null) (null) 1 1>!76 at 2,13") && !good);
+    MUST(SAME(xml("<a><b/><c/></a>", NO, @"b", &good), @"<a (null) (null) 0 (null)><b (null) (null) 0 (null)>") && !good);
+
+    NSPersonNameComponents *wolf = OWN([NSPersonNameComponents new]);
+    [wolf setGivenName:@"Ada"];
+    [wolf setFamilyName:@"Wolf"];
+    [wolf setNickname:@"Addie"];
+    MUST(SAME([NSPersonNameComponentsFormatter localizedStringFromPersonNameComponents:wolf style:0 options:0], @"Ada Wolf"));
+    MUST(SAME([NSPersonNameComponentsFormatter localizedStringFromPersonNameComponents:wolf style:1 options:0], @"Addie"));
+    MUST(SAME([NSPersonNameComponentsFormatter localizedStringFromPersonNameComponents:wolf style:4 options:0], @"AW") && SAME(wolf, OWN([wolf copy])));
+
+    /* Memory that is lent is given back once, when nobody needs it. */
+    static char lent[4] = "wolf";
+    __block int back = 0;
+    @autoreleasepool {
+        NSData *data = OWN([[NSData alloc] initWithBytesNoCopy:lent length:4 deallocator:^(void *at, NSUInteger count) { back += at == lent && count == 4; }]);
+        MUST([data length] == 4 && !back && !memcmp([data bytes], "wolf", 4));
+    }
+    MUST(back == 1);
+    extern void (^const NSDataDeallocatorFree)(void *, NSUInteger);
+    MUST([OWN([[NSData alloc] initWithBytesNoCopy:memset(malloc(9), 7, 9) length:9 deallocator:NSDataDeallocatorFree]) length] == 9);
+}
+
 int main(void)
 {
     NSAutoreleasePool *pool = [NSAutoreleasePool new];
@@ -595,6 +683,7 @@ int main(void)
     days();
     gathered();
     drawn();
+    marked();
     [pool drain];
     printf("reads: all is as it should be\n");
     return 62;

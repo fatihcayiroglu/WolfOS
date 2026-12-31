@@ -38,7 +38,7 @@ names! {
         fmodf frexp hypot hypotf ilogb j0 j1 jn ldexp ldexpf lgamma lgamma_r lgammaf log log10 log10f log1p log1pf log2 log2f logb logf lrint
         lround modf modff nearbyint nextafter nextafterf nexttoward pow powf remainder remainderf rint rintf round roundf scalb scalbln sin
         sinf sinh sinhf sqrt sqrtf tan tanf tanh tanhf tgamma tgammaf trunc truncf y0 y1 yn]
-    [old asl_close asl_free asl_new asl_open asl_send asl_set getxattr fgetxattr lchmod listxattr flistxattr removexattr fremovexattr setxattr fsetxattr]
+    [old asl_close asl_free asl_log asl_new asl_open asl_send asl_set getxattr fgetxattr lchmod listxattr flistxattr removexattr fremovexattr setxattr fsetxattr]
     [memory aligned_alloc calloc free malloc malloc_size posix_memalign realloc reallocf valloc]
     [lookup
         freeaddrinfo gai_strerror getaddrinfo gethostbyname getnameinfo inet_addr inet_aton inet_ntoa inet_ntop inet_pton]
@@ -154,6 +154,7 @@ names! {
     "__Exit" process::exit_now;
     "_quick_exit" process::exit_now;
     "___cxa_atexit" process::cxa_atexit;
+    "_atexit_b" process::atexit_block;
     "___cxa_finalize" process::cxa_finalize;
     "___assert_rtn" process::assert_failed;
     "___stack_chk_fail" process::stack_smashed;
