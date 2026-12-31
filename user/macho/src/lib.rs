@@ -24,6 +24,7 @@ pub mod base64;
 pub mod calls;
 pub mod plist;
 pub mod unwind;
+pub mod xml;
 
 /// A number of N bytes, little end first.
 macro_rules! word {

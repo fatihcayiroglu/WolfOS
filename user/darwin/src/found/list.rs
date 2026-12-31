@@ -41,8 +41,25 @@ impl Drop for List {
     }
 }
 #[derive(Default)]
-struct Bytes(RefCell<Vec<u8>>);
+struct Bytes(RefCell<Vec<u8>>, RefCell<Option<Lent>>);
 keeps!(Bytes);
+/// The program's own memory, of which bytes were made, and what gives it back:
+/// `free`, or a block. The program may use it as long as those bytes are there.
+struct Lent {
+    at: *mut u8,
+    count: usize,
+    end: Id,
+}
+impl Drop for Lent {
+    fn drop(&mut self) {
+        if self.end.is_null() {
+            crate::memory::free(self.at);
+        } else {
+            crate::block::call_two(self.end, self.at as usize, self.count);
+            objc::release(self.end);
+        }
+    }
+}
 #[derive(Default)]
 struct Walk {
     of: RefCell<Vec<Id>>,
@@ -118,7 +135,7 @@ pub const CLASSES: &[Own] = &[
     }, class_does: &[] },
     Own { name: "NSEnumerator", parent: "NSObject", keeps: keeping::<Walk>(), does: does! { "nextObject" next; "allObjects" rest; "countByEnumeratingWithState:objects:count:" walk_through; }, class_does: &[] },
     Own { name: "NSData", parent: "NSObject", keeps: keeping::<Bytes>(), does: does! {
-        "length" bytes_count; "bytes" bytes_at; "initWithBytes:length:" bytes_init; "initWithBytesNoCopy:length:" bytes_init_taken; "initWithBytesNoCopy:length:freeWhenDone:" bytes_init_maybe;
+        "length" bytes_count; "bytes" bytes_at; "initWithBytes:length:" bytes_init; "initWithBytesNoCopy:length:" bytes_init_taken; "initWithBytesNoCopy:length:freeWhenDone:" bytes_init_maybe; "initWithBytesNoCopy:length:deallocator:" bytes_init_lent;
         "initWithData:" bytes_init_data; "initWithContentsOfFile:" bytes_init_file; "getBytes:" bytes_give_all; "getBytes:length:" bytes_give; "getBytes:range:" bytes_give_range; "subdataWithRange:" bytes_within;
         "isEqual:" bytes_equal; "isEqualToData:" bytes_equal; "hash" bytes_count; "copyWithZone:" bytes_copy; "mutableCopyWithZone:" bytes_mutable_copy; "description" bytes_description;
         "writeToFile:atomically:" bytes_write;
@@ -893,9 +910,33 @@ extern "C" fn bytes_init(object: Id, _: Sel, at: *const u8, count: usize) -> Id 
 extern "C" fn bytes_init_maybe(object: Id, name: Sel, at: *mut u8, count: usize, free: bool) -> Id {
     bytes_init(object, name, at, count);
     if free {
-        crate::memory::free(at);
+        *kept::<Bytes>(object).1.borrow_mut() = Some(Lent { at, count, end: null_mut() });
     }
     object
+}
+extern "C" fn bytes_init_lent(object: Id, name: Sel, at: *mut u8, count: usize, end: Id) -> Id {
+    bytes_init(object, name, at, count);
+    if !end.is_null() {
+        *kept::<Bytes>(object).1.borrow_mut() = Some(Lent { at, count, end: crate::block::copy(end) });
+    }
+    object
+}
+extern "C" fn lent_free(_: Id, at: *mut u8, _: usize) {
+    crate::memory::free(at);
+}
+extern "C" fn lent_unmap(_: Id, at: *mut u8, count: usize) {
+    let _ = sys!(11, at as u64, count as u64);
+}
+/// `NSDataDeallocator…`: blocks that say how memory is given back.
+fn deallocator(name: &str) -> Option<*const ()> {
+    static ALL: crate::lock::Shared<[usize; 2]> = crate::lock::Shared::new([0; 2]);
+    let which = usize::from(name != "_NSDataDeallocatorFree");
+    let does: [extern "C" fn(Id, *mut u8, usize); 2] = [lent_free, lent_unmap];
+    let mut all = ALL.take();
+    if all[which] == 0 {
+        all[which] = crate::block::plain(does[which] as *const () as usize) as usize;
+    }
+    Some(super::value(all[which] as Id))
 }
 extern "C" fn bytes_init_taken(object: Id, name: Sel, at: *mut u8, count: usize) -> Id {
     bytes_init_maybe(object, name, at, count, true)
@@ -1370,6 +1411,7 @@ extern "C" fn cf_data_add(object: Id, at: *const u8, count: isize) {
 
 pub fn find_name(name: &str) -> Option<*const ()> {
     Some(match name {
+        "_NSDataDeallocatorFree" | "_NSDataDeallocatorUnmap" | "_NSDataDeallocatorVM" => return deallocator(name),
         "_kCFTypeArrayCallBacks" => OF_OBJECTS.as_ptr().cast(),
         "_CFArrayCreate" => cf_make as *const (),
         "_CFArrayCreateMutable" => cf_new as *const (),
