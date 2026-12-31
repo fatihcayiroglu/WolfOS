@@ -26,7 +26,8 @@ pub struct Object {
 
 pub enum Kind {
     File { data: Rc<Data>, at: Cell<u64>, reads: bool, writes: bool, append: bool, path: String },
-    Folder(String),
+    /// A folder, and what is left of it to be listed, once that has begun.
+    Folder(String, RefCell<Option<VecDeque<(String, Info)>>>),
     /// The terminal the program was started in, to write to.
     Console,
     /// The same, to read what is typed there.

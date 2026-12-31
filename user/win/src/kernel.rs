@@ -822,7 +822,7 @@ pub extern "win64" fn long_path_w(path: *const u16, to: *mut u16, room: u32) -> 
     give_wide(&files::spelled(&full), to, room as usize)
 }
 /// Bytes of the disk a path is on: all, and free.
-fn room(path: Option<String>) -> Result<(u64, u64), u32> {
+pub fn room(path: Option<String>) -> Result<(u64, u64), u32> {
     files::info(&path.map_or_else(files::current, |path| files::full(&path)))?;
     wolfos::volume_room().map(|(all, free)| (all * 1024, free * 1024)).map_err(files::told)
 }

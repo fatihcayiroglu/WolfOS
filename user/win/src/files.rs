@@ -128,6 +128,13 @@ fn bare(full: &str) -> &str {
     if full.len() > 3 { full.trim_end_matches('\\') } else { full }
 }
 
+/// The folders of Windows itself: they are there, empty and not to be written,
+/// if a program was given none. What would be in them is this program.
+const OF_WINDOWS: [&str; 2] = ["C:\\Windows", "C:\\Windows\\System32"];
+fn is_of_windows(full: &str) -> bool {
+    OF_WINDOWS.iter().any(|folder| same_name(folder, bare(full)))
+}
+
 /// Where a full path is for WolfOS, spelled like it is there where it is there.
 fn native(path: &str) -> Result<String, u32> {
     let made;
@@ -164,6 +171,10 @@ fn native(path: &str) -> Result<String, u32> {
                 (Ok(_), Some(name)) => at += &name,
                 // The last part may be new; any other has to be there.
                 _ if parts.peek().is_none() && (there.is_ok() || at == OWN) => return Ok(whole),
+                // In a folder that is only said to be there, there is nothing.
+                _ if parts.peek().is_none() && bare(full).rsplit_once('\\').is_some_and(|(folder, _)| is_of_windows(folder)) => {
+                    return Err(FILE_NOT_FOUND);
+                }
                 _ => return Err(PATH_NOT_FOUND),
             }
         }
@@ -192,11 +203,16 @@ pub fn info(full: &str) -> Result<Info, u32> {
     if let "C:\\" | "Z:\\" = full {
         return Ok(Info { size: 0, folder: true, own: full.starts_with('C'), date: 0 });
     }
-    let native = native(full)?;
-    if let Some(data) = opened(&native) {
-        return Ok(data.info());
-    }
-    let info = wolfos::file_info(&native).map_err(told)?;
+    let there = native(full).and_then(|native| match opened(&native) {
+        Some(data) => Ok(Ok(data.info())),
+        None => wolfos::file_info(&native).map(Err).map_err(told),
+    });
+    let info = match there {
+        Ok(Ok(info)) => return Ok(info),
+        Ok(Err(info)) => info,
+        Err(_) if is_of_windows(full) => return Ok(Info { size: 0, folder: true, own: false, date: 0 }),
+        Err(why) => return Err(why),
+    };
     if full.ends_with('\\') && !info.folder {
         return Err(PATH_NOT_FOUND);
     }
@@ -209,7 +225,14 @@ pub fn exists(full: &str) -> bool {
 
 /// The entries of a folder: name and what it is.
 pub fn entries(full: &str) -> Result<Vec<(String, Info)>, u32> {
-    let folder = native(full)?;
+    let folder = match native(full) {
+        Ok(folder) if !is_of_windows(full) || wolfos::file_info(&folder).is_ok() => folder,
+        _ if is_of_windows(full) => {
+            let inner = OF_WINDOWS.iter().filter_map(|folder| folder.rsplit_once('\\').filter(|(outer, _)| same_name(outer, bare(full))));
+            return Ok(inner.map(|(_, name)| (String::from(name), Info { size: 0, folder: true, own: false, date: 0 })).collect());
+        }
+        other => other?,
+    };
     let mut names = Vec::new();
     match wolfos::each_entry(&folder, |name, _| names.push(String::from(name))) {
         Ok(_) => {}

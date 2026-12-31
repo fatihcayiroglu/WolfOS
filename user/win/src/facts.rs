@@ -15,10 +15,10 @@ use wolfos_winpe::path;
 
 /// The one volume there is; both drives are on it.
 const VOLUME: &str = "\\\\?\\Volume{574f4c46-4f53-5753-8000-000000000001}\\";
-const SERIAL: u32 = 0x574f_4c46;
-const FILE_SYSTEM: &str = "WolfFS";
+pub const SERIAL: u32 = 0x574f_4c46;
+pub const FILE_SYSTEM: &str = "WolfFS";
 /// The most bytes in a name.
-const NAME: u32 = 255;
+pub const NAME: u32 = 255;
 
 /// `C:\` of a path, which has to be a drive's.
 fn drive(path: &str) -> Result<String, u32> {

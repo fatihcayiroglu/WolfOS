@@ -1,14 +1,18 @@
-//! The wide window of a program that loads others (ADR-0574): 512 GiB of
-//! addresses, of which any page may be mapped and all the others cost nothing.
+//! The wide windows of a program that loads others (ADR-0574): up to 512 GiB of
+//! addresses each, of which any page may be mapped and all the others cost
+//! nothing.
 //!
 //! Programs for other systems set addresses aside by the hundred megabytes and
 //! use little of them: a garbage collector's heap, a compiler's code. The
 //! windows of `user_heap` hold what a process has; here it says itself where.
 //! Which addresses are taken is its own business.
 //!
-//! - The window is one entry of the root table. The tables under it are made
+//! - A window is one entry of the root table. The tables under it are made
 //!   with the first page that needs them, and a page table goes back with its
 //!   last page.
+//! - There is one for whatever a program wants ([`Wide::new`]), and one behind
+//!   the low window ([`Wide::behind`]), in the root entry that is that one's:
+//!   what programs expect at an address of their choice is mostly there.
 //! - Pages are as in `user_heap`: fresh, zeroed, never written and run at once.
 //!   One may also be kept with no access at all.
 //! - Every table and page counts against the process's quota.
@@ -30,10 +34,12 @@ const WRITE: u64 = 2;
 const USER: u64 = 4;
 const NX: u64 = 1 << 63;
 
-/// The root entry, and what it spans. Images are in the entry before it.
-const ROOT_INDEX: usize = 2;
+/// What a root entry spans. Images are in the one before `ROOT_INDEX`.
 const SPAN: u64 = 1 << 39;
+const ROOT_INDEX: usize = 2;
 pub const FROM: u64 = ROOT_INDEX as u64 * SPAN;
+/// The low window is in the first GiB of the first entry; this is behind it.
+const BEHIND: u64 = 1 << 30;
 const PAGES: u64 = SPAN / PAGE;
 
 /// The table the root names, and three lists beside it, one entry for each GiB:
@@ -48,6 +54,11 @@ struct Top {
 
 pub struct Wide {
     root: u64,
+    /// The first address of its root entry, and the first page that is its own.
+    from: u64,
+    first: u64,
+    /// The table that entry names, if it is another's; 0: it is its own.
+    lent: u64,
     top: Top,
     /// Frames it holds: its pages, tables and records.
     held: usize,
@@ -63,10 +74,24 @@ const fn place(page: u64) -> (usize, usize, usize) {
 impl Wide {
     pub const fn new(root: u64, quota: usize) -> Self {
         let top = Top { table: 0, directories: 0, tables: 0, records: 0 };
-        Self { root, top, held: 0, beside: 0, quota }
+        Self { root, from: FROM, first: 0, lent: 0, top, held: 0, beside: 0, quota }
+    }
+    /// The one behind the low window, of whose table it uses all entries but
+    /// the first.
+    pub const fn behind(quota: usize) -> Self {
+        let mut wide = Self::new(0, quota);
+        (wide.from, wide.first) = (0, BEHIND / PAGE);
+        wide
     }
     pub const fn holds(addr: u64) -> bool {
         addr >= FROM && addr < FROM + SPAN
+    }
+    pub const fn is_behind(addr: u64) -> bool {
+        addr >= BEHIND && addr < SPAN
+    }
+    /// The low window's table is there now, for as long as this has pages.
+    pub fn lend(&mut self, table: u64) {
+        self.lent = table;
     }
     /// Frames it holds: pages, tables and what is kept beside them.
     pub fn held(&self) -> usize {
@@ -108,6 +133,13 @@ impl Wide {
         if let Some(found) = self.table(frames, page) {
             return Ok(found);
         }
+        if self.top.table == 0 && self.from == 0 {
+            if self.lent == 0 {
+                return Err(Fail::Busy);
+            }
+            let [directories, tables, records] = self.take(frames)?;
+            self.top = Top { table: self.lent, directories, tables, records };
+        }
         if self.top.table == 0 {
             if frames.read(self.root, ROOT_INDEX) != 0 {
                 return Err(Fail::Busy);
@@ -148,10 +180,10 @@ impl Wide {
     }
 
     /// The first page and how many, if all are in the window.
-    fn range(addr: u64, count: u64) -> Result<u64, Fail> {
-        let offset = addr.checked_sub(FROM).filter(|offset| offset % PAGE == 0).ok_or(Fail::Invalid)?;
+    fn range(&self, addr: u64, count: u64) -> Result<u64, Fail> {
+        let offset = addr.checked_sub(self.from).filter(|offset| offset % PAGE == 0).ok_or(Fail::Invalid)?;
         let first = offset / PAGE;
-        if count == 0 || first >= PAGES || count > PAGES - first {
+        if count == 0 || first < self.first || first >= PAGES || count > PAGES - first {
             return Err(Fail::Invalid);
         }
         Ok(first)
@@ -161,7 +193,7 @@ impl Wide {
     /// `addr`.
     pub fn map_at(&mut self, frames: &mut dyn Frames, addr: u64, count: u64, prot: u64) -> Result<u64, Fail> {
         let leaf = leaf(prot).filter(|_| prot & PROT_EXEC == 0).ok_or(Fail::Invalid)?;
-        let first = Self::range(addr, count)?;
+        let first = self.range(addr, count)?;
         if count > MAX_MAP as u64 {
             return Err(Fail::Invalid);
         }
@@ -194,7 +226,7 @@ impl Wide {
 
     /// Take out the pages among `count` from `addr` that are there.
     pub fn unmap(&mut self, frames: &mut dyn Frames, addr: u64, count: u64) -> Result<(), Fail> {
-        let first = Self::range(addr, count)?;
+        let first = self.range(addr, count)?;
         self.unmap_pages(frames, first, count);
         Ok(())
     }
@@ -229,7 +261,7 @@ impl Wide {
     /// protection `prot`; 0 is none: they stay as they are, and nobody can.
     pub fn protect(&mut self, frames: &mut dyn Frames, addr: u64, count: u64, prot: u64) -> Result<(), Fail> {
         let leaf = if prot == 0 { None } else { Some(leaf(prot).ok_or(Fail::Invalid)?) };
-        let first = Self::range(addr, count)?;
+        let first = self.range(addr, count)?;
         if !(first..first + count).all(|page| self.record(frames, page) != 0) {
             return Err(Fail::Invalid);
         }
@@ -244,8 +276,8 @@ impl Wide {
 
     /// The frame an address of the program's is in, which it may read, or write.
     pub fn frame(&self, frames: &mut dyn Frames, addr: u64, writes: bool) -> Option<u64> {
-        let page = addr.checked_sub(FROM)? / PAGE;
-        let (table, record) = self.table(frames, page).filter(|_| page < PAGES)?;
+        let page = addr.checked_sub(self.from)? / PAGE;
+        let (table, record) = self.table(frames, page).filter(|_| page >= self.first && page < PAGES)?;
         let entry = frames.read(table, place(page).2);
         let wanted = PRESENT | USER | if writes { WRITE } else { 0 };
         (entry & wanted == wanted).then(|| frames.read(record, place(page).2)).filter(|&frame| frame != 0)
@@ -259,6 +291,9 @@ impl Wide {
         let held = self.held;
         self.unmap_pages(frames, 0, PAGES);
         for gib in 0..ENTRIES {
+            if frames.read(self.top.directories, gib) != 0 {
+                frames.write(self.top.table, gib, 0);
+            }
             for list in [self.top.directories, self.top.tables, self.top.records] {
                 let frame = frames.read(list, gib);
                 if frame != 0 {
@@ -267,8 +302,12 @@ impl Wide {
                 }
             }
         }
-        frames.write(self.root, ROOT_INDEX, 0);
-        for frame in [self.top.table, self.top.directories, self.top.tables, self.top.records] {
+        if self.from != 0 {
+            frames.write(self.root, ROOT_INDEX, 0);
+            frames.free(self.top.table);
+            self.held -= 1;
+        }
+        for frame in [self.top.directories, self.top.tables, self.top.records] {
             frames.free(frame);
             self.held -= 1;
         }
@@ -428,6 +467,35 @@ mod tests {
         wide.count_beside(12);
         assert_eq!(wide.map_at(&mut m, FROM, 1, BOTH), Err(Fail::NoMemory), "the other windows count");
         wide.release(&mut m);
+        assert_eq!(m.live.len(), 0);
+    }
+
+    #[test]
+    fn behind_the_low_window_its_table_is_used_and_stays() {
+        let mut m = memory(1000);
+        let mut low = user_heap::Low::new(ROOT, 1000);
+        let mut wide = Wide::behind(1000);
+        let at = 0x7ffe_0000;
+        assert!(Wide::is_behind(at) && !Wide::holds(at) && !Wide::is_behind(BEHIND - 1));
+        assert_eq!(wide.map_at(&mut m, at, 1, BOTH), Err(Fail::Busy), "it has no table yet");
+        low.map_at(&mut m, user_heap::LOW, 1, BOTH).unwrap();
+        let before = m.live.len();
+        wide.lend(low.table(&mut m).unwrap());
+        for addr in [at, BEHIND, SPAN - PAGE] {
+            assert_eq!(wide.map_at(&mut m, addr, 1, BOTH), Ok(addr));
+            let frame = wide.frame(&mut m, addr, true).unwrap();
+            assert_eq!(walked(&mut m, addr) & 0x000f_ffff_ffff_f000, frame);
+        }
+        // The first GiB is the low window's.
+        for addr in [0, user_heap::LOW, BEHIND - PAGE] {
+            assert_eq!(wide.map_at(&mut m, addr, 1, BOTH), Err(Fail::Invalid));
+            assert_eq!(wide.unmap(&mut m, addr, 1), Err(Fail::Invalid));
+            assert_eq!(wide.frame(&mut m, addr, false), None);
+        }
+        wide.release(&mut m);
+        assert_eq!((m.live.len(), wide.held(), walked(&mut m, at)), (before, 0, 0));
+        assert_ne!(walked(&mut m, user_heap::LOW), 0);
+        low.release(&mut m);
         assert_eq!(m.live.len(), 0);
     }
 

@@ -455,6 +455,13 @@ impl Low {
         self.open(frames)?.map_at(frames, addr, count, prot)
     }
 
+    /// The table the first root entry names, made if it is not there: what is
+    /// behind this window hangs from it too (ADR-0574).
+    pub fn table(&mut self, frames: &mut dyn Frames) -> Result<u64, Fail> {
+        self.open(frames)?;
+        Ok(self.upper)
+    }
+
     /// As [`Heap::attach`], where the program says (ADR-0545).
     pub fn attach_at(&mut self, frames: &mut dyn Frames, addr: u64, shared: &[u64], prot: u64) -> Result<u64, Fail> {
         self.open(frames)?.borrow(frames, shared, prot, Some(addr))

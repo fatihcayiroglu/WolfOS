@@ -57,7 +57,7 @@ pub fn create(path: &str, access: u32, attributes: *const u32, how: u32, flags: 
     };
     // FILE_FLAG_BACKUP_SEMANTICS: a folder may be opened, to ask about it.
     if flags & 0x0200_0000 != 0 && files::info(&full).is_ok_and(|info| info.folder) {
-        return Ok((object::add(Object::new(Kind::Folder(full)), inherit), false));
+        return Ok((object::add(Object::new(Kind::Folder(full, RefCell::default())), inherit), false));
     }
     let reads = access & (READ | ALL | READ_DATA) != 0;
     let writes = access & (WRITE | ALL | WRITE_DATA | APPEND_DATA) != 0;
@@ -366,7 +366,7 @@ fn set_size(data: &files::Data, size: u64) -> Result<(), u32> {
 pub fn about(handle: Word) -> Result<Info, u32> {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::File { data, .. }) => Ok(data.info()),
-        Some(Kind::Folder(path)) => files::info(path),
+        Some(Kind::Folder(path, _)) => files::info(path),
         Some(_) => Err(1),
         None => Err(INVALID_HANDLE),
     }
@@ -396,7 +396,7 @@ pub extern "win64" fn size(handle: Word, high: *mut u32) -> u32 {
 /// 1 a file, 2 a terminal or nothing, 3 a pipe.
 pub extern "win64" fn kind(handle: Word) -> u32 {
     match object::get(handle).as_deref().map(|o| &o.kind) {
-        Some(Kind::File { .. } | Kind::Folder(_)) => 1,
+        Some(Kind::File { .. } | Kind::Folder(..)) => 1,
         Some(Kind::Console | Kind::Keys | Kind::Null) => 2,
         Some(Kind::Pipe(_) | Kind::Outside(_)) => 3,
         Some(_) => {
@@ -411,7 +411,7 @@ pub extern "win64" fn kind(handle: Word) -> u32 {
 }
 
 /// FILE_ATTRIBUTE_*: a folder, one that can't be written, a file.
-fn attributes(info: &Info) -> u32 {
+pub fn attributes(info: &Info) -> u32 {
     match (info.folder, info.own) {
         (true, _) => 0x10,
         (false, true) => 0x80,
@@ -467,7 +467,7 @@ pub extern "win64" fn information(handle: Word, to: *mut [u32; 13]) -> u32 {
     answer(about(handle).map(|info| {
         let r = record(&info);
         let number = match object::get(handle).as_deref().map(|o| &o.kind) {
-            Some(Kind::File { path, .. } | Kind::Folder(path)) => number(path),
+            Some(Kind::File { path, .. } | Kind::Folder(path, _)) => number(path),
             _ => 0,
         };
         let whole = [r[0], r[1], r[2], r[3], r[4], r[5], r[6], 0x574f_4c46, r[7], r[8], 1, (number >> 32) as u32, number as u32];
@@ -477,13 +477,24 @@ pub extern "win64" fn information(handle: Word, to: *mut [u32; 13]) -> u32 {
 }
 
 /// Two paths of one file give one number.
-fn number(path: &str) -> u64 {
+pub fn number(path: &str) -> u64 {
     path.to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325, |sum, byte| (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3))
 }
 
 /// `GetFileInformationByHandleEx`: FileBasicInfo, FileStandardInfo and
 /// FileAttributeTagInfo.
 pub extern "win64" fn information_ex(handle: Word, class: u32, to: *mut u8, room: u32) -> u32 {
+    // FileIdBothDirectoryInfo and FileFullDirectoryInfo, each with one that
+    // begins again.
+    if let Some((native, again)) = match class {
+        10 | 11 => Some((37, class == 11)),
+        14 | 15 => Some((2, class == 15)),
+        _ => None,
+    } {
+        let listed = crate::native::list(handle, native, crate::raw::room(to, room as usize), None, again, false);
+        // What there is not enough room for is said another way here.
+        return answer(listed.map(drop).map_err(|why| if why == 0x8000_0005 { 24 } else { crate::nt::error(why) }));
+    }
     let info = match about(handle) {
         Ok(info) => info,
         Err(code) => return answer(Err(code)),
@@ -506,6 +517,10 @@ pub extern "win64" fn information_ex(handle: Word, class: u32, to: *mut u8, room
 /// `SetFileInformationByHandle`: dates, name, whether it goes, and size.
 pub extern "win64" fn set_information(handle: Word, class: u32, from: *const u8, _bytes: u32) -> u32 {
     let object = object::get(handle);
+    // A folder goes at once, as Windows has it for those who ask for POSIX's way.
+    if let (Some(Kind::Folder(path, _)), 4 | 21) = (object.as_deref().map(|o| &o.kind), class) {
+        return answer(if crate::raw::get(from) & 1 != 0 { files::remove_folder(path) } else { Ok(()) });
+    }
     let Some(Kind::File { data, path, .. }) = object.as_deref().map(|o| &o.kind) else {
         return answer(Err(INVALID_HANDLE));
     };
@@ -520,13 +535,13 @@ pub extern "win64" fn set_information(handle: Word, class: u32, from: *const u8,
                 Ok(())
             }
             // Flags, a handle, the length in bytes, the name.
-            3 => {
+            3 | 22 => {
                 let units = from.add(either(16, 8)).cast::<u32>().read_unaligned() as usize / 2;
                 let name: Vec<u16> = (0..units).map(|n| from.add(either(20, 12) + n * 2).cast::<u16>().read_unaligned()).collect();
-                files::rename(path, &files::full(&String::from_utf16_lossy(&name)), from.read() != 0)
+                files::rename(path, &files::full(&String::from_utf16_lossy(&name)), from.read() & 1 != 0)
             }
-            4 => {
-                data.goes.set(from.read() != 0);
+            4 | 21 => {
+                data.goes.set(from.read() & 1 != 0);
                 Ok(())
             }
             5 | 6 => match u64::try_from(from.cast::<i64>().read_unaligned()) {
@@ -572,7 +587,7 @@ pub extern "win64" fn set_file_time(handle: Word, _made: *const u64, _read: *con
 
 pub extern "win64" fn final_path(handle: Word, to: *mut u16, room: u32, _flags: u32) -> u32 {
     match object::get(handle).as_deref().map(|o| &o.kind) {
-        Some(Kind::File { path, .. } | Kind::Folder(path)) => {
+        Some(Kind::File { path, .. } | Kind::Folder(path, _)) => {
             crate::text::give_wide(&alloc::format!("\\\\?\\{}", files::spelled(path)), to, room as usize)
         }
         _ => {
@@ -652,6 +667,19 @@ fn matches(pattern: &[char], name: &[char]) -> bool {
     }
 }
 
+/// The entries of a folder that a pattern is for, with the two for itself and
+/// for the one above.
+pub fn matching(folder: &str, pattern: &str) -> Result<VecDeque<(String, Info)>, u32> {
+    let mut all = files::entries(folder)?;
+    if folder.len() > 3 {
+        let info = files::info(folder)?;
+        all.splice(..0, [(String::from("."), info), (String::from(".."), info)]);
+    }
+    // `*.*` means everything.
+    let pattern: Vec<char> = if pattern == "*.*" { "*" } else { pattern }.chars().collect();
+    Ok(all.into_iter().filter(|(name, _)| matches(&pattern, &name.chars().collect::<Vec<char>>())).collect())
+}
+
 fn find(path: &str) -> Result<(Word, (String, Info)), u32> {
     let full = files::full(path);
     let (folder, pattern) = full.rsplit_once('\\').ok_or(INVALID_NAME)?;
@@ -661,14 +689,7 @@ fn find(path: &str) -> Result<(Word, (String, Info)), u32> {
     }
     let mut left = VecDeque::new();
     if pattern.contains(['*', '?']) {
-        let mut all = files::entries(&folder)?;
-        if folder.len() > 3 {
-            let info = files::info(&folder)?;
-            all.splice(..0, [(String::from("."), info), (String::from(".."), info)]);
-        }
-        // `*.*` means everything.
-        let pattern: Vec<char> = if pattern == "*.*" { "*" } else { pattern }.chars().collect();
-        left.extend(all.into_iter().filter(|(name, _)| matches(&pattern, &name.chars().collect::<Vec<char>>())));
+        left = matching(&folder, pattern)?;
     } else {
         let info = files::info(&full)?;
         let spelled = files::spelled(&full);

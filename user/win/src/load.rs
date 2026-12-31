@@ -3,10 +3,9 @@
 
 use alloc::{string::String, vec::Vec};
 
-use crate::Word;
 use crate::global::Global;
 use crate::machine::peb as at;
-use crate::{WORD, files, library, thread};
+use crate::{WORD, Word, either, files, library, thread};
 use wolfos::sys;
 use wolfos_winpe::pe::{self, Export, Image, Page, Wanted};
 
@@ -456,8 +455,12 @@ fn stub(number: u32) -> [u8; STUB] {
 
 /// Pages for an image.
 #[cfg(target_pointer_width = "64")]
-fn room(_image: &Image, pages: u64) -> Result<*mut u8, u64> {
-    wolfos::map(pages, true)
+fn room(image: &Image, pages: u64) -> Result<*mut u8, u32> {
+    /// The kernel gives at most so many at once in the window beside this.
+    const NEAR: u64 = 4096;
+    let place = if image.is_fixed() { image.base } else { 0 };
+    let near = (place == 0 && pages <= NEAR).then(|| wolfos::map(pages, true).ok()).flatten();
+    near.map_or_else(|| crate::memory::for_image(place, pages), Ok)
 }
 /// The same: many programs for x86 can only be where they say.
 #[cfg(target_pointer_width = "32")]
@@ -587,8 +590,27 @@ pub fn free(handle: Word) -> bool {
     true
 }
 
+/// What Windows' process block says of a program that is about to run: its
+/// base, its heap, its processors, and which Windows and kind of program.
+fn fill_peb(base: Word) {
+    let kind = LOADED.get().modules.iter().find(|m| m.base == base).map_or(3, |m| m.image.subsystem);
+    let at = peb();
+    let word = |place: usize, value: Word| crate::raw::put(at.wrapping_add(place).cast(), value);
+    word(either(0x10, 8), base);
+    word(either(0x30, 0x18), crate::memory::HEAP);
+    let half = |place: usize, value: u32| crate::raw::put(at.wrapping_add(place).cast(), value);
+    let [major, minor, build] = crate::kernel::VERSION;
+    half(either(0xb8, 0x64), crate::process::processors());
+    let version = either(0x118, 0xa4);
+    for (n, value) in [major, minor, build, 2, kind.into()].into_iter().enumerate() {
+        half(version + n * 4, value);
+    }
+}
+
 /// Start the program that was loaded at `base`, on its own stack.
 pub fn run(base: Word) -> ! {
+    fill_peb(base);
+    crate::memory::new_clock();
     let entry = {
         let loaded = LOADED.get();
         loaded.modules.iter().find(|m| m.base == base).map_or(0, |m| m.base + m.image.entry as Word)

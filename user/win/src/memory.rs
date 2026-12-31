@@ -4,7 +4,8 @@ use core::alloc::Layout;
 
 use alloc::{collections::BTreeMap, vec::Vec};
 
-use crate::Word;
+use crate::raw::put;
+use crate::{Word, either};
 use crate::files::error::*;
 use crate::global::Global;
 use crate::thread::set_error;
@@ -171,6 +172,41 @@ const NOT_HELD: u32 = 1314;
 /// one, whose addresses the SDK keeps.
 #[cfg(target_pointer_width = "64")]
 const WINDOW: [u64; 2] = [0x100_0000_0000, 0x180_0000_0000];
+/// In the first half of it, at a place nobody can know before, the first is put.
+#[cfg(target_pointer_width = "64")]
+fn first_place() -> Result<u64, u32> {
+    static FIRST: Global<u64> = Global::new(0);
+    let mut first = FIRST.get();
+    if *first == 0 {
+        let mut chance = [0u8; 8];
+        wolfos::random(&mut chance).map_err(|_| NOT_ENOUGH_MEMORY)?;
+        *first = WINDOW[0] + u64::from_le_bytes(chance) % ((WINDOW[1] - WINDOW[0]) / 2 / pages::STEP) * pages::STEP;
+    }
+    Ok(*first)
+}
+/// `asked` of a region that is an image's: `load` knows its pages.
+#[cfg(target_pointer_width = "64")]
+const IMAGE: u32 = u32::MAX;
+#[cfg(target_pointer_width = "64")]
+fn is_image(about: &pages::About) -> bool {
+    about.asked == IMAGE
+}
+#[cfg(target_pointer_width = "32")]
+fn is_image(_about: &pages::About) -> bool {
+    false
+}
+/// Pages for an image: where it says that it has to be, or anywhere.
+#[cfg(target_pointer_width = "64")]
+pub fn for_image(at: Word, count: u64) -> Result<*mut u8, u32> {
+    let bytes = count * pages::PAGE;
+    let mut regions = REGIONS.get();
+    let from = if at != 0 { at } else { regions.room(first_place()?, WINDOW[1], bytes)? };
+    give_pages(from, from + bytes, READ_WRITE)?;
+    if at == 0 {
+        regions.add(from, from + bytes, IMAGE);
+    }
+    Ok(from as *mut u8)
+}
 
 const NONE: u64 = 0;
 const READ_WRITE: u64 = 3;
@@ -221,7 +257,7 @@ fn take_pages(from: u64, end: u64) {
 #[cfg(target_pointer_width = "64")]
 fn set_aside(regions: &Regions, at: u64, bytes: u64) -> Result<(u64, u64), u32> {
     if at == 0 {
-        let at = regions.room(WINDOW[0], WINDOW[1], bytes)?;
+        let at = regions.room(first_place()?, WINDOW[1], bytes)?;
         return pages::whole(at, bytes);
     }
     let (_, end) = pages::whole(at, bytes)?;
@@ -358,7 +394,7 @@ pub extern "win64" fn virtual_protect(at: Word, bytes: Word, protect: u32, befor
         let (from, end) = pages::whole(at.into(), Word::max(bytes, 1).into())?;
         let was = page(from as Word).map_or(4, |(_, protect, _)| protect);
         let mut regions = REGIONS.get();
-        if let Ok(parts) = regions.parts(from, end) {
+        if let Some(parts) = regions.parts(from, end).ok().filter(|_| regions.about(from).is_some_and(|about| !is_image(&about))) {
             if parts.iter().any(|p| p.2 == pages::RESERVED) {
                 return Err(INVALID_ADDRESS);
             }
@@ -376,11 +412,15 @@ pub extern "win64" fn virtual_protect(at: Word, bytes: Word, protect: u32, befor
 /// Pages that are no more a program's: what it did with them is forgotten.
 pub fn forget(at: Word, bytes: Word) {
     CHANGED.get().retain(|page, _| !(at..at + bytes).contains(page));
+    let mut regions = REGIONS.get();
+    if regions.about(at.into()).is_some_and(|about| is_image(&about)) {
+        let _ = regions.remove(at.into());
+    }
 }
 
 /// How a page is protected, if a program said so.
 fn protection(at: Word) -> Option<u32> {
-    let about = REGIONS.get().about(at.into());
+    let about = REGIONS.get().about(at.into()).filter(|about| !is_image(about));
     about.map(|about| about.how).or_else(|| CHANGED.get().get(&(at & !(PAGE - 1))).copied())
 }
 /// A page that may be written and run, which no page is at once, is needed for
@@ -399,7 +439,7 @@ pub fn is_guard(at: Word) -> bool {
 
 /// The region a page is in, its protection and how many after it are alike.
 fn page(at: Word) -> Option<(Word, u32, Word)> {
-    if let Some(about) = REGIONS.get().about(at.into()) {
+    if let Some(about) = REGIONS.get().about(at.into()).filter(|about| !is_image(about)) {
         return Some((about.base as Word, about.how, ((about.end - u64::from(at)) / pages::PAGE) as Word));
     }
     let (base, protect, count) = crate::load::page_at(at)?;
@@ -441,7 +481,7 @@ pub extern "win64" fn virtual_query(at: Word, to: *mut About, room: Word) -> Wor
             None => (0, NO_ACCESS, free_pages(from), 0x1_0000, 0),
         },
     };
-    let was = REGIONS.get().about(from.into()).map_or(protect, |about| about.asked).into();
+    let was = REGIONS.get().about(from.into()).filter(|about| !is_image(about)).map_or(protect, |about| about.asked).into();
     // SAFETY: the program's.
     unsafe { to.write(About { from, base, was, bytes: pages * PAGE, state, protect, kind }) };
     SIZE
@@ -459,6 +499,50 @@ fn free_pages(at: Word) -> Word {
 fn free_pages(_at: Word) -> Word {
     1
 }
+/// Where every program for Windows finds the time without asking for it:
+/// KUSER_SHARED_DATA (ADR-0574). Here its page is the program's own, and is
+/// brought up to date as often as its threads take turns.
+const CLOCK: u64 = 0x7ffe_0000;
+static HAS_CLOCK: Global<bool> = Global::new(false);
+
+/// Make that page, with what it says of the machine.
+pub fn new_clock() {
+    if wolfos::call(sys::MEM_MAP, 1, READ_WRITE, CLOCK) < 0 {
+        return;
+    }
+    let half = |at: u64, value: u32| put((CLOCK + at) as *mut u32, value);
+    let [major, minor, build] = crate::kernel::VERSION;
+    let machine = either(0x8664u32, 0x14c);
+    // The multiplier of the oldest tick count: a tick is 1/64 of a second.
+    half(4, 0x0fa0_0000);
+    half(0x2c, machine | machine << 16);
+    for (n, unit) in "C:\\Windows".encode_utf16().enumerate() {
+        put((CLOCK + 0x30 + n as u64 * 2) as *mut u16, unit);
+    }
+    for (at, value) in [(0x260, build), (0x264, 1), (0x268, 1), (0x26c, major), (0x270, minor), (0x3c0, crate::process::processors())] {
+        half(at, value);
+    }
+    // PF_COMPARE_EXCHANGE_DOUBLE, MMX, SSE, RDTSC, SSE2, NX, SSE3, CMPXCHG16B
+    for feature in [2, 3, 6, 8, 10, 12, 13, 14] {
+        put((CLOCK + 0x274 + feature) as *mut u8, 1);
+    }
+    *HAS_CLOCK.get() = true;
+    set_clock();
+}
+/// The time now. Who reads it looks whether both upper halves are alike.
+pub fn set_clock() {
+    if !*HAS_CLOCK.get() {
+        return;
+    }
+    let ticks = wolfos::ticks();
+    for (at, time) in [(8, ticks * 100_000), (0x14, crate::time::file_time()), (0x320, ticks * 10 * 64 / 1000)] {
+        let high = (time >> 32) as u32;
+        for (part, value) in [(8, high), (0, time as u32), (4, high)] {
+            put((CLOCK + at + part) as *mut u32, value);
+        }
+    }
+}
+
 /// `VirtualLock`: no page is ever put on the disk.
 pub extern "win64" fn hold(_at: Word, _bytes: Word) -> u32 {
     1

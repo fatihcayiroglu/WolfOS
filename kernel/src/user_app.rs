@@ -395,6 +395,8 @@ struct Proc {
     low: user_heap::Low,
     /// And where it puts what they set addresses aside for (ADR-0574).
     wide: user_wide::Wide,
+    /// The same behind the low window, whose table it uses.
+    behind: user_wide::Wide,
     /// Its heap may have executable pages: `is_loader`.
     loader: bool,
     /// Registers to resume with; registered as a saved context while the
@@ -1006,6 +1008,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
         heap: user_heap::Heap::new(frames[2], rip, quota),
         low: user_heap::Low::new(frames[0], quota),
         wide: user_wide::Wide::new(frames[0], quota),
+        behind: user_wide::Wide::behind(quota),
         loader: is_loader(name.as_str(), image),
         frame: UserSyscallFrame {
             registers: SavedGprs { rdi: start.argc, rsi: start.argv, ..SavedGprs::default() },
@@ -2136,7 +2139,7 @@ fn reclaim_ended(index: usize) {
     // Retired: no CPU can load the root, so the heap's pages and table go
     // back now, while the page directory they hang from is still owned.
     let frames = &mut HeapFrames { hhdm: t.hhdm };
-    proc.info.heap_freed = proc.heap.release(frames) + proc.low.release(frames) + proc.wide.release(frames);
+    proc.info.heap_freed = proc.heap.release(frames) + proc.behind.release(frames) + proc.low.release(frames) + proc.wide.release(frames);
     // Its window no longer holds any shared page: its attachments and
     // grants go, and so does any region no one can reach now.
     proc.info.shared_freed = t.regions.ended(frames, proc.info.pid);
@@ -2314,7 +2317,7 @@ fn with_memory<R>(proc: &Proc, hhdm: u64, f: impl FnOnce(&mut dyn app_files::Use
     if leased.len() != proc.info.leased || leased.len() > FRAMES || leased[0] != proc.root || hhdm == 0 {
         return None;
     }
-    Some(f(&mut UserPages { root: proc.root, frames: leased, tables: proc.tables, hhdm, heap: &proc.heap, low: &proc.low, wide: &proc.wide, heap_frame: Cell::new(0) }))
+    Some(f(&mut UserPages { root: proc.root, frames: leased, tables: proc.tables, hhdm, heap: &proc.heap, low: &proc.low, wide: [&proc.wide, &proc.behind], heap_frame: Cell::new(0) }))
 }
 
 struct UserPages<'h> {
@@ -2326,7 +2329,7 @@ struct UserPages<'h> {
     /// The heap's tables and pages are the process's own too.
     heap: &'h user_heap::Heap,
     low: &'h user_heap::Low,
-    wide: &'h user_wide::Wide,
+    wide: [&'h user_wide::Wide; 2],
     /// The frame recorded for the last entry read, if it was a heap
     /// table's: the only heap frame a copy may touch next. Otherwise 0.
     heap_frame: Cell<u64>,
@@ -2371,7 +2374,7 @@ impl shared_memory::Spaces for Spaces<'_> {
 /// What every live process holds: its lease and its window.
 fn recount(slots: &mut [Option<Proc>; MAX]) {
     for p in slots.iter_mut().flatten().filter(|p| !matches!(p.info.state, State::Ended(_))) {
-        p.info.frames = p.info.leased + p.heap.held() + p.low.held() + p.wide.held();
+        p.info.frames = p.info.leased + p.heap.held() + p.low.held() + p.wide.held() + p.behind.held();
     }
 }
 
@@ -2424,7 +2427,7 @@ fn shared_call(pid: u64, number: u64, args: [u64; 3]) -> Option<u64> {
                 t.regions.attach(frames, &mut proc.heap, pid, a, b)
             }
             Some(proc) if number == shared_memory::SYS_SHM_ATTACH && proc.loader => {
-                proc.low.heap().count_beside(proc.heap.mapped() + proc.wide.held());
+                proc.low.heap().count_beside(proc.heap.mapped() + proc.wide.held() + proc.behind.held());
                 t.regions.attach_by(frames, pid, a, b, |frames, shared| proc.low.attach_at(frames, c, shared, b))
             }
             Some(proc) if b == 0 && c == 0 && proc.loader && user_heap::Low::holds(a) => {
@@ -2479,13 +2482,21 @@ fn heap_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
         let frames = &mut HeapFrames { hhdm };
         let [a, b, c] = args;
         // All windows' pages count against one limit.
-        let (heap, low, wide) = (proc.heap.mapped(), proc.low.heap().mapped(), proc.wide.held());
-        proc.heap.count_beside(low + wide);
-        proc.low.heap().count_beside(heap + wide);
-        proc.wide.count_beside(heap + low);
+        let (heap, low, wide, behind) = (proc.heap.mapped(), proc.low.heap().mapped(), proc.wide.held(), proc.behind.held());
+        proc.heap.count_beside(low + wide + behind);
+        proc.low.heap().count_beside(heap + wide + behind);
+        proc.wide.count_beside(heap + low + behind);
+        proc.behind.count_beside(heap + low + wide);
         let memory = pmm::statistics();
         let is_low = proc.loader && a != 0 && user_heap::Low::holds(a);
-        let is_wide = proc.loader && user_wide::Wide::holds(a);
+        // Where the call is about: MEM_MAP says it last.
+        let place = if number == user_heap::SYS_MEM_MAP { c } else { a };
+        let is_behind = proc.loader && user_wide::Wide::is_behind(place);
+        let wide = match (proc.loader && user_wide::Wide::holds(place), is_behind) {
+            (true, _) => Some(&mut proc.wide),
+            (_, true) => Some(&mut proc.behind),
+            _ => None,
+        };
         let result = match number {
             // The kernel keeps some memory for itself: a program that maps
             // all it can doesn't stop the next one from starting.
@@ -2494,10 +2505,17 @@ fn heap_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
             {
                 Err(user_heap::Fail::NoMemory)
             }
+            _ if let Some(wide) = wide => match number {
+                user_heap::SYS_MEM_MAP if is_behind => proc.low.table(frames).and_then(|table| {
+                    wide.lend(table);
+                    wide.map_at(frames, c, a, b)
+                }),
+                user_heap::SYS_MEM_MAP => wide.map_at(frames, c, a, b),
+                user_heap::SYS_MEM_UNMAP if c == 0 => wide.unmap(frames, a, b).map(|()| 0),
+                user_heap::SYS_MEM_PROTECT => wide.protect(frames, a, b, c).map(|()| 0),
+                _ => Err(user_heap::Fail::Invalid),
+            },
             user_heap::SYS_MEM_MAP if c == 0 => proc.heap.map(frames, a, b),
-            user_heap::SYS_MEM_MAP if proc.loader && user_wide::Wide::holds(c) => proc.wide.map_at(frames, c, a, b),
-            user_heap::SYS_MEM_UNMAP if c == 0 && is_wide => proc.wide.unmap(frames, a, b).map(|()| 0),
-            user_heap::SYS_MEM_PROTECT if is_wide => proc.wide.protect(frames, a, b, c).map(|()| 0),
             user_heap::SYS_MEM_MAP if proc.loader => proc.low.map_at(frames, c, a, b),
             user_heap::SYS_MEM_UNMAP if c == 0 && is_low => proc.low.heap().unmap(frames, a, b).map(|()| 0),
             user_heap::SYS_MEM_PROTECT if is_low => proc.low.heap().protect(frames, a, b, c, true).map(|()| 0),
@@ -2506,7 +2524,7 @@ fn heap_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
             user_heap::SYS_MEM_LIMIT if args == [0; 3] => Ok(proc.heap.quota() as u64),
             _ => Err(user_heap::Fail::Invalid),
         };
-        proc.info.frames = proc.info.leased + proc.heap.held() + proc.low.held() + proc.wide.held();
+        proc.info.frames = proc.info.leased + proc.heap.held() + proc.low.held() + proc.wide.held() + proc.behind.held();
         match result {
             Ok(value) => value,
             Err(user_heap::Fail::Invalid) => app_files::EINVAL,
@@ -2538,7 +2556,7 @@ impl UserPages<'_> {
     }
 
     fn locate(&self, addr: u64, len: usize, access: user_copy::Access) -> Option<[Option<(*mut u8, usize)>; 2]> {
-        if user_wide::Wide::holds(addr) {
+        if user_wide::Wide::holds(addr) || user_wide::Wide::is_behind(addr) {
             return self.locate_wide(addr, len, access == user_copy::Access::Write);
         }
         user_copy::locate(self.root, addr, len, access, |entry| self.table_entry(entry), |byte| self.data(byte)).ok()
@@ -2552,7 +2570,8 @@ impl UserPages<'_> {
             return None;
         }
         let part = |addr: u64, len: usize| {
-            let frame = self.wide.frame(&mut HeapFrames { hhdm: self.hhdm }, addr, writes)?;
+            let wide = self.wide[usize::from(user_wide::Wide::is_behind(addr))];
+            let frame = wide.frame(&mut HeapFrames { hhdm: self.hhdm }, addr, writes)?;
             Some(((self.hhdm + frame + addr % PAGE) as *mut u8, len))
         };
         let first = len.min(PAGE_SIZE - (addr % PAGE) as usize);

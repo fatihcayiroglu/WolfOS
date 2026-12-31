@@ -58,6 +58,7 @@ mod math;
 mod memory;
 mod menu;
 mod message;
+mod native;
 mod nt;
 mod object;
 mod ole;

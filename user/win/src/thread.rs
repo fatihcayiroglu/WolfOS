@@ -419,6 +419,7 @@ extern "C" fn resume(n: usize) -> ! {
         (state, aligned(&mut thread.vectors), thread.teb)
     };
     let _ = machine::use_teb(teb);
+    crate::memory::set_clock();
     // SAFETY: what the thread left when it stopped.
     unsafe { machine::go(&state, vectors) }
 }
@@ -533,6 +534,7 @@ pub extern "C" fn trapped(record: *const Trap) -> ! {
 /// The turn is over. A thread in this program's own code goes on: it may hold
 /// what others need, and gives way by itself soon.
 fn clock(state: &State, vectors: *mut u8) -> ! {
+    crate::memory::set_clock();
     if !load::own_code(state.rip as Word) {
         console::hear();
         let next = {
