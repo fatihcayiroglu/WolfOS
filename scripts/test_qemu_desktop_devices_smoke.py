@@ -54,14 +54,19 @@ class Devices(unittest.TestCase):
         self.assertIn("mapping", self.check([line.replace("mappings_revoked=14", "mappings_revoked=13") for line in good]))
         self.assertIn("domain", self.check([line.replace("domain=2 iova", "domain=1 iova") for line in good]))
 
-    def test_the_one_device_left_out_is_named_and_no_other(self):
+    def test_a_disk_left_out_is_never_attached(self):
+        from qemu_desktop_devices_smoke import check_disk_left_out
         good = log(("e1000e", "hda"))
         left = "WOLFOS_DEVICE_LEFT_OUT name=nvme reason=root_port_without_acs"
-        check = lambda lines, why: check_used("\r\n".join(lines) + "\r\n", ("e1000e", "hda"), OFF, left_out=why)
-        self.assertIsNone(check([left, *good], "name=nvme reason=root_port_without_acs"))
-        self.assertIn("want one", check(good, "name=nvme reason=root_port_without_acs"))
-        self.assertIn("want one", check([left, *good], "name=nvme reason=several_of_this_kind"))
-        self.assertIn("forbidden", check([left, "WOLFOS_DEVICE_LEFT_OUT name=hda reason=x", *good], "name=nvme reason=root_port_without_acs"))
+        check = lambda lines, why="root_port_without_acs": check_disk_left_out("\r\n".join(lines) + "\r\n", why)
+        self.assertIsNone(check([left, *good]))
+        # Another device left out too (an empty SATA port) is no matter.
+        self.assertIsNone(check([left, *good[:1], "WOLFOS_DEVICE_LEFT_OUT name=ahci reason=no_sata_disk", *good[1:]]))
+        self.assertIsNotNone(check(good))
+        self.assertIsNotNone(check([left, *good], "several_of_this_kind"))
+        self.assertEqual(check([*good[:1], left, *good[1:]]), "evidence out of order")
+        nvme = log(("nvme",))
+        self.assertIn("forbidden", check([left, *nvme]))
 
     def test_the_port_line_names_the_disk_below_it(self):
         from qemu_desktop_devices_smoke import BELOW

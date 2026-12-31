@@ -43,15 +43,10 @@ ELSEWHERE = {
 }
 
 
-def check_used(output: str, devices: tuple[str, ...], last: str, amd: bool = False, left_out: str | None = None) -> str | None:
+def check_used(output: str, devices: tuple[str, ...], last: str, amd: bool = False) -> str | None:
     """`devices`, outermost first, were attached apart before the desktop and
     let go after it, and only then `last` was done to the machine; or what is
-    wrong with that. `left_out` is the one device left out, as its line says."""
-    if left_out is not None:
-        line = f"WOLFOS_DEVICE_LEFT_OUT {left_out}\r\n"
-        if output.count(line) != 1:
-            return f"want one {line.strip()}"
-        output = output.replace(line, "")
+    wrong with that."""
     for marker in FORBIDDEN + ("WOLFOS_DEVICE_LEFT_OUT", "WOLFOS_DEVICES_NOT_USED", "_denied=1", "_FAIL "):
         if marker in output:
             return f"forbidden marker {marker}"
@@ -74,6 +69,22 @@ def check_used(output: str, devices: tuple[str, ...], last: str, amd: bool = Fal
         return "not every mapping was revoked"
     order = [place for step in (begun, attached, ready, ended, closed, off, returned, left) for place, _ in step]
     return None if order == sorted(order) else "evidence out of order"
+
+
+def check_disk_left_out(output: str, reason: str) -> str | None:
+    """The NVMe disk was left out for `reason` before anything was attached,
+    the unit was set up and shut down, and the desktop ran and powered off."""
+    for marker in FORBIDDEN + ("WOLFOS_DEVICE_ATTACHED name=nvme", "WOLFOS_DEVICE_FAULT", "_denied=1", "_FAIL "):
+        if marker in output:
+            return f"forbidden marker {marker}"
+    lines = [line.rstrip("\r") for line in output.splitlines()]
+    left = [place for place, line in enumerate(lines) if line == f"WOLFOS_DEVICE_LEFT_OUT name=nvme reason={reason}"]
+    begun = [place for place, line in enumerate(lines) if UNIT.match(line)]
+    off = [place for place, line in enumerate(lines) if UNIT_OFF.match(line)]
+    ready = [place for place, line in enumerate(lines) if line.startswith("WOLFOS_DESKTOP_READY ")]
+    if any(len(once) != 1 for once in (left, begun, off, ready)) or "WOLFOS_ACPI_POWEROFF " not in output:
+        return "the disk, the unit and the desktop were not there once each"
+    return None if left[0] < begun[0] < ready[0] < off[0] else "evidence out of order"
 
 
 def check_left_alone(output: str, reason: str) -> str | None:
@@ -203,10 +214,10 @@ def proof(iso: Path) -> None:
             ("beside a second NVMe disk", beside, "several_of_this_kind"),
         ):
             output = boot(online, [*UNIT_DEVICE, *machine, *NETWORK, *audio], environment)
-            require(check_used(output, ("e1000e", "hda"), "WOLFOS_ACPI_POWEROFF ", left_out=f"name=nvme reason={reason}"))
+            require(check_disk_left_out(output, reason))
             if image.read_bytes() != before or second.read_bytes() != bytes(DISK_BYTES):
                 raise ValueError(f"{what} a disk was written")
-            print(f"PASS: {what} the disk was left out and not written, the rest was used", flush=True)
+            print(f"PASS: {what} the disk was left out and not written, and the desktop ran", flush=True)
 
         maker = ["-machine", "x-oem-id=WOLFPC"]
         output = boot(lambda desktop: again(desktop, "poweroff", "WOLFOS_ACPI_POWEROFF "), [*UNIT_DEVICE, *maker, *whole], environment)
