@@ -196,6 +196,8 @@
 .equ EV_FOCUS, 6
 .equ EV_SCALE, 7            # EV_X: pixels to a hundred units (ADR-0457)
 .equ EV_WHEEL, 8            # EV_CODE: signed steps, positive towards the user
+.equ EV_DRAG, 10            # byte 2: 0 over at EV_X, EV_Y; 1 let go there; 2 left; 3 ended
+                            # byte 3: 1 for files; if ended, 1 if another window has it (ADR-0585)
 
 // WolfGFX command lists (ADR-0348): one macro per command, for lists in
 // a data section. Colours are 0xAARRGGBB; alpha below 0xff blends.

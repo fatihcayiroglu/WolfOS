@@ -36,7 +36,7 @@ enum {
     SYS_TRAPS = 38, SYS_TRAP_RETURN = 39, SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80, SYS_SYNC = 88, SYS_WIN_ACCESS = 81,
     SYS_RANDOM = 82, SYS_WIN_TITLE = 93, SYS_WIN_SIZE = 94, SYS_FONTS = 95, SYS_ASK = 96, SYS_FS_BASE = 97,
     SYS_TERM_READ = 98, SYS_TERM_MODE = 99, SYS_TERM_WRITE = 100, SYS_CLIP_SET = 101, SYS_CLIP_GET = 102,
-    SYS_MEM_LIMIT = 103, SYS_WIN_MOST = 104, SYS_VOLUME_ROOM = 105, SYS_REST = 106, SYS_PART = 107,
+    SYS_MEM_LIMIT = 103, SYS_WIN_MOST = 104, SYS_VOLUME_ROOM = 105, SYS_REST = 106, SYS_PART = 107, SYS_DRAG = 108, SYS_DROPPED = 109,
     SYS_CAMERA_STATUS = 89, SYS_CAMERA_OPEN = 90, SYS_CAMERA_READ = 91, SYS_CAMERA_CLOSE = 92,
     SYS_NET_DATAGRAM = 83, SYS_NET_LISTEN = 84, SYS_NET_ACCEPT = 85, SYS_NET_SEND_TO = 86, SYS_NET_RECEIVE_FROM = 87,
 };
@@ -440,12 +440,14 @@ struct wolf_event {
     char text[4];
     u8 dropped, waiting;
 };
-enum { EV_KEY = 1, EV_POINTER = 2, EV_BUTTON = 3, EV_CLOSE = 4, EV_RESIZE = 5, EV_FOCUS = 6, EV_SCALE = 7, EV_WHEEL = 8, EV_LOOK = 9 };
+enum { EV_KEY = 1, EV_POINTER = 2, EV_BUTTON = 3, EV_CLOSE = 4, EV_RESIZE = 5, EV_FOCUS = 6, EV_SCALE = 7, EV_WHEEL = 8, EV_LOOK = 9, EV_DRAG = 10 };
 /* EV_KEY and EV_FOCUS: `buttons` has the modifiers held, a bit for each as USB
  * has them, from the left Ctrl on. */
 /* EV_SCALE (ADR-0457): the window has x pixels to a hundred units now, 100
  * until told. What was drawn stays; drawn again, it has the new detail. */
 /* EV_WHEEL (ADR-0468): (i16)code steps, positive towards the user, at x, y. */
+/* EV_DRAG (ADR-0585): what the person drags from one window to another. */
+enum { DRAG_OVER = 0, DRAG_GIVEN = 1, DRAG_LEFT = 2, DRAG_ENDED = 3 }; /* code & 0xff; code >> 8: files, or of DRAG_ENDED given */
 /* EV_LOOK (ADR-0505): the desktop looks as wolf_look says now. Start with
  * wolf_look(0): dark, moving, text at 100 percent. */
 /* More may come: a language a program does not have is written in English. */
