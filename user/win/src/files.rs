@@ -191,6 +191,11 @@ fn native(path: &str) -> Result<String, u32> {
     Ok(at)
 }
 
+/// The place of a full path on the volume.
+pub fn on_volume(path: &str) -> Option<String> {
+    native(path).ok()
+}
+
 /// Whether Windows takes two names for one.
 pub fn same_name(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || (!a.is_ascii() || !b.is_ascii()) && a.to_lowercase() == b.to_lowercase()

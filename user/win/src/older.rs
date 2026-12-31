@@ -2,6 +2,7 @@
 //! object, values of one kind as another, digests, and many small things.
 
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use core::cell::RefCell;
 
 use crate::com::{self, INVALID, OK, POINTER};
 use crate::files::error::*;
@@ -552,6 +553,103 @@ static FORMATS: com::Table<7> = com::Table([
     formats_again as *const (),
     formats_twice as *const (),
 ]);
+/// IDataObject over what is dragged here from another window of the desktop (ADR-0585): what
+/// kind it is, and once it was let go, what it is.
+struct Carried {
+    files: bool,
+    text: RefCell<Option<String>>,
+}
+impl com::Class for Carried {
+    const NAMES: &'static [u128] = Clip::NAMES;
+}
+const UNICODE: u32 = 13;
+const FILES: u32 = 15;
+/// CF_HDROP; or CF_UNICODETEXT and CF_TEXT.
+fn carried_kinds(this: Word) -> &'static [u32] {
+    if com::of::<Carried>(this).files { &[FILES] } else { &[UNICODE, 1] }
+}
+extern "win64" fn carried_get(this: Word, format: *const Format, to: *mut Medium) -> u32 {
+    put(to, Medium::default());
+    if carried_has(this, format) != OK {
+        return NO_FORMAT;
+    }
+    // E_PENDING: nobody is told what it is while the person still holds it.
+    let text = com::of::<Carried>(this).text.borrow();
+    let Some(text) = text.as_ref() else { return 0x8000_000a };
+    let lines = text.replace('\n', "\r\n");
+    let bytes: Vec<u8> = match get(format).kind.into() {
+        FILES => {
+            put(to, Medium { how: 1, at: shell::list_dropped(text, (0, 0)), holder: 0 });
+            return OK;
+        }
+        UNICODE => lines.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect(),
+        _ => lines.bytes().chain([0]).collect(),
+    };
+    let at = memory::take(bytes.len(), 0);
+    if at == 0 {
+        return 0x8007_000e;
+    }
+    room(at as *mut u8, bytes.len()).copy_from_slice(&bytes);
+    put(to, Medium { how: 1, at, holder: 0 });
+    OK
+}
+extern "win64" fn carried_has(this: Word, format: *const Format) -> u32 {
+    let f = get(format);
+    if f.how & 1 != 0 && carried_kinds(this).contains(&f.kind.into()) { OK } else { NO_FORMAT }
+}
+extern "win64" fn carried_formats(this: Word, way: u32, to: *mut Word) -> u32 {
+    put(to, 0);
+    if way != 1 {
+        return NOT_MADE;
+    }
+    put(to, com::new(&FORMATS, Formats { kinds: carried_kinds(this).to_vec(), at: 0.into() }));
+    OK
+}
+static CARRIED: com::Table<12> = com::Table([
+    com::query::<Carried> as *const (),
+    com::hold::<Carried> as *const (),
+    com::release::<Carried> as *const (),
+    carried_get as *const (),
+    clip_here as *const (),
+    carried_has as *const (),
+    clip_same as *const (),
+    clip_set as *const (),
+    carried_formats as *const (),
+    clip_advise as *const (),
+    clip_unadvise as *const (),
+    clip_advices as *const (),
+]);
+pub fn carried(files: bool) -> Word {
+    com::new(&CARRIED, Carried { files, text: RefCell::default() })
+}
+pub fn carried_is(object: Word, text: Option<String>) {
+    *com::of::<Carried>(object).text.borrow_mut() = text;
+}
+/// What other windows can have of an object: its files, or its text.
+pub fn for_others(object: Word) -> Option<(bool, String)> {
+    [FILES, UNICODE, 1].into_iter().find_map(|kind| {
+        let format = Format { kind: kind as u16, device: 0, look: 1, part: -1, how: 1 };
+        let mut medium = Medium::default();
+        if ole::call_2(object, 3, &raw const format as Word, &raw mut medium as Word) != 0 {
+            return None;
+        }
+        let text = (medium.how == 1 && medium.at != 0).then(|| {
+            // It ends with its memory, if not before.
+            let all = bytes(medium.at as *const u8, memory::local_size(medium.at) as usize);
+            match kind {
+                FILES => shell::listed(medium.at),
+                UNICODE => String::from_utf16_lossy(&all.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|&b| b != 0).collect::<Vec<_>>()),
+                _ => {
+                    let whole: Vec<u8> = all.iter().copied().take_while(|&b| b != 0).chain([0]).collect();
+                    narrow(whole.as_ptr())
+                }
+            }
+        });
+        crate::extra::release_medium((&raw mut medium).cast());
+        text.filter(|text| !text.is_empty()).map(|text| (kind == FILES, text))
+    })
+}
+
 pub extern "win64" fn clipboard_object(to: *mut Word) -> u32 {
     put(to, com::new(&CLIP, Clip));
     OK

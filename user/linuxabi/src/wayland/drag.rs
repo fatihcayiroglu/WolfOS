@@ -1,9 +1,11 @@
-//! What a person drags from one place of a program to another (ADR-0579). It stays within
-//! the program, which is asked by itself for what it dragged: no other sees it.
+//! What a person drags from one place of a program to another (ADR-0579), and between it and
+//! other windows of the desktop (ADR-0585). Within a window the program is asked by itself for
+//! what it dragged. The desktop has a copy, if it is a text or files, but shows it to nobody
+//! before it is let go over another window; there it is always copied.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{rc::Rc, string::String, vec, vec::Vec};
 
-use super::{Desk, Done, Message, OWN, Object, Server, keys::held, surface::Role};
+use super::{Desk, Done, FILES, Message, OWN, Object, Server, TEXTS, keys::held, surface::Role, surface::Surface};
 
 /// What may be done with it: `wl_data_device_manager.dnd_action`.
 const COPY: u32 = 1;
@@ -29,6 +31,9 @@ pub struct Drag {
     action: u32,
     /// The button is up: it is the program's now.
     dropped: bool,
+    /// It comes from another window: whether it is files; and what it is, once it is
+    /// known.
+    outside: Option<(bool, Option<Rc<str>>)>,
 }
 
 impl<D: Desk> Server<D> {
@@ -65,7 +70,8 @@ impl<D: Desk> Server<D> {
             return Ok(());
         };
         self.over(None);
-        self.drag = Some(Drag { source, icon: (icon != 0).then_some(icon), window, at, over: None, offers: Vec::new(), accepted: false, wanted: (0, 0), action: 0, dropped: false });
+        self.drag = Some(Drag { source, icon: (icon != 0).then_some(icon), window, at, over: None, offers: Vec::new(), accepted: false, wanted: (0, 0), action: 0, dropped: false, outside: None });
+        self.give_out(source, window);
         self.mark_icon();
         self.drag_to(at);
         Ok(())
@@ -117,9 +123,10 @@ impl<D: Desk> Server<D> {
     }
 
     fn enter(&mut self, surface: u32, place: (i32, i32)) {
-        let source = self.dragged().and_then(|drag| drag.source);
-        let had = source.and_then(|source| match self.objects.get(&source) {
-            Some((Object::DataSource(kinds, actions), _)) => Some((kinds.clone(), *actions)),
+        let had = self.dragged().and_then(|drag| match (&drag.outside, self.objects.get(&drag.source.unwrap_or(0))) {
+            (Some((true, _)), _) => Some((vec![FILES.into()], COPY)),
+            (Some((false, _)), _) => Some((TEXTS.map(String::from).to_vec(), COPY)),
+            (None, Some((Object::DataSource(kinds, actions), _))) => Some((kinds.clone(), *actions)),
             _ => None,
         });
         let serial = self.next_serial();
@@ -150,6 +157,8 @@ impl<D: Desk> Server<D> {
     fn leave(&mut self) {
         let Some(drag) = self.drag.as_mut().filter(|drag| !drag.dropped) else { return };
         drag.offers.clear();
+        // Whoever waits for it reads its end.
+        self.waits.clear();
         (drag.accepted, drag.wanted) = (false, (0, 0));
         if drag.over.take().is_some() {
             for (device, _) in self.devices() {
@@ -162,9 +171,13 @@ impl<D: Desk> Server<D> {
     /// What is done with it, of what both sides can: as the person says with Ctrl or
     /// Shift, else what the one who gets it likes best.
     pub(super) fn choose(&mut self) {
-        let Some(Drag { source: Some(source), offers, wanted, over, action, dropped, .. }) = &self.drag else { return };
-        let (source, offers, before) = (*source, offers.clone(), *action);
-        let Some(&(Object::DataSource(_, actions), version)) = self.objects.get(&source) else { return };
+        let Some(Drag { source, offers, wanted, over, action, dropped, outside, .. }) = &self.drag else { return };
+        let (source, offers, before) = (source.unwrap_or(0), offers.clone(), *action);
+        let (actions, version) = match self.objects.get(&source) {
+            _ if outside.is_some() => (COPY, 0),
+            Some(&(Object::DataSource(_, actions), version)) => (actions, version),
+            _ => return,
+        };
         let old = offers.first().is_some_and(|&offer| self.version(offer) < CHOICE);
         let both = if over.is_none() { 0 } else if old { actions & COPY } else { actions & wanted.0 };
         let held = if self.keys.down & held::CONTROL != 0 {
@@ -199,7 +212,7 @@ impl<D: Desk> Server<D> {
     /// The button is up.
     pub(super) fn drop_it(&mut self) {
         let Some(drag) = self.dragged() else { return };
-        let (source, wanted) = (drag.source, drag.over.is_some() && (drag.source.is_none() || drag.accepted && drag.action != 0));
+        let (source, wanted) = (drag.source, drag.over.is_some() && (drag.source.is_none() && drag.outside.is_none() || drag.accepted && drag.action != 0));
         if !wanted {
             return self.end_drag();
         }
@@ -212,7 +225,7 @@ impl<D: Desk> Server<D> {
         {
             self.send(Message::new(source, 3));
         }
-        self.drag = self.drag.take().filter(|_| source.is_some()).map(|drag| Drag { dropped: true, ..drag });
+        self.drag = self.drag.take().filter(|drag| source.is_some() || drag.outside.is_some()).map(|drag| Drag { dropped: true, ..drag });
     }
 
     /// Nothing came of it.
@@ -275,6 +288,16 @@ impl<D: Desk> Server<D> {
     /// It is given what it asked for by the program itself.
     pub(super) fn pass(&mut self, offer: u32, kind: &str, file: D::File) {
         if self.is_offer(offer)
+            && let Some((_, known)) = self.drag.as_ref().and_then(|drag| drag.outside.as_ref())
+        {
+            match known {
+                Some(text) => self.pushes.push((file, text.clone(), 0)),
+                None if self.waits.len() < 64 => self.waits.push(file),
+                None => {}
+            }
+            return;
+        }
+        if self.is_offer(offer)
             && let Some(source) = self.drag.as_ref().and_then(|drag| drag.source)
         {
             self.output.put_with(Message::new(source, 1).text(kind), file);
@@ -302,6 +325,81 @@ impl<D: Desk> Server<D> {
         {
             self.send(Message::new(source, if done { 4 } else { 2 }));
         }
+    }
+
+    // Other windows.
+
+    /// Whether something is dragged in this window.
+    pub(super) fn drags_in(&self, window: u32) -> bool {
+        self.dragged().is_some_and(|drag| drag.window == window)
+    }
+
+    /// Ask the program for what it drags, for the desktop: files or a text, if it may be
+    /// copied.
+    fn give_out(&mut self, source: Option<u32>, window: u32) {
+        let Some(source) = source else { return };
+        let Some((Object::DataSource(kinds, actions), _)) = self.objects.get(&source) else { return };
+        let Some(kind) = [FILES].into_iter().chain(TEXTS).find(|wanted| actions & COPY != 0 && kinds.iter().any(|kind| kind == wanted)) else { return };
+        let (reader, file) = self.desk.pipe();
+        self.output.put_with(Message::new(source, 1).text(kind), file);
+        self.pulls_drag = Some((reader, Vec::new(), kind == FILES, window));
+    }
+    pub(super) fn pull_drag(&mut self) {
+        let Some((mut reader, mut bytes, files, window)) = self.pulls_drag.take().filter(|pull| self.drags_in(pull.3)) else { return };
+        let whole = self.desk.pull(&mut reader, &mut bytes);
+        if bytes.len() > super::COPIED {
+            return;
+        }
+        if !whole {
+            self.pulls_drag = Some((reader, bytes, files, window));
+        } else if let Ok(text) = String::from_utf8(bytes)
+            && let Some(window) = self.surfaces.get(&window).and_then(Surface::window)
+        {
+            self.desk.drag(window, files, &text);
+        }
+    }
+
+    /// Something of another window is at a place of this one.
+    pub(super) fn drag_from_elsewhere(&mut self, window: u32, files: bool, at: (i32, i32)) {
+        let same = self.dragged().is_some_and(|drag| drag.window == window && drag.outside.as_ref().is_some_and(|outside| outside.0 == files));
+        if !same {
+            self.end_drag();
+            self.over(None);
+            self.drag = Some(Drag { source: None, icon: None, window, at, over: None, offers: Vec::new(), accepted: false, wanted: (0, 0), action: 0, dropped: false, outside: Some((files, None)) });
+        }
+        self.drag_to(at);
+    }
+    pub(super) fn drag_went(&mut self, window: u32) {
+        if self.dragged().is_some_and(|drag| drag.window == window && drag.outside.is_some()) {
+            self.end_drag();
+        }
+    }
+    /// It was let go here, and can be read.
+    pub(super) fn drop_from_elsewhere(&mut self, window: u32, files: bool) {
+        let text = self.surfaces.get(&window).and_then(Surface::window).and_then(|window| self.desk.dropped(window, files));
+        let Some(text) = text.map(Rc::<str>::from) else { return self.end_drag() };
+        if let Some(Drag { outside: Some(outside), .. }) = &mut self.drag {
+            outside.1 = Some(text.clone());
+        }
+        let waits = core::mem::take(&mut self.waits);
+        self.pushes.extend(waits.into_iter().map(|file| (file, text.clone(), 0)));
+        self.drop_it();
+    }
+    /// What was dragged out of this window is with another, as a copy; if not, the program
+    /// learns that in its own window.
+    pub(super) fn drag_ended(&mut self, window: u32, given: bool) {
+        if !given || !self.dragged().is_some_and(|drag| drag.window == window && drag.source.is_some()) {
+            return;
+        }
+        self.mark_icon();
+        self.leave();
+        let Some(source) = self.drag.take().and_then(|drag| drag.source) else { return };
+        if self.version(source) < CHOICE {
+            return self.send(Message::new(source, 2));
+        }
+        self.send(Message::new(source, 5).number(COPY));
+        self.send(Message::new(source, 3));
+        self.send(Message::new(source, 4));
     }
 
     /// A number for an object the server makes.

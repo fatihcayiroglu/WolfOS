@@ -781,8 +781,8 @@ pub fn pull() {
                 set_key(&mut input.keys_now, key, event.down);
             }
             // Only the last of several moves is of interest.
-            wolfos::EV_POINTER => {
-                if let Some((_, _, last)) = input.waiting.back_mut().filter(|(w, _, e)| *w == window && e.kind == wolfos::EV_POINTER) {
+            wolfos::EV_POINTER | wolfos::EV_DRAG => {
+                if let Some((_, _, last)) = input.waiting.back_mut().filter(|(w, _, e)| *w == window && (e.kind, e.code) == (event.kind, event.code)) {
                     *last = event;
                     continue;
                 }
@@ -888,6 +888,12 @@ fn translate() -> bool {
                 put_message(over, wm::MOUSEWHEEL, held() | Word::from(turned as u16) << 16, pair(at.0, at.1));
             }
         }
+        wolfos::EV_DRAG => {
+            INPUT.get().pointer = at;
+            if let Some(how) = event.dragged() {
+                crate::ole::dragged(top, how, at);
+            }
+        }
         wolfos::EV_CLOSE => {
             // As over its title: not while another window is before it.
             if window::is_enabled(top) != 0 {
@@ -915,7 +921,7 @@ fn translate() -> bool {
     }
     true
 }
-fn put_message(window: Word, what: u32, w: Word, l: Long) {
+pub fn put_message(window: Word, what: u32, w: Word, l: Long) {
     let at = INPUT.get().pointer;
     queue(thread::id(), |q| q.posted.push_back(Message { window, what, w, l, time: time(), at }));
 }
