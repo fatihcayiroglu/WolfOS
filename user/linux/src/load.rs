@@ -7,6 +7,7 @@ use crate::{
     files::{self, Body, How, What},
     kind,
     linux::Linux,
+    memory,
     thread::Thread,
 };
 use wolfos_macho::image as macho;
@@ -136,12 +137,11 @@ impl Linux {
     }
 
     fn placed(&mut self, full: &str, main: File, other: Option<File>, words: &[Vec<u8>], surroundings: &[Vec<u8>]) -> Result<(), Refused> {
-        let (from, to) = (crate::memory::FROM, crate::memory::TO);
-        self.let_go(from, to - from)?;
+        self.let_go(0, 1 << 47)?;
         self.twice.clear();
         self.words = words.to_vec();
-        self.space.unmap(from, to - from)?;
-        self.brk = (from, from);
+        self.space.clear(memory::high());
+        self.brk = (memory::LOW, memory::LOW);
         let base = self.place(&main)?;
         if main.image.fixed {
             // What it asks for by `brk` it expects right behind itself.
@@ -155,15 +155,7 @@ impl Linux {
             None => (0, base + main.image.entry),
         };
         let bottom = self.space.map(None, STACK, READ | WRITE, None)?;
-        let mut random = [0; 16];
-        if wolfos::random(&mut random).is_err() {
-            // No source of them: these only keep a C library's guards from
-            // being the same each time, and are no secret.
-            // SAFETY: every x86-64 processor has it.
-            let clock = unsafe { core::arch::x86_64::_rdtsc() };
-            random[..8].copy_from_slice(&clock.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
-            random[8..].copy_from_slice(&clock.rotate_left(29).wrapping_mul(0xbf58_476d_1ce4_e5b9).to_le_bytes());
-        }
+        let random = memory::chance::<16>();
         let person = u64::from(wolfos_linuxabi::record::PERSON);
         let features = core::arch::x86_64::__cpuid(1).edx;
         let known = [

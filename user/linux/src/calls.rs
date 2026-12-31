@@ -640,10 +640,9 @@ impl Linux {
         }
         const NONE: u64 = u64::MAX;
         let value = match which {
-            // STACK, NOFILE, AS, CORE
+            // STACK, NOFILE, CORE
             3 => 4 << 20,
             7 => crate::open::MOST as u64,
-            9 => crate::memory::TO - crate::memory::FROM,
             4 => 0,
             0..16 => NONE,
             _ => return Err(EINVAL.into()),
