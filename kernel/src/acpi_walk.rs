@@ -857,6 +857,13 @@ fn discover_inner(
     if !report_isolation_map(hhdm, memmap, &detection, dmar_physical, ivrs_physical, approved_mcfg.as_ref()) {
         return false;
     }
+    // ADR-0608: a desktop device below a root port is used only with that
+    // port's ACS controls on and its path audited, through ECAM.
+    #[cfg(protected_desktop)]
+    if !crate::protected_devices::prove_paths(hhdm, memmap, approved_mcfg.as_ref()) {
+        serial::write_line("WOLFOS_DEVICE_PATHS_ERROR mapping_rollback");
+        return false;
+    }
     if !ioapic_probe::discover(hhdm, memmap, interrupt_topology) {
         return false;
     }

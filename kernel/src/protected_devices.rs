@@ -33,7 +33,10 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use limine::memmap::Entry;
 use wolfos_model::{audio_route::Route, audio_service, machine_check, net_service};
 
-use crate::acpi_tables::TranslatedEndpoint;
+use crate::acpi_tables::{McfgSummary, TranslatedEndpoint};
+use crate::driver_security::kernel_pci_config::KernelPciConfig;
+use crate::driver_security::{PciLocation, audit_alone_below_port};
+use crate::ecam_window::{self, AcsEnabled, EcamError};
 use crate::desktop_disk;
 use crate::device_bell;
 use crate::dma_protection::{
@@ -77,12 +80,20 @@ pub(crate) enum Family {
 struct Firmware {
     unit: Result<(Family, u64, u8), &'static str>,
     endpoints: [Option<TranslatedEndpoint>; KINDS.len()],
+    /// For each endpoint below a bridge, the root port above it, once
+    /// `prove_paths` has turned its ACS controls on and audited the path
+    /// (ADR-0608). An endpoint below a bridge without one is not used.
+    ports: [Option<PciAddress>; KINDS.len()],
     /// The bus-0 functions that unit translates, a bit for each function of
     /// each device (ADR-0607).
     covered: [u8; 32],
 }
-static mut FIRMWARE: Firmware =
-    Firmware { unit: Err("no_single_remapping_unit"), endpoints: [None; KINDS.len()], covered: [0; 32] };
+static mut FIRMWARE: Firmware = Firmware {
+    unit: Err("no_single_remapping_unit"),
+    endpoints: [None; KINDS.len()],
+    ports: [None; KINDS.len()],
+    covered: [0; 32],
+};
 
 /// Display adapters whose picture comes from their own memory, so that the
 /// unit refusing them every DMA leaves the screen as it is: QEMU's Bochs
@@ -227,9 +238,26 @@ fn dark_display(firmware: &Firmware) -> bool {
     dark
 }
 
+/// ACPI discovery: the one function of each kind on any bus, and the unit's
+/// claim on it. One below a bridge is used only once `prove_paths` has
+/// proven its path (ADR-0608).
 pub(crate) fn record_endpoints(resolve: impl Fn(PciAddress) -> Option<TranslatedEndpoint>) {
-    for (index, (name, class)) in KINDS.into_iter().enumerate() {
-        let Some(function) = pci::qemu_single_class_on_bus0(class) else { continue };
+    let mut found = [(None, 0usize); KINDS.len()];
+    pci::for_each_function(|address| {
+        let class = pci::config_read_u32(address, 0x08) >> 8;
+        if let Some(index) = KINDS.iter().position(|(_, kind)| *kind == class) {
+            found[index] = (Some(address), found[index].1 + 1);
+        }
+    });
+    for (index, (name, _)) in KINDS.into_iter().enumerate() {
+        let function = match found[index] {
+            (Some(function), 1) => function,
+            (None, _) => continue,
+            _ => {
+                serial::write_fmt(format_args!("WOLFOS_DEVICE_LEFT_OUT name={name} reason=several_of_this_kind\n"));
+                continue;
+            }
+        };
         let endpoint = resolve(function);
         if endpoint.is_none() {
             crate::device_watch::note(wolfos_model::usb_ledger::What::Driver(name), "not_behind_the_unit");
@@ -238,6 +266,85 @@ pub(crate) fn record_endpoints(resolve: impl Fn(PciAddress) -> Option<Translated
         // SAFETY: as in `record_unit`.
         unsafe { (*(&raw mut FIRMWARE)).endpoints[index] = endpoint };
     }
+}
+
+/// After MCFG is approved, on the boot CPU with interrupts off: each
+/// recorded device below a bridge is kept only if it sits alone right below
+/// a bus-0 root port, whose ACS controls WolfOS turns on and reads back,
+/// and the path audit then passes (ADR-0608). False only when an ECAM
+/// mapping could not be taken down, which must stop the boot.
+pub(crate) fn prove_paths(hhdm: u64, entries: &[&Entry], mcfg: Option<&McfgSummary>) -> bool {
+    for (index, (name, _)) in KINDS.into_iter().enumerate() {
+        // SAFETY: as in `record_unit`.
+        let recorded = unsafe { (*(&raw const FIRMWARE)).endpoints[index] };
+        let Some(endpoint) = recorded.filter(|endpoint| endpoint.bus() != 0) else { continue };
+        let at = PciAddress { bus: endpoint.bus(), device: endpoint.device(), function: endpoint.function() };
+        let why = match below_port(hhdm, entries, mcfg, at) {
+            Ok((port, enabled)) => {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_DEVICE_BELOW_PORT name={name} bdf={:02x}:{:02x}.{} port={:02x}:{:02x}.{} acs={}\n",
+                    at.bus, at.device, at.function, port.bus, port.device, port.function,
+                    if enabled == AcsEnabled::Written { "turned_on" } else { "already_on" },
+                ));
+                // SAFETY: as in `record_unit`.
+                unsafe { (*(&raw mut FIRMWARE)).ports[index] = Some(port) };
+                continue;
+            }
+            Err(Stop::Rollback) => return false,
+            Err(Stop::Refused(why)) => why,
+        };
+        // SAFETY: as in `record_unit`.
+        unsafe { (*(&raw mut FIRMWARE)).endpoints[index] = None };
+        crate::device_watch::note(wolfos_model::usb_ledger::What::Driver(name), why);
+        serial::write_fmt(format_args!("WOLFOS_DEVICE_LEFT_OUT name={name} reason={why}\n"));
+    }
+    true
+}
+
+enum Stop {
+    Refused(&'static str),
+    Rollback,
+}
+
+/// The bus-0 root port right above `at`, with its ACS controls on, and the
+/// path below it audited.
+fn below_port(
+    hhdm: u64,
+    entries: &[&Entry],
+    mcfg: Option<&McfgSummary>,
+    at: PciAddress,
+) -> Result<(PciAddress, AcsEnabled), Stop> {
+    let mcfg = mcfg.ok_or(Stop::Refused("no_ecam"))?;
+    let (mut above, mut forwarding) = (None, 0);
+    pci::for_each_on_bus0(|address, _, class| {
+        if class >> 8 != 0x06_04 {
+            return;
+        }
+        let buses = pci::legacy_read_u32(address, 0x18);
+        let (secondary, subordinate) = ((buses >> 8) as u8, (buses >> 16) as u8);
+        if (secondary..=subordinate).contains(&at.bus) {
+            above = Some((address, secondary == at.bus && subordinate == at.bus));
+            forwarding += 1;
+        }
+    });
+    let port = match (above, forwarding) {
+        (Some((port, true)), 1) => port,
+        (Some((_, false)), 1) => return Err(Stop::Refused("behind_a_switch")),
+        (None, _) => return Err(Stop::Refused("no_bus0_bridge_above")),
+        _ => return Err(Stop::Refused("bridges_overlap")),
+    };
+    let ecam = |error| if error == EcamError::Rollback { Stop::Rollback } else { Stop::Refused("ecam_refused") };
+    let enabled = ecam_window::enable_root_port_acs(hhdm, entries, mcfg, port.bus, port.device, port.function)
+        .map_err(ecam)?
+        .map_err(Stop::Refused)?;
+    let config = KernelPciConfig::new(hhdm, entries, mcfg);
+    let location = PciLocation { segment: 0, bus: at.bus, device: at.device, function: at.function };
+    let audited = audit_alone_below_port(&config, location);
+    if config.rolled_back() {
+        return Err(Stop::Rollback);
+    }
+    audited.map_err(Stop::Refused)?;
+    Ok((port, enabled))
 }
 
 /// Have the live device write to one address; 0 when it says it did.
@@ -331,6 +438,7 @@ struct Host<'a> {
     canary: u64,
     tables: &'a Cell<usize>,
     endpoints: &'a [Option<TranslatedEndpoint>; KINDS.len()],
+    ports: &'a [Option<PciAddress>; KINDS.len()],
     live: RefCell<Live<'a>>,
     /// Devices attached now, and in all.
     attached: Cell<usize>,
@@ -370,9 +478,13 @@ fn kinds(access: &[(bool, bool)]) -> (usize, usize, usize) {
 }
 
 impl Host<'_> {
-    fn endpoint(&self, name: &str) -> Option<TranslatedEndpoint> {
+    /// The recorded device of a kind, and the root port above it if it
+    /// sits below one. One below a bridge with no proven port is not there.
+    fn endpoint(&self, name: &str) -> Option<(TranslatedEndpoint, Option<PciAddress>)> {
         let index = KINDS.iter().position(|(kind, _)| *kind == name)?;
-        self.endpoints[index]
+        let endpoint = self.endpoints[index]?;
+        let port = self.ports[index];
+        (endpoint.bus() == 0 || port.is_some()).then_some((endpoint, port))
     }
 
     /// Aim `aim`'s device at `target`: the unit must refuse the write and,
@@ -403,14 +515,14 @@ impl Host<'_> {
         &self,
         serve: impl FnOnce(&D::Frames, &dyn Fn(Aim<'_>) -> Outcome) -> Outcome,
     ) -> Outcome {
-        let endpoint = self.endpoint(D::NAME).ok_or("not_present")?;
+        let (endpoint, port) = self.endpoint(D::NAME).ok_or("not_present")?;
         if self.stuck.get() {
             return Err("another_device_not_quiet");
         }
-        let function = pci::qemu_single_class_on_bus0(D::CLASS).ok_or("not_present")?;
+        let function = PciAddress { bus: endpoint.bus(), device: endpoint.device(), function: endpoint.function() };
         if endpoint.unit_base() != self.declared.register_base
-            || (endpoint.segment(), endpoint.bus(), endpoint.device(), endpoint.function())
-                != (self.declared.segment, function.bus, function.device, function.function)
+            || endpoint.segment() != self.declared.segment
+            || pci::config_read_u32(function, 0x08) >> 8 != D::CLASS
         {
             return Err("not_the_recorded_function");
         }
@@ -432,7 +544,7 @@ impl Host<'_> {
             return Err("frame_allocation_failed");
         };
         crate::device_watch::claim(function, D::NAME, true);
-        let (outcome, quiet) = self.domain::<D, N>(&endpoint, function, command, &mut frames, serve);
+        let (outcome, quiet) = self.domain::<D, N>(&endpoint, (function, port), command, &mut frames, serve);
         if quiet {
             crate::device_watch::release(function);
         }
@@ -472,7 +584,7 @@ impl Host<'_> {
     fn domain<D: Driver<N>, const N: usize>(
         &self,
         endpoint: &TranslatedEndpoint,
-        function: PciAddress,
+        (function, port): (PciAddress, Option<PciAddress>),
         command: u16,
         frames: &mut D::Frames,
         serve: impl FnOnce(&D::Frames, &dyn Fn(Aim<'_>) -> Outcome) -> Outcome,
@@ -569,6 +681,11 @@ impl Host<'_> {
             let outside = self.neighbour.replace(Some((mapped.iova(D::REVOKED), mapped.phys[D::REVOKED])));
             self.attached.set(slot + 1);
             ATTACHED.store(slot + 1, Ordering::Relaxed);
+            // The root port above passes the device's requests on to the
+            // unit only now, and only for as long as it is driven (ADR-0608).
+            if let Some(port) = port {
+                pci::bridge_forwarding(port, true)?;
+            }
             let (register, on) = D::COMMAND;
             config_write_u16(function, register, command | on);
             let frames = &*frames;
@@ -624,7 +741,7 @@ impl Host<'_> {
         });
 
         // Whatever happened, the device stops before its translations go.
-        let stopped = D::quiesce(function, command);
+        let stopped = D::quiesce(function, command) && port.is_none_or(|port| pci::bridge_forwarding(port, false).is_ok());
         let mut tables = tables.into_inner();
         let left = (|| {
             if !stopped {
@@ -967,6 +1084,7 @@ pub(crate) struct Setup<'a> {
     pub(crate) stopped: usize,
     entries: &'a [&'a Entry],
     endpoints: &'a [Option<TranslatedEndpoint>; KINDS.len()],
+    ports: &'a [Option<PciAddress>; KINDS.len()],
     tables: &'a Cell<usize>,
 }
 
@@ -976,7 +1094,8 @@ impl Setup<'_> {
     pub(crate) fn buses(&self) -> ([u8; KINDS.len()], usize) {
         let mut buses = [0; KINDS.len()];
         let mut count = 0;
-        for endpoint in self.endpoints.iter().flatten() {
+        for (endpoint, port) in self.endpoints.iter().zip(self.ports) {
+            let Some(endpoint) = endpoint.filter(|_| port.is_some()) else { continue };
             let bus = endpoint.bus();
             if bus != 0 && !buses[..count].contains(&bus) {
                 buses[count] = bus;
@@ -992,6 +1111,14 @@ fn session(hhdm: u64, entries: &[&Entry], firmware: &Firmware, (family, base, wi
     // unit does not translate is left to the unit that does; every bridge
     // is closed, for nothing behind one is used.
     let (stopped, bridges) = pci::quiesce_bus0(|address, class| covers(firmware, address) || class >> 8 == 0x06_04)?;
+    // A device below a proven root port is stopped too: nothing of it gets
+    // past its closed port, but its driver starts it from stopped.
+    let mut stopped = stopped;
+    for (endpoint, _) in firmware.endpoints.iter().zip(&firmware.ports).filter(|(_, port)| port.is_some()) {
+        let Some(endpoint) = endpoint else { continue };
+        let address = PciAddress { bus: endpoint.bus(), device: endpoint.device(), function: endpoint.function() };
+        stopped += usize::from(pci::stop_bus_master(address)?);
+    }
     serial::write_fmt(format_args!("WOLFOS_DEVICES_QUIET bus_masters_stopped={stopped} bridges_closed={bridges}\n"));
     let setup = Setup {
         hhdm,
@@ -999,6 +1126,7 @@ fn session(hhdm: u64, entries: &[&Entry], firmware: &Firmware, (family, base, wi
         stopped,
         entries,
         endpoints: &firmware.endpoints,
+        ports: &firmware.ports,
         tables: &Cell::new(0),
     };
     match family {
@@ -1110,6 +1238,7 @@ impl Setup<'_> {
             canary,
             tables: self.tables,
             endpoints: self.endpoints,
+            ports: self.ports,
             live: RefCell::new(Live { unit, ids }),
             attached: Cell::new(0),
             served: Cell::new(0),
