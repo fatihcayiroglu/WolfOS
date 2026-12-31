@@ -12,7 +12,7 @@ use wolfos_cocoa::places;
 use super::{NOT_FOUND, Range, alike, described, out_of_bounds, raise, text};
 use crate::{
     block,
-    objc::{self, Id, Own, Sel, does, keeping, keeps, kept, send},
+    objc::{self, Id, Own, Sel, does, keeping, keeps, kept, sel, send},
     raw::{self, get, put},
     sys::{self, sys},
 };
@@ -101,7 +101,10 @@ pub const CLASSES: &[Own] = &[
         "initWithData:" bytes_init_data; "initWithContentsOfFile:" bytes_init_file; "getBytes:" bytes_give_all; "getBytes:length:" bytes_give; "getBytes:range:" bytes_give_range; "subdataWithRange:" bytes_within;
         "isEqual:" bytes_equal; "isEqualToData:" bytes_equal; "hash" bytes_count; "copyWithZone:" bytes_copy; "mutableCopyWithZone:" bytes_mutable_copy; "description" bytes_description;
         "writeToFile:atomically:" bytes_write;
-    }, class_does: does! { "data" new; "dataWithBytes:length:" bytes_new; "dataWithData:" bytes_new_data; "dataWithBytesNoCopy:length:" bytes_new_taken; "dataWithContentsOfFile:" bytes_new_file; } },
+    }, class_does: does! { "data" new; "dataWithBytes:length:" bytes_new; "dataWithData:" bytes_new_data; "dataWithBytesNoCopy:length:" bytes_new_taken; "dataWithContentsOfFile:" bytes_new_file; "dataWithContentsOfURL:" super::reading::new_bytes; "dataWithContentsOfURL:options:error:" super::reading::new_bytes_as; "dataWithContentsOfFile:options:error:" super::reading::new_bytes_file; } },
+    // What `dispatch` has as bytes is the same.
+    Own { name: "OS_dispatch_data", parent: "NSData", keeps: None, does: &[], class_does: &[] },
+    Own { name: "OS_dispatch_data_empty", parent: "OS_dispatch_data", keeps: None, does: does! { "retain" crate::block::same; "release" crate::block::nothing; }, class_does: &[] },
     Own { name: "NSMutableData", parent: "NSData", keeps: None, does: does! {
         "initWithCapacity:" text::init; "initWithLength:" bytes_init_zeros; "mutableBytes" bytes_at; "appendBytes:length:" bytes_add; "appendData:" bytes_add_data; "setLength:" bytes_set_count;
         "setData:" bytes_set_data; "increaseLengthBy:" bytes_more; "replaceBytesInRange:withBytes:" bytes_replace; "replaceBytesInRange:withBytes:length:" bytes_replace_with; "resetBytesInRange:" bytes_clear;
@@ -125,7 +128,17 @@ pub fn items(object: Id) -> Vec<Id> {
     if object.is_null() {
         return Vec::new();
     }
-    if is(object, "NSArray") || is(object, "NSSet") {
+    let (is_list, is_set) = (is(object, "NSArray"), is(object, "NSSet"));
+    if (is_list || is_set) && objc::answers_itself(object, sel!("count"), count as *const ()) {
+        // The program's own kind of list, or of set.
+        let count = send!(object, "count"; usize);
+        if is_list {
+            return (0..count).map(|n| send!(object, "objectAtIndex:", n)).collect();
+        }
+        let walk = send!(object, "objectEnumerator");
+        return (0..count).map(|_| send!(walk, "nextObject")).take_while(|one| !one.is_null()).collect();
+    }
+    if is_list || is_set {
         return kept::<List>(object).items.borrow().clone();
     }
     // The keys of a table, or what is left of a walk.
@@ -220,10 +233,10 @@ extern "C" fn at(object: Id, name: Sel, at: usize) -> Id {
     found.unwrap_or_else(|| out_of_bounds(object, name, at, count(object, name)))
 }
 extern "C" fn first(object: Id, _: Sel) -> Id {
-    kept::<List>(object).items.borrow().first().copied().unwrap_or(null_mut())
+    items(object).first().copied().unwrap_or(null_mut())
 }
 extern "C" fn last(object: Id, _: Sel) -> Id {
-    kept::<List>(object).items.borrow().last().copied().unwrap_or(null_mut())
+    items(object).last().copied().unwrap_or(null_mut())
 }
 fn place(object: Id, item: Id) -> Option<usize> {
     if kept::<List>(object).plain.get() {
@@ -333,6 +346,9 @@ pub fn go_on(state: *mut u8, room: *mut Id, most: usize, all: &[Id], changed: *c
 }
 pub static UNCHANGED: usize = 0;
 extern "C" fn go_through(object: Id, _: Sel, state: *mut u8, room: *mut Id, most: usize) -> usize {
+    if objc::answers_itself(object, sel!("count"), count as *const ()) {
+        return go_on(state, room, most, &items(object), &raw const UNCHANGED);
+    }
     let kept = kept::<List>(object);
     go_on(state, room, most, &kept.items.borrow(), kept.changed.as_ptr())
 }
@@ -721,9 +737,15 @@ fn set_bytes(object: Id, bytes: Vec<u8>) {
     *kept::<Bytes>(object).0.borrow_mut() = bytes;
 }
 pub fn bytes_of(object: Id) -> Vec<u8> {
+    if objc::answers_itself(object, sel!("length"), bytes_count as *const ()) {
+        return raw::bytes(send!(object, "bytes"; *const u8), send!(object, "length"; usize)).to_vec();
+    }
     if object.is_null() { Vec::new() } else { kept::<Bytes>(object).0.borrow().clone() }
 }
 pub fn pointer(object: Id) -> *const u8 {
+    if objc::answers_itself(object, sel!("bytes"), bytes_at as *const ()) {
+        return send!(object, "bytes"; *const u8);
+    }
     kept::<Bytes>(object).0.borrow().as_ptr()
 }
 extern "C" fn bytes_count(object: Id, _: Sel) -> usize {

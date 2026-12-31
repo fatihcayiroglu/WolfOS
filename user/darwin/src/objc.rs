@@ -90,6 +90,12 @@ pub struct Known {
     begun_by: AtomicU32,
     /// What ends the part of an object that is of this class of ours.
     end: Option<fn(Id)>,
+    /// How many classes of ours, this one and those above it, keep something with an object.
+    rooms: Cell<usize>,
+    /// One of our own classes, not one the program brought or made.
+    ours: Cell<bool>,
+    /// Swift makes its objects, and what is in front of them is not known.
+    swift: bool,
 }
 
 #[repr(C)]
@@ -116,6 +122,12 @@ struct Before {
     marks: AtomicUsize,
 }
 const BEFORE: usize = size_of::<Before>();
+/// In front of that is a word for each class of ours that keeps something with it: within the
+/// object a program would find it where the published headers have nothing. `marks` says how many.
+fn room(rooms: usize) -> usize {
+    BEFORE + (rooms * 8).next_multiple_of(16)
+}
+const ROOMS: u32 = 8;
 /// Somebody holds it weakly, or has something bound to it.
 const NOTED: usize = 1;
 /// It is on its way out.
@@ -234,16 +246,35 @@ pub(crate) use does;
 
 /// What an object keeps for one of our classes it is of.
 pub fn kept<'a, T: Keeps>(object: Id) -> &'a T {
-    let at = object.wrapping_add(T::place().load(Relaxed)).cast::<*mut T>();
+    let at = kept_at::<T>(object);
     if get(at).is_null() {
         put(at, Box::into_raw(Box::new(T::default())));
     }
     // SAFETY: it is there as long as the object, which who asks has.
     unsafe { &*get(at) }
 }
+fn kept_at<T: Keeps>(object: Id) -> *mut *mut T {
+    let place = T::place().load(Relaxed);
+    if known(class_of(object)).swift {
+        return *ASIDE.take().entry((object as usize, place)).or_insert_with(|| Box::into_raw(Box::new(null_mut::<T>())) as usize) as *mut *mut T;
+    }
+    object.wrapping_sub(place).cast()
+}
+/// What our classes keep for objects that Swift made, by whose it is and which.
+static ASIDE: Shared<BTreeMap<(usize, usize), usize>> = Shared::new(BTreeMap::new());
 /// Ends it with the object.
 pub fn end_kept<T: Keeps>(object: Id) {
-    let at = object.wrapping_add(T::place().load(Relaxed)).cast::<*mut T>();
+    if known(class_of(object)).swift {
+        let Some(at) = ASIDE.take().remove(&(object as usize, T::place().load(Relaxed))) else { return };
+        // SAFETY: `kept_at` made the word, and what is in it was made by `kept`.
+        let kept = *unsafe { Box::from_raw(at as *mut *mut T) };
+        if !kept.is_null() {
+            // SAFETY: as above.
+            drop(unsafe { Box::from_raw(kept) });
+        }
+        return;
+    }
+    let at = kept_at::<T>(object);
     let kept = get(at);
     if !kept.is_null() {
         put(at, null_mut());
@@ -611,8 +642,15 @@ fn realize(class: *mut Class) {
         state: AtomicU32::new(0),
         begun_by: AtomicU32::new(0),
         end: None,
+        rooms: Cell::new(if parent.is_null() { 0 } else { known(parent).rooms.get() }),
+        ours: Cell::new(false),
+        swift: !is_meta && counted_by_swift(class),
     };
     put((&raw mut at_class(class).known).cast(), Box::into_raw(Box::new(about)).cast_const());
+}
+/// Swift's classes have more words after ours: the first says who counts who needs an object.
+fn counted_by_swift(class: *mut Class) -> bool {
+    get(class).data & 3 != 0 && get(class.wrapping_add(1).cast::<u32>()) & 2 != 0
 }
 fn at_class<'a>(class: *mut Class) -> &'a mut Class {
     // SAFETY: a class stays; its words are only changed here.
@@ -703,10 +741,12 @@ fn make(parent: *mut Class, name: &[u8], end: Option<fn(Id)>) -> *mut Class {
     let name = text.leak().as_ptr();
     let both: &'static mut [Class; 2] = Box::leak(Box::new([Class { meta: null_mut(), parent: null_mut(), known: null(), unused: 0, data: 0 }; 2]));
     let (class, meta): (*mut Class, *mut Class) = (&raw mut both[0], &raw mut both[1]);
+    let rooms = if parent.is_null() { 0 } else { known(parent).rooms.get() };
     let about = |is_meta, size, end| {
         let known = Known {
             name, is_meta, size: Cell::new(size), methods: Cell::new(Some(Box::leak(Box::default()))), protocols: Cell::new(Some(&[])), variables: null(),
             properties: Cell::new(Some(Box::leak(Box::default()))), state: AtomicU32::new(0), begun_by: AtomicU32::new(0), end,
+            rooms: Cell::new(if is_meta { 0 } else { rooms }), ours: Cell::new(false), swift: false,
         };
         Box::into_raw(Box::new(known)).cast_const()
     };
@@ -752,10 +792,11 @@ fn begin() {
         let parent = if own.parent.is_empty() { null_mut() } else { listed(own.parent.as_bytes()) };
         let class = make(parent, own.name.as_bytes(), own.keeps.map(|(_, end)| end));
         if let Some((place, _)) = own.keeps {
-            let size = &known(class).size;
-            place().store(size.get(), Relaxed);
-            size.set(size.get() + 8);
+            let rooms = &known(class).rooms;
+            rooms.set(rooms.get() + 1);
+            place().store(BEFORE + rooms.get() * 8, Relaxed);
         }
+        known(class).ours.set(true);
         put_methods(class, own_methods(own.does), true);
         put_methods(get(class).meta, own_methods(own.class_does), true);
         RUNTIME.take().classes.insert(own.name.as_bytes().to_vec(), class as usize);
@@ -885,13 +926,13 @@ pub fn create(class: *mut Class, more: usize) -> Id {
     if class.is_null() {
         return null_mut();
     }
-    let size = known(class).size.get() + more;
-    let at = memory::calloc(1, BEFORE + size);
+    let (size, rooms) = (known(class).size.get() + more, known(class).rooms.get());
+    let at = memory::calloc(1, room(rooms) + size);
     if at.is_null() {
         return at;
     }
-    put(at.cast(), Before { count: AtomicUsize::new(1), marks: AtomicUsize::new(0) });
-    let object = at.wrapping_add(BEFORE);
+    let object = at.wrapping_add(room(rooms));
+    put(object.wrapping_sub(BEFORE).cast(), Before { count: AtomicUsize::new(1), marks: AtomicUsize::new(rooms << ROOMS) });
     put(object.cast(), class);
     object
 }
@@ -910,6 +951,11 @@ pub fn is_kind(object: Id, wanted: *mut Class) -> bool {
         class = get(class).parent;
     }
     false
+}
+/// Whether an object of the program's answers `name` in its own way, and not as `ours` does.
+pub fn answers_itself(object: Id, name: Sel, ours: *const ()) -> bool {
+    let class = class_of(object);
+    !class.is_null() && !known(class).ours.get() && method_of(class, name).is_some_and(|method| !core::ptr::eq(method.does.load(Relaxed), ours))
 }
 pub fn responds(object: Id, name: Sel) -> bool {
     !object.is_null() && method_of(class_of(object), name).is_some()
@@ -954,7 +1000,7 @@ pub extern "C" fn plain_dealloc(object: Id, _: Sel) {
     let class = class_of(object);
     destruct(object);
     if !stays() {
-        return memory::free(object.wrapping_sub(BEFORE));
+        return memory::free(object.wrapping_sub(room(before(object).marks.load(Relaxed) >> ROOMS)));
     }
     let name = format!("{GONE}{}", class_name(class));
     let gone = ABSENT.take().get(&name).copied();
@@ -994,7 +1040,7 @@ extern "C" fn destruct(object: Id) -> Id {
         }
         class = get(class).parent;
     }
-    if before(object).marks.load(Relaxed) & NOTED != 0 {
+    if known(class_of(object)).swift || before(object).marks.load(Relaxed) & NOTED != 0 {
         remove_bound(object);
         let holders = RUNTIME.take().weak.remove(&(object as usize)).unwrap_or_default();
         for at in holders {
@@ -1150,13 +1196,18 @@ fn can_be_noted(object: Id) -> bool {
 extern "C" fn store_weak(at: *mut Id, new: Id) -> Id {
     let old = get(at);
     let noted = can_be_noted(new);
-    let new = if noted && before(new).marks.load(Relaxed) & ENDING != 0 { null_mut() } else { new };
+    // Swift says it itself, and all that were bound to one of its objects are looked for at its end.
+    let is_swift = noted && known(class_of(new)).swift;
+    let ends = noted && if is_swift { !send!(new, "allowsWeakReference"; bool) } else { before(new).marks.load(Relaxed) & ENDING != 0 };
+    let new = if ends { null_mut() } else { new };
     let mut runtime = RUNTIME.take();
     if !old.is_null() && let Some(all) = runtime.weak.get_mut(&(old as usize)) {
         all.retain(|&one| one != at as usize);
     }
     if noted && !new.is_null() {
-        before(new).marks.fetch_or(NOTED, Relaxed);
+        if !is_swift {
+            before(new).marks.fetch_or(NOTED, Relaxed);
+        }
         runtime.weak.entry(new as usize).or_default().push(at as usize);
     }
     put(at, new);
@@ -1173,6 +1224,9 @@ extern "C" fn load_weak_retained(at: *mut Id) -> Id {
     if object.is_null() || !runtime.weak.contains_key(&(object as usize)) {
         drop(runtime);
         return retain(object);
+    }
+    if known(class_of(object)).swift {
+        return if send!(object, "retainWeakReference"; bool) { object } else { null_mut() };
     }
     let count = &before(object).count;
     let more = count.try_update(AcqRel, Acquire, |n| (n != 0).then_some(n + 1));
@@ -1208,7 +1262,7 @@ pub extern "C" fn set_bound(object: Id, key: usize, value: Id, how: usize) {
         return;
     }
     let value = hold_bound(value, how);
-    if !is_class(object) && send!(object, "retainCount"; usize) < usize::MAX / 2 {
+    if can_be_noted(object) && !known(class_of(object)).swift {
         before(object).marks.fetch_or(NOTED, Relaxed);
     }
     let old = {
@@ -1696,6 +1750,11 @@ extern "C" fn allocate_pair(parent: *mut Class, name: *const u8, _: usize) -> *m
     begin();
     if listed(raw::text(name)).is_null() { make(parent, raw::text(name), None) } else { null_mut() }
 }
+/// A class that a program made by itself, as Swift does for each kind of a general one.
+extern "C" fn read_pair(class: *mut Class, _: *const u8) -> *mut Class {
+    register_pair(class);
+    class
+}
 extern "C" fn register_pair(class: *mut Class) {
     let name = raw::text(known(class).name).to_vec();
     RUNTIME.take().classes.insert(name, class as usize);
@@ -1768,6 +1827,7 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_objc_unsafeClaimAutoreleasedReturnValue" => opt_self as *const (),
         "_objc_release" => release_c as *const (),
         "_objc_autorelease" | "_objc_autoreleaseReturnValue" => autorelease_c as *const (),
+        "__objc_rootAutorelease" => plain_autorelease as *const (),
         "_objc_retainAutorelease" | "_objc_retainAutoreleaseReturnValue" => retain_autorelease as *const (),
         "_objc_storeStrong" => store_strong as *const (),
         "_objc_retainBlock" => retain_block as *const (),
@@ -1814,6 +1874,7 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_protocol_getName" => protocol_name as *const (),
         "_objc_copyClassNamesForImage" => copy_class_names as *const (),
         "_objc_allocateClassPair" => allocate_pair as *const (),
+        "_objc_readClassPair" => read_pair as *const (),
         "_objc_registerClassPair" => register_pair as *const (),
         "_objc_constructInstance" | "_class_createInstance" => class_create as *const (),
         "_objc_destructInstance" => destruct as *const (),

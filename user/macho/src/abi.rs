@@ -17,6 +17,7 @@ pub mod errno {
     pub const EDOM: i32 = 33;
     pub const ERANGE: i32 = 34;
     pub const EAGAIN: i32 = 35;
+    pub const ECANCELED: i32 = 89;
     pub const ENOTSUP: i32 = 45;
     pub const ETIMEDOUT: i32 = 60;
     pub const ENAMETOOLONG: i32 = 63;

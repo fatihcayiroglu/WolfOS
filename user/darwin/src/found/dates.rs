@@ -323,6 +323,7 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_CFDateCreate" => cf_make as *const (),
         "_CFDateGetAbsoluteTime" => cf_seconds as *const (),
         "_NSCalendarIdentifierGregorian" | "_NSGregorianCalendar" => super::constant("gregorian"),
+        "_NSCalendarIdentifierISO8601" => super::constant("iso8601"),
         "_kCFAbsoluteTimeIntervalSince1970" => super::value(FROM),
         _ => return None,
     })
