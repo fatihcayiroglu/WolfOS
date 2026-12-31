@@ -54,6 +54,21 @@ class Devices(unittest.TestCase):
         self.assertIn("mapping", self.check([line.replace("mappings_revoked=14", "mappings_revoked=13") for line in good]))
         self.assertIn("domain", self.check([line.replace("domain=2 iova", "domain=1 iova") for line in good]))
 
+    def test_the_one_device_left_out_is_named_and_no_other(self):
+        good = log(("e1000e", "hda"))
+        left = "WOLFOS_DEVICE_LEFT_OUT name=nvme reason=root_port_without_acs"
+        check = lambda lines, why: check_used("\r\n".join(lines) + "\r\n", ("e1000e", "hda"), OFF, left_out=why)
+        self.assertIsNone(check([left, *good], "name=nvme reason=root_port_without_acs"))
+        self.assertIn("want one", check(good, "name=nvme reason=root_port_without_acs"))
+        self.assertIn("want one", check([left, *good], "name=nvme reason=several_of_this_kind"))
+        self.assertIn("forbidden", check([left, "WOLFOS_DEVICE_LEFT_OUT name=hda reason=x", *good], "name=nvme reason=root_port_without_acs"))
+
+    def test_the_port_line_names_the_disk_below_it(self):
+        from qemu_desktop_devices_smoke import BELOW
+        line = "WOLFOS_DEVICE_BELOW_PORT name=nvme bdf=01:00.0 port=00:05.0 acs=turned_on\r\n"
+        self.assertEqual(BELOW.findall(line), [("01", "05")])
+        self.assertEqual(BELOW.findall(line.replace("turned_on", "already_on")), [])
+
     def test_quiet_line_counts_the_closed_bridges(self):
         from qemu_desktop_devices_smoke import QUIET
         self.assertEqual(QUIET.findall("x\r\nWOLFOS_DEVICES_QUIET bus_masters_stopped=7 bridges_closed=1\r\ny\r\n"), [("7", "1")])

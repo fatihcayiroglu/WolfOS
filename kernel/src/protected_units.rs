@@ -114,11 +114,14 @@ impl Remapper for Vtd<'_, '_, '_> {
         id: u16,
         tables: &[u64; SECOND_LEVEL_PAGES],
     ) -> Result<DmaIsolationEvidence, &'static str> {
-        let context = context_of(self.seal.contexts, device.bus)?.physical_address();
-        let owned: [u64; 2 + SECOND_LEVEL_PAGES] = core::array::from_fn(|index| match index {
+        // Every context table is the kernel's: a root entry pointing at any
+        // other page could not be ruled out as a sharer.
+        context_of(self.seal.contexts, device.bus)?;
+        let contexts = &*self.seal.contexts;
+        let owned: [u64; 1 + CONTEXTS + SECOND_LEVEL_PAGES] = core::array::from_fn(|index| match index {
             0 => self.root,
-            1 => context,
-            _ => tables[index - 2],
+            index if index <= CONTEXTS => contexts.get(index - 1).map_or(0, |(_, table)| table.physical_address()),
+            _ => tables[index - 1 - CONTEXTS],
         });
         Ok(vtd_probe::observe(
             self.unit.r32(VTD_REG_GSTS)?,
@@ -189,6 +192,8 @@ pub(crate) const VTD_PAGES: usize = 1;
 pub(crate) const VTD_FRAMES: usize = 6 + OTHER_BUSES;
 /// Buses other than 0 the desktop's devices may sit on, one for each kind.
 const OTHER_BUSES: usize = crate::protected_devices::KINDS_COUNT;
+/// Context tables at most: bus 0's and the others'.
+const CONTEXTS: usize = 1 + OTHER_BUSES;
 
 /// This kernel, or the one that brought it back from the disk, opened the
 /// VT-d unit before and proved its shutdown.

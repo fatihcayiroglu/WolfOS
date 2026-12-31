@@ -605,7 +605,7 @@ impl<const N: usize> DmaDomain<N> {
             return Err(DmaError::UnsupportedAddressWidth);
         }
         let family = match endpoint.claim() {
-            TranslationClaim::DmarEndpoint | TranslationClaim::DmarIncludeAll => {
+            TranslationClaim::DmarEndpoint | TranslationClaim::DmarIncludeAll | TranslationClaim::DmarSubHierarchy => {
                 IommuFamily::IntelVtd
             }
             TranslationClaim::IvrsSpecific | TranslationClaim::IvrsAll => IommuFamily::AmdVi,

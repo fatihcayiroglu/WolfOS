@@ -924,6 +924,8 @@ pub enum TranslationClaim {
     /// No endpoint scope names it; the segment's include-all unit
     /// translates it.
     DmarIncludeAll,
+    /// A PCI sub-hierarchy scope names the bridge above it (ADR-0608).
+    DmarSubHierarchy,
     /// An IVHD select, range, alias or special entry names the
     /// requester ID.
     IvrsSpecific,
@@ -1041,6 +1043,61 @@ pub fn dmar_translated_endpoint<'a>(
             DmarClaimKind::Endpoint => TranslationClaim::DmarEndpoint,
             DmarClaimKind::IncludeAll => TranslationClaim::DmarIncludeAll,
         },
+    })
+}
+
+/// Resolve the VT-d unit that translates a function below a bridge through
+/// a PCI sub-hierarchy scope (VT-d specification, DMA Remapping Hardware
+/// Unit Definition, scope type 2: the bridge and every device below it).
+/// `below(bus, device, function)` gives the secondary and subordinate bus of
+/// the bridge there, if one answers. Fail-closed: only scopes of one hop
+/// resolve; a longer one in the segment, or two units whose bridges reach the
+/// function's bus, is [`TableError::AmbiguousDmarClaim`]; none is
+/// [`TableError::UnclaimedDevice`]. An endpoint scope naming the function
+/// itself is [`dmar_translated_endpoint`]'s, and wins over this.
+pub fn dmar_subhierarchy_endpoint<'a>(
+    units: impl Iterator<Item = Result<DmarUnit<'a>, TableError>>,
+    segment: u16,
+    (bus, device, function): (u8, u8, u8),
+    below: impl Fn(u8, u8, u8) -> Option<(u8, u8)>,
+) -> Result<TranslatedEndpoint, TableError> {
+    if device >= 32 || function >= 8 {
+        return Err(TableError::InvalidDmar);
+    }
+    let mut claimed = None;
+    for unit in units {
+        let unit = unit?;
+        for scope in unit.scopes() {
+            let scope = scope?;
+            if unit.segment != segment || scope.scope_type != 2 {
+                continue;
+            }
+            if scope.path_length != 1 {
+                return Err(TableError::AmbiguousDmarClaim);
+            }
+            let hop = scope.path[0];
+            let reaches = below(scope.start_bus, hop.device, hop.function)
+                .is_some_and(|(secondary, subordinate)| secondary <= bus && bus <= subordinate);
+            if reaches {
+                if claimed.is_some_and(|base| base != unit.register_base) {
+                    return Err(TableError::AmbiguousDmarClaim);
+                }
+                claimed = Some(unit.register_base);
+            }
+        }
+    }
+    let unit_base = claimed.ok_or(TableError::UnclaimedDevice)?;
+    if unit_base == 0 || unit_base & 0xfff != 0 {
+        return Err(TableError::InvalidDmar);
+    }
+    Ok(TranslatedEndpoint {
+        segment,
+        bus,
+        device,
+        function,
+        unit_base,
+        firmware_group: (false, 0),
+        claim: TranslationClaim::DmarSubHierarchy,
     })
 }
 
@@ -3587,6 +3644,31 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(group.claim.register_base, 0x3000);
+    }
+
+    #[test]
+    fn a_sub_hierarchy_scope_takes_what_is_below_its_bridge() {
+        // QEMU 8.2's q35 table: endpoints and its root port 00:02.0 as a
+        // sub-hierarchy, no include-all; the port forwards bus 1.
+        let bytes = dmar_bytes(&[(0, 0xfed9_0000, false, &[(1, 0, &[(3, 0)][..]), (2, 0, &[(2, 0)][..])])]);
+        let table = parse_sdt(&bytes).unwrap();
+        let port = |bus: u8, device: u8, function: u8| ((bus, device, function) == (0, 2, 0)).then_some((1, 1));
+        let ep = dmar_subhierarchy_endpoint(dmar_units(&table).unwrap(), 0, (1, 0, 0), port).unwrap();
+        assert_eq!((ep.bus(), ep.unit_base(), ep.claim()), (1, 0xfed9_0000, TranslationClaim::DmarSubHierarchy));
+        assert_eq!(ep.firmware_group(), (false, 0));
+        // Not below the bridge, or the bridge gone: unclaimed.
+        assert_eq!(dmar_subhierarchy_endpoint(dmar_units(&table).unwrap(), 0, (2, 0, 0), port), Err(TableError::UnclaimedDevice));
+        assert_eq!(dmar_subhierarchy_endpoint(dmar_units(&table).unwrap(), 0, (1, 0, 0), |_, _, _| None), Err(TableError::UnclaimedDevice));
+        // Another segment's scope claims nothing here.
+        assert_eq!(dmar_subhierarchy_endpoint(dmar_units(&table).unwrap(), 1, (1, 0, 0), port), Err(TableError::UnclaimedDevice));
+        // Two units reaching the bus, or a scope of more than one hop: refused.
+        let two = dmar_bytes(&[(0, 0x1000, false, &[(2, 0, &[(2, 0)][..])]), (0, 0x2000, false, &[(2, 0, &[(2, 0)][..])])]);
+        let table = parse_sdt(&two).unwrap();
+        assert_eq!(dmar_subhierarchy_endpoint(dmar_units(&table).unwrap(), 0, (1, 0, 0), port), Err(TableError::AmbiguousDmarClaim));
+        let deep = dmar_bytes(&[(0, 0x1000, false, &[(2, 0, &[(2, 0), (0, 0)][..])])]);
+        let table = parse_sdt(&deep).unwrap();
+        assert_eq!(dmar_subhierarchy_endpoint(dmar_units(&table).unwrap(), 0, (1, 0, 0), port), Err(TableError::AmbiguousDmarClaim));
+        assert_eq!(dmar_subhierarchy_endpoint(dmar_units(&table).unwrap(), 0, (1, 32, 0), port), Err(TableError::InvalidDmar));
     }
 
     #[test]

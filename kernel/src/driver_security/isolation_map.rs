@@ -231,7 +231,7 @@ pub(crate) fn resolve_claim(
     let (group_complete, members) = endpoint.firmware_group();
     let register_base = endpoint.unit_base();
     match (backend, endpoint.claim()) {
-        (FirmwareIommuBackend::IntelVtd, kind @ (TranslationClaim::DmarEndpoint | TranslationClaim::DmarIncludeAll)) =>
+        (FirmwareIommuBackend::IntelVtd, kind @ (TranslationClaim::DmarEndpoint | TranslationClaim::DmarIncludeAll | TranslationClaim::DmarSubHierarchy)) =>
             Claim::Vtd { register_base, endpoint: kind == TranslationClaim::DmarEndpoint, group_complete, members },
         (FirmwareIommuBackend::AmdVi, kind @ (TranslationClaim::IvrsSpecific | TranslationClaim::IvrsAll)) =>
             Claim::AmdVi { register_base, specific: kind == TranslationClaim::IvrsSpecific, group_complete, members },
