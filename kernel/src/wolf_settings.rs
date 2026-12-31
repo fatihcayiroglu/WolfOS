@@ -993,6 +993,27 @@ impl Settings {
         true
     }
 
+    /// Give `each` the number and the name of the settings whose name has
+    /// `sought` in it, in this language or in English, until it wants no more.
+    pub fn find(sought: &str, language: Language, each: &mut dyn FnMut(u8, &'static str) -> bool) {
+        for (n, name) in ROWS.iter().map(|row| row.name()).enumerate() {
+            if (has(name, sought) || has(words::own(name, language), sought)) && !each(n as u8, name) {
+                return;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn selected_name(&self) -> &'static str {
+        self.selected().name()
+    }
+
+    /// Show setting `n` among those of its kind.
+    pub fn show(&mut self, n: u8) {
+        (self.long, self.first) = (0, 0);
+        self.choose(usize::from(n).min(ROWS.len() - 1));
+    }
+
     /// Whether the list has any setting.
     fn any(&self) -> bool {
         self.long == 0 || self.found != 0

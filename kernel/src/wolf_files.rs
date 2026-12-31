@@ -1592,6 +1592,29 @@ impl<'a> Files<'a> {
         }
     }
 
+    /// Give `each` the slots and entries of the volume whose name has `sought`
+    /// in it, but what is in the trash, until it wants no more.
+    pub fn find_all(&self, sought: &str, each: &mut dyn FnMut(usize, &Entry) -> bool) {
+        let Some(volume) = &self.volume else { return };
+        let below = Below::of(volume, 0, self.trash_id());
+        let _ = (0..MAX_ENTRIES).filter_map(|slot| Some((slot, volume.at(slot)?)))
+            .filter(|(_, entry)| (entry.id().is_none() || entry.id() != self.trash_id()) && below.holds(entry.parent()) && unicode_text::contains(entry.name(), sought))
+            .try_for_each(|(slot, entry)| each(slot, &entry).then_some(()));
+    }
+
+    /// Show what is in `slot` where it is, chosen; a folder from within.
+    pub fn show_slot(&mut self, slot: usize) {
+        let Some(entry) = self.volume.as_ref().and_then(|volume| volume.at(slot)) else { return };
+        self.home();
+        self.viewing = None;
+        self.dir = if entry.is_dir() { entry.id().unwrap_or(0) } else { entry.parent() };
+        self.archive_dir = ArchiveDir::Primary;
+        self.visit();
+        if !entry.is_dir() {
+            self.select(|own| matches!(own, BrowserEntry::Primary(own) if own.name() == entry.name()));
+        }
+    }
+
     /// Give `each` what is in the folder at `path` (the root is `""`),
     /// folders first, then files by name, as WolfFiles lists them.
     pub fn folder(&self, path: &str, each: &mut dyn FnMut(&Entry)) -> Result<(), Error> {

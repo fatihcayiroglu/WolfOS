@@ -1012,6 +1012,8 @@ pub mod desk {
     pub const PANEL_ID: u32 = 47;
     /// What a program asks of the person (ADR-0536).
     pub const QUESTION_ID: u32 = 49;
+    /// A picture of the window whose button the pointer rests on (ADR-0628).
+    pub const PREVIEW_ID: u32 = 50;
     /// A frame's window id is its application window's plus this.
     pub const FRAME: u32 = 10;
     /// Windows that Ring 3 programs own (ADR-0349), one per
@@ -1027,7 +1029,7 @@ pub mod desk {
     /// status bar, the taskbar, the launcher, the input method, the screen
     /// reader, the keyboard on the screen, an outline, the task view and a
     /// program's question.
-    const WINDOWS: usize = 2 * APPS.len() + 9 + SNAP_IDS.len();
+    const WINDOWS: usize = 2 * APPS.len() + 10 + SNAP_IDS.len();
     /// The pixels each program window has at least.
     pub const PROGRAM_PIXELS: usize = (app_windows::SURE_W * app_windows::SURE_H) as usize;
     /// A program window's pixels as a WolfGPU surface: the whole buffer,
@@ -1476,6 +1478,9 @@ pub mod desk {
         sliding: Option<(u8, Slip)>,
         stood: [Option<(Area, bool)>; APPS.len()],
         flash: Option<u64>,
+        /// The window whose button the pointer is on, and when its picture is
+        /// to be shown; 0 once it is.
+        rests: Option<(u32, u64)>,
         launcher_window: LauncherWindow,
         panel: PanelWindow,
         panel_from: Option<Option<u32>>,
@@ -1602,6 +1607,7 @@ pub mod desk {
                 sliding: None,
                 stood: [None; APPS.len()],
                 flash: None,
+                rests: None,
                 panel: PanelWindow::small(Layout::Us),
                 panel_from: None,
                 told: [None; app_windows::SLOTS],
@@ -1677,6 +1683,13 @@ pub mod desk {
             Priority::High => 1,
         }
     }
+
+    /// How long the pointer rests on a button until its window is shown, how
+    /// large that is at most, the row of its name and the margin.
+    const REST_TICKS: u64 = 40;
+    const PREVIEW: (u32, u32) = (240, 150);
+    const PREVIEW_NAME: u32 = 26;
+    const PREVIEW_PAD: u32 = 8;
 
     /// The most programs that are offered for a file: a menu's entries.
     const OPENERS: usize = launcher::ACTS;
@@ -2473,6 +2486,9 @@ pub mod desk {
             desktop.set_hidden(QUESTION_ID, true)?;
             desktop.add_painted(VIEW_ID, 0, 0, 1, 1)?;
             desktop.set_hidden(VIEW_ID, true)?;
+            desktop.add_painted(PREVIEW_ID, 0, 0, 1, 1)?;
+            desktop.let_through(PREVIEW_ID)?;
+            desktop.set_hidden(PREVIEW_ID, true)?;
             let work = height - BELOW_STATUS - taskbar::HEIGHT;
             // The programs' windows wait hidden at their smallest size
             // until a program asks for one (ADR-0349), below every other
@@ -3271,7 +3287,8 @@ pub mod desk {
             let held = self.helper.patience.until(self.setup.ease.slow).map(|at| at.div_ceil(TICK_MS));
             let moves = (self.helper.glide.is_some() || self.helper.sliding.is_some()).then_some(self.now + 1);
             let tries = self.to_try().map(|_| self.now + 1);
-            [held, moves, tries, self.helper.flash].into_iter().flatten().min().map(|at| at.max(self.now + 1))
+            let rests = self.helper.rests.map(|rests| rests.1).filter(|&at| at != 0);
+            [held, moves, tries, rests, self.helper.flash].into_iter().flatten().min().map(|at| at.max(self.now + 1))
         }
 
         /// The size being tried, for the status bar.
@@ -3596,6 +3613,12 @@ pub mod desk {
         /// Have what changed shown on `screen`, and say where it was.
         pub fn compose(&mut self, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
             self.view_changes()?;
+            if let Some((app, 0)) = self.helper.rests
+                && (self.desktop.touched(app)? || self.desktop.touched(app + FRAME)?)
+            {
+                let (_, _, width, height) = self.desktop.bounds(PREVIEW_ID)?;
+                self.desktop.changed(PREVIEW_ID, Rect { x: 0, y: 0, width, height })?;
+            }
             let changes = self.desktop.take_changes();
             let bounds = changes.bounds(self.desktop.size());
             if core::mem::take(&mut self.helper.turned) || bounds.is_some() {
@@ -3802,6 +3825,7 @@ pub mod desk {
                     }
                 }
                 VIEW_ID => self.paint_view(width, painter),
+                PREVIEW_ID => self.paint_preview((width, height), painter),
                 LAUNCHER_ID => {
                     if self.on_sheet(id, (width, height), painter) {
                         let menu = &self.helper.menu;
@@ -4949,6 +4973,7 @@ pub mod desk {
                     match self.helper.menu.key(code as u16, down) {
                         Choice::None => {
                             if down && !self.gui && typed.is_some_and(|typed| self.helper.menu.write(typed.as_bytes())) {
+                                self.find_more();
                                 self.show_launcher()?;
                             }
                         }
@@ -6984,6 +7009,52 @@ pub mod desk {
             self.show_menu()
         }
 
+        /// Look for what is typed among the settings and the files too
+        /// (ADR-0628): settings first, and at least half the places for files.
+        #[inline(never)]
+        fn find_more(&mut self) {
+            use launcher::{FOUND, What};
+            let menu = &mut self.helper.menu;
+            menu.forget();
+            let mut sought = Line::<64>::new();
+            sought.put(menu.query().trim().as_bytes());
+            // One letter is in nearly everything.
+            if menu.is_about() || sought.as_str().chars().nth(1).is_none() {
+                return;
+            }
+            let mut left = FOUND / 2;
+            Settings::find(sought.as_str(), self.setup.words, &mut |n, name| {
+                left -= 1;
+                menu.find(name, What::Setting(n)) && left > 0
+            });
+            // Programs in /apps are in the menu already.
+            self.files.find_all(sought.as_str(), &mut |slot, entry| {
+                if (0..menu.count()).any(|n| menu.program(n).is_some_and(|(name, from)| from == launcher::From::File && entry.name().strip_suffix(".elf") == Some(name))) {
+                    return true;
+                }
+                menu.find(entry.name(), if entry.is_dir() { What::Folder(slot as u16) } else { What::File(slot as u16) })
+            });
+        }
+
+        /// Bring up what the menu found.
+        #[inline(never)]
+        fn show_found(&mut self, n: usize) -> Result<(), DeskError> {
+            use launcher::What;
+            match self.helper.menu.what(n) {
+                Some(What::Setting(n)) => {
+                    self.settings.show(n);
+                    self.launch(SETTINGS_ID)?;
+                    self.show_settings()
+                }
+                Some(What::File(slot) | What::Folder(slot)) => {
+                    self.files.show_slot(slot.into());
+                    self.launch(FILES_ID)?;
+                    self.show_files()
+                }
+                None => Ok(()),
+            }
+        }
+
         fn show_menu(&mut self) -> Result<(), DeskError> {
             self.show_launcher()?;
             let from = self.focused();
@@ -6997,6 +7068,7 @@ pub mod desk {
         /// Close the launcher. With `refocus`, the keyboard goes back
         /// where it was, or to the topmost shown application.
         fn close_launcher(&mut self, refocus: bool) -> Result<(), DeskError> {
+            self.close_preview()?;
             self.close_panel(refocus)?;
             let Some(from) = self.launched_from.take() else {
                 return Ok(());
@@ -7036,6 +7108,10 @@ pub mod desk {
                 }
                 Entry::Program(n) => {
                     self.launch_program(n)?;
+                    (None, Action::None)
+                }
+                Entry::Found(n) => {
+                    self.show_found(n)?;
                     (None, Action::None)
                 }
                 Entry::Keys => {
@@ -8680,6 +8756,13 @@ pub mod desk {
                 return self.compose(screen);
             }
             self.helper.motion.follow();
+            if let Some((app, at)) = self.helper.rests
+                && at != 0
+                && now >= at
+            {
+                self.show_preview(app)?;
+                return self.compose(screen);
+            }
             if let Some((on, mut slip)) = self.helper.sliding {
                 match slip.step(now) {
                     Some(true) => self.helper.sliding = Some((on, slip)),
@@ -9069,6 +9152,7 @@ pub mod desk {
         /// The menu's entry under the pointer is the chosen one.
         fn hover(&mut self) -> Result<(), DeskError> {
             let (px, py) = self.router.pointer();
+            self.rest((px, py))?;
             if self.helper.view.is_some_and(|view| view.held.is_none()) && self.desktop.hit(px, py) == Some(VIEW_ID) {
                 let (x, y, ..) = self.desktop.bounds(VIEW_ID)?;
                 let (grid, apps, _) = self.view_grid();
@@ -9089,9 +9173,84 @@ pub mod desk {
             Ok(())
         }
 
+        /// Whose button of the taskbar the pointer is on now: once it stays
+        /// there, its window is shown small above it, and another's at once.
+        fn rest(&mut self, (px, py): (i32, i32)) -> Result<(), DeskError> {
+            let free = self.desktop.hit(px, py) == Some(TASKBAR_ID) && self.helper.view.is_none() && self.launched_from.is_none() && !self.setup.ease.reader;
+            let on = if free {
+                let (x, y, ..) = self.desktop.bounds(TASKBAR_ID)?;
+                let (apps, count) = self.bar_apps();
+                taskbar::button_at(px - x, py - y, count, self.width).map(|n| apps[n]).filter(|&app| self.running[slot(app)])
+            } else {
+                None
+            };
+            match (self.helper.rests, on) {
+                (Some((was, _)), Some(app)) if was == app => Ok(()),
+                (Some((_, 0)), Some(app)) => self.show_preview(app),
+                (_, Some(app)) => {
+                    self.helper.rests = Some((app, self.now + REST_TICKS));
+                    Ok(())
+                }
+                (_, None) => self.close_preview(),
+            }
+        }
+
+        fn close_preview(&mut self) -> Result<(), DeskError> {
+            match self.helper.rests.take() {
+                Some((_, 0)) => Ok(self.desktop.set_hidden(PREVIEW_ID, true)?),
+                _ => Ok(()),
+            }
+        }
+
+        /// How large a window's picture is, in hundredths.
+        fn preview_percent(&self, (width, height): (u32, u32)) -> u32 {
+            (PREVIEW.0 * 100 / width.max(1)).min(PREVIEW.1 * 100 / height.max(1)).clamp(1, 100)
+        }
+
+        #[inline(never)]
+        fn show_preview(&mut self, app: u32) -> Result<(), DeskError> {
+            let (apps, count) = self.bar_apps();
+            let Some(n) = apps[..count].iter().position(|&own| own == app) else { return self.close_preview() };
+            let (_, _, wide, high) = self.desktop.bounds(app)?;
+            let percent = self.preview_percent((wide, high));
+            let (w, h) = ((wide * percent / 100).max(PREVIEW.0 / 2) + 2 * PREVIEW_PAD, high * percent / 100 + PREVIEW_NAME + PREVIEW_PAD);
+            let (bx, by, bar, _) = self.desktop.bounds(TASKBAR_ID)?;
+            let (at, button) = taskbar::span(n, count, self.width);
+            let x = ((at + button / 2) as i32 - w as i32 / 2).min(bar as i32 - w as i32 - 4).max(4);
+            self.desktop.set_hidden(PREVIEW_ID, true)?;
+            self.desktop.resize_painted(PREVIEW_ID, w, h)?;
+            self.desktop.move_to(PREVIEW_ID, bx + x, by - h as i32 - 6)?;
+            self.desktop.set_hidden(PREVIEW_ID, false)?;
+            self.desktop.raise_all(&[PREVIEW_ID])?;
+            self.helper.rests = Some((app, 0));
+            Ok(())
+        }
+
+        /// The name of the window, and what it shows.
+        #[inline(never)]
+        fn paint_preview(&self, (w, h): (u32, u32), painter: &mut Painter<'_, '_>) {
+            let (Some((app, _)), style) = (self.helper.rests, self.style()) else { return };
+            let (t, pad) = (style.tokens(), PREVIEW_PAD as i32);
+            let Ok((left, top, ..)) = self.desktop.bounds(PREVIEW_ID) else { return };
+            let Ok((_, _, wide, high)) = self.desktop.bounds(app) else { return };
+            painter.round(0, 0, w, h, style.corner(), t.raised);
+            painter.ring(0, 0, w, h, style.corner(), (1, t.line));
+            icon(app).draw(painter, (pad, (PREVIEW_NAME as i32 - 14) / 2), 14, (t.ink, style.accent()));
+            window_frame::words(painter, (pad + 20, 0), PREVIEW_NAME, w.saturating_sub(2 * PREVIEW_PAD + 20), label(self.windows, app), Letters { em: STATUS_EM, colour: t.ink, bold: true });
+            let percent = self.preview_percent((wide, high));
+            let (pw, ph) = (wide * percent / 100, high * percent / 100);
+            let (px, py) = ((w - pw) as i32 / 2, PREVIEW_NAME as i32);
+            painter.outline(px - 1, py - 1, pw + 2, ph + 2, t.line);
+            painter.enter(left + px, top + py, pw, ph);
+            painter.shrink(percent as u16);
+            painter.fill(0, 0, wide, high, t.surface);
+            self.paint_content(app, wide, high, painter);
+        }
+
         /// A primary press the desk handles itself, on a frame or the
         /// taskbar. Returns whether the press was taken.
         fn desk_press(&mut self) -> Result<bool, DeskError> {
+            self.close_preview()?;
             let (px, py) = self.router.pointer();
             let Some(id) = self.desktop.hit(px, py) else {
                 self.close_launcher(true)?;
@@ -11491,6 +11650,7 @@ pub mod desk {
                     // And while no program asks anything.
                     QUESTION_ID,
                     VIEW_ID,
+                    PREVIEW_ID,
                     // The program windows, hidden until a program opens one.
                     PROGRAM_IDS[0] + FRAME,
                     PROGRAM_IDS[0],
@@ -11922,6 +12082,7 @@ pub mod desk {
                     // And while no program asks anything.
                     QUESTION_ID,
                     VIEW_ID,
+                    PREVIEW_ID,
                     // The program windows, hidden until a program opens one.
                     PROGRAM_IDS[0] + FRAME,
                     PROGRAM_IDS[0],
@@ -14378,7 +14539,7 @@ pub mod desk {
             assert!(launcher_row(&desk, 0).starts_with("   Wolf type to find"));
             press_all(&mut desk, &letters("view"), &mut b.screen);
             assert!(launcher_row(&desk, 0).starts_with(" > view"), "{}", launcher_row(&desk, 0));
-            assert!(launcher_row(&desk, 1).ends_with(">   view") && launcher_row(&desk, 2).contains("viewer2") && launcher_row(&desk, 3).trim().is_empty(), "{:?}", [1, 2, 3].map(|n| launcher_row(&desk, n)));
+            assert!(launcher_row(&desk, 1).ends_with(">   view") && launcher_row(&desk, 2).contains("viewer2") && launcher_row(&desk, 3).contains("view.txt") && launcher_row(&desk, 4).trim().is_empty(), "{:?}", [1, 2, 3].map(|n| launcher_row(&desk, n)));
             press(&mut desk, ENTER, &mut b.screen);
             assert_eq!((desk.launcher_open(), desk.focused()), (false, Some(TERMINAL_ID)));
             assert!(desk.notice.as_ref().is_some_and(|(line, _)| line.bytes.starts_with(b"[5] view started")));
@@ -15023,6 +15184,78 @@ pub mod desk {
                 desk.compose(&mut b.screen).unwrap();
                 same(&mut desk, &mut b.screen);
             }
+        }
+
+        #[test]
+        fn a_window_is_shown_small_while_the_pointer_rests_on_its_button() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.tell_ticks(5000);
+            let mut held = 0;
+            let shown = |desk: &Desk<'_>| (desk.desktop.hidden(PREVIEW_ID) == Ok(false)).then(|| desk.window(PREVIEW_ID).unwrap());
+            let on = |desk: &Desk<'_>, app: u32| {
+                let ((apps, count), (_, y, ..)) = (desk.bar_apps(), desk.window(TASKBAR_ID).unwrap());
+                let (x, w) = taskbar::span(apps[..count].iter().position(|&own| own == app).unwrap(), count, desk.width);
+                ((x + w / 2) as i32, y + 10)
+            };
+            let (x, y) = on(&desk, MONITOR_ID);
+            to(&mut desk, x, y, &mut held, &mut b.screen);
+            assert_eq!((shown(&desk), desk.wakes()), (None, Some(5000 + REST_TICKS)));
+            desk.step_motion(5000 + REST_TICKS, &mut b.screen).unwrap();
+            let (px, py, w, h) = shown(&desk).unwrap();
+            assert!(px <= x && x < px + w as i32 && py + h as i32 <= y - 10 && w <= PREVIEW.0 + 2 * PREVIEW_PAD, "{:?}", (px, py, w, h));
+            assert_eq!(desk.wakes(), None, "nothing to do until something changes");
+            // What the window shows anew is seen in its picture too.
+            let part = |screen: &[u32]| (0..h as usize).flat_map(|row| screen[(py as usize + row) * 1280 + px as usize..][..w as usize].to_vec()).collect::<Vec<_>>();
+            let before = part(&b.screen);
+            desk.monitor_page = 1;
+            desk.show_monitor().unwrap();
+            desk.compose(&mut b.screen).unwrap();
+            assert_ne!(part(&b.screen), before);
+            // The one beside it at once, a closed one not, and none elsewhere.
+            let (x, y) = on(&desk, TERMINAL_ID);
+            to(&mut desk, x, y, &mut held, &mut b.screen);
+            assert!(shown(&desk).is_some_and(|area| area.0 != px));
+            desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!(shown(&desk), None);
+            let (x, y) = on(&desk, EDITOR_ID);
+            to(&mut desk, x, y, &mut held, &mut b.screen);
+            assert_eq!((shown(&desk), desk.helper.rests), (None, None));
+            let (x, y) = on(&desk, MONITOR_ID);
+            to(&mut desk, x, y, &mut held, &mut b.screen);
+            to(&mut desk, x, y - 200, &mut held, &mut b.screen);
+            assert_eq!((shown(&desk), desk.helper.rests), (None, None));
+        }
+
+        #[test]
+        fn the_launcher_finds_settings_and_files() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.files.make_folder("work").unwrap();
+            desk.files.make_folder("work/volumes").unwrap();
+            desk.files.write_file("work/volume.txt", b"x").unwrap();
+            let mut find = |desk: &mut Desk<'_>, text: &[u8], downs: usize| {
+                desk.open_launcher().unwrap();
+                for &ch in text {
+                    press(desk, usage(ch), &mut b.screen);
+                }
+                let rows: Vec<String> = (1..6).map(|row| launcher_row(desk, row).trim().trim_start_matches("> ").trim().to_string()).collect();
+                press_all(desk, &vec![DOWN_KEY; downs], &mut b.screen);
+                press(desk, ENTER_KEY, &mut b.screen);
+                rows
+            };
+            assert_eq!(find(&mut desk, b"volu", 0)[..3], ["Output volume", "Voice volume", "volumes"]);
+            assert_eq!((desk.focused(), desk.settings.selected_name()), (Some(SETTINGS_ID), "Output volume"));
+            find(&mut desk, b"volu", 3);
+            let mut path = [0; wolf_files::PATH_BYTES];
+            assert_eq!((desk.focused(), desk.files.shown_path(&mut path)), (Some(FILES_ID), Some("work/volume.txt")));
+            find(&mut desk, b"volu", 2);
+            assert_eq!(desk.files.path(&mut path), "work/volumes");
+            // One letter looks among the programs alone.
+            assert!(find(&mut desk, b"v", 0).iter().all(|row| row != "volume.txt"));
         }
 
         #[test]

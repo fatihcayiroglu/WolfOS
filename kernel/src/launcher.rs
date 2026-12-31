@@ -29,7 +29,23 @@ pub enum Entry {
     PowerOff,
     /// What the caller has at this place of what it gave `Menu::about`.
     Act(usize),
+    /// A setting, or a file, whose name has what is looked for, at this place
+    /// of those the caller found (ADR-0628).
+    Found(usize),
 }
+
+/// What somebody else found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What {
+    /// WolfSettings' row of this number, by its English name.
+    Setting(u8),
+    /// The volume's entry in this slot.
+    File(u16),
+    Folder(u16),
+}
+
+/// How many of them there can be.
+pub const FOUND: usize = 16;
 
 /// The menu's entries, top to bottom, with their labels.
 pub const ENTRIES: [(&[u8], Entry); 9] = [
@@ -85,6 +101,11 @@ pub fn sign(menu: &Menu, n: usize) -> Row {
         Entry::Restart => Icon::Restart,
         Entry::PowerOff => Icon::Power,
         Entry::Act(_) => Icon::Wolf,
+        Entry::Found(n) => match menu.what(*n) {
+            Some(What::File(_)) => Icon::Text,
+            Some(What::Folder(_)) => Icon::Folder,
+            _ => Icon::Settings,
+        },
     });
     Row { sign, ..Row::default() }
 }
@@ -143,16 +164,18 @@ pub struct Menu {
     /// then stands in its heading.
     about: usize,
     acts: [&'static str; ACTS],
+    found: [(What, Name); FOUND],
+    finds: usize,
 }
 
 impl Menu {
     pub const fn new() -> Self {
-        Self { words: Language::English, selected: 0, query: [0; QUERY], typed: 0, programs: [Name { text: [0; NAME], len: 0, from: From::Own }; PROGRAMS], count: 0, tab: 0, about: 0, acts: [""; ACTS] }
+        Self { words: Language::English, selected: 0, query: [0; QUERY], typed: 0, programs: [Name { text: [0; NAME], len: 0, from: From::Own }; PROGRAMS], count: 0, tab: 0, about: 0, acts: [""; ACTS], found: [(What::Setting(0), Name { text: [0; NAME], len: 0, from: From::Own }); FOUND], finds: 0 }
     }
 
     /// As it is when it opens: nothing typed, and no programs yet.
     pub fn open(&mut self) {
-        (self.selected, self.typed, self.count, self.tab, self.about) = (0, 0, 0, 0, 0);
+        (self.selected, self.typed, self.count, self.tab, self.about, self.finds) = (0, 0, 0, 0, 0, 0);
     }
 
     /// What can be done with `name`, instead of what can be started.
@@ -193,6 +216,31 @@ impl Menu {
         }
     }
 
+    /// What was found for what was typed before is no longer it.
+    pub fn forget(&mut self) {
+        self.finds = 0;
+    }
+
+    /// A setting or a file that is found too. Of a long name its beginning is
+    /// shown. Whether there is room for more.
+    pub fn find(&mut self, name: &str, what: What) -> bool {
+        if let Some((own, text)) = self.found.get_mut(self.finds) {
+            let end = (0..=name.len().min(NAME)).rev().find(|&end| name.is_char_boundary(end)).unwrap_or(0);
+            text.text[..end].copy_from_slice(&name.as_bytes()[..end]);
+            (text.len, *own) = (end as u8, what);
+            self.finds += 1;
+        }
+        self.finds < FOUND
+    }
+
+    pub fn what(&self, n: usize) -> Option<What> {
+        self.found[..self.finds].get(n).map(|found| found.0)
+    }
+
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
     /// The name of program `n`, and where it is from.
     pub fn program(&self, n: usize) -> Option<(&str, From)> {
         let name = self.programs[..self.count].get(n)?;
@@ -206,6 +254,7 @@ impl Menu {
     fn label(&self, entry: Entry) -> &str {
         match entry {
             Entry::Program(n) => self.program(n).map_or("", |(name, _)| name),
+            Entry::Found(n) => self.found[..self.finds].get(n).and_then(|(_, name)| core::str::from_utf8(&name.text[..usize::from(name.len)]).ok()).unwrap_or(""),
             // What has no words of ours is called by a name that was added.
             Entry::Act(n) => match self.acts.get(n).copied() {
                 Some("") => self.program(n).map_or("", |(name, _)| name),
@@ -219,6 +268,7 @@ impl Menu {
     fn written(&self, entry: Entry) -> &str {
         match entry {
             Entry::Program(_) => self.label(entry),
+            Entry::Found(n) if !matches!(self.what(n), Some(What::Setting(_))) => self.label(entry),
             Entry::Act(n) if self.acts.get(n) == Some(&"") => self.label(entry),
             _ => words::own(self.label(entry), self.words),
         }
@@ -235,7 +285,9 @@ impl Menu {
             tab => (self.programs[n].from != From::Own) == (tab == 2),
         });
         let entries = ENTRIES.iter().filter(move |_| own).map(|&(_, entry)| entry).chain(programs.map(Entry::Program));
-        acts.chain(entries.filter(move |&entry| query.is_empty() || unicode_text::contains(self.label(entry), query) || unicode_text::contains(self.written(entry), query)))
+        // Those were looked for already.
+        let found = (0..if self.about == 0 && !query.is_empty() { self.finds } else { 0 }).map(Entry::Found);
+        acts.chain(entries.filter(move |&entry| query.is_empty() || unicode_text::contains(self.label(entry), query) || unicode_text::contains(self.written(entry), query))).chain(found)
     }
 
     /// The first of those that shows, so that the chosen one does.
@@ -433,6 +485,29 @@ mod tests {
         assert_eq!(menu.key(ESCAPE, true), Choice::Dismissed);
         assert_eq!(menu.key(0x04, true), Choice::None);
         assert_eq!(menu.selected, 2);
+    }
+
+    #[test]
+    fn what_is_looked_for_is_found_among_settings_and_files_too() {
+        let mut menu = Menu::new();
+        menu.words = Language::Turkish;
+        menu.find("Volume", What::Setting(3));
+        assert!(menu.all().all(|entry| !matches!(entry, Entry::Found(_))), "nothing is looked for");
+        menu.write(b"o");
+        menu.find("notlar.txt", What::File(9));
+        assert!(menu.find(&"\u{e7}".repeat(NAME), What::Folder(2)));
+        let last: Vec<_> = menu.all().collect();
+        assert_eq!(last[last.len() - 3..], [Entry::Found(0), Entry::Found(1), Entry::Found(2)]);
+        assert_eq!([0, 1].map(|n| menu.written(Entry::Found(n)).to_string()), [words::own("Volume", Language::Turkish), "notlar.txt"]);
+        assert_eq!(menu.label(Entry::Found(2)).chars().count(), NAME / 2);
+        menu.key(UP, true);
+        assert_eq!((menu.key(ENTER, true), menu.what(2)), (Choice::Chosen(Entry::Found(2)), Some(What::Folder(2))));
+        for _ in 0..FOUND {
+            menu.find("x", What::File(1));
+        }
+        assert!(!menu.find("x", What::File(1)) && menu.what(FOUND).is_none());
+        menu.forget();
+        assert_eq!(menu.what(0), None);
     }
 
     #[test]
