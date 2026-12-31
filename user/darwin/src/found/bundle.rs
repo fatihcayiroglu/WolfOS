@@ -468,6 +468,80 @@ extern "C" fn cf_localized(object: Id, key: Id, value: Id, within: Id) -> Id {
     objc::retain(localized(object, core::ptr::null(), key, value, within))
 }
 
+// `CFPreferences`: the same choices, and those of other programs in their files.
+
+/// Whose they are: None for this program.
+fn other(whose: Id) -> Option<String> {
+    let name = text::shown(whose);
+    let own = identifier(main(null_mut(), core::ptr::null()), core::ptr::null());
+    (name != "kCFPreferencesCurrentApplication" && (own.is_null() || text::shown(own) != name)).then_some(name)
+}
+fn file_of(whose: &str) -> String {
+    let name = if whose == "kCFPreferencesAnyApplication" { ".GlobalPreferences" } else { whose };
+    format!("{}/Library/Preferences/{}.plist", text::home(), name.replace('/', "_"))
+}
+fn own_choices() -> Id {
+    send!(objc::class("NSUserDefaults").cast(), "standardUserDefaults")
+}
+/// The program lets it go.
+extern "C" fn choice_of(key: Id, whose: Id) -> Id {
+    let from = match other(whose) {
+        None => own_choices(),
+        Some(whose) => from_file(&file_of(&whose), "NSDictionary"),
+    };
+    if from.is_null() { from } else { objc::retain(send!(from, "objectForKey:", key)) }
+}
+extern "C" fn choice_as(key: Id, whose: Id, _: Id, _: Id) -> Id {
+    choice_of(key, whose)
+}
+extern "C" fn set_choice_of(key: Id, value: Id, whose: Id) {
+    let Some(whose) = other(whose) else {
+        return if value.is_null() { send!(own_choices(), "removeObjectForKey:", key; ()) } else { send!(own_choices(), "setObject:forKey:", value, key; ()) };
+    };
+    let file = file_of(&whose);
+    let there = from_file(&file, "NSDictionary");
+    let all = objc::autorelease(if there.is_null() { objc::new("NSMutableDictionary") } else { send!(there, "mutableCopy") });
+    if value.is_null() {
+        send!(all, "removeObjectForKey:", key; ());
+    } else {
+        send!(all, "setObject:forKey:", value, key; ());
+    }
+    let folder = file.rsplit_once('/').map_or("/", |two| two.0);
+    send!(send!(objc::class("NSFileManager").cast(), "defaultManager"), "createDirectoryAtPath:withIntermediateDirectories:attributes:error:", text::make(folder), true, null_mut::<u8>(), null_mut::<Id>(); bool);
+    to_file(all, &file);
+}
+extern "C" fn set_choice_as(key: Id, value: Id, whose: Id, _: Id, _: Id) {
+    set_choice_of(key, value, whose);
+}
+/// Those of others are written at once.
+extern "C" fn keep_choices(whose: Id) -> bool {
+    other(whose).is_some() || send!(own_choices(), "synchronize"; bool)
+}
+extern "C" fn keep_choices_as(whose: Id, _: Id, _: Id) -> bool {
+    keep_choices(whose)
+}
+/// A number or a truth, and whether there was one.
+fn choice_with<T>(key: Id, whose: Id, good: *mut bool, take: impl FnOnce(Id) -> T, none: T) -> T {
+    let found = objc::autorelease(choice_of(key, whose));
+    let is_one = !found.is_null() && objc::is_kind(found, objc::class("NSNumber"));
+    crate::raw::maybe(good, is_one);
+    if is_one { take(found) } else { none }
+}
+extern "C" fn choice_truth(key: Id, whose: Id, good: *mut bool) -> bool {
+    choice_with(key, whose, good, |found| send!(found, "boolValue"; bool), false)
+}
+extern "C" fn choice_whole(key: Id, whose: Id, good: *mut bool) -> i64 {
+    choice_with(key, whose, good, |found| send!(found, "longLongValue"; i64), 0)
+}
+/// The program lets them go.
+extern "C" fn cf_new(_: Id, url: Id) -> Id {
+    objc::retain(send!(objc::class("NSBundle").cast(), "bundleWithPath:", text::make(&super::files::path_of(url))))
+}
+extern "C" fn cf_info_in(url: Id) -> Id {
+    let bundle = objc::autorelease(cf_new(null_mut(), url));
+    if bundle.is_null() { bundle } else { objc::retain(info(bundle, core::ptr::null())) }
+}
+
 pub fn find_name(name: &str) -> Option<*const ()> {
     Some(match name {
         "_CFBundleGetMainBundle" => cf_main as *const (),
@@ -480,6 +554,21 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_CFBundleCopyResourcesDirectoryURL" => cf_resources as *const (),
         "_CFBundleCopyResourceURL" => cf_resource as *const (),
         "_CFBundleCopyLocalizedString" => cf_localized as *const (),
+        "_CFBundleCreate" => cf_new as *const (),
+        "_CFBundleCopyInfoDictionaryInDirectory" => cf_info_in as *const (),
+        "_CFPreferencesCopyAppValue" => choice_of as *const (),
+        "_CFPreferencesCopyValue" => choice_as as *const (),
+        "_CFPreferencesSetAppValue" => set_choice_of as *const (),
+        "_CFPreferencesSetValue" => set_choice_as as *const (),
+        "_CFPreferencesAppSynchronize" => keep_choices as *const (),
+        "_CFPreferencesSynchronize" => keep_choices_as as *const (),
+        "_CFPreferencesGetAppBooleanValue" => choice_truth as *const (),
+        "_CFPreferencesGetAppIntegerValue" => choice_whole as *const (),
+        "_kCFBundleIdentifierKey" => super::constant("CFBundleIdentifier"),
+        "_kCFBundleNameKey" => super::constant("CFBundleName"),
+        "_kCFBundleVersionKey" => super::constant("CFBundleVersion"),
+        "_kCFBundleExecutableKey" => super::constant("CFBundleExecutable"),
+        _ if name.starts_with("_kCFPreferences") => super::constant(&name[1..]),
         _ => return None,
     })
 }

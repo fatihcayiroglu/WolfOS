@@ -347,6 +347,8 @@ fn put_right(own: &'static Part, file: &[u8], new: &[&'static Part]) -> Result<(
                 Some(at) => at.wrapping_add_signed(add),
                 None if whose == Whose::Shared => return,
                 None if may_miss || own.may_miss(whose) => 0,
+                None if let Some(class) = name.strip_prefix("_OBJC_CLASS_$_") => objc::absent(class) as u64,
+                None if let Some(class) = name.strip_prefix("_OBJC_METACLASS_$_") => raw::get(objc::absent(class)).meta as u64,
                 None => {
                     let known = missing.iter().position(|n| n == name).unwrap_or_else(|| {
                         missing.push(name.into());

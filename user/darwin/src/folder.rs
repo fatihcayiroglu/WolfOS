@@ -123,6 +123,14 @@ pub extern "C" fn readdir_r(at: *const Folder, to: *mut u8, found: *mut *mut u8)
         }
     }
 }
+/// The name in what `readdir` gave.
+pub fn name_of<'a>(entry: *const Entry) -> &'a [u8] {
+    raw::text((&raw const *entry_of(entry)).cast::<u8>().wrapping_add(core::mem::offset_of!(Entry, name)))
+}
+fn entry_of<'a>(entry: *const Entry) -> &'a Entry {
+    // SAFETY: it is there until the folder is read on.
+    unsafe { &*entry }
+}
 pub extern "C" fn rewinddir(at: *const Folder) {
     let mut state = folder(at).0.take();
     let _ = sys!(8, state.file, 0, 0);

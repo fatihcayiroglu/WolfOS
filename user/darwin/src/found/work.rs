@@ -303,7 +303,6 @@ extern "C" fn call_init(object: Id, name: Sel, target: Id, what: Sel, with: Id) 
     call_init_with(object, name, call)
 }
 extern "C" fn call_init_with(object: Id, _: Sel, call: Id) -> Id {
-    let object = send!(object, "init");
     send!(call, "retainArguments"; ());
     kept::<What>(object).call.set(call);
     object

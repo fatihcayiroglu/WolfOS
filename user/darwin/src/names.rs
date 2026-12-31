@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-use crate::{block, cxx, cxxcount, cxxlib, cxxthread, dispatch, file, folder, found, lookup, math, memory, objc, old, options, parts, person, process, queue, signal, socket, spawn, stdio, stream, string, system, terminal, thread, time, unwind};
+use crate::{block, cxx, cxxcount, cxxlib, cxxthread, dispatch, file, folder, found, lookup, math, memory, objc, old, options, parts, person, process, queue, signal, socket, spawn, stdio, stream, string, system, terminal, thread, time, tree, unwind};
 
 /// Something at an address of this program.
 struct Place(*const ());
@@ -38,6 +38,7 @@ names! {
         fmodf frexp hypot hypotf ilogb j0 j1 jn ldexp ldexpf lgamma lgamma_r lgammaf log log10 log10f log1p log1pf log2 log2f logb logf lrint
         lround modf modff nearbyint nextafter nextafterf nexttoward pow powf remainder remainderf rint rintf round roundf scalb scalbln sin
         sinf sinh sinhf sqrt sqrtf tan tanf tanh tanhf tgamma tgammaf trunc truncf y0 y1 yn]
+    [old asl_close asl_free asl_new asl_open asl_send asl_set getxattr fgetxattr lchmod listxattr flistxattr removexattr fremovexattr setxattr fsetxattr]
     [memory aligned_alloc calloc free malloc malloc_size posix_memalign realloc reallocf valloc]
     [lookup
         freeaddrinfo gai_strerror getaddrinfo gethostbyname getnameinfo inet_addr inet_aton inet_ntoa inet_ntop inet_pton]
@@ -58,9 +59,9 @@ names! {
         sigprocmask sigsuspend pause]
     [spawn posix_spawn posix_spawnp system]
     [stdio
-        asprintf clearerr dprintf fclose fdopen feof ferror fflush fgetc fgets fileno flockfile fopen fprintf fputc fputs fread freopen fscanf
+        asprintf clearerr dprintf err errx fclose fdopen feof ferror fflush fgetc fgets fileno flockfile fopen fprintf fputc fputs fread freopen fscanf
         fseek ftell funlockfile fwrite getchar getdelim getline perror printf putchar puts remove rename rewind scanf setbuf setvbuf snprintf
-        sprintf sscanf tmpfile ungetc vasprintf vdprintf vfprintf vfscanf vprintf vscanf vsnprintf vsprintf vsscanf]
+        sprintf sscanf tmpfile ungetc vasprintf vdprintf verr verrx vfprintf vfscanf vprintf vscanf vsnprintf vsprintf vsscanf vwarn vwarnx warn warnx]
     [string
         abs arc4random arc4random_buf arc4random_uniform atof atoi atol bcopy bsearch bzero div getentropy isalnum isalpha isascii isblank
         iscntrl isdigit isgraph islower isprint ispunct isspace isupper isxdigit labs ldiv memccpy memchr memmem memset_pattern16
@@ -194,6 +195,11 @@ names! {
     "_posix_spawn_file_actions_adddup2" spawn::add_dup2;
     "_posix_spawn_file_actions_addopen" spawn::add_open;
     "_posix_spawn_file_actions_addchdir_np" spawn::add_chdir;
+    "_fts_open$INODE64" tree::fts_open;
+    "_fts_read$INODE64" tree::fts_read;
+    "_fts_children$INODE64" tree::fts_children;
+    "_fts_set$INODE64" tree::fts_set;
+    "_fts_close$INODE64" tree::fts_close;
     "__Unwind_RaiseException" unwind::raise;
     "__Unwind_Resume_or_Rethrow" unwind::raise;
     "__Unwind_DeleteException" unwind::delete;

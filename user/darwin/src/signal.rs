@@ -129,8 +129,9 @@ extern "C" fn arrived(linux: i32, about: *const u8, context: *mut u64) {
 }
 
 /// The faults of which it is told where they were, by Linux' numbers: of what was to be
-/// run, of memory, of numbers, and where nothing is.
-const FAULTS: [u32; 4] = [4, 7, 8, 11];
+/// run, of memory, of numbers, and where nothing is. Also of the end that a person asks for
+/// with Ctrl+\, who may want to know what it is that takes so long.
+const FAULTS: [u32; 5] = [3, 4, 7, 8, 11];
 /// A line of text that needs no memory of the program's: whose fault it was is not known.
 struct Line([u8; 200], usize);
 impl Write for Line {
@@ -156,21 +157,31 @@ fn say_where(what: &str, at: u64, more: core::fmt::Arguments) {
     line.0[line.1] = b'\n';
     let _ = crate::sys::write(2, &line.0[..=line.1]);
 }
+/// Where something was called from.
+pub fn say_from(at: u64) {
+    say_where(" called from", at, format_args!(""));
+}
 /// A fault that nobody handles: say where it was and from where that was called. It then
 /// comes again, and ends the program.
 extern "C" fn fell(linux: i32, about: *const u8, context: *const u64) {
     let code: i32 = get(about.wrapping_add(8).cast());
-    if code <= 0 {
+    if code <= 0 || linux == 3 {
         // Somebody sent it: it is to end the program all the same.
         let _ = sys!(200, sys!(186).unwrap_or(0), linux);
-        return;
+        if linux != 3 {
+            return;
+        }
     }
     let of = |n: usize| get(context.wrapping_add(PLACES[n]));
     let (at, stack): (u64, u64) = (of(16), of(7));
+    if linux == 3 {
+        say_where("it was in", at, format_args!(""));
+        return crate::unwind::who_called(&core::array::from_fn(|n| if n < 17 { of(n) } else { 0 })).into_iter().for_each(say_from);
+    }
     say_where("fault in", at, format_args!(", at address {:#x}", get(about.wrapping_add(16).cast::<u64>())));
     let mut frame: u64 = of(6);
     let mut below = stack;
-    for _ in 0..12 {
+    for _ in 0..20 {
         // Each lies above the one before, and not far.
         if !frame.is_multiple_of(8) || frame < below || frame - below > 1 << 20 {
             break;
@@ -185,10 +196,16 @@ extern "C" fn fell(linux: i32, about: *const u8, context: *const u64) {
 }
 fn watched() -> Own {
     // Only once, with what is known of it.
-    Own { handler: fell as *const () as usize, flags: BACK | 4 | 0x8000_0000, back: come_back as *const () as usize, mask: 0 }
+    Own { handler: fell as *const () as usize, flags: BACK | 4 | 0x8000_0000 | 0x0800_0000, back: come_back as *const () as usize, mask: 0 }
 }
+static OWN_STACK: AtomicUsize = AtomicUsize::new(0);
 /// Faults are told of from now on.
 pub fn watch() {
+    // A stack of its own: a program that used up the other one is told of too.
+    static mut ROOM: [u64; 2048] = [0; 2048];
+    let room = [(&raw mut ROOM) as u64, 0, 16384];
+    let _ = sys!(131, room.as_ptr(), 0);
+    OWN_STACK.store((&raw mut ROOM) as usize, Relaxed);
     let own = watched();
     for linux in FAULTS {
         let _ = sys!(13, linux, &raw const own, 0, 8);
@@ -303,6 +320,10 @@ pub extern "C" fn sigaltstack(new: *const [u64; 3], old: *mut [u64; 3]) -> i32 {
         [at, if flags as u32 & 4 != 0 { 2 } else { 0 }, size]
     });
     let answer = sys!(131, given.as_ref().map_or(core::ptr::null(), |g| g.as_ptr()), before.as_mut_ptr());
+    if before[0] as usize == OWN_STACK.load(Relaxed) {
+        // The program has none.
+        before = [0, 2, 0];
+    }
     if answer.is_ok() && !old.is_null() {
         let flags = before[1] as u32;
         put(old, [before[0], before[2], u64::from(flags & 1) | if flags & 2 != 0 { 4 } else { 0 }]);

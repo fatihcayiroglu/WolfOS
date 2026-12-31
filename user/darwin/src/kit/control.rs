@@ -72,7 +72,7 @@ impl Default for Control {
 keeps!(Control);
 /// What a cell stands for: a control that has it, or one of its own.
 #[derive(Default)]
-struct Cell_(Known, Held);
+struct Cell_(Known, Held, Cell<isize>);
 keeps!(Cell_);
 struct Button {
     title: Held,
@@ -211,6 +211,9 @@ pub const CLASSES: &[Own] = &[
         "setAllowsExpansionToolTips:" ignored; "setSendsActionOnEndEditing:" ignored;
     }, class_does: does! { "cellClass" cell_class; "setCellClass:" view::say_no; } },
     Own { name: "NSCell", parent: "NSObject", keeps: keeping::<Cell_>(), does: does! {
+        "backgroundStyle" cell_ground; "setBackgroundStyle:" cell_set_ground; "interiorBackgroundStyle" cell_ground; "showsFirstResponder" view::no; "setShowsFirstResponder:" ignored; "wraps" cell_wraps;
+        "drawingRectForBounds:" cell_room; "titleRectForBounds:" cell_room; "imageRectForBounds:" cell_room; "cellSizeForBounds:" cell_size_in; "highlight:withFrame:inView:" cell_draw_lit;
+        "setControlView:" view::say_no; "setImportsGraphics:" ignored; "setAllowsUndo:" ignored; "setAllowsEditingTextAttributes:" ignored; "setUserInterfaceLayoutDirection:" zero_set; "type" cell_type; "setType:" zero_set;
         "init" cell_init; "initTextCell:" cell_init_text; "initImageCell:" cell_init_image; "drawWithFrame:inView:" cell_draw; "drawInteriorWithFrame:inView:" cell_draw; "cellSize" cell_size; "forwardingTargetForSelector:" cell_for; "respondsToSelector:" cell_responds; "controlView" cell_view; "copyWithZone:" found::copy_is_itself;
     }, class_does: &[] },
     Own { name: "NSActionCell", parent: "NSCell", keeps: None, does: &[], class_does: &[] },
@@ -568,7 +571,8 @@ pub extern "C" fn cell_init(object: Id, _: Sel) -> Id {
 }
 /// A cell from a file is the one that its control has.
 pub fn be_cell_of(cell: Id, object: Id) -> bool {
-    let is = objc::is_kind(object, objc::class("NSControl"));
+    // Those of a table's columns are in the table, but none is the table's own.
+    let is = objc::is_kind(object, objc::class("NSControl")) && !objc::is_kind(object, objc::class("NSTableView"));
     if is {
         kept::<Cell_>(cell).0.set(object);
         control(object).cell.set(cell);
@@ -627,6 +631,34 @@ extern "C" fn cell_draw(object: Id, _: Sel, r: Rect, _: Id) {
 extern "C" fn cell_size(object: Id, _: Sel) -> Size {
     let own = control_of(object);
     if own.is_null() { Size::default() } else { view::own_size(own) }
+}
+/// It is told what it is drawn on, and may say so again.
+extern "C" fn cell_ground(object: Id, _: Sel) -> isize {
+    kept::<Cell_>(object).2.get()
+}
+extern "C" fn cell_set_ground(object: Id, _: Sel, ground: isize) {
+    kept::<Cell_>(object).2.set(ground);
+}
+/// The first two ways of `NSLineBreakMode` go on in another line.
+extern "C" fn cell_wraps(object: Id, _: Sel) -> bool {
+    control(control_of(object)).ends.get() < 2
+}
+/// 0 is one with nothing, 1 one with text and 2 one with an image.
+extern "C" fn cell_type(object: Id, _: Sel) -> usize {
+    if objc::is_kind(control_of(object), objc::class("NSImageView")) { 2 } else { 1 }
+}
+extern "C" fn cell_room(_: Id, _: Sel, r: Rect) -> Rect {
+    r
+}
+extern "C" fn cell_size_in(object: Id, name: Sel, _: Rect) -> Size {
+    cell_size(object, name)
+}
+extern "C" fn cell_draw_lit(object: Id, name: Sel, lit: bool, r: Rect, view: Id) {
+    let own = control_of(object);
+    if objc::responds(own, sel!("highlight:")) {
+        send!(own, "highlight:", lit; ());
+    }
+    cell_draw(object, name, r, view);
 }
 extern "C" fn cell_view(object: Id, _: Sel) -> Id {
     let it = kept::<Cell_>(object);

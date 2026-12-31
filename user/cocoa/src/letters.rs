@@ -67,6 +67,7 @@ pub struct Fonts {
     held: usize,
     /// Glyphs of other fonts than the first, in the order they were met.
     others: Vec<Glyph>,
+    numbers: BTreeMap<Glyph, usize>,
 }
 /// Masks are kept until they take this much.
 const KEPT: usize = 2 << 20;
@@ -83,6 +84,7 @@ impl Fonts {
             masks: BTreeMap::new(),
             held: 0,
             others: Vec::new(),
+            numbers: BTreeMap::new(),
         }
     }
     fn bytes(&self, at: usize, count: usize) -> Option<Vec<u8>> {
@@ -141,7 +143,15 @@ impl Fonts {
         if let Some(&found) = self.found.get(&ch) {
             return found;
         }
-        let mut found = Glyph::default();
+        let found = self.seek(ch).unwrap_or_default();
+        self.found.insert(ch, found);
+        found
+    }
+    /// Whether any font has it. That is not kept, so all there are may be asked for.
+    pub fn has(&mut self, ch: char) -> bool {
+        self.seek(ch).is_some_and(|glyph| glyph != Glyph::default())
+    }
+    fn seek(&mut self, ch: char) -> Option<Glyph> {
         let mut n = 0;
         while let Some(at) = self.place(n) {
             if !self.maps.contains_key(&n) {
@@ -149,13 +159,11 @@ impl Fonts {
                 self.maps.insert(n, map);
             }
             if let Some(glyph) = self.maps[&n].and_then(|font| font.glyph(ch)) {
-                found = Glyph { font: n, glyph };
-                break;
+                return Some(Glyph { font: n, glyph });
             }
             n += 1;
         }
-        self.found.insert(ch, found);
-        found
+        None
     }
     /// One number for a glyph, whichever font it is of.
     pub fn number(&mut self, glyph: Glyph) -> u16 {
@@ -163,9 +171,10 @@ impl Fonts {
         if glyph.font == Glyph::FIRST_FONT {
             return glyph.glyph;
         }
-        let at = self.others.iter().position(|&one| one == glyph).unwrap_or_else(|| {
-            self.others.push(glyph);
-            self.others.len() - 1
+        let others = &mut self.others;
+        let at = *self.numbers.entry(glyph).or_insert_with(|| {
+            others.push(glyph);
+            others.len() - 1
         });
         if at < OTHERS { (OTHERS + at) as u16 } else { 0 }
     }
@@ -434,6 +443,12 @@ pub(crate) mod tests {
         let (one, two) = (fonts.number(a), fonts.number(wolf));
         assert_eq!((fonts.numbered(one), fonts.numbered(two)), (a, wolf));
         assert_eq!(fonts.numbered(0xffff), Glyph::default());
+        assert_eq!((fonts.number(wolf), fonts.others.len()), (two, 1));
+        // To ask for all of them leaves nothing behind.
+        let known = fonts.found.len();
+        assert!((0..0x10000).filter_map(char::from_u32).filter(|&ch| fonts.has(ch)).count() > 20_000);
+        assert!(fonts.has('狼') && !fonts.has('\u{e123}'));
+        assert_eq!((fonts.found.len(), fonts.others.len()), (known, 1));
     }
 
     #[test]

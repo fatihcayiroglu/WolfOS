@@ -23,6 +23,7 @@ pub mod list;
 pub mod more;
 pub mod undo;
 pub mod work;
+pub mod task;
 pub mod note;
 pub mod number;
 pub mod run;
@@ -68,11 +69,11 @@ pub const CLASSES: &[Own] = &[
             "addObserver:forKeyPath:options:context:" note::watch; "removeObserver:forKeyPath:" note::unwatch; "removeObserver:forKeyPath:context:" note::unwatch;
         },
         class_does: does! {
-            "alloc" alloc; "allocWithZone:" alloc; "new" new; "class" block::same; "superclass" class_parent; "initialize" block::nothing;
+            "alloc" alloc; "allocWithZone:" alloc_in; "new" new; "class" block::same; "superclass" class_parent; "initialize" block::nothing;
             "instancesRespondToSelector:" instances_respond; "instanceMethodForSelector:" instances_do; "resolveInstanceMethod:" no; "resolveClassMethod:" no;
             "conformsToProtocol:" class_conforms; "isSubclassOfClass:" is_below; "description" class_description; "hash" hash;
             "cancelPreviousPerformRequestsWithTarget:" run::cancel_all; "cancelPreviousPerformRequestsWithTarget:selector:object:" run::cancel;
-            "automaticallyNotifiesObserversForKey:" yes;
+            "automaticallyNotifiesObserversForKey:" yes; "exposeBinding:" ignore;
         },
     },
     Own { name: "Protocol", parent: "NSObject", keeps: None, does: does! { "retain" block::same; "release" block::nothing; "retainCount" block::many; }, class_does: &[] },
@@ -111,6 +112,8 @@ extern "C" fn zone(_: Id, _: Sel) -> Id {
 extern "C" fn no(_: Id, _: Sel) -> bool {
     false
 }
+/// What nobody here looks at.
+extern "C" fn ignore(_: Id, _: Sel, _: Id) {}
 extern "C" fn yes(_: Id, _: Sel) -> bool {
     true
 }
@@ -120,7 +123,11 @@ pub extern "C" fn none(_: Id, _: Sel) -> Id {
 extern "C" fn empty_list(_: Id, _: Sel) -> Id {
     list::make(&[])
 }
-extern "C" fn alloc(class: *mut Class, _: Sel) -> Id {
+/// A class whose objects are another's says so in `allocWithZone:`.
+extern "C" fn alloc(class: Id, _: Sel) -> Id {
+    send!(class, "allocWithZone:", null_mut::<u8>())
+}
+extern "C" fn alloc_in(class: *mut Class, _: Sel, _: *mut u8) -> Id {
     objc::create(class, 0)
 }
 extern "C" fn new(class: Id, _: Sel) -> Id {
@@ -138,6 +145,10 @@ pub extern "C" fn copy_is_itself(object: Id, _: Sel, _: usize) -> Id {
 }
 /// How two compare: one bit for each answer that is meant, of less, the same and more.
 extern "C" fn same_order<const MEANT: u8>(object: Id, _: Sel, other: Id) -> bool {
+    // Not all have an order, but all are alike or not.
+    if MEANT == 2 || MEANT == 5 {
+        return alike(object, other) == (MEANT == 2);
+    }
     MEANT >> (send!(object, "compare:", other; isize).clamp(-1, 1) + 1) & 1 != 0
 }
 extern "C" fn same_one(object: Id, _: Sel, other: Id) -> bool {
@@ -658,7 +669,9 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_NSStringFromSelector" => text_from_name as *const (),
         "_CFRetain" => cf_retain as *const (),
         "_CFRelease" => cf_release as *const (),
-        "_CFAutorelease" | "_CFMakeCollectable" => cf_autorelease as *const (),
+        "_CFAutorelease" => cf_autorelease as *const (),
+        // Nothing collects.
+        "_CFMakeCollectable" => crate::block::same as *const (),
         "_CFEqual" => cf_equal as *const (),
         "_CFHash" => cf_hash as *const (),
         "_CFGetRetainCount" => cf_count as *const (),
@@ -694,6 +707,8 @@ pub fn find_name(name: &str) -> Option<*const ()> {
                 .or_else(|| list::find_name(name))
                 .or_else(|| invoke::find_name(name))
                 .or_else(|| more::find_name(name))
+                .or_else(|| task::find_name(name))
+                .or_else(|| files::find_name(name))
                 .or_else(|| table::find_name(name))
                 .or_else(|| number::find_name(name))
                 .or_else(|| dates::find_name(name))

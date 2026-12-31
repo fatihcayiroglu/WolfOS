@@ -134,6 +134,7 @@ const TITLE: f64 = 22.;
 pub const CLASSES: &[Own] = &[
     Own { name: "NSWindow", parent: "NSResponder", keeps: keeping::<Window>(), does: does! {
         "initWithContentRect:styleMask:backing:defer:" init; "initWithContentRect:styleMask:backing:defer:screen:" init; "dealloc" dealloc; "contentView" content; "setContentView:" set_content; "title" title;
+        "registerForDraggedTypes:" view::say_no; "unregisterDraggedTypes" crate::block::nothing;
         "setTitle:" set_title; "delegate" delegate; "setDelegate:" set_delegate; "styleMask" style; "setStyleMask:" set_style; "frame" frame; "setFrame:display:" set_frame; "setFrame:display:animate:" set_frame;
         "setFrameOrigin:" set_place; "setFrameTopLeftPoint:" set_top_left; "cascadeTopLeftFromPoint:" cascade; "center" center; "setContentSize:" set_size; "contentRectForFrameRect:" inner; "frameRectForContentRect:" outer;
         "contentLayoutRect" layout_rect; "minSize" least; "setMinSize:" set_least; "maxSize" most; "setMaxSize:" set_most; "contentMinSize" least; "setContentMinSize:" set_least; "contentMaxSize" most;
@@ -544,7 +545,16 @@ pub fn front(object: Id) {
     if own.first.get().is_null() {
         // Where one can write is where the person is at first.
         let begin = own.begins.get();
-        let begin = if begin.is_null() { keys_of(object).into_iter().find(|&one| super::field::writes(one)).unwrap_or(null_mut()) } else { begin };
+        let begin = if begin.is_null() {
+            // Else it is at what the program draws itself, or a list: a button is
+            // only for the keys once the person goes there.
+            let is = |one: Id, class: &str| objc::is_kind(one, objc::class(class));
+            let all = keys_of(object);
+            let own = || all.iter().find(|&&one| !is(one, "NSControl") || is(one, "NSTableView"));
+            all.iter().find(|&&one| super::field::writes(one)).or_else(own).copied().unwrap_or(null_mut())
+        } else {
+            begin
+        };
         if !begin.is_null() {
             send!(object, "makeFirstResponder:", begin; bool);
         }
@@ -594,6 +604,12 @@ pub extern "C" fn close(object: Id, _: Sel) {
     if was && !is_panel && !all().into_iter().any(|one| it(one).shown.get() && !objc::is_kind(one, objc::class("NSPanel"))) {
         app::no_windows();
     }
+    if was && !any_shown() {
+        app::nothing_shown();
+    }
+}
+pub fn any_shown() -> bool {
+    all().into_iter().any(|one| it(one).shown.get())
 }
 /// The person does not want it any more.
 pub fn wants_to_close(object: Id) {

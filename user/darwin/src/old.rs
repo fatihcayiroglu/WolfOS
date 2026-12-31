@@ -13,7 +13,7 @@ use crate::{
     objc::{self, Id},
     raw::{self, get, put},
     string,
-    sys::fail,
+    sys::{fail, sys},
 };
 use wolfos_macho::abi::errno;
 use wolfos_winpe::digest::{Digest, Kind};
@@ -207,7 +207,7 @@ extern "C" fn no_port() -> u32 {
 }
 extern "C" fn no_more(_: u32) {}
 extern "C" fn room_back(_: u32, at: usize, count: usize) -> i32 {
-    if crate::sys::sys!(11, at, count).is_ok() { 0 } else { 1 }
+    if sys!(11, at, count).is_ok() { 0 } else { 1 }
 }
 extern "C" fn mach_says(code: i32) -> *const u8 {
     let said: &core::ffi::CStr = match code {
@@ -284,6 +284,152 @@ extern "C" fn helper_gone(_: Id, _: Id, _: Id, _: bool, error: *mut Id) -> bool 
 }
 extern "C" fn helper_told(_: Id, _: Id) -> Id {
     null_mut()
+}
+
+extern "C" fn rights_ask(_: Id, _: *const u8, _: *const u8, _: u32, to: *mut Id) -> i32 {
+    raw::maybe(to, null_mut());
+    DENIED
+}
+/// Doing something as somebody else, which nobody may.
+extern "C" fn rights_run(_: Id, _: *const u8, _: u32, _: *const *const u8, _: *mut Id) -> i32 {
+    DENIED
+}
+
+// What is not there, and says so as Apple documents it.
+
+/// `errSecUnimplemented` and `unimpErr`
+const NOT_HERE: i32 = -4;
+/// Who signed a program is not looked at: nobody is told that it is good.
+extern "C" fn code_of(_: Id, _: u32, to: *mut Id) -> i32 {
+    raw::maybe(to, null_mut());
+    NOT_HERE
+}
+extern "C" fn code_self(_: u32, to: *mut Id) -> i32 {
+    raw::maybe(to, null_mut());
+    NOT_HERE
+}
+extern "C" fn code_told(_: Id, _: u32, to: *mut Id) -> i32 {
+    raw::maybe(to, null_mut());
+    NOT_HERE
+}
+extern "C" fn code_good(_: Id, _: u32, _: Id, wrong: *mut Id) -> i32 {
+    raw::maybe(wrong, null_mut());
+    NOT_HERE
+}
+extern "C" fn keys_in(_: Id, _: Id, _: *mut u32, _: *mut u32, _: u32, _: *const u8, _: Id, to: *mut Id) -> i32 {
+    raw::maybe(to, null_mut());
+    NOT_HERE
+}
+/// Those that would begin work on data: there is none of it.
+extern "C" fn no_transform() -> Id {
+    null_mut()
+}
+extern "C" fn no_run(_: Id, wrong: *mut Id) -> Id {
+    crate::found::put_error(wrong, "NSOSStatusErrorDomain", NOT_HERE.into());
+    null_mut()
+}
+extern "C" fn no_reading(_: Id, _: usize) -> i32 {
+    NOT_HERE
+}
+
+// The journal of the system: programs may write to it, and nobody reads it here.
+
+pub extern "C" fn asl_open(_: *const u8, _: *const u8, _: u32) -> Id {
+    null_mut()
+}
+pub extern "C" fn asl_close(_: Id) {}
+pub extern "C" fn asl_new(_: u32) -> Id {
+    null_mut()
+}
+pub extern "C" fn asl_free(_: Id) {}
+pub extern "C" fn asl_set(_: Id, _: *const u8, _: *const u8) -> i32 {
+    -1
+}
+pub extern "C" fn asl_send(_: Id, _: Id) -> i32 {
+    -1
+}
+extern "C" fn journal(_: *const u8, _: *const u8) -> Id {
+    objc::new("NSObject")
+}
+
+// What is kept with files besides.
+
+/// Without what it calls the wanted one that is not there.
+fn attribute(done: Result<u64, i32>) -> i64 {
+    crate::sys::told(done.map_err(|errno| if errno == 96 { 93 } else { errno }))
+}
+/// Only at the beginning; links are not followed with 1.
+fn attribute_flags(place: u32, flags: i32) -> Option<u64> {
+    (place == 0 && flags & !7 == 0).then_some(u64::from(flags & 1 != 0))
+}
+pub extern "C" fn getxattr(path: *const u8, name: *const u8, to: *mut u8, size: usize, place: u32, flags: i32) -> i64 {
+    match attribute_flags(place, flags) {
+        Some(link) => attribute(sys!(191 + link, path, name, to, size)),
+        None => fail(errno::EINVAL),
+    }
+}
+pub extern "C" fn fgetxattr(file: i32, name: *const u8, to: *mut u8, size: usize, place: u32, flags: i32) -> i64 {
+    match attribute_flags(place, flags) {
+        Some(_) => attribute(sys!(193, file, name, to, size)),
+        None => fail(errno::EINVAL),
+    }
+}
+/// It has to be new with 2 and to be there with 4, which are 1 and 2 of Linux'.
+pub extern "C" fn setxattr(path: *const u8, name: *const u8, from: *const u8, size: usize, place: u32, flags: i32) -> i32 {
+    match attribute_flags(place, flags) {
+        Some(link) => attribute(sys!(188 + link, path, name, from, size, flags >> 1)) as i32,
+        None => fail(errno::EINVAL) as i32,
+    }
+}
+pub extern "C" fn fsetxattr(file: i32, name: *const u8, from: *const u8, size: usize, place: u32, flags: i32) -> i32 {
+    match attribute_flags(place, flags) {
+        Some(_) => attribute(sys!(190, file, name, from, size, flags >> 1)) as i32,
+        None => fail(errno::EINVAL) as i32,
+    }
+}
+pub extern "C" fn listxattr(path: *const u8, to: *mut u8, size: usize, flags: i32) -> i64 {
+    attribute(sys!(194 + u64::from(flags & 1 != 0), path, to, size))
+}
+pub extern "C" fn flistxattr(file: i32, to: *mut u8, size: usize, _: i32) -> i64 {
+    attribute(sys!(196, file, to, size))
+}
+pub extern "C" fn removexattr(path: *const u8, name: *const u8, flags: i32) -> i32 {
+    attribute(sys!(197 + u64::from(flags & 1 != 0), path, name)) as i32
+}
+pub extern "C" fn fremovexattr(file: i32, name: *const u8, _: i32) -> i32 {
+    attribute(sys!(199, file, name)) as i32
+}
+/// Links have no rights of their own.
+pub extern "C" fn lchmod(path: *const u8, mode: u32) -> i32 {
+    let mut about = [0u64; 18];
+    let done = sys!(6, path, about.as_mut_ptr()).and_then(|_| if about[3] as u32 & 0xf000 == 0xa000 { Err(errno::ENOTSUP) } else { sys!(90, path, mode & 0o7777) });
+    crate::sys::told(done) as i32
+}
+
+/// How high each kind of window lies over others.
+extern "C" fn window_height(kind: i32) -> i32 {
+    match kind {
+        0 => i32::MIN,
+        1 => i32::MIN + 1,
+        2 => i32::MIN + 21,
+        18 => i32::MIN + 41,
+        3 => -20,
+        5 | 6 => 3,
+        7 => 20,
+        8 => 24,
+        9 => 25,
+        10 => 8,
+        11 => 101,
+        12 => 500,
+        13 => 1000,
+        14 => i32::MAX - 16,
+        15 => 102,
+        16 => 200,
+        17 => 19,
+        19 => i32::MAX - 17,
+        20 => 1500,
+        _ => 0,
+    }
 }
 
 // Disks: who listens hears of none.
@@ -397,9 +543,29 @@ pub fn find(name: &str) -> Option<*const ()> {
         "_AuthorizationCreate" => rights_new as *const (),
         "_AuthorizationFree" => rights_say as *const (),
         "_AuthorizationMakeExternalForm" => rights_out as *const (),
+        "_AuthorizationCopyRights" => rights_ask as *const (),
+        "_AuthorizationExecuteWithPrivileges" => rights_run as *const (),
+        "_SecStaticCodeCreateWithPath" => code_of as *const (),
+        "_SecCodeCopySelf" => code_self as *const (),
+        "_SecCodeCopySigningInformation" | "_SecCodeCopyDesignatedRequirement" | "_SecRequirementCopyString" => code_told as *const (),
+        "_SecStaticCodeCheckValidityWithErrors" => code_good as *const (),
+        "_SecItemImport" => keys_in as *const (),
+        "_SecTransformExecute" => no_run as *const (),
+        "_SecDigestTransformCreate" | "_SecVerifyTransformCreate" | "_SecTransformCreateGroupTransform" | "_SecTransformCreateReadTransformWithReadStream" | "_SecTransformConnectTransforms" => no_transform as *const (),
+        "_FSPathMakeRefWithOptions" | "_FSGetCatalogInfo" | "_FSCopyObjectSync" => no_reading as *const (),
+        "_os_log_create" | "__os_log_create" => journal as *const (),
+        "__os_log_internal" | "__os_log_impl" => no_more as *const (),
         "_SMJobBless" => helper_new as *const (),
         "_SMJobRemove" => helper_gone as *const (),
         "_SMJobCopyDictionary" => helper_told as *const (),
+        "_CGWindowLevelForKey" => window_height as *const (),
+        "_kSecDigestSHA1" => crate::found::constant("SHA1 Digest"),
+        "_kSecTransformInputAttributeName" => crate::found::constant("INPUT"),
+        "_kSecTransformOutputAttributeName" => crate::found::constant("OUTPUT"),
+        "_kUTTypeApplication" => crate::found::constant("com.apple.application"),
+        "_kUTTypeBundle" => crate::found::constant("com.apple.bundle"),
+        "_NSWorkspaceRecycleOperation" => crate::found::constant("recycle"),
+        "_NSWorkspaceDestroyOperation" => crate::found::constant("destroy"),
         "_kSMDomainSystemLaunchd" => crate::found::constant("kSMDomainSystemLaunchd"),
         "_DASessionCreate" => disks as *const (),
         "_DARegisterDiskAppearedCallback" | "_DARegisterDiskDisappearedCallback" => listen as *const (),

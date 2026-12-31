@@ -187,6 +187,7 @@ def main() -> int:
         build(out, "objects", "objects.m", "10.15")
         build(out, "counted", "objects.m", "11.0", "-fixup_chains", kind=["-fobjc-arc", "-fobjc-arc-exceptions", "-Wno-arc-performSelector-leaks"])
         build(out, "bundle", "bundle.m", "10.15")
+        build(out, "tasks", "tasks.m", "10.15")
         build(out, "windows", "windows.m", "10.15")
         build_old(out)
         build_brought(out)

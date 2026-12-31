@@ -52,7 +52,7 @@ pub const CLASSES: &[Own] = &[
         "endModalSession:" session_end; "orderFrontStandardAboutPanel:" about; "orderFrontColorPanel:" show_colours; "arrangeInFront:" super::view::say_no; "miniaturizeAll:" super::view::say_no;
         "requestUserAttention:" zero; "applicationIconImage" found::none; "setApplicationIconImage:" super::view::say_no; "dockTile" found::none; "replyToApplicationShouldTerminate:" reply; "replyToOpenOrPrint:" zero_told; "presentError:" present_it; "presentError:modalForWindow:delegate:didPresentSelector:contextInfo:" present_it_in; "willPresentError:" block::same_with; "presentationOptions" zero;
         "changeWindowsItem:title:filename:" block::nothing; "addWindowsItem:title:filename:" block::nothing; "removeWindowsItem:" super::view::say_no; "effectiveAppearance" found::none; "setAppearance:" super::view::say_no;
-        "occlusionState" seen; "reportException:" report; "isFullKeyboardAccessEnabled" super::view::yes; "preventWindowOrdering" block::nothing;
+        "occlusionState" seen; "reportException:" report; "wolfEndUnseen:" end_unseen; "isFullKeyboardAccessEnabled" super::view::yes; "preventWindowOrdering" block::nothing;
     }, class_does: does! { "sharedApplication" shared; "load" block::nothing; "detachDrawingThread:toTarget:withObject:" block::nothing; } },
     Own { name: "NSScreen", parent: "NSObject", keeps: None, does: does! { "frame" screen; "visibleFrame" screen; "backingScaleFactor" one; "depth" depth; "userSpaceScaleFactor" one; "deviceDescription" nothing_known; "colorSpace" found::none; },
         class_does: does! { "mainScreen" main_screen; "deepestScreen" main_screen; "screens" screens; } },
@@ -441,6 +441,21 @@ pub fn no_windows() {
         && ask(it.delegate.get(), "applicationShouldTerminateAfterLastWindowClosed:", app(), false)
     {
         terminate(app(), sel!("terminate:"), null_mut());
+    }
+}
+/// The menus are in the windows here: a program without any can not be reached again,
+/// so it ends as if it was told to, unless it shows another one soon or is one that
+/// never had any.
+pub fn nothing_shown() {
+    const SOON: f64 = 2.;
+    let object = app();
+    if policy(object, core::ptr::null()) == 0 {
+        send!(object, "performSelector:withObject:afterDelay:", sel!("wolfEndUnseen:"), null_mut::<u8>(), SOON; ());
+    }
+}
+extern "C" fn end_unseen(object: Id, _: Sel, _: Id) {
+    if !window::any_shown() {
+        terminate(object, sel!("terminate:"), null_mut());
     }
 }
 extern "C" fn report(_: Id, _: Sel, thrown: Id) {
@@ -960,5 +975,10 @@ pub fn find_name(name: &str) -> Option<*const ()> {
 }
 /// The way menus and others get to know who the program is.
 pub fn title() -> alloc::string::String {
-    found::program_name()
+    let bundle = send!(objc::class("NSBundle").cast(), "mainBundle");
+    ["CFBundleDisplayName", "CFBundleName"]
+        .into_iter()
+        .map(|key| send!(bundle, "objectForInfoDictionaryKey:", text::make(key)))
+        .find(|&name| objc::is_kind(name, objc::class("NSString")) && send!(name, "length"; usize) > 0)
+        .map_or_else(found::program_name, text::shown)
 }

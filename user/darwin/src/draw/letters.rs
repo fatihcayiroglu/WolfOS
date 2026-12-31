@@ -5,6 +5,7 @@ use alloc::{format, string::String, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
     ptr::null_mut,
+    sync::atomic::{AtomicPtr, Ordering::*},
 };
 
 use wolfos_cocoa::{
@@ -222,8 +223,10 @@ extern "C" fn hash(object: Id, _: Sel) -> usize {
     look_of(object).em as usize
 }
 extern "C" fn set(object: Id, _: Sel) {
-    if let Some((context, _)) = super::current() {
+    if let Some((context, flipped)) = super::current() {
         context.now.borrow_mut().font = Some((look_of(object), 0));
+        // Its letters stand upright where the first line is on top too.
+        context.text.set(Matrix { d: if flipped { -1. } else { 1. }, ..Matrix::SAME });
     }
 }
 
@@ -936,33 +939,44 @@ fn numbered_long(glyph: u32) -> Glyph {
     numbered(u16::try_from(glyph).unwrap_or(0))
 }
 extern "C" fn glyph_step(object: Id, _: Sel, glyph: u32) -> Size {
-    Size { width: FONTS.take().advance(numbered_long(glyph), look_of(object)), height: 0. }
+    let glyph = numbered_long(glyph);
+    Size { width: FONTS.take().advance(glyph, look_of(object)), height: 0. }
 }
 extern "C" fn glyph_steps(object: Id, name: Sel, to: *mut Size, glyphs: *const u32, count: usize) {
     for n in 0..count {
         put(to.wrapping_add(n), glyph_step(object, name, get(glyphs.wrapping_add(n))));
     }
 }
-/// The characters it has a letter for, of those with 16 bits.
+/// The characters it has a letter for, of those with 16 bits. All have the same, as
+/// what one lacks comes from another; so it is found out once.
 extern "C" fn covered(_: Id, _: Sel) -> Id {
-    let set = send!(objc::class("NSMutableCharacterSet").cast(), "characterSetWithRange:", Range { at: 0x20, count: 0 });
-    let has = |code: u32| char::from_u32(code).is_some_and(|ch| {
+    static KNOWN: AtomicPtr<u8> = AtomicPtr::new(null_mut());
+    let known = KNOWN.load(Acquire);
+    if !known.is_null() {
+        return known;
+    }
+    let mut ranges: Vec<Range> = Vec::new();
+    for some in (0x20..0x10000u32).step_by(256) {
+        // Others may draw in between.
         let mut fonts = FONTS.take();
-        let glyph = fonts.find(ch);
-        fonts.number(glyph) != 0
-    });
-    let mut from = None;
-    for code in 0x20..=0x10000 {
-        match (from, code < 0x10000 && has(code)) {
-            (None, true) => from = Some(code),
-            (Some(first), false) => {
-                send!(set, "addCharactersInRange:", Range { at: first as usize, count: (code - first) as usize }; ());
-                from = None;
+        for code in some..(some + 256).min(0x10000) {
+            if char::from_u32(code).is_none_or(|ch| !fonts.has(ch)) {
+                continue;
             }
-            _ => {}
+            match ranges.last_mut() {
+                Some(last) if last.at + last.count == code as usize => last.count += 1,
+                _ => ranges.push(Range { at: code as usize, count: 1 }),
+            }
         }
     }
-    set
+    let set = objc::retain(crate::found::text::set_of_ranges(&ranges));
+    match KNOWN.compare_exchange(null_mut(), set, AcqRel, Acquire) {
+        Ok(_) => set,
+        Err(first) => {
+            objc::release(set);
+            first
+        }
+    }
 }
 
 // Descriptors.
