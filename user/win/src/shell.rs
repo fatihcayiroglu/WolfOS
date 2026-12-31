@@ -68,7 +68,7 @@ fn make_whole(path: &str) -> Result<(), u32> {
     done
 }
 /// Windows has these from the first day on, so they are made when asked for.
-fn there(which: u32) -> Option<&'static str> {
+pub fn there(which: u32) -> Option<&'static str> {
     let path = folder(which)?;
     if !path.starts_with("C:\\Windows") && files::info(path).is_err() {
         let _ = make_whole(path);
@@ -432,3 +432,6 @@ pub extern "win64" fn no_bar(_what: u32, _data: Word) -> Word {
 }
 /// A list of documents used last is not kept.
 pub extern "win64" fn no_recent(_flags: u32, _what: Word) {}
+pub extern "win64" fn make_folder_w(window: Word, path: *const u16) -> u32 {
+    make_folders_w(window, path, 0)
+}

@@ -364,7 +364,7 @@ fn send_as(window: Word, what: u32, w: Word, l: Long, wide: bool) -> Long {
     };
     let me = thread::id();
     if owner == me {
-        return call_as(proc, wide, window, what, w, l);
+        return call_sent(proc, wide, window, what, w, l);
     }
     send_over(owner, Message { window, what, w, l, ..Message::default() }, wide, me, FOREVER).unwrap_or(0)
 }
@@ -392,7 +392,7 @@ fn answer_sent() {
     }) {
         let m = sent.message;
         let proc = window::with(m.window, |w| w.proc);
-        let answer = proc.map_or(0, |proc| call_as(proc, sent.wide, m.window, m.what, m.w, m.l));
+        let answer = proc.map_or(0, |proc| call_sent(proc, sent.wide, m.window, m.what, m.w, m.l));
         queue(me, |q| q.answering.pop());
         if sent.answer.get().is_none() {
             sent.answer.set(Some(answer));
@@ -517,10 +517,30 @@ fn call_hook(call: Word, code: i32, w: Word, l: Long) -> Long {
     let call: extern "win64" fn(i32, Word, Long) -> Long = unsafe { mem::transmute(call) };
     call(code, w, l)
 }
+/// A message that is sent goes past two kinds of hooks: before the window has it
+/// (CWPSTRUCT), and with its answer after (CWPRETSTRUCT).
+fn call_sent(proc: Proc, wide: bool, window: Word, what: u32, w: Word, l: Long) -> Long {
+    #[repr(C)]
+    struct Told {
+        l: Long,
+        w: Word,
+        what: u32,
+        window: Word,
+    }
+    #[repr(C)]
+    struct Answered {
+        answer: Long,
+        told: Told,
+    }
+    hook(4, 0, 0, &raw const *&Told { l, w, what, window } as Long);
+    let answer = call_as(proc, wide, window, what, w, l);
+    hook(12, 0, 0, &raw const *&Answered { answer, told: Told { l, w, what, window } } as Long);
+    answer
+}
 /// Only the kinds that are told here: dialogs and menus, keys, messages taken
-/// out, windows, the pointer; and only for this program.
+/// out, windows, the pointer, messages sent; and only for this program.
 pub extern "win64" fn set_hook(kind: i32, call: Word, _module: Word, thread: u32) -> Word {
-    if !matches!(kind, -1 | 2 | 3 | 5 | 7) {
+    if !matches!(kind, -1 | 2 | 3 | 4 | 5 | 7 | 12) {
         set_error(INVALID_PARAMETER);
         return 0;
     }
@@ -1356,6 +1376,10 @@ pub extern "win64" fn async_key_state(key: u32) -> i16 {
 }
 pub extern "win64" fn keyboard_state(to: *mut u8) -> u32 {
     crate::raw::room(to, 256).copy_from_slice(&INPUT.get().keys);
+    1
+}
+pub extern "win64" fn set_keyboard_state(from: *const u8) -> u32 {
+    INPUT.get().keys.copy_from_slice(crate::raw::bytes(from, 256));
     1
 }
 /// TRACKMOUSEEVENT: 2 leave, 0x80000000 not any more, 0x40000000 ask.

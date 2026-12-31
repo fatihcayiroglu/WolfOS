@@ -275,3 +275,171 @@ pub extern "efiapi" fn command_rest() -> Word {
     }
     MADE.get()
 }
+
+// What SDL2's games and their libraries ask for besides.
+
+/// `_finddata64_t`: attributes, three times and the size at 8, the name at 40.
+fn found(to: *mut u8, (name, info): &(String, files::Info), is_wide: bool) {
+    put(to.cast::<u32>(), io::attributes(info) & !0x80);
+    let date = info.date as i64;
+    put(to.wrapping_add(8).cast(), [date, date, date, info.size as i64]);
+    if is_wide {
+        text::give_wide(name, to.wrapping_add(40).cast(), 260);
+    } else {
+        text::give_narrow(name, to.wrapping_add(40), 260);
+    }
+}
+fn find_first(path: &str, to: *mut u8, is_wide: bool) -> isize {
+    match io::find(path) {
+        Ok((handle, first)) => {
+            found(to, &first, is_wide);
+            handle as isize
+        }
+        Err(code) => {
+            crt::failed(code);
+            -1
+        }
+    }
+}
+fn find_next(handle: Word, to: *mut u8, is_wide: bool) -> i32 {
+    match io::found_next(handle) {
+        Ok(next) => {
+            found(to, &next, is_wide);
+            0
+        }
+        Err(_) => {
+            // ENOENT
+            fail(2);
+            -1
+        }
+    }
+}
+pub extern "efiapi" fn findfirst(path: *const u8, to: *mut u8) -> isize {
+    find_first(&text::narrow(path), to, false)
+}
+pub extern "efiapi" fn wfindfirst(path: *const u16, to: *mut u8) -> isize {
+    find_first(&text::wide(path), to, true)
+}
+pub extern "efiapi" fn findnext(handle: Word, to: *mut u8) -> i32 {
+    find_next(handle, to, false)
+}
+pub extern "efiapi" fn wfindnext(handle: Word, to: *mut u8) -> i32 {
+    find_next(handle, to, true)
+}
+pub extern "efiapi" fn findclose(handle: Word) -> i32 {
+    if io::close(handle) != 0 { 0 } else { -1 }
+}
+/// The current drive, 1 for A:.
+pub extern "efiapi" fn getdrive() -> i32 {
+    files::current().bytes().next().map_or(0, |drive| i32::from(drive - b'A' + 1))
+}
+pub extern "efiapi" fn code_page() -> u32 {
+    65001
+}
+pub extern "efiapi" fn wspawnvpe(mode: u32, program: *const u16, words: *const *const u16, environment: *const *const u16) -> i64 {
+    stdio::spawned(stdio::spawn(mode, &text::wide(program), &words_w(words), Some(pairs(words_w(environment)))))
+}
+pub extern "efiapi" fn get_errno(to: *mut i32) -> i32 {
+    put(to, get(crt::errno_at()));
+    0
+}
+pub extern "efiapi" fn set_errno(to: i32) -> i32 {
+    fail(to);
+    0
+}
+pub extern "efiapi" fn tell64(n: i32) -> i64 {
+    stdio::lseek64(n, 0, 1)
+}
+pub extern "efiapi" fn wfreopen(path: *const u16, mode: *const u16, file: *mut u8) -> *mut u8 {
+    let end = |text: String| -> Vec<u8> { text.into_bytes().into_iter().chain([0]).collect() };
+    let (path, mode) = (end(text::wide(path)), end(text::wide(mode)));
+    stdio::freopen(path.as_ptr(), mode.as_ptr(), file)
+}
+/// One letter of a stream, which has them as UTF-8.
+pub extern "efiapi" fn fgetwc(file: *mut u8) -> u16 {
+    let first = stdio::fgetc(file);
+    let more = match first {
+        ..0 => return 0xffff,
+        0xc2..0xe0 => 1,
+        0xe0..0xf0 => 2,
+        0xf0..0xf5 => 3,
+        _ => 0,
+    };
+    let mut bytes = Vec::from([first as u8]);
+    for _ in 0..more {
+        match stdio::fgetc(file) {
+            next @ 0x80..0xc0 => bytes.push(next as u8),
+            next => {
+                stdio::ungetc(next, file);
+                break;
+            }
+        }
+    }
+    let letter = core::str::from_utf8(&bytes).ok().and_then(|text| text.chars().next());
+    letter.and_then(|c| u16::try_from(u32::from(c)).ok()).unwrap_or(0xfffd)
+}
+pub extern "efiapi" fn ungetwc(unit: u16, file: *mut u8) -> u16 {
+    let Some(letter) = char::from_u32(unit.into()).filter(|_| unit != 0xffff) else { return 0xffff };
+    let mut bytes = [0; 4];
+    for byte in letter.encode_utf8(&mut bytes).bytes().rev() {
+        stdio::ungetc(byte.into(), file);
+    }
+    unit
+}
+pub extern "efiapi" fn isctype(c: i32, kinds: i32) -> i32 {
+    if (0..0x80).contains(&c) { iswctype(c as u16, kinds as u16) } else { 0 }
+}
+/// Copy until a byte that is `last`: the place after it, or null.
+pub extern "efiapi" fn memccpy(to: *mut u8, from: *const u8, last: i32, count: usize) -> *mut u8 {
+    for n in 0..count {
+        let byte = get(from.wrapping_add(n));
+        put(to.wrapping_add(n), byte);
+        if byte == last as u8 {
+            return to.wrapping_add(n + 1);
+        }
+    }
+    core::ptr::null_mut()
+}
+pub extern "efiapi" fn mbrlen(from: *const u8, count: usize, state: *mut [u8; 8]) -> usize {
+    let mut unit = 0;
+    mbrtowc(&mut unit, from, count, state)
+}
+/// 0 without a place to write: no letter depends on the ones before it.
+pub extern "efiapi" fn wctomb(to: *mut u8, unit: u16) -> i32 {
+    if to.is_null() { 0 } else { wcrtomb(to, unit, core::ptr::null_mut()) as isize as i32 }
+}
+/// EACCES: WolfOS dates a file itself when it is saved.
+pub extern "efiapi" fn no_utime(_path: Word, _times: Word) -> i32 {
+    fail(13);
+    -1
+}
+pub extern "efiapi" fn wcsftime(to: *mut u16, room: usize, format: *const u16, tm: *const crt::Tm) -> usize {
+    let format: Vec<u8> = text::wide(format).into_bytes().into_iter().chain([0]).collect();
+    let mut narrow = alloc::vec![0u8; room.min(1 << 16) * 3 + 1];
+    if crt::strftime(narrow.as_mut_ptr(), narrow.len(), format.as_ptr(), tm) == 0 {
+        return 0;
+    }
+    let units: Vec<u16> = text::narrow(narrow.as_ptr()).encode_utf16().collect();
+    if units.len() >= room {
+        return 0;
+    }
+    raw::give(to, &units);
+    units.len()
+}
+pub extern "efiapi" fn ui64toa_s(value: u64, to: *mut u8, room: usize, base: i32) -> i32 {
+    if to.is_null() || room == 0 || !(2..=36).contains(&base) {
+        fail(EINVAL);
+        return EINVAL;
+    }
+    let mut digits = [0u8; 65];
+    crt::ui64toa(value, digits.as_mut_ptr(), base);
+    let digits = text::bytes(digits.as_ptr());
+    if digits.len() >= room {
+        put(to, 0);
+        // ERANGE
+        fail(34);
+        return 34;
+    }
+    raw::give(to, &digits);
+    0
+}

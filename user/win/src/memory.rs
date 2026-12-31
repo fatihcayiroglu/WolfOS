@@ -2,7 +2,7 @@
 
 use core::alloc::Layout;
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::{BTreeMap, BTreeSet}, vec::Vec};
 
 use crate::raw::put;
 use crate::{Word, either};
@@ -59,13 +59,13 @@ pub extern "win64" fn heap_create(_options: u32, _first: Word, _most: Word) -> W
     // Blocks of a heap that is destroyed would have to go with it.
     let mut heaps = HEAPS.get();
     let number = HEAP + 16 * (heaps.len() as Word + 1);
-    heaps.push(Vec::new());
+    heaps.push(BTreeSet::new());
     number
 }
 /// The blocks of each heap but the first.
-static HEAPS: Global<Vec<Vec<Word>>> = Global::new(Vec::new());
+static HEAPS: Global<Vec<BTreeSet<Word>>> = Global::new(Vec::new());
 
-fn with_heap(heap: Word, f: impl FnOnce(&mut Vec<Word>)) {
+fn with_heap(heap: Word, f: impl FnOnce(&mut BTreeSet<Word>)) {
     if let Some(n) = heap.checked_sub(HEAP + 16)
         && let Some(blocks) = HEAPS.get().get_mut(n as usize / 16)
     {
@@ -73,7 +73,7 @@ fn with_heap(heap: Word, f: impl FnOnce(&mut Vec<Word>)) {
     }
 }
 pub extern "win64" fn heap_destroy(heap: Word) -> u32 {
-    let mut blocks = Vec::new();
+    let mut blocks = BTreeSet::new();
     with_heap(heap, |all| blocks = core::mem::take(all));
     blocks.into_iter().for_each(give);
     1
@@ -81,12 +81,12 @@ pub extern "win64" fn heap_destroy(heap: Word) -> u32 {
 pub extern "win64" fn heap_alloc(heap: Word, flags: u32, bytes: Word) -> Word {
     let at = take(bytes as usize, flags);
     if at != 0 {
-        with_heap(heap, |blocks| blocks.push(at));
+        with_heap(heap, |blocks| { blocks.insert(at); });
     }
     at
 }
 pub extern "win64" fn heap_free(heap: Word, _flags: u32, at: Word) -> u32 {
-    with_heap(heap, |blocks| blocks.retain(|&b| b != at));
+    with_heap(heap, |blocks| { blocks.remove(&at); });
     give(at);
     1
 }
@@ -106,7 +106,11 @@ pub extern "win64" fn heap_realloc(heap: Word, flags: u32, at: Word, bytes: Word
     if to != 0 {
         // SAFETY: both blocks have so many.
         unsafe { (to as *mut u8).copy_from_nonoverlapping(at as *const u8, before.min(bytes)) };
-        with_heap(heap, |blocks| blocks.iter_mut().filter(|b| **b == at).for_each(|b| *b = to));
+        with_heap(heap, |blocks| {
+            if blocks.remove(&at) {
+                blocks.insert(to);
+            }
+        });
         give(at);
     }
     to
@@ -184,28 +188,40 @@ fn first_place() -> Result<u64, u32> {
     }
     Ok(*first)
 }
-/// `asked` of a region that is an image's: `load` knows its pages.
-#[cfg(target_pointer_width = "64")]
-const IMAGE: u32 = u32::MAX;
-#[cfg(target_pointer_width = "64")]
-fn is_image(about: &pages::About) -> bool {
-    about.asked == IMAGE
+/// `asked` of a region that is not the program's own: a large block, or an
+/// image, whose pages `load` knows.
+const OURS: u32 = u32::MAX;
+fn is_ours(about: &pages::About) -> bool {
+    about.asked == OURS
 }
-#[cfg(target_pointer_width = "32")]
-fn is_image(_about: &pages::About) -> bool {
-    false
-}
-/// Pages for an image: where it says that it has to be, or anywhere.
+/// More pages than the kernel maps at once.
 #[cfg(target_pointer_width = "64")]
-pub fn for_image(at: Word, count: u64) -> Result<*mut u8, u32> {
-    let bytes = count * pages::PAGE;
+fn large(count: u64) -> Option<*mut u8> {
+    let bytes = count.checked_mul(pages::PAGE)?;
     let mut regions = REGIONS.get();
-    let from = if at != 0 { at } else { regions.room(first_place()?, WINDOW[1], bytes)? };
-    give_pages(from, from + bytes, READ_WRITE)?;
-    if at == 0 {
-        regions.add(from, from + bytes, IMAGE);
+    let from = regions.room(first_place().ok()?, WINDOW[1], bytes).ok()?;
+    give_pages(from, from + bytes, READ_WRITE).ok()?;
+    regions.add(from, from + bytes, OURS);
+    Some(from as *mut u8)
+}
+#[cfg(target_pointer_width = "64")]
+fn no_large(at: *mut u8, count: u64) {
+    let from = at as u64;
+    if REGIONS.get().remove(from).is_ok() {
+        take_pages(from, from + count * pages::PAGE);
     }
-    Ok(from as *mut u8)
+}
+#[cfg(target_pointer_width = "64")]
+pub fn begin() {
+    wolfos::set_large(wolfos::Large { map: large, unmap: no_large });
+}
+/// The SDK keeps the one window there is.
+#[cfg(target_pointer_width = "32")]
+pub fn begin() {}
+/// Pages where an image says that it has to be.
+#[cfg(target_pointer_width = "64")]
+pub fn at_place(at: u64, count: u64) -> Result<*mut u8, u64> {
+    give_pages(at, at + count * pages::PAGE, READ_WRITE).map(|()| at as *mut u8).map_err(|_| 12)
 }
 
 const NONE: u64 = 0;
@@ -231,14 +247,11 @@ fn set_right(at: u64, end: u64, right: u64) -> Result<(), u32> {
     wolfos::check(wolfos::call(sys::MEM_PROTECT, at, (end - at) / pages::PAGE, right)).map(drop).map_err(|_| INVALID_ADDRESS)
 }
 
-/// The kernel gives at most so many pages at once.
-const AT_ONCE: u64 = 4096;
-
 /// Pages for addresses that are set aside: all of them or none.
 fn give_pages(from: u64, end: u64, right: u64) -> Result<(), u32> {
     let mut at = from;
     while at < end {
-        let count = ((end - at) / pages::PAGE).min(AT_ONCE);
+        let count = ((end - at) / pages::PAGE).min(wolfos::AT_ONCE);
         if wolfos::call(sys::MEM_MAP, count, READ_WRITE, at) < 0 {
             take_pages(from, at);
             return Err(NOT_ENOUGH_MEMORY);
@@ -394,7 +407,7 @@ pub extern "win64" fn virtual_protect(at: Word, bytes: Word, protect: u32, befor
         let (from, end) = pages::whole(at.into(), Word::max(bytes, 1).into())?;
         let was = page(from as Word).map_or(4, |(_, protect, _)| protect);
         let mut regions = REGIONS.get();
-        if let Some(parts) = regions.parts(from, end).ok().filter(|_| regions.about(from).is_some_and(|about| !is_image(&about))) {
+        if let Some(parts) = regions.parts(from, end).ok().filter(|_| regions.about(from).is_some_and(|about| !is_ours(&about))) {
             if parts.iter().any(|p| p.2 == pages::RESERVED) {
                 return Err(INVALID_ADDRESS);
             }
@@ -412,15 +425,11 @@ pub extern "win64" fn virtual_protect(at: Word, bytes: Word, protect: u32, befor
 /// Pages that are no more a program's: what it did with them is forgotten.
 pub fn forget(at: Word, bytes: Word) {
     CHANGED.get().retain(|page, _| !(at..at + bytes).contains(page));
-    let mut regions = REGIONS.get();
-    if regions.about(at.into()).is_some_and(|about| is_image(&about)) {
-        let _ = regions.remove(at.into());
-    }
 }
 
 /// How a page is protected, if a program said so.
 fn protection(at: Word) -> Option<u32> {
-    let about = REGIONS.get().about(at.into()).filter(|about| !is_image(about));
+    let about = REGIONS.get().about(at.into()).filter(|about| !is_ours(about));
     about.map(|about| about.how).or_else(|| CHANGED.get().get(&(at & !(PAGE - 1))).copied())
 }
 /// A page that may be written and run, which no page is at once, is needed for
@@ -439,7 +448,7 @@ pub fn is_guard(at: Word) -> bool {
 
 /// The region a page is in, its protection and how many after it are alike.
 fn page(at: Word) -> Option<(Word, u32, Word)> {
-    if let Some(about) = REGIONS.get().about(at.into()).filter(|about| !is_image(about)) {
+    if let Some(about) = REGIONS.get().about(at.into()).filter(|about| !is_ours(about)) {
         return Some((about.base as Word, about.how, ((about.end - u64::from(at)) / pages::PAGE) as Word));
     }
     let (base, protect, count) = crate::load::page_at(at)?;
@@ -481,7 +490,7 @@ pub extern "win64" fn virtual_query(at: Word, to: *mut About, room: Word) -> Wor
             None => (0, NO_ACCESS, free_pages(from), 0x1_0000, 0),
         },
     };
-    let was = REGIONS.get().about(from.into()).filter(|about| !is_image(about)).map_or(protect, |about| about.asked).into();
+    let was = REGIONS.get().about(from.into()).filter(|about| !is_ours(about)).map_or(protect, |about| about.asked).into();
     // SAFETY: the program's.
     unsafe { to.write(About { from, base, was, bytes: pages * PAGE, state, protect, kind }) };
     SIZE

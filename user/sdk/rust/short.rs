@@ -132,7 +132,16 @@ pub fn map(pages: u64, writable: bool) -> Result<*mut u8, u64> {
 pub fn map_at(at: *mut u8, pages: u64, writable: bool) -> Result<*mut u8, u64> {
     let first = place(at).ok_or(INVALID)?;
     let end = usize::try_from(pages).ok().and_then(|pages| first.checked_add(pages)).filter(|end| *end <= PAGES).ok_or(INVALID)?;
-    crate::check(call(sys::MEM_MAP, pages, if writable { 3 } else { 1 }, at as u64))?;
+    // In parts: all of them or none.
+    for done in (0..pages).step_by(crate::AT_ONCE as usize) {
+        let (from, count) = (at as u64 + done * PAGE as u64, (pages - done).min(crate::AT_ONCE));
+        if let Err(errno) = crate::check(call(sys::MEM_MAP, count, if writable { 3 } else { 1 }, from)) {
+            if done != 0 {
+                let _ = call(sys::MEM_UNMAP, at as u64, done, 0);
+            }
+            return Err(errno);
+        }
+    }
     WINDOW.set(first..end, true);
     Ok(at)
 }

@@ -1060,7 +1060,7 @@ pub extern "efiapi" fn system(command: *const u8) -> i32 {
 
 /// `struct tm`: second, minute, hour, day, month from 0, years from 1900,
 /// weekday from Sunday, day of the year, summer time.
-type Tm = [i32; 9];
+pub type Tm = [i32; 9];
 fn parts(seconds: i64) -> Tm {
     let d = wolfos::Date::at(seconds.max(0) as u64);
     let before = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334][usize::from(d.month) - 1];

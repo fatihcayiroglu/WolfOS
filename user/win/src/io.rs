@@ -126,10 +126,10 @@ pub extern "win64" fn duplicate(from: Word, handle: Word, to: Word, copy: *mut W
 pub fn read_now(object: &Object, to: &mut [u8]) -> Option<Result<usize, u32>> {
     Some(Ok(match &object.kind {
         Kind::File { data, at, reads: true, .. } => {
-            let bytes = data.bytes.borrow();
-            let rest = bytes.get(at.get().min(bytes.len() as u64) as usize..).unwrap_or(&[]);
-            let count = to.len().min(rest.len());
-            to[..count].copy_from_slice(&rest[..count]);
+            let count = match data.read(at.get(), to) {
+                Ok(count) => count,
+                Err(why) => return Some(Err(why)),
+            };
             at.set(at.get() + count as u64);
             count
         }
@@ -153,21 +153,7 @@ pub fn read_now(object: &Object, to: &mut [u8]) -> Option<Result<usize, u32>> {
 pub fn write_now(object: &Object, from: &[u8]) -> Result<usize, u32> {
     match &object.kind {
         Kind::File { data, at, writes: true, append, .. } => {
-            let mut bytes = data.bytes.borrow_mut();
-            let start = if *append { bytes.len() } else { at.get() as usize };
-            let end = start + from.len();
-            if end > files::MOST {
-                return Err(FILE_TOO_LARGE);
-            }
-            if end > bytes.len() {
-                let more = end - bytes.len();
-                bytes.try_reserve(more).map_err(|_| NOT_ENOUGH_MEMORY)?;
-                bytes.resize(end, 0);
-            }
-            bytes[start..end].copy_from_slice(from);
-            drop(bytes);
-            at.set(end as u64);
-            data.touch();
+            at.set(data.write((!*append).then(|| at.get()), from)?);
             Ok(from.len())
         }
         Kind::Console => {
@@ -305,7 +291,7 @@ pub fn seek(handle: Word, by: i64, from: u32) -> Result<u64, u32> {
     let base = match from {
         0 => 0,
         1 => at.get() as i64,
-        2 => data.bytes.borrow().len() as i64,
+        2 => data.size() as i64,
         _ => return Err(INVALID_PARAMETER),
     };
     let to = base.checked_add(by).and_then(|to| u64::try_from(to).ok()).ok_or(131u32)?;
@@ -345,24 +331,11 @@ pub extern "win64" fn set_pointer(handle: Word, low: i32, high: *mut i32, from: 
 pub extern "win64" fn set_end(handle: Word) -> u32 {
     let object = object::get(handle);
     answer(match object.as_deref().map(|o| &o.kind) {
-        Some(Kind::File { data, at, writes: true, .. }) => set_size(data, at.get()),
+        Some(Kind::File { data, at, writes: true, .. }) => data.set_size(at.get()),
         Some(Kind::File { .. }) => Err(ACCESS_DENIED),
         _ => Err(INVALID_HANDLE),
     })
 }
-fn set_size(data: &files::Data, size: u64) -> Result<(), u32> {
-    if size > files::MOST as u64 {
-        return Err(FILE_TOO_LARGE);
-    }
-    let mut bytes = data.bytes.borrow_mut();
-    let more = (size as usize).saturating_sub(bytes.len());
-    bytes.try_reserve(more).map_err(|_| NOT_ENOUGH_MEMORY)?;
-    bytes.resize(size as usize, 0);
-    drop(bytes);
-    data.touch();
-    Ok(())
-}
-
 pub fn about(handle: Word) -> Result<Info, u32> {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::File { data, .. }) => Ok(data.info()),
@@ -546,7 +519,7 @@ pub extern "win64" fn set_information(handle: Word, class: u32, from: *const u8,
             }
             5 | 6 => match u64::try_from(from.cast::<i64>().read_unaligned()) {
                 // Room set aside is not something WolfOS has.
-                Ok(size) if class == 6 => set_size(data, size),
+                Ok(size) if class == 6 => data.set_size(size),
                 Ok(_) => Ok(()),
                 Err(_) => Err(INVALID_PARAMETER),
             },
@@ -643,10 +616,9 @@ pub extern "win64" fn rename_a(from: *const u8, to: *const u8) -> u32 {
 
 pub fn copy(from: &str, to: &str, only_new: bool) -> Result<(), u32> {
     let (source, _) = files::open(&files::full(from), How::There, false)?;
-    let bytes = source.bytes.borrow().clone();
+    let bytes = source.whole()?.clone();
     let (data, _) = files::open(&files::full(to), if only_new { How::New } else { How::Always }, true)?;
-    *data.bytes.borrow_mut() = bytes;
-    data.touch();
+    data.put(bytes);
     data.save()
 }
 pub extern "win64" fn copy_w(from: *const u16, to: *const u16, only_new: u32) -> u32 {
@@ -680,7 +652,7 @@ pub fn matching(folder: &str, pattern: &str) -> Result<VecDeque<(String, Info)>,
     Ok(all.into_iter().filter(|(name, _)| matches(&pattern, &name.chars().collect::<Vec<char>>())).collect())
 }
 
-fn find(path: &str) -> Result<(Word, (String, Info)), u32> {
+pub fn find(path: &str) -> Result<(Word, (String, Info)), u32> {
     let full = files::full(path);
     let (folder, pattern) = full.rsplit_once('\\').ok_or(INVALID_NAME)?;
     let folder = if folder.len() == 2 { String::from(folder) + "\\" } else { String::from(folder) };
@@ -699,7 +671,7 @@ fn find(path: &str) -> Result<(Word, (String, Info)), u32> {
     Ok((object::add(Object::new(Kind::Find { left: RefCell::new(left) }), false), first))
 }
 
-fn found_next(handle: Word) -> Result<(String, Info), u32> {
+pub fn found_next(handle: Word) -> Result<(String, Info), u32> {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::Find { left }) => left.borrow_mut().pop_front().ok_or(NO_MORE_FILES),
         _ => Err(INVALID_HANDLE),
@@ -1038,9 +1010,9 @@ pub fn mapping(file: Word, protect: u32, size: u64, name: Option<String>, inheri
     } else {
         match object::get(file).as_deref().map(|o| &o.kind) {
             Some(Kind::File { data, writes: may, .. }) if *may || !writes => {
-                let there = data.bytes.borrow().len() as u64;
+                let there = data.size();
                 if size > there && writes {
-                    if let Err(code) = set_size(data, size) {
+                    if let Err(code) = data.set_size(size) {
                         set_error(code);
                         return 0;
                     }
@@ -1108,10 +1080,13 @@ pub extern "win64" fn map_view(mapping: Word, access: u32, high: u32, low: u32, 
         return 0;
     };
     if let Some(data) = data {
-        let held = data.bytes.borrow();
-        let part = held.get(from as usize..).unwrap_or(&[]);
         // SAFETY: just mapped, for so many bytes.
-        unsafe { at.copy_from_nonoverlapping(part.as_ptr(), part.len().min(bytes as usize)) };
+        let to = unsafe { core::slice::from_raw_parts_mut(at, bytes as usize) };
+        if let Err(why) = data.read(from, to) {
+            let _ = wolfos::unmap(at, pages);
+            set_error(why);
+            return 0;
+        }
     }
     if !write && access & 1 == 0 {
         let _ = wolfos::call(wolfos::sys::MEM_PROTECT, at as u64, pages, 1);
@@ -1123,7 +1098,7 @@ pub extern "win64" fn map_view(mapping: Word, access: u32, high: u32, low: u32, 
 
 fn view_back(view: &View) {
     if let (true, Kind::Mapping { data: Some(data), .. }) = (view.back, &view.object.kind) {
-        let mut held = data.bytes.borrow_mut();
+        let Ok(mut held) = data.whole() else { return };
         let end = (view.from + view.bytes).min(held.len());
         if let Some(part) = held.get_mut(view.from..end) {
             // SAFETY: mapped until the view is taken away.

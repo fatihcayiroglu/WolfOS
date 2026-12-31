@@ -8,6 +8,7 @@ pub mod keys;
 pub mod cxx;
 pub mod dates;
 pub mod dib;
+pub mod digest;
 pub mod draw;
 pub mod format;
 pub mod ini;

@@ -24,6 +24,7 @@ macro_rules! as_large {
     };
 }
 
+mod array;
 mod ask;
 mod calls;
 #[cfg_attr(target_pointer_width = "32", path = "short/catch.rs")]
@@ -33,12 +34,14 @@ mod common;
 mod console;
 mod control;
 mod crt;
+mod crypt;
 mod cxx;
 mod devices;
 mod dialog;
 mod dsound;
 mod dx;
 mod edit;
+mod extra;
 mod facts;
 #[cfg_attr(target_pointer_width = "32", path = "short/fault.rs")]
 mod fault;
@@ -50,6 +53,7 @@ mod global;
 mod io;
 mod kernel;
 mod library;
+mod link;
 mod load;
 mod lock;
 #[cfg_attr(target_pointer_width = "32", path = "short/machine.rs")]
@@ -63,11 +67,13 @@ mod nt;
 mod object;
 mod ole;
 mod pages;
+mod pool;
 mod process;
 mod profile;
 mod raw;
 mod registry;
 mod scroll;
+mod sheet;
 mod shell;
 mod shlwapi;
 mod sid;
@@ -185,6 +191,7 @@ fn main(args: Args) -> i32 {
     if word(1) != "--child" && process::runner(&program) == Some(either("win32", "win")) {
         return other(&args);
     }
+    memory::begin();
     *PROGRAM.get() = Some(program);
     // The program's own size of stack is only known after it is loaded, for
     // which there is enough in this one.

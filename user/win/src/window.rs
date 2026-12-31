@@ -2393,6 +2393,10 @@ pub extern "win64" fn set_long_ptr_w(window: Word, at: i32, to: Word) -> Word {
 pub extern "win64" fn set_text_a(window: Word, text: *const u8) -> u32 {
     message::send_a(window, wm::SETTEXT, 0, text as Long) as u32
 }
+pub fn set_text(window: Word, to: &str) {
+    let units: alloc::vec::Vec<u16> = to.encode_utf16().chain([0]).collect();
+    set_text_w(window, units.as_ptr());
+}
 pub extern "win64" fn set_text_w(window: Word, text: *const u16) -> u32 {
     send(window, wm::SETTEXT, 0, text as Long) as u32
 }
@@ -2860,5 +2864,16 @@ pub extern "win64" fn each_prop_w(window: Word, call: Word, with_: Long) -> i32 
 /// are whole.
 pub extern "win64" fn update_layered<const N: usize>(_: Unread<N>) -> u32 {
     crate::thread::set_error(crate::files::error::NOT_SUPPORTED);
+    0
+}
+/// `GlobalAddAtom`: the number of a text for as long as the program runs, so
+/// that a number once given never means another text.
+pub extern "win64" fn new_atom_w(name: *const u16) -> u16 {
+    if name as Word >> 16 == 0 { name as u16 } else { all().atom(&wide(name)) }
+}
+pub extern "win64" fn new_atom_a(name: *const u8) -> u16 {
+    if name as Word >> 16 == 0 { name as u16 } else { all().atom(&text::narrow(name)) }
+}
+pub extern "win64" fn end_atom(_atom: u16) -> u16 {
     0
 }

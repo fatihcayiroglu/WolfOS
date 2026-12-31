@@ -1307,6 +1307,10 @@ pub extern "win64" fn other_address(handle: Word, to: *mut u8, length: *mut i32)
 
 // Names.
 
+/// Whether the machine has an address in a network.
+pub fn has_network() -> bool {
+    wolfos::net::status() & wolfos::net::ONLINE != 0
+}
 /// Every address of a name, the best first.
 fn addresses(name: &str) -> Result<Vec<IpAddr>, u32> {
     if STARTED.get().users == 0 {
@@ -1678,4 +1682,9 @@ pub extern "win64" fn swap_short(value: u16) -> u16 {
 }
 pub extern "win64" fn swap_long(value: u32) -> u32 {
     value.swap_bytes()
+}
+/// `WSADuplicateSocket`: WSAEOPNOTSUPP, a socket stays with its program.
+pub extern "win64" fn not_shared(_socket: Word, _process: u32, _to: Word) -> i32 {
+    set_error(10045);
+    -1
 }

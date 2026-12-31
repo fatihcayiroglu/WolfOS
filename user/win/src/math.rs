@@ -110,3 +110,6 @@ pub extern "efiapi" fn class_short(x: f32) -> i16 {
 pub extern "efiapi" fn sign(x: f64) -> i32 {
     if x.is_sign_negative() { 0x8000 } else { 0 }
 }
+pub extern "efiapi" fn lroundf(x: f32) -> i32 {
+    libm::roundf(x) as i32
+}

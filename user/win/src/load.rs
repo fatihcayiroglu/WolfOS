@@ -455,12 +455,8 @@ fn stub(number: u32) -> [u8; STUB] {
 
 /// Pages for an image.
 #[cfg(target_pointer_width = "64")]
-fn room(image: &Image, pages: u64) -> Result<*mut u8, u32> {
-    /// The kernel gives at most so many at once in the window beside this.
-    const NEAR: u64 = 4096;
-    let place = if image.is_fixed() { image.base } else { 0 };
-    let near = (place == 0 && pages <= NEAR).then(|| wolfos::map(pages, true).ok()).flatten();
-    near.map_or_else(|| crate::memory::for_image(place, pages), Ok)
+fn room(image: &Image, pages: u64) -> Result<*mut u8, u64> {
+    if image.is_fixed() { crate::memory::at_place(image.base, pages) } else { wolfos::map(pages, true) }
 }
 /// The same: many programs for x86 can only be where they say.
 #[cfg(target_pointer_width = "32")]
