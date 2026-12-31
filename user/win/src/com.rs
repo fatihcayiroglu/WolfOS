@@ -19,7 +19,7 @@ pub const NOT_FOUND: u32 = 0x8007_0490;
 pub const fn guid(a: u32, b: u16, c: u16, d: u64) -> u128 {
     a as u128 | (b as u128) << 32 | (c as u128) << 48 | (d.swap_bytes() as u128) << 64
 }
-const UNKNOWN: u128 = guid(0, 0, 0, 0xc000_0000_0000_0046);
+pub const UNKNOWN: u128 = guid(0, 0, 0, 0xc000_0000_0000_0046);
 
 /// The functions of an interface.
 #[repr(transparent)]

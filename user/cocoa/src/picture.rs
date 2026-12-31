@@ -10,6 +10,12 @@ const MOST: usize = 64 << 20;
 /// How wide and high a picture is, and its pixels from the top, each 0xAARRGGBB
 /// with its colours already as strong as it is opaque.
 pub fn read(bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
+    let (width, height, mut pixels) = plain(bytes)?;
+    pixels.iter_mut().for_each(|pixel| *pixel = strong(*pixel));
+    Some((width, height, pixels))
+}
+/// The same with its colours as the file has them.
+pub fn plain(bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
     if let Ok(picture) = bmp::Picture::parse(bytes) {
         let (width, height) = room(picture.width, picture.height)?;
         let pixels = (0..picture.height).flat_map(|y| (0..picture.width).map(move |x| (x, y))).map(|(x, y)| picture.pixel(x, y) | 0xff00_0000).collect();
@@ -20,7 +26,7 @@ pub fn read(bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
         let mut pixels = Vec::with_capacity(width * height);
         let mut window = vec![0u8; deflate::WINDOW];
         let done = picture.rows(window.first_chunk_mut()?, &mut vec![Default::default(); picture.work()], &mut vec![Default::default(); picture.kept()], |_, row| {
-            pixels.extend(row.iter().map(|&pixel| strong(pixel)));
+            pixels.extend_from_slice(row);
             true
         });
         return (done.is_ok() && pixels.len() == width * height).then_some((width, height, pixels));

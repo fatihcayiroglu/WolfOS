@@ -984,6 +984,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wolfos-plus"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "wolfos-cocoa",
+ "wolfos-model",
+]
+
+[[package]]
 name = "wolfos-script"
 version = "0.1.0"
 dependencies = [

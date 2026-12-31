@@ -565,7 +565,19 @@ impl Window {
     }
     /// The part of it that is in a picture.
     fn drawn(&self) -> Place {
-        less(self.whole(), frames(self.style, self.ex, self.own()).0)
+        let (whole, client) = (self.whole(), self.client);
+        let usual = less(whole, frames(self.style, self.ex, self.own()).0);
+        if client.width() <= 0 || client.height() <= 0 {
+            return usual;
+        }
+        // Where the frame counts, some have more of their client area: tabs in the
+        // title. They draw it themselves, so it is seen, below the desktop's title.
+        Place {
+            left: usual.left.min(client.left.max(0)),
+            top: usual.top.min(client.top.max(0)),
+            right: usual.right.max(client.right.min(whole.right)),
+            bottom: usual.bottom.max(client.bottom.min(whole.bottom)),
+        }
     }
     fn bars(&self) -> [bool; 2] {
         [self.style & ws::HSCROLL != 0, self.style & ws::VSCROLL != 0]
@@ -945,6 +957,10 @@ fn open(window: Word) -> bool {
         let owner = if w.owner != 0 { windows.outermost(w.owner) } else { 0 };
         (w.style, owner, w.drawn(), w.text.clone())
     };
+    // Nothing of it is seen until it has a size.
+    if style & ws::CAPTION != ws::CAPTION && (size.width() <= 0 || size.height() <= 0) {
+        return true;
+    }
     let other = {
         let windows = all();
         let shown = |w: &Word| windows.get(windows.surface(*w)).is_some_and(|w| w.shown.is_some());
@@ -1457,6 +1473,10 @@ pub fn set_place(window: Word, after: Word, x: i32, y: i32, width: i32, height: 
     }
     if own && sized {
         fit_shown(window);
+        // It was empty until now.
+        if was_seen && flags & HIDE == 0 && with(window, |w| w.shown.is_none()).unwrap_or(false) && open(window) {
+            redraw_all(window);
+        }
     }
     if flags & SHOW != 0 && !was_seen {
         with(window, |w| w.style |= ws::VISIBLE);

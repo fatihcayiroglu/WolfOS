@@ -18,6 +18,7 @@ use crate::global::Global;
 use crate::raw::{bytes, get, maybe, put, room};
 use crate::{memory, text};
 use wolfos_winpe::dib::{self, Layout};
+use wolfos_winpe::glyph::{self, Outline};
 use wolfos_winpe::draw::{self, Brush, COPY_PATTERN, COPY_SOURCE, Painter, Picture, Pixels, Place, Point, Region};
 
 /// The whole screen, as programs see it: the largest window there can be.
@@ -2331,6 +2332,81 @@ pub extern "win64" fn abc_widths_w(hdc: Word, first: u32, last: u32, to: *mut [i
         put(to.wrapping_add((ch as u32 - first) as usize), widths.map(units));
     }
     1
+}
+struct Ways(Outline);
+impl font::Pen for Ways {
+    fn begin(&mut self, to: Point) {
+        self.0.begin(to);
+    }
+    fn line(&mut self, to: Point) {
+        self.0.line(to);
+    }
+    fn curve(&mut self, by: Point, to: Point) {
+        self.0.curve(by, to);
+    }
+}
+/// GLYPHMETRICS
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Metrics {
+    width: u32,
+    height: u32,
+    at: Point,
+    next: [i16; 2],
+}
+/// One letter: how large it is, its pixels or its outline, turned as `by` says.
+pub extern "win64" fn glyph_w(hdc: Word, ch: u32, format: u32, metrics: *mut Metrics, bytes: u32, to: *mut u8, by: *const [i32; 4]) -> u32 {
+    const WRONG: u32 = u32::MAX;
+    let Some((_, _, look)) = dc_look(hdc) else { return WRONG };
+    let ch = char::from_u32(ch).unwrap_or('\u{fffd}');
+    let turn = if by.is_null() { [0x1_0000, 0, 0, 0x1_0000] } else { get(by) };
+    let wide = font::advance(look, ch);
+    let mut new = Metrics { width: 1, height: 1, at: (0, 0), next: [wide as i16, 0] };
+    // Neither numbers of glyphs, which are letters here, nor fitting change it.
+    let kind = format & 0x7f;
+    let all: Vec<u8> = if matches!(kind, 2 | 3) {
+        let mut upright = Ways(Outline::new(kind == 3));
+        font::outline(look, ch, &mut upright);
+        let Ways(upright) = upright;
+        if let Some([left, bottom, right, top]) = upright.bounds {
+            let (l, t) = (left >> 16, -(-top >> 16));
+            new = Metrics { width: (-(-right >> 16) - l).max(1) as u32, height: (t - (bottom >> 16)).max(1) as u32, at: (l, t), ..new };
+        }
+        upright.turned(turn).iter().flat_map(|word| word.to_le_bytes()).collect()
+    } else {
+        // Pixels stand upright.
+        if turn != [0x1_0000, 0, 0, 0x1_0000] {
+            return WRONG;
+        }
+        let letter = font::letter(look, ch);
+        let width = letter.width.max(0) as usize;
+        if width > 0 {
+            new = Metrics { width: width as u32, height: (letter.mask.len() / width) as u32, at: (letter.left, -letter.top), ..new };
+        }
+        match kind {
+            0 => Vec::new(),
+            1 => glyph::bits(&letter.mask, width),
+            4 => glyph::greys(&letter.mask, width, 4),
+            5 => glyph::greys(&letter.mask, width, 16),
+            6 => glyph::greys(&letter.mask, width, 64),
+            _ => return WRONG,
+        }
+    };
+    maybe(metrics, new);
+    if to.is_null() || bytes == 0 {
+        return all.len() as u32;
+    }
+    if (bytes as usize) < all.len() {
+        return WRONG;
+    }
+    room(to, all.len()).copy_from_slice(&all);
+    all.len() as u32
+}
+/// The same for a letter of the code page, whose first byte may be a high one.
+pub extern "win64" fn glyph_a(hdc: Word, ch: u32, format: u32, metrics: *mut Metrics, bytes: u32, to: *mut u8, by: *const [i32; 4]) -> u32 {
+    let pair = [(ch >> 8) as u8, ch as u8, 0];
+    let letter = text::narrow(pair[usize::from(pair[0] == 0)..].as_ptr()).chars().next().unwrap_or('\0');
+    glyph_w(hdc, letter.into(), format, metrics, bytes, to, by)
 }
 pub extern "win64" fn text_face_a(hdc: Word, count: i32, to: *mut u8) -> i32 {
     let Some((_, font, _)) = dc_look(hdc) else { return 0 };
