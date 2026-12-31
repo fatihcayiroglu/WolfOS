@@ -9,8 +9,12 @@ starts, on machines whose devices it may use and on some where it may not.
    the machine is restarted. Both times every device is let go first.
 3. The machine of boot 1 with an AMD-Vi unit (ADR-0475): the files are there
    again, the recording is played and the machine is powered off.
-4. The machine of boot 1 without a remapping unit, with firmware tables of
-   another maker, and with a PCI bridge: no device is touched.
+4. The machine of boot 1 without a remapping unit: no device is touched.
+5. The machine of boot 1 with a PCIe root port on bus 0 and a second NVMe
+   disk behind it (ADR-0607): the root port is closed with the rest, the
+   devices on bus 0 are used, and the disk behind the port is never written.
+6. The machine of boot 1 with firmware tables of another maker: the unit's
+   own registers decide, not who made the tables, so the devices are used.
 
 The image, the host's server and the host's recording decide, not only what
 the kernel says. This proves nothing about physical devices."""
@@ -28,12 +32,11 @@ from protected_desktop_smoke import (
     AMD_CLOSED, AMD_UNIT, AMD_UNIT_DEVICE, ATTACHED, DEVICES, DISK_BYTES, FORBIDDEN, NETWORK, TONE, UNIT, UNIT_DEVICE, WAV_BYTES, Desktop, check_tone, nvme, require, sound)
 from wolfaudio_iommu_smoke import sample
 
+QUIET = re.compile(r"^WOLFOS_DEVICES_QUIET bus_masters_stopped=(\d+) bridges_closed=(\d+)\r?$", re.M)
 CLOSED = re.compile(r"^WOLFOS_DEVICE_CLOSED name=(\w+) domain=(\d+) mappings_revoked=(\d+) detached=1 bus_master_left=0$")
 UNIT_OFF = re.compile(r"^WOLFOS_DEVICES_OK served=(\d+) iotlb_queued=(\d+) iotlb_register=0 iec_queued=1 iqa_latched=[01] canary_intact=1 te=0 ir=0$")
 ELSEWHERE = {
     "without a remapping unit": ([], "no_single_remapping_unit"),
-    "with another maker's firmware tables": ([*UNIT_DEVICE, "-machine", "x-oem-id=WOLFPC"], "untried_hardware"),
-    "with a PCI bridge": ([*UNIT_DEVICE, "-device", "pcie-root-port,id=bridge"], "pci_bridge_present"),
 }
 
 
@@ -163,6 +166,26 @@ def proof(iso: Path) -> None:
             if image.read_bytes() != before:
                 raise ValueError(f"{what} a disk was written")
             print(f"PASS: {what} no device was touched and the desktop ran", flush=True)
+
+        behind = root / "behind.img"
+        behind.write_bytes(bytes(DISK_BYTES))
+        bridge = ["-device", "pcie-root-port,id=bridge,chassis=1", "-drive", f"file={behind},format=raw,if=none,id=behind",
+                  "-device", "nvme,serial=BEHIND,drive=behind,bus=bridge"]
+        output = boot(lambda desktop: again(desktop, "poweroff", "WOLFOS_ACPI_POWEROFF "), [*UNIT_DEVICE, *whole, *bridge], environment)
+        require(check_used(output, ("nvme", "e1000e", "hda"), "WOLFOS_ACPI_POWEROFF "))
+        quiet = QUIET.findall(output)
+        if len(quiet) != 1 or quiet[0][1] != "1":
+            raise ValueError(f"the root port was not closed: {quiet}")
+        if behind.read_bytes() != bytes(DISK_BYTES):
+            raise ValueError("the disk behind the root port was written")
+        print("PASS: with a root port on bus 0 the port was closed, the devices on bus 0 were used and the disk behind it was left alone", flush=True)
+
+        maker = ["-machine", "x-oem-id=WOLFPC"]
+        output = boot(lambda desktop: again(desktop, "poweroff", "WOLFOS_ACPI_POWEROFF "), [*UNIT_DEVICE, *maker, *whole], environment)
+        require(check_used(output, ("nvme", "e1000e", "hda"), "WOLFOS_ACPI_POWEROFF "))
+        if "WOLFOS_ACPI_RSDP_OK revision=2 oem=WOLFPC " not in output:
+            raise ValueError("the firmware tables were not another maker's")
+        print("PASS: with another maker's firmware tables the unit's own registers decided and the devices were used", flush=True)
 
 
 def main() -> int:

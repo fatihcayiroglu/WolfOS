@@ -414,6 +414,10 @@ pub(crate) fn revoke<const N: usize, E: Into<InvalidationEvidence>>(
     Ok(())
 }
 
+/// Domain identifiers in use at once: at most a device in each slot, and the
+/// identifiers below them.
+const DOMAINS: u32 = 8;
+
 /// What a unit's own registers say of it.
 pub(crate) struct Described {
     pub(crate) version: u32,
@@ -432,6 +436,9 @@ pub(crate) fn describe(window: &mut IommuMmioWindow<'_>, base: u64, width: u8) -
     let version = window.read32(VTD_REG_VERSION).map_err(|_| read)?;
     let cap = window.read64(VTD_REG_CAP).map_err(|_| read)?;
     let ecap = window.read64(VTD_REG_ECAP).map_err(|_| read)?;
+    // What the driver needs, named (ADR-0607); the domains are each
+    // device's and one more.
+    wolfos_model::unit_evidence::vtd(cap, ecap, DOMAINS)?;
     let caps = VtdCapabilities::from_snapshot(base, width, version, cap, ecap).map_err(|_| "unit_capabilities_rejected")?;
     let fault_records = (cap >> 24 & 0x3ff) * 16;
     let record_count = (cap >> 40 & 0xff) + 1;
