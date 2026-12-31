@@ -1,0 +1,9 @@
+# Packages that WolfLinux installs beside those of Ubuntu (ADR-0577): Lua with all it needs
+# beside the C library, and GNU hello, of Fedora 40 as it was released. Each line has the
+# SHA-256 and the place under Packages/.
+a33b1adb1b06ca6b3fa8ccbd02650f5426cf98d9bec7e03622debcad0d3cd74a l/lua-5.4.6-5.fc40.x86_64.rpm
+81409455da42a5ffdcf5b8cc711632ce037fec25d5ae00cbfda5010c9db04157 l/lua-libs-5.4.6-5.fc40.x86_64.rpm
+dacd59edbe4744fd9f6823d672e01eff89f871e88537554f16c0a275a17d04e9 r/readline-8.2-8.fc40.x86_64.rpm
+8a93376ce7423bd1a649a13f4b5105f270b4603f5cf3b3e230bdbda7f25dd788 n/ncurses-base-6.4-12.20240127.fc40.noarch.rpm
+a18edf32e89aefd453998d5d0ec3aa1ea193dac43f80b99db195abd7e8cf1a04 n/ncurses-libs-6.4-12.20240127.fc40.x86_64.rpm
+367269ff3f4b71c2bf63a6e3c43e1ffdf83fb7cfbfcd0a64bfe7e66ca6027c62 h/hello-2.12.1-4.fc40.x86_64.rpm

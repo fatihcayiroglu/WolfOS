@@ -2,7 +2,7 @@
 //! program for x86-64 processors.
 //!
 //!     linux [--missing] PROGRAM [WORDS]
-//!     linux PACKAGE.deb [MORE.deb]
+//!     linux PACKAGE [MORE]            .deb and .rpm
 //!     linux FOLDER_OF_PACKAGES
 //!     linux --packages
 //!     linux --remove NAMES
