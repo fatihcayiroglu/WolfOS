@@ -1012,6 +1012,17 @@ pub extern "win64" fn create_keys(from: *const u8, count: i32) -> Word {
     let all = bytes(from, count.max(0) as usize * 6);
     add_keys(all.chunks_exact(6).map(|k| (k[0] & 0x1f, u16::from_le_bytes([k[2], k[3]]), u16::from_le_bytes([k[4], k[5]]))).collect())
 }
+pub extern "win64" fn copy_keys(keys: Word, to: *mut [u16; 3], most: i32) -> i32 {
+    let table = MENUS.get().keys.get(&keys).cloned().unwrap_or_default();
+    if to.is_null() {
+        return table.len() as i32;
+    }
+    let some = &table[..table.len().min(most.max(0) as usize)];
+    for (n, &(flags, key, id)) in some.iter().enumerate() {
+        put(to.wrapping_add(n), [flags.into(), key, id]);
+    }
+    some.len() as i32
+}
 pub extern "win64" fn destroy_keys(keys: Word) -> u32 {
     MENUS.get().keys.remove(&keys).is_some().into()
 }

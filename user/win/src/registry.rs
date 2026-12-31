@@ -363,6 +363,17 @@ pub extern "win64" fn delete_a(key: Word, name: *const u8) -> u32 {
 pub extern "win64" fn delete_ex_w(key: Word, name: *const u16, _view: u32, _zero: u32) -> u32 {
     delete(key, maybe_wide(name), false)
 }
+/// `SHDeleteEmptyKey`: ERROR_KEY_HAS_CHILDREN if keys are in it.
+pub extern "win64" fn delete_empty_w(key: Word, name: *const u16) -> u32 {
+    let mut open = 0;
+    let there = open_w(key, name, 0, 1, &mut open);
+    if there != 0 {
+        return there;
+    }
+    let is_empty = key_at(open, 0).is_err();
+    close(open);
+    if is_empty { delete_w(key, name) } else { 1020 }
+}
 pub extern "win64" fn delete_tree_w(key: Word, name: *const u16) -> u32 {
     delete(key, maybe_wide(name), true)
 }
@@ -370,6 +381,9 @@ pub extern "win64" fn delete_tree_w(key: Word, name: *const u16) -> u32 {
 /// `SHGetValue` and the like of SHLWAPI: a value of a key below one.
 pub extern "win64" fn at_once_w(key: Word, more: *const u16, name: *const u16, kind: *mut u32, to: *mut u8, size: *mut u32) -> u32 {
     get_value_w(key, more, name, 0xffff, kind, to, size)
+}
+pub extern "win64" fn at_once_a(key: Word, more: *const u8, name: *const u8, kind: *mut u32, to: *mut u8, size: *mut u32) -> u32 {
+    get_value_a(key, more, name, 0xffff, kind, to, size)
 }
 pub extern "win64" fn set_at_once_w(key: Word, more: *const u16, name: *const u16, kind: u32, data: *const u8, size: u32) -> u32 {
     let mut open = 0;

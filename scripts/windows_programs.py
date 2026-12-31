@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Put the Windows programs WolfBridge is tested with into a folder (ADR-0515).
 
-`check.exe`, its libraries, `net.exe`, `play.exe`, `plus.exe`, `real.exe`, `sound.exe`, `solid.exe`, `typed.exe`, `voice.exe`
+`check.exe`, its libraries, `net.exe`, `office.exe`, `play.exe`, `plus.exe`, `real.exe`, `sound.exe`, `solid.exe`, `typed.exe`, `voice.exe`
 and `gui.exe` are built here,
 from tests/windows, by Rust and its own linker, and `throw.exe` by Clang: nothing of
 Windows is needed. Ninja, YASM, Notepad2, 7-Zip and SDL2 are the files their projects
@@ -120,7 +120,7 @@ def build_in(tmp: Path, out: Path, target: str, short: bool, linker: Path, sourc
     # The same library by another name, for loading it later.
     shutil.copyfile(out / "part.dll", out / "more.dll")
     compile_("check.exe", "--crate-type=bin", "-C", "link-arg=/entry:mainCRTStartup", "-C", "link-arg=/subsystem:console")
-    for name in ("net", "play", "plus", "real", "solid", "sound", "typed", "voice"):
+    for name in ("net", "office", "play", "plus", "real", "solid", "sound", "typed", "voice"):
         compile_(f"{name}.exe", "--crate-type=bin", "-C", "link-arg=/entry:mainCRTStartup", "-C", "link-arg=/subsystem:console",
                  source=ROOT / "tests/windows" / name)
     # C++, with the runner's Clang; it needs to know what the libraries have.
