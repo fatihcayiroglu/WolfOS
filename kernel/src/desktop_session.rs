@@ -1218,12 +1218,12 @@ pub(crate) fn random(bytes: &mut [u8]) -> bool {
 }
 
 /// Sound goes on while a disk is slow (ADR-0467).
-#[cfg(protected_desktop)]
+#[cfg(desktop_device)]
 mod sounding {
     use super::*;
     use core::ptr::NonNull;
 
-    /// How long a disk has the processor before sound is looked after again,
+    /// How long a disk, or a picture, has the processor before sound is looked after again,
     /// in ticks: well within what the device's ring and a program's queue hold.
     const EVERY: u64 = 2;
 
@@ -1250,7 +1250,8 @@ mod sounding {
         }
     }
 
-    /// A disk's driver calls this as often as it likes while it waits. The
+    /// A disk's driver calls this as often as it likes while it waits, and
+    /// whoever paints the screens after each part of them. The
     /// network's packets are taken and answered (ADR-0472). If a sound is open, programs get a tick of every three, and only their
     /// audio calls are answered: any other might need the disk that is busy,
     /// or the desk, which is waiting for it.
@@ -1267,6 +1268,11 @@ mod sounding {
         let session = unsafe { session.as_ref() };
         if let Ok(mut services) = session.try_borrow_mut() {
             services.link.poll();
+            // Unless the desk is telling it something just now.
+            if services.speaker.try_borrow_mut().is_ok() {
+                services.parts().1.pump();
+                services.speak();
+            }
         }
         serve(session, now);
         *served = user_app::ticks();
@@ -1294,7 +1300,7 @@ mod sounding {
         }
     }
 }
-#[cfg(protected_desktop)]
+#[cfg(desktop_device)]
 pub(crate) use sounding::keep as keep_sounding;
 
 /// Whether `pid` runs in WolfTerminal: the program it waits for, or one that
@@ -3085,7 +3091,7 @@ fn desktop(
     crate::cpu_speed::start();
     crate::energy::start();
     crate::acpi_sensors::start(boot.entries, boot.hhdm, boot.acpi, boot.power.as_ref());
-    #[cfg(protected_desktop)]
+    #[cfg(desktop_device)]
     let _kept = sounding::Kept::new(&services);
     let mut begun = Some(Begun { #[cfg(protected_desktop)] before, gave_up });
     // One desktop after the other, for as long as somebody comes (ADR-0531).

@@ -199,6 +199,16 @@ impl Default for Setup {
 }
 
 impl Setup {
+    /// Whether the desktop is drawn the same with both: they differ in no more
+    /// than what is heard, how long a key is held, and what the machine does
+    /// by itself. No screen is painted anew for that.
+    pub fn looks_as(self, other: Self) -> bool {
+        let Ease { language, rate, loud, slow, bounce, alert, .. } = other.ease;
+        let ease = Ease { language, rate, loud, slow, bounce, alert, ..self.ease };
+        let Self { power, lid, bright, keep, patient, .. } = other;
+        Self { ease, power, lid, bright, keep, patient, ..self } == other
+    }
+
     pub const PLAIN: Self = Self { scales: [AUTO; SCREENS], turns: [Turn::None; SCREENS], place: Place::Right, primary: 0, letters: AUTO, typed: AUTO, ease: Ease::PLAIN, device: None, apart: false, keep: false, quiet: false, power: power_policy::Profile::Balanced, lid: Lid::Dark, bright: 0, exposed: false, vault: None, patient: false, words: Language::English, off_bar: 0, known: false };
 
     /// The primary among the screens that are on, and where each one that

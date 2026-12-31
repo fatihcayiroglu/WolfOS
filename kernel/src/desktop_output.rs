@@ -656,6 +656,9 @@ fn tiles(area: PixelArea, mut each: impl FnMut(PixelArea)) {
             each(PixelArea {
                 x, y, width: TILE_WIDTH.min(area.x + area.width - x), height: height.min(area.y + area.height - y),
             });
+            // A whole screen may take longer than what a sound device holds.
+            #[cfg(desktop_device)]
+            crate::desktop_session::keep_sounding();
         }
     }
 }

@@ -3272,7 +3272,9 @@ pub mod desk {
             let board = self.helper.board.shown(self.setup.ease.board);
             // The first time the windows take the cells this canvas has room for.
             let first = !core::mem::replace(&mut self.dressed, true);
-            if !first && same && self.laid == self.setup && self.helper.boarded == board {
+            if !first && same && self.laid.looks_as(self.setup) && self.helper.boarded == board {
+                self.laid = self.setup;
+                self.set_voice();
                 return Ok(());
             }
             let bars = outputs.area(main).ok_or(DeskError::Screen)?;
@@ -12754,6 +12756,15 @@ pub mod desk {
                 let speaker = speaker.borrow();
                 assert_eq!((speaker.language.code(), speaker.rate, speaker.loud), ("tr", 300, 40));
             }
+            // What is only heard differently is not a reason to paint it all.
+            desk.desktop.take_changes();
+            let setup = desk.setup;
+            let painted = |desk: &mut Desk<'_>| desk.desktop.take_changes().iter().map(|area| area.width * area.height).max().unwrap_or(0);
+            desk.change_setup(Setup { ease: Ease { loud: 50, ..setup.ease }, ..setup }).unwrap();
+            assert!(painted(&mut desk) < desk.width * desk.height / 2);
+            desk.change_setup(Setup { ease: Ease { light: true, ..setup.ease }, ..setup }).unwrap();
+            assert_eq!(painted(&mut desk), desk.width * desk.height);
+            desk.change_setup(setup).unwrap();
             let said = menu(&mut desk, &mut b.screen);
             assert!(said.contains("Wolf, menü."), "{said}");
             // A secret on the line is neither shown nor said.
