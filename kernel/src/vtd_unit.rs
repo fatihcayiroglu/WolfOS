@@ -416,7 +416,7 @@ pub(crate) fn revoke<const N: usize, E: Into<InvalidationEvidence>>(
 
 /// Domain identifiers in use at once: at most a device in each slot, and the
 /// identifiers below them.
-const DOMAINS: u32 = 8;
+pub(crate) const DOMAINS: u32 = 8;
 
 /// What a unit's own registers say of it.
 pub(crate) struct Described {

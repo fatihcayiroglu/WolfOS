@@ -898,6 +898,9 @@ fn round(hhdm: u64, entries: &[&Entry]) {
     // A bridge on bus 0 is closed below with the rest, and the devices behind
     // it with it (ADR-0607).
     let unit = firmware.unit.and_then(|unit| if dark_display(firmware) { Err("display_behind_the_unit") } else { Ok(unit) });
+    // Before anything is written: the unit's own registers say whether it has
+    // all the driver needs, whoever made the machine.
+    let unit = unit.and_then(|unit| registers_allow(hhdm, entries, unit).map(|()| unit));
     // A device's interrupt names its processor in the xAPIC format the
     // remapping tables are kept in; in x2APIC mode that needs the unit's
     // extended interrupt mode, which is not used yet (ADR-0601).
@@ -920,6 +923,38 @@ fn round(hhdm: u64, entries: &[&Entry]) {
     if alone.is_ok() {
         serial::write_line("WOLFOS_DEVICES_NONE");
     }
+}
+
+/// Read a VT-d unit's version and capabilities, and nothing else, and decide
+/// from them (ADR-0607). An AMD-Vi unit's are checked as it is set up.
+fn registers_allow(hhdm: u64, entries: &[&Entry], (family, base, _): (Family, u64, u8)) -> Result<(), &'static str> {
+    if family != Family::Vtd {
+        return Ok(());
+    }
+    let tables = Cell::new(0);
+    map_page(hhdm, entries, IOMMU_SLOT, base, &tables)?;
+    // SAFETY: IOMMU_SLOT maps the unit's first register page, uncached, with
+    // no other alias, until it is unmapped below; only reads go through it.
+    let window = unsafe { IommuMmioWindow::from_mapped(NonNull::new_unchecked(IOMMU_SLOT as *mut u8), base, PAGE_BYTES) };
+    let read = window.map_err(|_| "iommu_window").and_then(|mut window| {
+        let fail = |_| "iommu_register_read";
+        Ok((
+            window.read32(crate::iommu_backend::VTD_REG_VERSION).map_err(fail)?,
+            window.read64(crate::iommu_backend::VTD_REG_CAP).map_err(fail)?,
+            window.read64(crate::iommu_backend::VTD_REG_ECAP).map_err(fail)?,
+        ))
+    });
+    if !unmap_page(hhdm, IOMMU_SLOT, base) {
+        return Err("unmap_failed");
+    }
+    let (version, cap, ecap) = read?;
+    serial::write_fmt(format_args!("WOLFOS_IOMMU_REGISTERS unit={base:#x} version={version:#x} cap={cap:#x} ecap={ecap:#x}\n"));
+    // VER.MAX, bits 7:4, is 1 or more on every unit; all ones or zeros
+    // read where nothing decodes the address.
+    if version == u32::MAX || version >> 4 & 0xf == 0 {
+        return Err("unit_not_answering");
+    }
+    wolfos_model::unit_evidence::vtd(cap, ecap, crate::vtd_unit::DOMAINS)
 }
 
 /// What a unit's session is given besides its registers and frames.

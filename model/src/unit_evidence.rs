@@ -25,6 +25,10 @@ pub const ECAP_IR: u64 = 1 << 3;
 /// Why a unit is not used, or nothing when its registers show all the driver
 /// needs. `domains` is how many domain identifiers the driver uses at once.
 pub fn vtd(cap: u64, ecap: u64, domains: u32) -> Result<(), &'static str> {
+    // All ones: nothing decodes the address the firmware gave.
+    if cap == u64::MAX || ecap == u64::MAX {
+        return Err("unit_not_answering");
+    }
     if cap & CAP_RWBF != 0 {
         return Err("unit_needs_write_buffer_flush");
     }
@@ -124,6 +128,14 @@ mod tests {
     #[test]
     fn takes_a_unit_with_everything_the_driver_uses() {
         assert_eq!(vtd(QEMU_CAP, QEMU_ECAP, 5), Ok(()));
+    }
+
+    #[test]
+    fn a_unit_that_does_not_answer_is_not_one() {
+        assert_eq!(vtd(u64::MAX, QEMU_ECAP, 5), Err("unit_not_answering"));
+        assert_eq!(vtd(QEMU_CAP, u64::MAX, 5), Err("unit_not_answering"));
+        // Nothing there may also read as zeros, which lack every feature.
+        assert_eq!(vtd(0, 0, 5), Err("unit_without_queued_invalidation"));
     }
 
     #[test]

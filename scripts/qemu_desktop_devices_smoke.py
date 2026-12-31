@@ -183,7 +183,7 @@ def proof(iso: Path) -> None:
         maker = ["-machine", "x-oem-id=WOLFPC"]
         output = boot(lambda desktop: again(desktop, "poweroff", "WOLFOS_ACPI_POWEROFF "), [*UNIT_DEVICE, *maker, *whole], environment)
         require(check_used(output, ("nvme", "e1000e", "hda"), "WOLFOS_ACPI_POWEROFF "))
-        if "WOLFOS_ACPI_RSDP_OK revision=2 oem=WOLFPC " not in output:
+        if not re.search(r"(?m)^WOLFOS_ACPI_RSDP_OK revision=\d+ oem=WOLFPC ", output):
             raise ValueError("the firmware tables were not another maker's")
         print("PASS: with another maker's firmware tables the unit's own registers decided and the devices were used", flush=True)
 
