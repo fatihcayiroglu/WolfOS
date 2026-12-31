@@ -427,18 +427,10 @@ fn discover_inner(
                 }
                 // ADR-0435: the same resolution for every device the
                 // desktop has a driver for; one it fails for is left out.
+                // Of several units, the one that takes every device the others
+                // leave (ADR-0607); the others are left as firmware set them.
                 #[cfg(protected_desktop)]
-                if summary.remapping_units == 1
-                    && let Some(unit) = dmar_declared.iter().next().filter(|unit| unit.segment == 0)
-                {
-                    crate::protected_devices::record_unit(
-                        crate::protected_devices::Family::Vtd, unit.register_base, unit.physical_address_width, table.bytes().get(10..16), summary.reserved_regions,
-                    );
-                    crate::protected_devices::record_endpoints(|function| {
-                        let units = crate::acpi_tables::dmar_units(&table).ok()?;
-                        crate::acpi_tables::dmar_translated_endpoint(units, 0, function.bus, function.device, function.function).ok()
-                    });
-                }
+                vtd_for_the_desktop(&table, summary.host_address_width.saturating_add(1), summary.reserved_regions);
                 // ADR-0200: the translation proof's DMA domain is bound to
                 // the unit the DMAR resolution assigns to the controller,
                 // named or through INCLUDE_PCI_ALL (the scope check above).
@@ -695,13 +687,19 @@ fn discover_inner(
                     if remaps {
                         crate::protected_devices::record_unit(
                             crate::protected_devices::Family::AmdVi, unit.register_base, unit.physical_address_width,
-                            table.bytes().get(10..16), summary.structures - summary.hardware_blocks,
+                            summary.structures - summary.hardware_blocks,
                         );
                         crate::protected_devices::record_endpoints(|function| {
                             let units = ivrs_hardware_blocks(&table).ok()?;
                             crate::acpi_tables::ivrs_translated_endpoint(units, 0, function.bus, function.device, function.function)
                                 .ok()
                                 .filter(|endpoint| endpoint.claim() == crate::acpi_tables::TranslationClaim::IvrsSpecific)
+                        });
+                        crate::protected_devices::record_covered(|function| {
+                            ivrs_hardware_blocks(&table).ok().is_some_and(|units| {
+                                crate::acpi_tables::ivrs_translated_endpoint(units, 0, function.bus, function.device, function.function)
+                                    .is_ok_and(|endpoint| endpoint.unit_base() == unit.register_base)
+                            })
                         });
                     }
                 }
@@ -1574,6 +1572,70 @@ pub fn s3_smoke(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) {
     if !done {
         crate::halt_forever();
     }
+}
+
+/// The DMAR unit the protected desktop is to use, the devices it translates
+/// and whether firmware keeps memory for DMA of any of them (ADR-0607).
+#[cfg(protected_desktop)]
+fn vtd_for_the_desktop(table: &Sdt<'_>, width: u8, regions_declared: usize) {
+    use crate::acpi_tables::{TableError, dmar_translated_endpoint};
+    use crate::pci::PciAddress;
+    use crate::protected_devices::{Family, record_covered, record_endpoints, record_unit, refuse_unit};
+    use wolfos_model::unit_evidence::{Reserved, chosen_unit, reserved_blocks};
+
+    let mut kinds = [(0u16, false); MAX_IOMMU_UNIT_REPORTS];
+    let mut bases = [0u64; MAX_IOMMU_UNIT_REPORTS];
+    let mut count = 0;
+    let Ok(units) = dmar_units(table) else { return };
+    for unit in units.flatten() {
+        if count == kinds.len() {
+            refuse_unit("too_many_vtd_units");
+            return;
+        }
+        (kinds[count], bases[count]) = ((unit.segment(), unit.include_all_pci_devices()), unit.register_base());
+        count += 1;
+    }
+    let chosen = match chosen_unit(&kinds[..count]) {
+        Ok(n) => bases[n],
+        Err(why) => {
+            refuse_unit(why);
+            return;
+        }
+    };
+    let resolve = |bus: u8, device: u8, function: u8| {
+        dmar_units(table).and_then(|units| dmar_translated_endpoint(units, 0, bus, device, function))
+    };
+    let mut blocking = 0;
+    let mut regions_seen = 0;
+    match crate::acpi_tables::dmar_reserved(table) {
+        Err(_) => blocking += 1,
+        Ok(regions) => for region in regions {
+            regions_seen += 1;
+            // A region that names no device is for any of them.
+            if region.scopes().next().is_none() {
+                blocking += 1;
+                continue;
+            }
+            let named = region.scopes().map(|scope| match scope {
+                Ok(_) if region.segment != 0 => Reserved::Other,
+                Ok(scope) if scope.path_length == 1 => match resolve(scope.start_bus, scope.path[0].device, scope.path[0].function) {
+                    Ok(endpoint) if endpoint.unit_base() == chosen => Reserved::Chosen,
+                    Ok(_) => Reserved::Other,
+                    Err(TableError::UnclaimedDevice) => Reserved::Nowhere,
+                    Err(_) => Reserved::Unknown,
+                },
+                _ => Reserved::Unknown,
+            });
+            blocking += usize::from(reserved_blocks(named));
+        },
+    }
+    if regions_seen != regions_declared {
+        blocking += 1;
+    }
+    record_unit(Family::Vtd, chosen, width, blocking);
+    let ours = |function: PciAddress| resolve(function.bus, function.device, function.function).ok().filter(|endpoint| endpoint.unit_base() == chosen);
+    record_endpoints(ours);
+    record_covered(|function| ours(function).is_some());
 }
 
 /// The S5 smoke: power off, or say why not and halt. Returns `()` rather

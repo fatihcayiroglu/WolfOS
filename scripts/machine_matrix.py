@@ -58,13 +58,17 @@ class Machine:
     # Firmware tables added to QEMU's, by signature: their bodies.
     tables: dict[str, bytes] = field(default_factory=dict)
     iommu_detail: str | None = None
+    # The devices the DMAR's reserved regions name, in order.
+    reserved: tuple[str, ...] = ("00:14.0", "00:02.0")
 
 
-def laptop_dmar() -> bytes:
+def laptop_dmar(usb: bool = True) -> bytes:
     """The body of a DMAR shaped like an Intel laptop's (ADR-0603): one unit
     for the graphics device, one for everything else, and memory the
-    firmware reserves for the USB controller and for graphics. No unit is
-    behind it: WolfOS must refuse it before touching anything."""
+    firmware reserves for the USB controller and for graphics. The unit for
+    everything else is the one to use (ADR-0607), and the memory reserved for
+    the USB controller, which that unit translates, keeps it off before any
+    register is touched; no unit is behind it anyway."""
     def endpoint(device: int, function: int) -> bytes:
         return bytes([1, 8, 0, 0, 0, 0, device, function])
     graphics_unit = struct.pack("<HHBBHQ", 0, 24, 0, 0, 0, 0xfed90000) + endpoint(2, 0)
@@ -72,7 +76,7 @@ def laptop_dmar() -> bytes:
     usb_memory = struct.pack("<HHHHQQ", 1, 32, 0, 0, 0x3c000000, 0x3c01ffff) + endpoint(0x14, 0)
     graphics_memory = struct.pack("<HHHHQQ", 1, 32, 0, 0, 0x3d800000, 0x3fffffff) + endpoint(2, 0)
     # Host address width 39 (38 + 1), interrupt remapping, then the structures.
-    return bytes([38, 1]) + bytes(10) + graphics_unit + other_unit + usb_memory + graphics_memory
+    return bytes([38, 1]) + bytes(10) + graphics_unit + other_unit + (usb_memory if usb else b"") + graphics_memory
 
 
 MACHINES = [
@@ -129,7 +133,14 @@ MACHINES = [
     Machine(
         "pc-laptop-dmar-uefi", "An Intel laptop's DMAR: two VT-d units, memory reserved for USB and graphics",
         ["-M", "q35", "-vga", "std", "-smp", "4"],
-        True, "ps2", "not_supported", tables={"DMAR": laptop_dmar()}, iommu_detail="several_vtd_units",
+        True, "ps2", "not_supported", tables={"DMAR": laptop_dmar()}, iommu_detail="firmware_reserves_dma_memory",
+    ),
+    Machine(
+        "pc-laptop-dmar-gpu-memory-uefi",
+        "The same DMAR with memory reserved for graphics only: the unit is chosen, read, and found not answering",
+        ["-M", "q35", "-vga", "std", "-smp", "4"],
+        True, "ps2", "not_supported", tables={"DMAR": laptop_dmar(usb=False)}, iommu_detail="unit_not_answering",
+        reserved=("00:02.0",),
     ),
 ]
 
@@ -233,9 +244,12 @@ def run(iso: Path, machine: Machine, work: Path) -> dict:
         raise ValueError(f"{machine.name}: {wrong}")
     if machine.iommu != "usable" and (row["attached"] or "WOLFOS_DEVICES_NOT_USED reason=" not in "\n".join(lines)):
         raise ValueError(f"{machine.name}: a controller was used without a usable unit")
+    # A unit that is not used is decided on before anything is written (ADR-0607).
+    if machine.iommu != "usable" and any(line.startswith("WOLFOS_DEVICES_QUIET ") for line in lines):
+        raise ValueError(f"{machine.name}: bus masters were stopped for a unit that is not used")
     if "DMAR" in machine.tables:
         reserved = [line for line in lines if line.startswith("WOLFOS_ACPI_DMAR_RESERVED ")]
-        if [line.split(" first=")[1].split()[0] for line in reserved] != ["00:14.0", "00:02.0"]:
+        if [line.split(" first=")[1].split()[0] for line in reserved] != list(machine.reserved):
             raise ValueError(f"{machine.name}: the reserved regions were not told of: {reserved}")
     if not machine.attached <= set(row["attached"]):
         raise ValueError(f"{machine.name}: attached {row['attached']}, wanted {sorted(machine.attached)}")
