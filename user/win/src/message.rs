@@ -643,7 +643,8 @@ pub extern "win64" fn get_active() -> Word {
 }
 pub extern "win64" fn set_active(window: Word) -> Word {
     let old = active();
-    activate(window::all().outermost(window), 1);
+    let outer = window::all().outermost(window);
+    activate(outer, 1);
     old
 }
 pub extern "win64" fn set_foreground(window: Word) -> u32 {

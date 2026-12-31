@@ -172,7 +172,7 @@ fn native(path: &str) -> Result<String, u32> {
                 // The last part may be new; any other has to be there.
                 _ if parts.peek().is_none() && (there.is_ok() || at == OWN) => return Ok(whole),
                 // In a folder that is only said to be there, there is nothing.
-                _ if parts.peek().is_none() && bare(full).rsplit_once('\\').is_some_and(|(folder, _)| is_of_windows(folder)) => {
+                _ if bare(full).rsplit_once('\\').is_some_and(|(folder, _)| is_of_windows(folder)) => {
                     return Err(FILE_NOT_FOUND);
                 }
                 _ => return Err(PATH_NOT_FOUND),
