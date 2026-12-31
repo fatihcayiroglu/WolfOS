@@ -6,9 +6,9 @@ as macOS has them; it is there with both ways to say what has to be put right in
 a program when it starts. `throws` throws in C++, `objects` is in
 Objective-C with Foundation, built twice (ADR-0560), and `kit` is a program in Rust with
 Rust's own library, whose panics are caught. `net` tries sockets and `kqueue` within
-the machine. ripgrep and fd search the disk, jq
-reformats a file and Ninja builds what is not up to date, as they were published
-for macOS. Keys are typed for `typed`. `windows` and two examples of libui, as they were
+the machine. `queues`, `reads` and `own` try what Swift's library asks for (ADR-0584).
+ripgrep and fd search the disk, jq and SwiftFormat reformat files, SwiftLint lists its rules and Ninja
+builds what is not up to date, as they were published for macOS. Keys are typed for `typed`. `windows` and two examples of libui, as they were
 published, are used in their windows (ADR-0560), also with libui as a library beside them;
 `brought.app` has libraries, a framework and a bundle of its own (ADR-0580), and the windows and menus of
 `hut.app` are in nib files (ADR-0581). `paper.app` opens and saves files as documents do (ADR-0582). A program that breaks
@@ -35,6 +35,24 @@ import terminal_keys
 from wolffs_image import Volume
 
 PROCESSOR = "qemu64,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt,enforce"
+HOWL = """class Wolf{
+var name:String
+    init( name:String ){ self.name=name ;}
+  func howl(times:Int)->String {
+      if( times>2 ){ return (self.name+"!") }
+      else { return "é 🐺 \\(name)" }
+    }
+}
+"""
+IN_ORDER = """class Wolf {
+    var name: String
+    init(name: String) { self.name = name }
+    func howl(times: Int) -> String {
+        if times > 2 { return (name + "!") }
+        else { return "é 🐺 \\(name)" }
+    }
+}
+"""
 # What the name of a link ends with on the disk.
 LINK = ".@link"
 PROGRAMS = ["check", "chained", "throws", "threw", "objects", "counted", "kit", "net", "typed", "old", "tasks", "queues", "reads", "own", "into", "crash", "sh", "windows", *WINDOWS, *(name for name, *_ in PUBLISHED)]
@@ -65,6 +83,9 @@ RUNS = [
     ("mac queues", 61),
     ("mac reads", 62),
     ("mac own", 63),
+    # In Swift: a file is put in order, and the rules of the other are listed.
+    ("mac swiftformat howl.swift", 0),
+    ("mac into rules swiftlint rules", 0),
     ("mac typed", terminal_keys.END),
     ("mac windows", mac_windows.END),
     ("mac controlgallery", 0),
@@ -88,7 +109,7 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
     with tempfile.TemporaryDirectory(prefix="wolfos-mac-") as tmp:
         image = Path(tmp) / "disk.img"
         with image.open("wb") as disk:
-            disk.truncate(64 << 20)
+            disk.truncate(128 << 20)
         volume = Volume(image, Path(tmp))
         volume.format()
         for folder in ("data", "data/linux", "data/mac", *(f"data/mac/{name}" for name in ("bin", "home", "tmp"))):
@@ -110,16 +131,22 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
         volume.mkdir("data/mac/home/Docs")
         volume.put("data/mac/home/wolf.txt", b"wolf\n")
         volume.put("data/mac/poem", POEM.encode())
+        volume.put("data/mac/howl.swift", HOWL.encode())
         volume.put("data/mac/record", json.dumps(RECORD).encode())
         # QEMU takes the last count and processor it is given.
         desktop = Desktop(iso, Path(tmp), [*UNIT_DEVICE, *nvme(image), "-smp", str(cpus), "-cpu", PROCESSOR])
         drive(desktop, RUNS, iso.with_suffix(f".mac-{cpus}.failed.ppm"), where)
         found, names, made = (volume.get(f"data/mac/{name}").decode() for name in ("found", "names", "made"))
+        howl, rules = (volume.get(f"data/mac/{name}").decode() for name in ("howl.swift", "rules"))
         first, second, third, failed, built = (
             volume.get(f"data/mac/{name}").decode() for name in ("first", "second", "third", "failed", "out/all")
         )
     if found != "poem:3:three wolves\n":
         raise ValueError(f"{where}: ripgrep found {found!r}")
+    if howl != IN_ORDER:
+        raise ValueError(f"{where}: SwiftFormat wrote {howl!r}")
+    if rules.count("\n|") < 90 or "| yoda_condition " not in rules:
+        raise ValueError(f"{where}: SwiftLint listed {rules!r}")
     if names != "bin/check\n":
         raise ValueError(f"{where}: fd found {names!r}")
     if made != json.dumps(RECORD, indent=2) + "\n":
@@ -130,7 +157,7 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
         raise ValueError(f"{where}: Ninja said {second!r}, {third!r} and {failed!r}")
     if built != "wolf\nwolf\nfox\nfox\n1.12.1\n":
         raise ValueError(f"{where}: Ninja built {built!r}")
-    return f"PASS: {where}: programs for macOS run, start others and end alone; an application brings its own libraries, another its windows in files; ripgrep, fd, jq, Ninja and libui's windows as they were published"
+    return f"PASS: {where}: programs for macOS run, start others and end alone; an application brings its own libraries, another its windows in files; ripgrep, fd, jq, Ninja, SwiftFormat, SwiftLint and libui's windows as they were published"
 
 
 def main() -> int:
