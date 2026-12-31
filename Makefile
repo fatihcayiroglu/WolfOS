@@ -607,6 +607,13 @@ desktop-qt-smoke:
 	$(MAKE) iso FLAVOR=normal
 	python3 scripts/qemu_desktop_qt_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/qt
 
+# GTK 4 and Qt 6 programs with their libraries, all as Ubuntu published them (ADR-0579).
+.PHONY: desktop-gtk4-smoke desktop-qt6-smoke
+desktop-gtk4-smoke desktop-qt6-smoke: desktop-%-smoke:
+	python3 scripts/linux_$*_programs.py $(OUT)/$*
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_$*_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/$*
+
 # What programs of other systems cost to open, and while they wait (ADR-0567).
 .PHONY: desktop-cost-smoke
 desktop-cost-smoke: mac-programs

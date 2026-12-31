@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Qt 5 programs run on the desktop as Ubuntu published them (WolfLinux, ADR-0566).
 
-In Qt's own example of an editor a person starts a new text, types, saves it by Qt's
-dialog, which lists the folder, and closes it: the file is then on the disk. SpeedCrunch
-calculates, and what it found is in the history it writes at its end. On one processor and
-on two.
+In Qt's own example of an editor a person starts a new text, types, drags a word to
+another place, saves the text by Qt's dialog, which lists the folder, and closes it: the
+file is then on the disk. SpeedCrunch calculates, and what it found is in the history it
+writes at its end. On one processor and on two.
 """
 from __future__ import annotations
 
@@ -15,18 +15,17 @@ import tempfile
 import desktop_look as look
 from linux_windows import LEFT, TOP
 from mac_windows import Window
-from qemu_desktop_gtk_smoke import main, still, title, work
+from qemu_desktop_gtk_smoke import TEXT, TYPED, carry, main, still, title, work
 from qemu_desktop_windows_smoke import Person
 from terminal_keys import begin, finish
 
-TEXT = "wolves write"
 # The editor makes itself two thirds as high as a window can be.
 HIGH = look.whole_window(800) * 2 // 3
 SUM = "7.5+36"
 HISTORY = "home/.local/share/SpeedCrunch/history.json"
 # What Qt says where there is no OpenGL and every folder may be read.
 SAID = ("QStandardPaths: wrong permissions on runtime directory", "qt.qpa.wayland: Failed to load client buffer integration",
-        "qt.qpa.wayland: Available client buffer integrations: ()")
+        "qt.qpa.wayland: Available client buffer integrations: ")
 
 
 def edit(desktop, start: str, name: str) -> None:
@@ -42,7 +41,9 @@ def edit(desktop, start: str, name: str) -> None:
         window.press("ctrl", "n")
         still("the empty text", lambda: window.count(paper, "ffffff"), lambda white: white > area - 400, 0.5)
         with window.changes("what is typed", (0, 92, 300, 130)):
-            window.write(TEXT)
+            window.write(TYPED)
+        # Where it would come to there is a line, behind the text.
+        carry(window, (70, 92, 100, 110), 100, 151)
         window.press("ctrl", "s")
         desktop.wait(" title=Save as...\r\n", at)
         dialog = Window(window.person, 624, 424, LEFT + 40, TOP + 30)
@@ -98,7 +99,7 @@ def run(iso: Path, files: Path, cpus: int) -> str:
         *lines, end = words.splitlines()
         if end != "0" or [line for line in lines if not line.startswith(SAID)]:
             raise ValueError(f"{cpus} processors: a program said {words!r}")
-    return f"PASS: {cpus} processors: Qt 5 programs as they were published: a text typed and saved, a sum found and kept, all memory given back"
+    return f"PASS: {cpus} processors: Qt 5 programs as they were published: a text typed, dragged and saved, a sum found and kept, all memory given back"
 
 
 if __name__ == "__main__":

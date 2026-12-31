@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-use crate::{block, cxx, cxxcount, cxxlib, cxxthread, dispatch, file, folder, found, load, lookup, math, memory, objc, options, person, process, queue, signal, socket, spawn, stdio, stream, string, system, terminal, thread, time, unwind};
+use crate::{block, cxx, cxxcount, cxxlib, cxxthread, dispatch, file, folder, found, lookup, math, memory, objc, old, options, parts, person, process, queue, signal, socket, spawn, stdio, stream, string, system, terminal, thread, time, tree, unwind};
 
 /// Something at an address of this program.
 struct Place(*const ());
@@ -32,13 +32,13 @@ names! {
         fsync ftruncate futimens futimes getcwd ioctl isatty lchown link lseek madvise mkdir mkdirat mkdtemp mkstemp mmap mprotect msync munmap
         open openat pathconf pipe poll posix_madvise pread pselect pwrite read readlink readlinkat readv realpath renameat rmdir select symlink truncate
         umask unlink unlinkat utimensat utimes write writev]
-    [load dladdr dlclose dlerror dlopen dlsym]
     [math
         acos acosf acosh acoshf asin asinf asinh asinhf atan atan2 atan2f atanf atanh atanhf cbrt cbrtf ceil ceilf copysign copysignf cos cosf
         cosh coshf erf erfc erfcf erff exp exp2 exp2f expf expm1 expm1f fabs fabsf fdim fdimf floor floorf fma fmaf fmax fmaxf fmin fminf fmod
         fmodf frexp hypot hypotf ilogb j0 j1 jn ldexp ldexpf lgamma lgamma_r lgammaf log log10 log10f log1p log1pf log2 log2f logb logf lrint
         lround modf modff nearbyint nextafter nextafterf nexttoward pow powf remainder remainderf rint rintf round roundf scalb scalbln sin
         sinf sinh sinhf sqrt sqrtf tan tanf tanh tanhf tgamma tgammaf trunc truncf y0 y1 yn]
+    [old asl_close asl_free asl_new asl_open asl_send asl_set getxattr fgetxattr lchmod listxattr flistxattr removexattr fremovexattr setxattr fsetxattr]
     [memory aligned_alloc calloc free malloc malloc_size posix_memalign realloc reallocf valloc]
     [lookup
         freeaddrinfo gai_strerror getaddrinfo gethostbyname getnameinfo inet_addr inet_aton inet_ntoa inet_ntop inet_pton]
@@ -47,6 +47,7 @@ names! {
         accept bind connect getpeername getsockname getsockopt if_indextoname if_nametoindex listen recv recvfrom recvmsg send sendmsg
         sendto setsockopt shutdown socket socketpair]
     [options getopt getopt_long]
+    [parts dladdr dlclose dlerror dlopen dlsym]
     [person
         getegid geteuid getgid getgrgid getgrgid_r getgrnam getgrnam_r getgroups getpwnam getpwnam_r getpwuid getpwuid_r getuid setgid
         setgroups setuid]
@@ -58,9 +59,9 @@ names! {
         sigprocmask sigsuspend pause]
     [spawn posix_spawn posix_spawnp system]
     [stdio
-        asprintf clearerr dprintf fclose fdopen feof ferror fflush fgetc fgets fileno flockfile fopen fprintf fputc fputs fread freopen fscanf
+        asprintf clearerr dprintf err errx fclose fdopen feof ferror fflush fgetc fgets fileno flockfile fopen fprintf fputc fputs fread freopen fscanf
         fseek ftell funlockfile fwrite getchar getdelim getline perror printf putchar puts remove rename rewind scanf setbuf setvbuf snprintf
-        sprintf sscanf tmpfile ungetc vasprintf vdprintf vfprintf vfscanf vprintf vscanf vsnprintf vsprintf vsscanf]
+        sprintf sscanf tmpfile ungetc vasprintf vdprintf verr verrx vfprintf vfscanf vprintf vscanf vsnprintf vsprintf vsscanf vwarn vwarnx warn warnx]
     [string
         abs arc4random arc4random_buf arc4random_uniform atof atoi atol bcopy bsearch bzero div getentropy isalnum isalpha isascii isblank
         iscntrl isdigit isgraph islower isprint ispunct isspace isupper isxdigit labs ldiv memccpy memchr memmem memset_pattern16
@@ -159,11 +160,13 @@ names! {
     "__NSGetArgc" process::words_count;
     "__NSGetArgv" process::words;
     "__NSGetEnviron" process::around_at;
-    "__NSGetExecutablePath" load::executable_path;
-    "__dyld_image_count" load::image_count;
-    "__dyld_get_image_header" load::image_header;
-    "__dyld_get_image_name" load::image_name;
-    "__dyld_get_image_vmaddr_slide" load::image_moved;
+    "__NSGetExecutablePath" parts::executable_path;
+    "__dyld_image_count" parts::image_count;
+    "__dyld_get_image_header" parts::image_header;
+    "__dyld_get_image_name" parts::image_name;
+    "__dyld_get_image_vmaddr_slide" parts::image_moved;
+    "__dyld_register_func_for_add_image" parts::hear_of_images;
+    "__dyld_register_func_for_remove_image" parts::hear_of_images_that_go;
     "_stat$INODE64" file::stat;
     "_lstat$INODE64" file::lstat;
     "_fstat$INODE64" file::fstat;
@@ -192,6 +195,11 @@ names! {
     "_posix_spawn_file_actions_adddup2" spawn::add_dup2;
     "_posix_spawn_file_actions_addopen" spawn::add_open;
     "_posix_spawn_file_actions_addchdir_np" spawn::add_chdir;
+    "_fts_open$INODE64" tree::fts_open;
+    "_fts_read$INODE64" tree::fts_read;
+    "_fts_children$INODE64" tree::fts_children;
+    "_fts_set$INODE64" tree::fts_set;
+    "_fts_close$INODE64" tree::fts_close;
     "__Unwind_RaiseException" unwind::raise;
     "__Unwind_Resume_or_Rethrow" unwind::raise;
     "__Unwind_DeleteException" unwind::delete;
@@ -247,7 +255,7 @@ fn modern(name: &str) -> Option<*const ()> {
 
 /// Where it is; None for what is not there.
 pub fn find(name: &str) -> Option<*const ()> {
-    let known = |name: &str| NAMES.iter().find(|n| n.0 == name).map(|n| n.1.0).or_else(|| thing(name)).or_else(|| cxx::find(name)).or_else(|| cxxlib::find(name)).or_else(|| cxxthread::find(name)).or_else(|| cxxcount::find(name)).or_else(|| stream::find(name)).or_else(|| modern(name));
+    let known = |name: &str| NAMES.iter().find(|n| n.0 == name).map(|n| n.1.0).or_else(|| thing(name)).or_else(|| cxx::find(name)).or_else(|| cxxlib::find(name)).or_else(|| cxxthread::find(name)).or_else(|| cxxcount::find(name)).or_else(|| stream::find(name)).or_else(|| old::find(name)).or_else(|| modern(name));
     // What is behind `$` says which of its kinds is meant. Here is only the
     // newest, but for those whose older records are others: these have it in
     // their name above.

@@ -492,6 +492,7 @@ extern "C" fn finish(object: Id, _: Sel) -> bool {
     it.writer.edit.borrow_mut().choose(end, end);
     writing::relay(object);
     if it.begun.replace(false) {
+        super::bind::tell_back(object);
         say(object, "controlTextDidEndEditing:", "NSControlTextDidEndEditingNotification");
     }
     true

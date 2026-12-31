@@ -6,9 +6,9 @@
 //! comes from the first font that has it; scripts whose letters change with
 //! their neighbours are not joined.
 
-use alloc::{collections::BTreeMap, rc::Rc, vec, vec::Vec};
+use alloc::{collections::BTreeMap, rc::Rc, string::String, vec, vec::Vec};
 
-use wolfos_model::font::{Data, Font, Pen};
+use wolfos_model::{font::{Data, Font, Pen}, unicode_text::{decompose, nfc}};
 
 use crate::{
     paint::{Area, Mask, cover},
@@ -67,6 +67,7 @@ pub struct Fonts {
     held: usize,
     /// Glyphs of other fonts than the first, in the order they were met.
     others: Vec<Glyph>,
+    numbers: BTreeMap<Glyph, usize>,
 }
 /// Masks are kept until they take this much.
 const KEPT: usize = 2 << 20;
@@ -83,6 +84,7 @@ impl Fonts {
             masks: BTreeMap::new(),
             held: 0,
             others: Vec::new(),
+            numbers: BTreeMap::new(),
         }
     }
     fn bytes(&self, at: usize, count: usize) -> Option<Vec<u8>> {
@@ -141,7 +143,15 @@ impl Fonts {
         if let Some(&found) = self.found.get(&ch) {
             return found;
         }
-        let mut found = Glyph::default();
+        let found = self.seek(ch).unwrap_or_default();
+        self.found.insert(ch, found);
+        found
+    }
+    /// Whether any font has it. That is not kept, so all there are may be asked for.
+    pub fn has(&mut self, ch: char) -> bool {
+        self.seek(ch).is_some_and(|glyph| glyph != Glyph::default())
+    }
+    fn seek(&mut self, ch: char) -> Option<Glyph> {
         let mut n = 0;
         while let Some(at) = self.place(n) {
             if !self.maps.contains_key(&n) {
@@ -149,13 +159,11 @@ impl Fonts {
                 self.maps.insert(n, map);
             }
             if let Some(glyph) = self.maps[&n].and_then(|font| font.glyph(ch)) {
-                found = Glyph { font: n, glyph };
-                break;
+                return Some(Glyph { font: n, glyph });
             }
             n += 1;
         }
-        self.found.insert(ch, found);
-        found
+        None
     }
     /// One number for a glyph, whichever font it is of.
     pub fn number(&mut self, glyph: Glyph) -> u16 {
@@ -163,9 +171,10 @@ impl Fonts {
         if glyph.font == Glyph::FIRST_FONT {
             return glyph.glyph;
         }
-        let at = self.others.iter().position(|&one| one == glyph).unwrap_or_else(|| {
-            self.others.push(glyph);
-            self.others.len() - 1
+        let others = &mut self.others;
+        let at = *self.numbers.entry(glyph).or_insert_with(|| {
+            others.push(glyph);
+            others.len() - 1
         });
         if at < OTHERS { (OTHERS + at) as u16 } else { 0 }
     }
@@ -326,6 +335,59 @@ pub fn characters(units: &[u16]) -> Vec<(usize, usize, char)> {
     all
 }
 
+/// Characters that are only there for what older sets of letters had, and what stands for
+/// the same: one in each line, first the character (made by `build_unicode_tables.py` from
+/// Unicode 15.1.0, under the Unicode License).
+static ALIKE: &str = include_str!("alike.txt");
+/// A text without those: a wide `Ａ` is an `A`, and `ﬁ` two letters.
+pub fn plain(text: &str) -> String {
+    if text.is_ascii() {
+        return text.into();
+    }
+    let all: BTreeMap<char, &str> = ALIKE.lines().filter_map(|line| Some((line.chars().next()?, line))).collect();
+    let mut text: String = text.into();
+    // What stands for one may have others in it, at most a few times.
+    for _ in 0..4 {
+        let mut new = String::new();
+        let mut changed = false;
+        for letter in normal(&text, false).chars() {
+            match all.get(&letter) {
+                Some(line) => {
+                    new.push_str(&line[letter.len_utf8()..]);
+                    changed = true;
+                }
+                None => new.push(letter),
+            }
+        }
+        text = new;
+        if !changed {
+            break;
+        }
+    }
+    text
+}
+/// A text with each letter and its marks as few characters (`whole`) or as many as they
+/// can canonically be: Unicode's forms C and D.
+pub fn normal(text: &str, whole: bool) -> String {
+    // Taken apart and joined again none is longer than three times what it was.
+    let mut room = vec![0; text.len() * 3];
+    let Some(joined) = nfc(text, &mut room) else { return text.into() };
+    if whole {
+        return joined.into();
+    }
+    let mut all = String::new();
+    for letter in joined.chars() {
+        let (mut first, mut marks) = (letter, Vec::new());
+        while let Some((before, mark)) = decompose(first) {
+            first = before;
+            marks.extend(mark);
+        }
+        all.push(first);
+        all.extend(marks.into_iter().rev());
+    }
+    all
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -338,6 +400,19 @@ pub(crate) mod tests {
     }
     pub fn fonts() -> Fonts {
         Fonts::new(read)
+    }
+
+    #[test]
+    fn texts_that_mean_the_same_become_the_same() {
+        assert_eq!(normal("e\u{301}g\u{306}", true), "éğ");
+        assert_eq!(normal("éğ", false), "e\u{301}g\u{306}");
+        // Two marks, whose order is not that of the text.
+        assert_eq!(normal("ệ", false), "e\u{323}\u{302}");
+        assert_eq!(normal("각", false), "\u{1100}\u{1161}\u{11a8}");
+        assert_eq!(normal(&plain("Ｗｏｌｆ ﬁle ²"), true), "Wolf file 2");
+        assert_eq!(normal(&plain("ﾊﾟ"), true), "パ");
+        assert_eq!(ALIKE.lines().count(), 3796);
+        assert!(ALIKE.lines().all(|line| line.chars().count() > 1));
     }
 
     #[test]
@@ -368,6 +443,12 @@ pub(crate) mod tests {
         let (one, two) = (fonts.number(a), fonts.number(wolf));
         assert_eq!((fonts.numbered(one), fonts.numbered(two)), (a, wolf));
         assert_eq!(fonts.numbered(0xffff), Glyph::default());
+        assert_eq!((fonts.number(wolf), fonts.others.len()), (two, 1));
+        // To ask for all of them leaves nothing behind.
+        let known = fonts.found.len();
+        assert!((0..0x10000).filter_map(char::from_u32).filter(|&ch| fonts.has(ch)).count() > 20_000);
+        assert!(fonts.has('狼') && !fonts.has('\u{e123}'));
+        assert_eq!((fonts.found.len(), fonts.others.len()), (known, 1));
     }
 
     #[test]

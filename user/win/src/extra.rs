@@ -32,6 +32,10 @@ pub extern "win64" fn denied<const N: usize>(_: Unread<N>) -> u32 {
 pub extern "win64" fn policy_denied<const N: usize>(_: Unread<N>) -> u32 {
     0xc000_0022
 }
+/// 0: it is taken, and there is nobody to tell.
+pub extern "win64" fn unheard<const N: usize>(_: Unread<N>) -> u32 {
+    0
+}
 pub extern "win64" fn no_change<const N: usize>(_: Unread<N>) {}
 pub extern "win64" fn is_so<const N: usize>(_: Unread<N>) -> u32 {
     1
@@ -98,6 +102,10 @@ pub extern "win64" fn resource_languages(module: Word, kind: Word, name: Word, c
     // SAFETY: the program said that this is a function of this kind.
     let call: extern "win64" fn(Word, Word, Word, u16, Word) -> u32 = unsafe { core::mem::transmute(call) };
     call(module, kind, name, 0x409, with)
+}
+/// `SetThreadUILanguage`: the one there is.
+pub extern "win64" fn same_language(_language: u16) -> u16 {
+    0x409
 }
 pub extern "win64" fn languages_a(call: Word, _flags: u32) -> u32 {
     // SAFETY: as above.

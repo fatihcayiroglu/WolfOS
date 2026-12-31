@@ -1,7 +1,7 @@
 //! The program's memory: `space` on WolfOS's calls, and what is at the
 //! addresses it gives.
 
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
 
 use crate::{files::Body, linux::Linux, shared::Source};
 use wolfos::sys;
@@ -63,10 +63,32 @@ impl Pages for Machine {
     }
 }
 
-/// The addresses programs are given: the low window WolfOS has for the programs
-/// that load others. This one itself is far above it.
-pub const FROM: u64 = 4 << 20;
-pub const TO: u64 = FROM + (512 << 20);
+/// The addresses programs are given: the windows WolfOS has for the programs that load others
+/// (ADR-0574). Two are wide; the low one is for programs that can be nowhere else and for
+/// `brk`. This one itself is between those two.
+const WIDE: (u64, u64) = (1 << 40, 3 << 39);
+const BEHIND: (u64, u64) = (1 << 30, 1 << 39);
+pub const LOW: u64 = 4 << 20;
+pub fn windows() -> Vec<(u64, u64)> {
+    vec![WIDE, BEHIND, (LOW, LOW + (512 << 20))]
+}
+/// The highest place for what a program gives none: nobody can know it before.
+pub fn high() -> u64 {
+    WIDE.1 - u64::from_le_bytes(chance()) % ((WIDE.1 - WIDE.0) / 2 / PAGE) * PAGE
+}
+/// Bytes nobody can know before.
+pub fn chance<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    if wolfos::random(&mut bytes).is_err() {
+        // No source of them: these are only not the same each time, and no secret.
+        for (part, turn) in bytes.chunks_mut(8).zip([0u32, 29].into_iter().cycle()) {
+            // SAFETY: every x86-64 processor has it.
+            let clock = unsafe { core::arch::x86_64::_rdtsc() };
+            part.copy_from_slice(&clock.rotate_left(turn).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()[..part.len()]);
+        }
+    }
+    bytes
+}
 
 /// Plain numbers and records of them: any bytes are one.
 pub trait Plain: Copy {}

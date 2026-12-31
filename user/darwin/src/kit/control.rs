@@ -13,7 +13,7 @@ use wolfos_cocoa::{
 };
 
 use super::{
-    Known, app,
+    Known, app, bind,
     colour::{self, look},
     event,
     holds, menu, props,
@@ -72,7 +72,7 @@ impl Default for Control {
 keeps!(Control);
 /// What a cell stands for: a control that has it, or one of its own.
 #[derive(Default)]
-struct Cell_(Known, Held);
+struct Cell_(Known, Held, Cell<isize>);
 keeps!(Cell_);
 struct Button {
     title: Held,
@@ -211,10 +211,14 @@ pub const CLASSES: &[Own] = &[
         "setAllowsExpansionToolTips:" ignored; "setSendsActionOnEndEditing:" ignored;
     }, class_does: does! { "cellClass" cell_class; "setCellClass:" view::say_no; } },
     Own { name: "NSCell", parent: "NSObject", keeps: keeping::<Cell_>(), does: does! {
+        "backgroundStyle" cell_ground; "setBackgroundStyle:" cell_set_ground; "interiorBackgroundStyle" cell_ground; "showsFirstResponder" view::no; "setShowsFirstResponder:" ignored; "wraps" cell_wraps;
+        "drawingRectForBounds:" cell_room; "titleRectForBounds:" cell_room; "imageRectForBounds:" cell_room; "cellSizeForBounds:" cell_size_in; "highlight:withFrame:inView:" cell_draw_lit;
+        "setControlView:" view::say_no; "setImportsGraphics:" ignored; "setAllowsUndo:" ignored; "setAllowsEditingTextAttributes:" ignored; "setUserInterfaceLayoutDirection:" zero_set; "type" cell_type; "setType:" zero_set;
         "init" cell_init; "initTextCell:" cell_init_text; "initImageCell:" cell_init_image; "drawWithFrame:inView:" cell_draw; "drawInteriorWithFrame:inView:" cell_draw; "cellSize" cell_size; "forwardingTargetForSelector:" cell_for; "respondsToSelector:" cell_responds; "controlView" cell_view; "copyWithZone:" found::copy_is_itself;
     }, class_does: &[] },
     Own { name: "NSActionCell", parent: "NSCell", keeps: None, does: &[], class_does: &[] },
     Own { name: "NSTextFieldCell", parent: "NSActionCell", keeps: None, does: &[], class_does: &[] },
+    Own { name: "NSTableHeaderCell", parent: "NSTextFieldCell", keeps: None, does: &[], class_does: &[] },
     Own { name: "NSSecureTextFieldCell", parent: "NSTextFieldCell", keeps: None, does: &[], class_does: &[] },
     Own { name: "NSSearchFieldCell", parent: "NSTextFieldCell", keeps: None, does: &[], class_does: &[] },
     Own { name: "NSComboBoxCell", parent: "NSTextFieldCell", keeps: None, does: &[], class_does: &[] },
@@ -364,6 +368,11 @@ pub extern "C" fn font_of(object: Id, name: Sel) -> Id {
     let own = font_or_none(object, name);
     if own.is_null() { font(if control(object).size.get() == 0 { 13. } else { 11. }, false) } else { own }
 }
+/// Whom one tells what when it is used.
+pub fn sends(object: Id, to: Id, what: Sel) {
+    send!(object, "setTarget:", to; ());
+    send!(object, "setAction:", what; ());
+}
 extern "C" fn target(object: Id, _: Sel) -> Id {
     control(object).target.get()
 }
@@ -381,6 +390,7 @@ extern "C" fn send_action(object: Id, _: Sel, what: Sel, who: Id) -> bool {
 }
 /// Do what it is for.
 pub fn act(object: Id) -> bool {
+    bind::tell_back(object);
     let it = control(object);
     send!(object, "sendAction:to:", it.action.get() as Sel, it.target.get(); bool)
 }
@@ -544,7 +554,7 @@ extern "C" fn cell_class(_: Id, _: Sel) -> Id {
     objc::class("NSActionCell").cast()
 }
 /// One that no control has is drawn as a control of its own is.
-extern "C" fn cell_init(object: Id, _: Sel) -> Id {
+pub extern "C" fn cell_init(object: Id, _: Sel) -> Id {
     let class = CELLS.iter().find(|one| objc::is_kind(object, objc::class(one.0))).map_or("NSTextField", |one| one.1);
     let new = objc::new(class);
     if objc::is_kind(new, objc::class("NSTextField")) {
@@ -558,6 +568,16 @@ extern "C" fn cell_init(object: Id, _: Sel) -> Id {
     it.1.set(new);
     objc::release(new);
     object
+}
+/// A cell from a file is the one that its control has.
+pub fn be_cell_of(cell: Id, object: Id) -> bool {
+    // Those of a table's columns are in the table, but none is the table's own.
+    let is = objc::is_kind(object, objc::class("NSControl")) && !objc::is_kind(object, objc::class("NSTableView"));
+    if is {
+        kept::<Cell_>(cell).0.set(object);
+        control(object).cell.set(cell);
+    }
+    is
 }
 extern "C" fn cell_init_text(object: Id, name: Sel, title: Id) -> Id {
     cell_init(object, name);
@@ -612,6 +632,34 @@ extern "C" fn cell_size(object: Id, _: Sel) -> Size {
     let own = control_of(object);
     if own.is_null() { Size::default() } else { view::own_size(own) }
 }
+/// It is told what it is drawn on, and may say so again.
+extern "C" fn cell_ground(object: Id, _: Sel) -> isize {
+    kept::<Cell_>(object).2.get()
+}
+extern "C" fn cell_set_ground(object: Id, _: Sel, ground: isize) {
+    kept::<Cell_>(object).2.set(ground);
+}
+/// The first two ways of `NSLineBreakMode` go on in another line.
+extern "C" fn cell_wraps(object: Id, _: Sel) -> bool {
+    control(control_of(object)).ends.get() < 2
+}
+/// 0 is one with nothing, 1 one with text and 2 one with an image.
+extern "C" fn cell_type(object: Id, _: Sel) -> usize {
+    if objc::is_kind(control_of(object), objc::class("NSImageView")) { 2 } else { 1 }
+}
+extern "C" fn cell_room(_: Id, _: Sel, r: Rect) -> Rect {
+    r
+}
+extern "C" fn cell_size_in(object: Id, name: Sel, _: Rect) -> Size {
+    cell_size(object, name)
+}
+extern "C" fn cell_draw_lit(object: Id, name: Sel, lit: bool, r: Rect, view: Id) {
+    let own = control_of(object);
+    if objc::responds(own, sel!("highlight:")) {
+        send!(own, "highlight:", lit; ());
+    }
+    cell_draw(object, name, r, view);
+}
 extern "C" fn cell_view(object: Id, _: Sel) -> Id {
     let it = kept::<Cell_>(object);
     if it.1.get().is_null() { it.0.get() } else { null_mut() }
@@ -625,9 +673,13 @@ extern "C" fn cell_responds(object: Id, _: Sel, what: Sel) -> bool {
 
 /// Whether the pointer is over it still when the button goes up; `each` is told
 /// when that changes.
-fn held(object: Id, event_: Id) -> bool {
+fn held(object: Id, event: Id) -> bool {
+    held_in(object, event, view::area(object))
+}
+/// The same for a part of it.
+pub fn held_in(object: Id, event_: Id, r: Rect) -> bool {
     let it = control(object);
-    let is_over = |event: Id| view::area(object).has(view::place_of(object, event));
+    let is_over = |event: Id| r.has(view::place_of(object, event));
     let mut over = is_over(event_);
     it.down.set(over);
     redraw(object);
@@ -1215,9 +1267,9 @@ extern "C" fn pop_draw(object: Id, name: Sel, _: Rect) {
     }
 }
 /// Its items are what a controller has.
-extern "C" fn pop_bind(object: Id, _: Sel, what: Id, to: Id, _: Id, _: Id) {
+extern "C" fn pop_bind(object: Id, _: Sel, what: Id, to: Id, path: Id, options: Id) {
     if !objc::is_kind(to, objc::class("NSArrayController")) {
-        return crate::say("only a list's controller can be bound to a menu's button");
+        return bind::bind(object, what, to, path, options);
     }
     if text::shown(what).starts_with("content") {
         pop(object).of.set(to);
@@ -1226,6 +1278,7 @@ extern "C" fn pop_bind(object: Id, _: Sel, what: Id, to: Id, _: Id, _: Id) {
     }
 }
 extern "C" fn pop_unbind(object: Id, _: Sel, what: Id) {
+    bind::unbind(object, what);
     let of = pop(object).of.get();
     if !of.is_null() && text::shown(what).starts_with("content") {
         kept::<Objects>(of).shown.borrow_mut().retain(|&one| one != object as usize);

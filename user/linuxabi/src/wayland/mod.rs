@@ -12,12 +12,14 @@ use alloc::{
 };
 use core::cell::Cell;
 
+mod drag;
 pub mod keys;
 pub mod picture;
 mod shell;
 mod surface;
 pub mod wire;
 
+use drag::Drag;
 use keys::Keys;
 use picture::Place;
 use shell::Positioner;
@@ -120,9 +122,11 @@ enum Object<F> {
     Frame,
     DataManager,
     DataDevice,
-    /// What kinds of a text it has.
-    DataSource(Vec<String>),
+    /// What kinds it has, and what may be done with it where it is dragged to.
+    DataSource(Vec<String>, u32),
     DataOffer(Rc<str>),
+    /// Of what is dragged.
+    DragOffer,
 }
 
 /// The interfaces there are, in the versions this knows.
@@ -180,6 +184,8 @@ pub struct Server<D: Desk> {
     /// Where it was last: the window, and where in it.
     pointer_at: Option<(u32, (i32, i32))>,
 
+    drag: Option<Drag>,
+
     /// What the program copied; what it still has to tell of it, for the window.
     copied: Option<Rc<str>>,
     source: Option<u32>,
@@ -212,6 +218,7 @@ impl<D: Desk> Server<D> {
             pointer: (0, 0),
             buttons: 0,
             pointer_at: None,
+            drag: None,
             copied: None,
             source: None,
             pulls: None,
@@ -448,28 +455,32 @@ impl<D: Desk> Server<D> {
                 let wanted = words.number().map_err(short)?;
                 self.send(Message::new(id, 0).number(wanted.min(2)))
             }
-            (Object::DataManager, 0) => self.add(words.number().map_err(short)?, Object::DataSource(Vec::new()), version)?,
+            (Object::DataManager, 0) => self.add(words.number().map_err(short)?, Object::DataSource(Vec::new(), 1), version)?,
             (Object::DataManager, 1) => self.add(words.number().map_err(short)?, Object::DataDevice, version)?,
-            (Object::DataSource(mut kinds), 0) => {
+            (Object::DataSource(mut kinds, actions), 0) => {
                 let kind = words.text().map_err(short)?.unwrap_or_default();
                 if kinds.len() < 64 {
                     kinds.push(kind);
                 }
-                self.objects.insert(id, (Object::DataSource(kinds), version));
+                self.objects.insert(id, (Object::DataSource(kinds, actions), version));
             }
-            (Object::DataSource(_), 1) => {
+            (Object::DataSource(..), 1) => {
                 if self.source == Some(id) {
                     self.source = None;
                 }
+                self.drag_from_nowhere(id);
                 self.gone(id);
             }
-            (Object::DataSource(_), 2) => {}
-            // Nothing is dragged yet, which the program is told.
-            (Object::DataDevice, 0) => {
-                let source = words.number().map_err(short)?;
-                if matches!(self.objects.get(&source), Some((Object::DataSource(_), _))) {
-                    self.send(Message::new(source, 2));
+            (Object::DataSource(kinds, _), 2) => {
+                let actions = words.number().map_err(short)?;
+                if actions > 7 {
+                    return Err((id, 0, "that can't be done with it"));
                 }
+                self.objects.insert(id, (Object::DataSource(kinds, actions), version));
+            }
+            (Object::DataDevice, 0) => {
+                let [source, origin, icon] = [words.number().map_err(short)?, words.number().map_err(short)?, words.number().map_err(short)?];
+                self.start_drag(id, source, origin, icon)?;
             }
             (Object::DataDevice, 1) => {
                 let source = words.number().map_err(short)?;
@@ -483,6 +494,25 @@ impl<D: Desk> Server<D> {
                 self.pushes.push((file, text, 0));
             }
             (Object::DataOffer(_), 2) => self.gone(id),
+            (Object::DragOffer, 0) => {
+                words.number().map_err(short)?;
+                let kind = words.text().map_err(short)?;
+                self.accept(id, kind);
+            }
+            (Object::DragOffer, 1) => {
+                let kind = words.text().map_err(short)?.unwrap_or_default();
+                let file = self.files.pop_front().ok_or((id, NO_REQUEST, "there is no file with it"))?;
+                self.pass(id, &kind, file);
+            }
+            (Object::DragOffer, 2) => {
+                self.finish(id, false);
+                self.gone(id);
+            }
+            (Object::DragOffer, 3) => self.finish(id, true),
+            (Object::DragOffer, 4) => {
+                let (actions, best) = (words.number().map_err(short)?, words.number().map_err(short)?);
+                self.want(id, actions, best)?;
+            }
             _ => return unknown,
         }
         Ok(())
@@ -542,7 +572,7 @@ impl<D: Desk> Server<D> {
         if let Some(old) = self.source.take().filter(|&old| old != source) {
             self.send(Message::new(old, 2));
         }
-        let Some((Object::DataSource(kinds), _)) = self.objects.get(&source) else { return };
+        let Some((Object::DataSource(kinds, _), _)) = self.objects.get(&source) else { return };
         let Some(kind) = TEXTS.into_iter().find(|text| kinds.iter().any(|kind| kind == text)) else { return };
         self.source = Some(source);
         let Some(window) = self.focus.and_then(|surface| self.root(surface)) else { return };
@@ -582,9 +612,7 @@ impl<D: Desk> Server<D> {
     /// Tell the program that there is `text` to paste.
     fn offer(&mut self, text: &Rc<str>) {
         for (device, _) in self.all(|object| matches!(object, Object::DataDevice)) {
-            let offer = self.own;
-            // It is a long time until they are used up; the first are gone then.
-            self.own = if self.own == u32::MAX { OWN } else { self.own + 1 };
+            let offer = self.own();
             self.objects.insert(offer, (Object::DataOffer(text.clone()), 3));
             self.send(Message::new(device, 0).number(offer));
             for kind in TEXTS {
@@ -618,6 +646,13 @@ impl<D: Desk> Server<D> {
             Event::Button { button, down, at } => {
                 self.moves(window, at);
                 self.buttons = if down { self.buttons + 1 } else { self.buttons.saturating_sub(1) };
+                if self.is_dragging() {
+                    if self.buttons == 0 {
+                        self.drop_it();
+                        self.moves(window, at);
+                    }
+                    return;
+                }
                 let (serial, now) = (self.next_serial(), self.now);
                 // BTN_LEFT, BTN_RIGHT, BTN_MIDDLE
                 self.tell_pointer(|message| message(3).number(serial).number(now).number(0x110 + u32::from(button.min(2))).number(down.into()), 1);
@@ -655,6 +690,10 @@ impl<D: Desk> Server<D> {
                 self.focus_on(None);
             }
             self.dismiss(window);
+            if self.is_dragging() {
+                self.buttons = 0;
+                self.end_drag();
+            }
             if self.over_surface.and_then(|surface| self.root(surface)) == Some(window) {
                 self.buttons = 0;
                 self.pointer_at = None;
@@ -712,8 +751,19 @@ impl<D: Desk> Server<D> {
         self.held = held;
         let number = keys::linux(key);
         if number == 0 || down == self.pressed.contains(&number) {
-            // Programs repeat what is held themselves.
+            // Programs repeat what is held themselves. One that went down in another
+            // window may still have been held until now.
+            let before = self.keys.down;
+            self.keys.hold(held);
+            if self.focus.is_some() && self.keys.down != before {
+                let boards = self.all(|object| matches!(object, Object::Keyboard));
+                self.tell_held(&boards);
+            }
             return;
+        }
+        if down && key == 0x29 && self.is_dragging() {
+            // Esc: the person thought better of it.
+            return self.end_drag();
         }
         // The news of its focus may still wait behind another window's.
         if self.focus.is_none() || down && self.focus.and_then(|surface| self.root(surface)) != Some(window) {
@@ -746,6 +796,7 @@ impl<D: Desk> Server<D> {
         if map || held {
             self.tell_held(&boards);
         }
+        self.choose();
     }
 
     /// Tell every pointer something about the surface it is over: `count`
@@ -788,6 +839,12 @@ impl<D: Desk> Server<D> {
     }
     /// The pointer is at a place of a window.
     fn moves(&mut self, window: u32, at: (i32, i32)) {
+        if self.is_dragging() {
+            if self.drag.as_ref().is_some_and(|drag| drag.window == window) {
+                self.drag_to(at);
+            }
+            return;
+        }
         self.pointer_at = Some((window, at));
         // Whoever a button was pressed on has the pointer until none is.
         let found = match self.over_surface.filter(|_| self.buttons != 0) {

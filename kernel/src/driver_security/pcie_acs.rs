@@ -428,6 +428,44 @@ pub(crate) fn acs_state<C: ExtConfigRead>(cfg: &C) -> Result<AcsState, AcsRefusa
     Ok(AcsState { capability: raw as u16, control: (raw >> 16) as u16 })
 }
 
+/// How a root port's ACS Control is to change so that every control in
+/// [`ACS_REQUIRED`] is on (ADR-0608).
+#[cfg(any(test, protected_desktop))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AcsPlan {
+    /// Where the 16-bit ACS Control register is in the port's space.
+    pub(crate) control_offset: u16,
+    pub(crate) now: AcsState,
+    /// What to write there; `None` when every required control is on.
+    pub(crate) write: Option<u16>,
+}
+
+/// The one change WolfOS makes to a port's ACS, for a root port above a
+/// device it is to drive (ADR-0608): the controls in [`ACS_REQUIRED`] the
+/// port's ACS Capability register offers (PCI Express Base, ACS Capability
+/// and Control registers: bit for bit the same layout), set, and every other
+/// control kept as it is. Any other kind of function, and a root port that
+/// does not offer all four, is refused and nothing is written.
+#[cfg(any(test, protected_desktop))]
+pub(crate) fn acs_enable_plan<C: ExtConfigRead>(cfg: &C) -> Result<AcsPlan, AcsRefusal> {
+    match pcie_role(cfg)? {
+        PcieRole::RootPort => {}
+        other => return Err(AcsRefusal::UnexpectedRole(other)),
+    }
+    let offset = find_ext_capability(cfg, EXT_CAP_ID_ACS)?.ok_or(AcsRefusal::NoAcs)?;
+    let raw = cfg.read_u32(offset + ACS_CAP);
+    if raw == u32::MAX {
+        return Err(AcsRefusal::Absent);
+    }
+    let now = AcsState { capability: raw as u16, control: (raw >> 16) as u16 };
+    let missing = ACS_REQUIRED & !now.capability;
+    if missing != 0 {
+        return Err(AcsRefusal::AcsControlsMissing { missing });
+    }
+    let write = (now.control & ACS_REQUIRED != ACS_REQUIRED).then_some(now.control | ACS_REQUIRED);
+    Ok(AcsPlan { control_offset: offset + ACS_CAP + 2, now, write })
+}
+
 /// Check one port between the root complex and the endpoint.
 pub(crate) fn audit_hop<C: ExtConfigRead>(cfg: &C) -> Result<PcieRole, AcsRefusal> {
     let role = pcie_role(cfg)?;

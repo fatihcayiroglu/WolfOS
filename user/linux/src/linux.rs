@@ -86,9 +86,8 @@ pub type Answer = Result<u64, Stop>;
 
 impl Linux {
     pub fn new(missing: bool) -> Self {
-        let (from, to) = (memory::FROM, memory::TO);
         Self {
-            space: Space::new(Machine, from, to),
+            space: Space::new(Machine, memory::windows(), memory::high()),
             threads: Vec::new(),
             running: 0,
             loaded: (0, 0),
@@ -98,7 +97,7 @@ impl Linux {
             twice: Vec::new(),
             table: Table::new(),
             here: String::from("/"),
-            brk: (from, from),
+            brk: (memory::LOW, memory::LOW),
             actions: [Action::default(); signal::COUNT as usize + 1],
             words: Vec::new(),
             desks: Vec::new(),

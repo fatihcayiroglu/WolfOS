@@ -290,6 +290,20 @@ fn times(pixel: u32, by: u32) -> u32 {
     two(pixel) | two(pixel >> 8) << 8
 }
 
+/// Each of a row becomes the mean of itself and of `step` on both of its sides.
+fn spread(row: &mut [u32], next: usize, line: &mut [u32], step: usize) {
+    for (n, one) in line.iter_mut().enumerate() {
+        *one = row[n * next];
+    }
+    let (count, all) = (line.len(), 2 * step as u32 + 1);
+    let mut sum: u32 = line[..step.min(count)].iter().sum();
+    for n in 0..count {
+        sum += line.get(n + step).copied().unwrap_or(0);
+        row[n * next] = (sum + all / 2) / all;
+        sum -= if n >= step { line[n - step] } else { 0 };
+    }
+}
+
 impl Canvas {
     /// None if there is no room, or nobody needs that much.
     pub fn new(width: usize, height: usize) -> Option<Self> {
@@ -345,6 +359,40 @@ impl Canvas {
                 *out = over(new, *out, covers);
             }
         }
+    }
+    /// What was painted in an area, as one colour and with soft edges: `far` is
+    /// about how many pixels they go on. It says where the picture's first pixel is.
+    pub fn shade(&self, area: Area, colour: Colour, far: f64) -> Option<(Area, Self)> {
+        let area = area.common(&self.area());
+        if area.is_empty() {
+            return None;
+        }
+        // Three times the mean of a few pixels is nearly how light spreads.
+        let step = libm::ceil(far.clamp(0., 200.) / 4.) as i32;
+        let room = Area::new(area.left - 3 * step, area.top - 3 * step, area.right + 3 * step, area.bottom + 3 * step);
+        let (width, height) = (room.width(), room.height());
+        let mut all = Self::new(width, height)?;
+        for y in area.top..area.bottom {
+            for x in area.left..area.right {
+                all.pixels[(y - room.top) as usize * width + (x - room.left) as usize] = (self.pixels[y as usize * self.width + x as usize] >> 24) << 8;
+            }
+        }
+        if step > 0 {
+            let mut line = vec![0; width.max(height)];
+            for _ in 0..3 {
+                for y in 0..height {
+                    spread(&mut all.pixels[y * width..], 1, &mut line[..width], step as usize);
+                }
+                for x in 0..width {
+                    spread(&mut all.pixels[x..], width, &mut line[..height], step as usize);
+                }
+            }
+        }
+        let pixel = colour.pixel();
+        for one in &mut all.pixels {
+            *one = times(pixel, (*one + 128) >> 8);
+        }
+        Some((room, all))
     }
     /// The colour of a place between pixels: of the four around it.
     fn near(&self, p: Point) -> u32 {
@@ -456,6 +504,23 @@ mod tests {
         for way in [Way::Line(p(1., 1.), p(1., 1.)), Way::Circles(p(1., 1.), 2., p(1., 1.), 2.), Way::Circles(p(0., 0.), 1., p(1., 0.), 2.)] {
             draw(way, (true, true));
         }
+    }
+
+    #[test]
+    fn shades_are_soft() {
+        let mut canvas = Canvas::new(40, 40).unwrap();
+        canvas.set(Area::new(10, 10, 30, 30), 0xff12_3456);
+        let red = Colour::new(1., 0., 0., 0.5);
+        // As hard as what they are of.
+        let (at, hard) = canvas.shade(canvas.area(), red, 0.).unwrap();
+        assert_eq!((at, hard.pixels[0], hard.pixels[10 * 40 + 10], hard.pixels[29 * 40 + 30]), (canvas.area(), 0, 0x8080_0000, 0));
+        let (at, soft) = canvas.shade(Area::new(10, 10, 30, 30), red, 8.).unwrap();
+        assert_eq!((at, soft.width), (Area::new(4, 4, 36, 36), 32));
+        let alpha = |x: usize, y: usize| soft.pixels[y * 32 + x] >> 24;
+        assert_eq!((alpha(16, 16), alpha(0, 0)), (0x80, 0));
+        assert!((0..15).all(|x| alpha(x, 16) <= alpha(x + 1, 16)) && alpha(5, 16) > 0 && (alpha(5, 16) + alpha(6, 16)).abs_diff(0x80) <= 4);
+        assert!(alpha(6, 16) == alpha(16, 6) && alpha(6, 16) == alpha(25, 16));
+        assert!(canvas.shade(Area::new(50, 0, 60, 9), red, 8.).is_none());
     }
 
     #[test]

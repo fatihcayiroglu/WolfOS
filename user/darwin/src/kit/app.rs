@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::{
     cell::Cell,
     ptr::null_mut,
-    sync::atomic::{AtomicPtr, Ordering::*},
+    sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*},
 };
 
 use wolfos_cocoa::{keys, shape::Point};
@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     block,
-    found::{self, Held, constant, dates, list, note, one_for_all, run, text},
+    found::{self, Held, constant, dates, list, note, number, one_for_all, run, text},
     lock::Shared,
     objc::{self, Id, Own, Sel, does, keeping, keeps, kept, sel, send},
 };
@@ -44,26 +44,28 @@ pub const CLASSES: &[Own] = &[
         "run" run_all; "stop:" stop; "terminate:" terminate; "finishLaunching" launch; "nextEventMatchingMask:untilDate:inMode:dequeue:" next_event; "sendEvent:" send_event; "postEvent:atStart:" post_event;
         "currentEvent" this_event; "updateWindows" block::nothing; "discardEventsMatchingMask:beforeEvent:" discard; "delegate" delegate; "setDelegate:" set_delegate; "mainMenu" main_menu; "setMainMenu:" set_main_menu;
         "setServicesMenu:" set_menu::<0>; "servicesMenu" get_menu::<0>; "setWindowsMenu:" set_menu::<1>; "windowsMenu" get_menu::<1>; "setHelpMenu:" set_menu::<2>; "helpMenu" get_menu::<2>; "setAppleMenu:" super::view::say_no;
-        "windows" windows; "orderedWindows" windows; "keyWindow" key_window; "mainWindow" key_window; "windowWithWindowNumber:" window_numbered; "isActive" is_active; "isRunning" is_running; "isHidden" super::view::no;
+        "windows" windows; "orderedWindows" windows; "orderedDocuments" documents; "keyWindow" key_window; "mainWindow" key_window; "windowWithWindowNumber:" window_numbered; "isActive" is_active; "isRunning" is_running; "isHidden" super::view::no;
         "activateIgnoringOtherApps:" activate; "activate" block::nothing; "deactivate" block::nothing; "hide:" super::view::say_no; "unhide:" super::view::say_no; "unhideAllApplications:" super::view::say_no;
         "hideOtherApplications:" super::view::say_no; "setActivationPolicy:" set_policy; "activationPolicy" policy; "sendAction:to:from:" send_action; "targetForAction:" target; "targetForAction:to:from:" target_of;
         "tryToPerform:with:" attempt; "runModalForWindow:" run_modal; "stopModal" stop_modal; "stopModalWithCode:" stop_modal_with; "abortModal" abort_modal; "modalWindow" modal_window;
         "beginSheet:modalForWindow:modalDelegate:didEndSelector:contextInfo:" begin_sheet; "endSheet:" end_sheet; "endSheet:returnCode:" end_sheet_with; "beginModalSessionForWindow:" session; "runModalSession:" session_step;
         "endModalSession:" session_end; "orderFrontStandardAboutPanel:" about; "orderFrontColorPanel:" show_colours; "arrangeInFront:" super::view::say_no; "miniaturizeAll:" super::view::say_no;
-        "requestUserAttention:" zero; "applicationIconImage" found::none; "setApplicationIconImage:" super::view::say_no; "dockTile" found::none; "replyToApplicationShouldTerminate:" reply; "presentationOptions" zero;
+        "requestUserAttention:" zero; "applicationIconImage" found::none; "setApplicationIconImage:" super::view::say_no; "dockTile" found::none; "replyToApplicationShouldTerminate:" reply; "replyToOpenOrPrint:" zero_told; "presentError:" present_it; "presentError:modalForWindow:delegate:didPresentSelector:contextInfo:" present_it_in; "willPresentError:" block::same_with; "presentationOptions" zero;
         "changeWindowsItem:title:filename:" block::nothing; "addWindowsItem:title:filename:" block::nothing; "removeWindowsItem:" super::view::say_no; "effectiveAppearance" found::none; "setAppearance:" super::view::say_no;
-        "occlusionState" seen; "reportException:" report; "isFullKeyboardAccessEnabled" super::view::yes; "preventWindowOrdering" block::nothing;
+        "occlusionState" seen; "reportException:" report; "wolfEndUnseen:" end_unseen; "isFullKeyboardAccessEnabled" super::view::yes; "preventWindowOrdering" block::nothing;
     }, class_does: does! { "sharedApplication" shared; "load" block::nothing; "detachDrawingThread:toTarget:withObject:" block::nothing; } },
     Own { name: "NSScreen", parent: "NSObject", keeps: None, does: does! { "frame" screen; "visibleFrame" screen; "backingScaleFactor" one; "depth" depth; "userSpaceScaleFactor" one; "deviceDescription" nothing_known; "colorSpace" found::none; },
         class_does: does! { "mainScreen" main_screen; "deepestScreen" main_screen; "screens" screens; } },
     Own { name: "NSRunningApplication", parent: "NSObject", keeps: None, does: does! { "activateWithOptions:" activate_too; "localizedName" own_name; "processIdentifier" own_number; "isActive" super::view::yes; },
         class_does: does! { "currentApplication" own_app; } },
-    Own { name: "NSWorkspace", parent: "NSObject", keeps: None, does: does! { "openURL:" cannot; "openFile:" cannot; "notificationCenter" found::note::center; "accessibilityDisplayShouldReduceMotion" super::view::no; },
+    Own { name: "NSWorkspace", parent: "NSObject", keeps: None, does: does! { "openURL:" cannot; "openFile:" cannot; "iconForFile:" file_picture; "iconForFileType:" kind_picture; "notificationCenter" found::note::center; "accessibilityDisplayShouldReduceMotion" super::view::no; },
         class_does: does! { "sharedWorkspace" workspace; } },
     Own { name: "NSPasteboard", parent: "NSObject", keeps: keeping::<Board>(), does: does! {
-        "clearContents" board_clear; "declareTypes:owner:" board_declare; "setString:forType:" board_set; "stringForType:" board_get; "writeObjects:" board_write; "types" board_types; "availableTypeFromArray:" board_which;
+        "clearContents" board_clear; "declareTypes:owner:" board_declare; "addTypes:owner:" board_promise; "name" board_name; "setData:forType:" board_set; "dataForType:" board_data;
+        "setPropertyList:forType:" board_set; "propertyListForType:" board_value_of; "wolfGive:" board_give; "releaseGlobally" crate::block::nothing;
+        "setString:forType:" board_set; "stringForType:" board_get; "writeObjects:" board_write; "types" board_types; "availableTypeFromArray:" board_which;
         "changeCount" board_count; "canReadObjectForClasses:options:" board_can; "readObjectsForClasses:options:" board_read;
-    }, class_does: does! { "generalPasteboard" board; } },
+    }, class_does: does! { "generalPasteboard" board; "pasteboardWithName:" board_named; "pasteboardWithUniqueName" board_alone; } },
 ];
 
 /// As programs have it: `NSApp`.
@@ -306,6 +308,31 @@ extern "C" fn next_event(_: Id, _: Sel, mask: usize, until: Id, _: Id, takes: bo
     }
     next
 }
+/// Events that come again and again, while something is held.
+static TICKS: AtomicUsize = AtomicUsize::new(0);
+const TICK: usize = 16;
+fn tick(every: f64, comes_again: bool, what: Id) {
+    let timer = send!(objc::class("NSTimer").cast(), "scheduledTimerWithTimeInterval:repeats:block:", every, comes_again, what);
+    TICKS.store(objc::retain(timer) as usize, Relaxed);
+}
+pub extern "C" fn begin_ticks(_: Id, _: Sel, after: f64, every: f64) {
+    if TICKS.load(Relaxed) != 0 {
+        found::raise("NSInternalInconsistencyException", "periodic events are already being generated");
+    }
+    let one = || put(event::new(TICK, null_mut(), Point::default(), 0), false);
+    tick(after, false, crate::block::new(move |_| {
+        one();
+        end_ticks(null_mut(), core::ptr::null());
+        tick(every.max(0.01), true, crate::block::new(move |_| one()));
+    }));
+}
+pub extern "C" fn end_ticks(_: Id, _: Sel) {
+    let timer = TICKS.swap(0, Relaxed) as Id;
+    if !timer.is_null() {
+        send!(timer, "invalidate"; ());
+        objc::autorelease(timer);
+    }
+}
 extern "C" fn post_event(_: Id, _: Sel, event: Id, first: bool) {
     put(event, first);
 }
@@ -329,6 +356,7 @@ extern "C" fn launch(object: Id, _: Sel) {
         return;
     }
     say("applicationWillFinishLaunching:", "NSApplicationWillFinishLaunchingNotification");
+    super::document::at_start(object);
     say("applicationDidFinishLaunching:", "NSApplicationDidFinishLaunchingNotification");
 }
 fn step(object: Id) {
@@ -357,13 +385,46 @@ extern "C" fn stop(object: Id, _: Sel, _: Id) {
         None => it.stopped.set(true),
     }
 }
-/// The program ends, unless its delegate says no.
+/// The program ends, unless a person keeps what was changed or its delegate says no.
 extern "C" fn terminate(object: Id, _: Sel, _: Id) {
+    super::document::before_end(move |may| {
+        if may {
+            ask_and_end(object);
+        }
+    });
+}
+fn ask_and_end(object: Id) {
     let who = kept::<App>(object).delegate.get();
     let answer = if objc::responds(who, sel!("applicationShouldTerminate:")) { send!(who, "applicationShouldTerminate:", object; usize) } else { 1 };
     if answer == 1 {
         end();
     }
+}
+extern "C" fn zero_told(_: Id, _: Sel, _: usize) {}
+/// Say what is wrong. True if the person chose something that puts it right.
+pub fn present(error: Id) -> bool {
+    if error.is_null() {
+        return false;
+    }
+    let answer = send!(send!(objc::class("NSAlert").cast(), "alertWithError:", error), "runModal"; isize);
+    let who = send!(error, "recoveryAttempter");
+    objc::responds(who, sel!("attemptRecoveryFromError:optionIndex:")) && send!(who, "attemptRecoveryFromError:optionIndex:", error, (answer - 1000).max(0) as usize; bool)
+}
+pub fn present_in(error: Id, _: Id, who: Id, what: Sel, with: usize) {
+    let done = present(error);
+    if !who.is_null() && !what.is_null() {
+        // SAFETY: that is what such a message is, as documented.
+        let does: extern "C" fn(Id, Sel, bool, usize) = unsafe { core::mem::transmute(objc::msg_send as *const ()) };
+        does(who, what, done, with);
+    }
+}
+extern "C" fn present_it(object: Id, _: Sel, error: Id) -> bool {
+    let who = kept::<App>(object).delegate.get();
+    let error = if objc::responds(who, sel!("application:willPresentError:")) { send!(who, "application:willPresentError:", object, error) } else { error };
+    present(error)
+}
+extern "C" fn present_it_in(_: Id, _: Sel, error: Id, parent: Id, who: Id, what: Sel, with: usize) {
+    present_in(error, parent, who, what, with);
 }
 extern "C" fn reply(_: Id, _: Sel, ends: bool) {
     if ends {
@@ -380,6 +441,21 @@ pub fn no_windows() {
         && ask(it.delegate.get(), "applicationShouldTerminateAfterLastWindowClosed:", app(), false)
     {
         terminate(app(), sel!("terminate:"), null_mut());
+    }
+}
+/// The menus are in the windows here: a program without any can not be reached again,
+/// so it ends as if it was told to, unless it shows another one soon or is one that
+/// never had any.
+pub fn nothing_shown() {
+    const SOON: f64 = 2.;
+    let object = app();
+    if policy(object, core::ptr::null()) == 0 {
+        send!(object, "performSelector:withObject:afterDelay:", sel!("wolfEndUnseen:"), null_mut::<u8>(), SOON; ());
+    }
+}
+extern "C" fn end_unseen(object: Id, _: Sel, _: Id) {
+    if !window::any_shown() {
+        terminate(object, sel!("terminate:"), null_mut());
     }
 }
 extern "C" fn report(_: Id, _: Sel, thrown: Id) {
@@ -499,7 +575,9 @@ extern "C" fn target_of(object: Id, _: Sel, what: Sel, to: Id, _: Id) -> Id {
         at = send!(at, "nextResponder");
     }
     let its = if key.is_null() { key } else { send!(key, "delegate") };
-    [its, object, kept::<App>(object).delegate.get()].into_iter().find(|&one| objc::responds(one, what)).unwrap_or(null_mut())
+    let [document, all] = super::document::who_does(key);
+    let above = if key.is_null() { key } else { send!(key, "windowController") };
+    [its, above, document, object, kept::<App>(object).delegate.get(), all].into_iter().find(|&one| objc::responds(one, what)).unwrap_or(null_mut())
 }
 extern "C" fn send_action(object: Id, _: Sel, what: Sel, to: Id, from: Id) -> bool {
     let who = send!(object, "targetForAction:to:from:", what, to, from);
@@ -635,69 +713,214 @@ extern "C" fn own_number(_: Id, _: Sel) -> i32 {
 extern "C" fn workspace(_: Id, _: Sel) -> Id {
     one_for_all!("NSWorkspace")
 }
+extern "C" fn file_picture(_: Id, _: Sel, path: Id) -> Id {
+    let mut is_folder = false;
+    let is = !path.is_null() && send!(send!(objc::class("NSFileManager").cast(), "defaultManager"), "fileExistsAtPath:isDirectory:", path, &raw mut is_folder; bool);
+    super::colour::sheet(is && is_folder)
+}
+extern "C" fn kind_picture(_: Id, _: Sel, _: Id) -> Id {
+    super::colour::sheet(false)
+}
+/// Those of its windows, as they are.
+extern "C" fn documents(object: Id, name: Sel) -> Id {
+    let mut all: Vec<Id> = Vec::new();
+    for window in list::items(windows(object, name)) {
+        let one = send!(send!(window, "windowController"), "document");
+        if !one.is_null() && !all.contains(&one) {
+            all.push(one);
+        }
+    }
+    list::make(&all)
+}
 extern "C" fn cannot(_: Id, _: Sel, _: Id) -> bool {
     false
 }
 
-// The clipboard, which has text.
+// Clipboards. The one that others see too has text; what else is there, and
+// what others are for, is known in this program only.
 
 #[derive(Default)]
 struct Board {
     count: Cell<isize>,
-    /// What is there of kinds that only this program knows.
+    /// Nothing for the one of all.
+    name: Held,
     own: Held,
+    /// Whose the clipboard was when `own` was put there, and when it was made empty.
+    since: Cell<(u32, isize)>,
+    empty: Cell<Option<(u32, isize)>>,
+    /// Who gives the kinds that were promised, when they are asked for.
+    owner: Held,
 }
 keeps!(Board);
 const PLAIN: &str = "public.utf8-plain-text";
+const GENERAL: &str = "Apple CFPasteboard general";
 fn is_plain(kind: Id) -> bool {
     matches!(text::shown(kind).as_str(), PLAIN | "NSStringPboardType")
 }
 extern "C" fn board(_: Id, _: Sel) -> Id {
     one_for_all!("NSPasteboard")
 }
+static BOARDS: Shared<Vec<(alloc::string::String, usize)>> = Shared::new(Vec::new());
+extern "C" fn board_named(object: Id, sel: Sel, name: Id) -> Id {
+    let words = text::shown(name);
+    if words == GENERAL {
+        return board(object, sel);
+    }
+    let mut all = BOARDS.take();
+    if let Some(one) = all.iter().find(|one| one.0 == words) {
+        return one.1 as Id;
+    }
+    let new = objc::new("NSPasteboard");
+    kept::<Board>(new).name.set(name);
+    all.push((words, new as usize));
+    new
+}
+extern "C" fn board_alone(object: Id, sel: Sel) -> Id {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    board_named(object, sel, text::make(&alloc::format!("CFPasteboardUnique-{}-{}", crate::process::getpid(), COUNT.fetch_add(1, Relaxed))))
+}
+extern "C" fn board_name(object: Id, _: Sel) -> Id {
+    let own = kept::<Board>(object).name.get();
+    if own.is_null() { text::make(GENERAL) } else { own }
+}
+impl Board {
+    fn is_general(&self) -> bool {
+        self.name.get().is_null()
+    }
+    /// What of this program's is still there.
+    fn all(&self) -> Vec<(Id, Id)> {
+        if self.own.get().is_null() || self.is_general() && self.since.get() != desk::whose() { Vec::new() } else { found::table::pairs(self.own.get()) }
+    }
+    /// Whether there is a text that others put there.
+    fn has_others(&self) -> bool {
+        self.is_general() && desk::has_text() && self.empty.get() != Some(desk::whose())
+    }
+    fn put(&self, kind: Id, value: Id) {
+        let mut all = self.all();
+        all.retain(|one| !found::alike(one.0, kind));
+        all.push((kind, value));
+        self.own.set(found::table::make(&all));
+        self.since.set(desk::whose());
+    }
+}
 extern "C" fn board_clear(object: Id, _: Sel) -> isize {
     let it = kept::<Board>(object);
-    it.own.set(found::table::make(&[]));
+    if it.is_general() {
+        desk::take_back();
+        it.empty.set(Some(desk::whose()));
+    }
+    it.own.set(null_mut());
+    it.owner.set(null_mut());
     it.count.set(it.count.get() + 1);
     it.count.get()
 }
-extern "C" fn board_declare(object: Id, name: Sel, _: Id, _: Id) -> isize {
-    board_clear(object, name)
+extern "C" fn board_declare(object: Id, name: Sel, kinds: Id, owner: Id) -> isize {
+    let count = board_clear(object, name);
+    board_promise(object, name, kinds, owner);
+    count
+}
+extern "C" fn board_promise(object: Id, _: Sel, kinds: Id, owner: Id) -> isize {
+    let it = kept::<Board>(object);
+    it.owner.set(owner);
+    for kind in list::items(kinds) {
+        it.put(kind, number::nothing());
+        // Others can't ask the owner, so it gives this one as soon as it is done with telling.
+        if is_plain(kind) && it.is_general() && !owner.is_null() {
+            send!(object, "performSelector:withObject:afterDelay:", sel!("wolfGive:"), kind, 0f64; ());
+        }
+    }
+    it.count.get()
+}
+extern "C" fn board_give(object: Id, _: Sel, kind: Id) {
+    let it = kept::<Board>(object);
+    let owner = it.owner.get();
+    if it.all().iter().any(|one| found::alike(one.0, kind) && one.1 == number::nothing()) && !owner.is_null() && send!(owner, "respondsToSelector:", sel!("pasteboard:provideDataForType:"); bool) {
+        send!(owner, "pasteboard:provideDataForType:", object, kind; ());
+    }
 }
 extern "C" fn board_set(object: Id, _: Sel, value: Id, kind: Id) -> bool {
-    if is_plain(kind) {
-        desk::copy(&text::shown(value));
-    } else {
-        let it = kept::<Board>(object);
-        let mut all = found::table::pairs(it.own.get());
-        all.retain(|one| !found::alike(one.0, kind));
-        all.push((kind, value));
-        it.own.set(found::table::make(&all));
+    let it = kept::<Board>(object);
+    if value.is_null() {
+        return false;
     }
+    if is_plain(kind) && it.is_general() {
+        let others = it.all();
+        let words = if objc::is_kind(value, objc::class("NSData")) { alloc::string::String::from_utf8_lossy(&list::bytes_of(value)).into_owned() } else { text::shown(value) };
+        desk::copy(&words);
+        it.own.set(found::table::make(&others));
+        it.since.set(desk::whose());
+    }
+    it.put(kind, value);
     true
 }
-extern "C" fn board_get(object: Id, _: Sel, kind: Id) -> Id {
-    if is_plain(kind) {
-        return desk::paste().map_or(null_mut(), |text| text::make(&text));
+/// What there is of a kind, as it was put there.
+fn board_value(object: Id, kind: Id) -> Id {
+    if kind.is_null() {
+        return kind;
     }
-    let own = kept::<Board>(object).own.get();
-    if own.is_null() { own } else { send!(own, "objectForKey:", kind) }
+    board_give(object, core::ptr::null(), kind);
+    let it = kept::<Board>(object);
+    let own = it.all().into_iter().find(|one| (found::alike(one.0, kind) || is_plain(one.0) && is_plain(kind)) && one.1 != number::nothing()).map(|one| one.1);
+    own.unwrap_or_else(|| if is_plain(kind) && it.has_others() { desk::paste().map_or(null_mut(), |text| text::make(&text)) } else { null_mut() })
+}
+extern "C" fn board_get(object: Id, _: Sel, kind: Id) -> Id {
+    let value = board_value(object, kind);
+    if !value.is_null() && objc::is_kind(value, objc::class("NSData")) {
+        return objc::autorelease(send!(send!(objc::class("NSString").cast(), "alloc"), "initWithData:encoding:", value, 4usize));
+    }
+    if value.is_null() || objc::is_kind(value, objc::class("NSString")) { value } else { null_mut() }
+}
+extern "C" fn board_data(object: Id, _: Sel, kind: Id) -> Id {
+    let value = board_value(object, kind);
+    if value.is_null() || objc::is_kind(value, objc::class("NSData")) {
+        value
+    } else if objc::is_kind(value, objc::class("NSString")) {
+        list::data(text::shown(value).into_bytes())
+    } else {
+        send!(objc::class("NSPropertyListSerialization").cast(), "dataWithPropertyList:format:options:error:", value, 100usize, 0usize, null_mut::<u8>())
+    }
+}
+extern "C" fn board_value_of(object: Id, _: Sel, kind: Id) -> Id {
+    let value = board_value(object, kind);
+    if !value.is_null() && objc::is_kind(value, objc::class("NSData")) {
+        return send!(objc::class("NSPropertyListSerialization").cast(), "propertyListWithData:options:format:error:", value, 0usize, null_mut::<u8>(), null_mut::<u8>());
+    }
+    value
 }
 extern "C" fn board_write(object: Id, name: Sel, all: Id) -> bool {
-    let texts: Vec<Id> = list::items(all).into_iter().filter(|&one| objc::is_kind(one, objc::class("NSString"))).collect();
-    texts.first().is_some_and(|&one| board_set(object, name, one, text::make(PLAIN)))
+    let mut done = false;
+    for one in list::items(all) {
+        if objc::is_kind(one, objc::class("NSString")) {
+            done |= board_set(object, name, one, text::make(PLAIN));
+        } else if send!(one, "respondsToSelector:", sel!("writableTypesForPasteboard:"); bool) {
+            for kind in list::items(send!(one, "writableTypesForPasteboard:", object)) {
+                done |= board_set(object, name, send!(one, "pasteboardPropertyListForType:", kind), kind);
+            }
+        }
+    }
+    done
 }
-extern "C" fn board_types(_: Id, _: Sel) -> Id {
-    if desk::has_text() { list::make(&[text::make(PLAIN)]) } else { list::make(&[]) }
+fn board_kinds(object: Id) -> Vec<Id> {
+    let it = kept::<Board>(object);
+    let mut all: Vec<Id> = it.all().into_iter().map(|one| one.0).collect();
+    if it.has_others() && !all.iter().any(|&one| is_plain(one)) {
+        all.push(text::make(PLAIN));
+    }
+    all
 }
-extern "C" fn board_which(_: Id, _: Sel, kinds: Id) -> Id {
-    if desk::has_text() { list::items(kinds).into_iter().find(|&kind| is_plain(kind)).unwrap_or(null_mut()) } else { null_mut() }
+extern "C" fn board_types(object: Id, _: Sel) -> Id {
+    list::make(&board_kinds(object))
+}
+extern "C" fn board_which(object: Id, _: Sel, kinds: Id) -> Id {
+    let has = board_kinds(object);
+    list::items(kinds).into_iter().find(|&kind| has.iter().any(|&one| found::alike(one, kind) || is_plain(one) && is_plain(kind))).unwrap_or(null_mut())
 }
 extern "C" fn board_count(object: Id, _: Sel) -> isize {
-    kept::<Board>(object).count.get() + desk::copied()
+    let it = kept::<Board>(object);
+    it.count.get() + if it.is_general() { desk::copied() } else { 0 }
 }
-extern "C" fn board_can(_: Id, _: Sel, classes: Id, _: Id) -> bool {
-    desk::has_text() && list::items(classes).contains(&objc::class("NSString").cast())
+extern "C" fn board_can(object: Id, _: Sel, classes: Id, _: Id) -> bool {
+    board_kinds(object).into_iter().any(is_plain) && list::items(classes).contains(&objc::class("NSString").cast())
 }
 extern "C" fn board_read(object: Id, name: Sel, classes: Id, options: Id) -> Id {
     if !board_can(object, name, classes, options) {
@@ -710,11 +933,6 @@ extern "C" fn board_read(object: Id, name: Sel, classes: Id, options: Id) -> Id 
 // Plain functions.
 
 /// `main` of most programs: run by its first class, with what is in its folder.
-extern "C" fn main(_: i32, _: *const *const u8) -> i32 {
-    // Interface files of Xcode's are not read, and that is said.
-    crate::say(&alloc::format!("{}: a program that has its windows in files of Interface Builder can't be shown", found::program_name()));
-    1
-}
 extern "C" fn load() -> bool {
     true
 }
@@ -732,19 +950,35 @@ pub fn find_name(name: &str) -> Option<*const ()> {
     if NAMED.contains(&name) || name.starts_with("NS") && name.ends_with("Notification") {
         return Some(constant(name));
     }
-    if name.starts_with("NSPasteboardType") || name == "NSStringPboardType" {
+    if name.starts_with("NSPasteboardType") || name.starts_with("NS") && name.ends_with("PboardType") {
         return Some(constant(if matches!(name, "NSPasteboardTypeString" | "NSStringPboardType") { PLAIN } else { name }));
+    }
+    let board = match name.strip_prefix("NSPasteboardName").or_else(|| name.strip_prefix("NS")?.strip_suffix("Pboard")) {
+        Some("General") => GENERAL,
+        Some("Find") => "Apple CFPasteboard find",
+        Some("Drag") => "Apple CFPasteboard drag",
+        Some("Font") => "Apple CFPasteboard font",
+        Some("Ruler") => "Apple CFPasteboard ruler",
+        _ => "",
+    };
+    if !board.is_empty() {
+        return Some(constant(board));
     }
     Some(match name {
         "NSApp" => (&raw const APP).cast(),
         "NSAppKitVersionNumber" => found::value(2022.0f64),
         _ => crate::draw::names! { name;
-            "NSApplicationMain" main; "NSApplicationLoad" load; "NSDisableScreenUpdates" | "NSEnableScreenUpdates" hint; "NSBeep" beep;
-            "NSCompareObjects" alike;
+            "NSApplicationMain" super::nib::main; "NSApplicationLoad" load; "NSDisableScreenUpdates" | "NSEnableScreenUpdates" hint; "NSBeep" beep;
+            "NSCompareObjects" alike; "NSRunAlertPanel" super::panel::run_plain;
         },
     })
 }
 /// The way menus and others get to know who the program is.
 pub fn title() -> alloc::string::String {
-    found::program_name()
+    let bundle = send!(objc::class("NSBundle").cast(), "mainBundle");
+    ["CFBundleDisplayName", "CFBundleName"]
+        .into_iter()
+        .map(|key| send!(bundle, "objectForInfoDictionaryKey:", text::make(key)))
+        .find(|&name| objc::is_kind(name, objc::class("NSString")) && send!(name, "length"; usize) > 0)
+        .map_or_else(found::program_name, text::shown)
 }

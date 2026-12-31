@@ -857,6 +857,13 @@ fn discover_inner(
     if !report_isolation_map(hhdm, memmap, &detection, dmar_physical, ivrs_physical, approved_mcfg.as_ref()) {
         return false;
     }
+    // ADR-0608: a desktop device below a root port is used only with that
+    // port's ACS controls on and its path audited, through ECAM.
+    #[cfg(protected_desktop)]
+    if !crate::protected_devices::prove_paths(hhdm, memmap, approved_mcfg.as_ref()) {
+        serial::write_line("WOLFOS_DEVICE_PATHS_ERROR mapping_rollback");
+        return false;
+    }
     if !ioapic_probe::discover(hhdm, memmap, interrupt_topology) {
         return false;
     }
@@ -1578,7 +1585,7 @@ pub fn s3_smoke(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) {
 /// and whether firmware keeps memory for DMA of any of them (ADR-0607).
 #[cfg(protected_desktop)]
 fn vtd_for_the_desktop(table: &Sdt<'_>, width: u8, regions_declared: usize) {
-    use crate::acpi_tables::{TableError, dmar_translated_endpoint};
+    use crate::acpi_tables::{TableError, dmar_subhierarchy_endpoint, dmar_translated_endpoint};
     use crate::pci::PciAddress;
     use crate::protected_devices::{Family, record_covered, record_endpoints, record_unit, refuse_unit};
     use wolfos_model::unit_evidence::{Reserved, chosen_unit, reserved_blocks};
@@ -1604,6 +1611,33 @@ fn vtd_for_the_desktop(table: &Sdt<'_>, width: u8, regions_declared: usize) {
     };
     let resolve = |bus: u8, device: u8, function: u8| {
         dmar_units(table).and_then(|units| dmar_translated_endpoint(units, 0, bus, device, function))
+    };
+    // Below a bridge, a sub-hierarchy scope naming that bridge takes the
+    // function from the include-all unit (ADR-0608).
+    let below = |bus: u8, device: u8, function: u8| {
+        let bridge = PciAddress { bus, device, function };
+        let class = crate::pci::legacy_read_u32(bridge, 0x08);
+        let buses = crate::pci::legacy_read_u32(bridge, 0x18);
+        (class != u32::MAX && class >> 16 == 0x06_04).then_some(((buses >> 8) as u8, (buses >> 16) as u8))
+    };
+    let resolve_any = |function: PciAddress| {
+        let found = resolve(function.bus, function.device, function.function);
+        if function.bus == 0 {
+            return found;
+        }
+        let sub = || {
+            dmar_units(table).and_then(|units| {
+                dmar_subhierarchy_endpoint(units, 0, (function.bus, function.device, function.function), below)
+            })
+        };
+        match found {
+            Err(TableError::UnclaimedDevice) => sub(),
+            Ok(endpoint) if endpoint.claim() == crate::acpi_tables::TranslationClaim::DmarIncludeAll => match sub() {
+                Err(TableError::UnclaimedDevice) => Ok(endpoint),
+                other => other,
+            },
+            other => other,
+        }
     };
     let mut blocking = 0;
     let mut regions_seen = 0;
@@ -1633,7 +1667,7 @@ fn vtd_for_the_desktop(table: &Sdt<'_>, width: u8, regions_declared: usize) {
         blocking += 1;
     }
     record_unit(Family::Vtd, chosen, width, blocking);
-    let ours = |function: PciAddress| resolve(function.bus, function.device, function.function).ok().filter(|endpoint| endpoint.unit_base() == chosen);
+    let ours = |function: PciAddress| resolve_any(function).ok().filter(|endpoint| endpoint.unit_base() == chosen);
     record_endpoints(ours);
     record_covered(|function| ours(function).is_some());
 }

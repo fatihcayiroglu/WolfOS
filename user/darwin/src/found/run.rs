@@ -38,6 +38,7 @@ struct Thread {
     what: Cell<usize>,
     with: Held,
     done: AtomicBool,
+    cancelled: AtomicBool,
     main: Cell<bool>,
     table: Held,
 }
@@ -68,7 +69,7 @@ pub const CLASSES: &[Own] = &[
     }, class_does: does! { "currentRunLoop" this_loop; "mainRunLoop" this_loop; } },
     Own { name: "NSThread", parent: "NSObject", keeps: keeping::<Thread>(), does: does! {
         "initWithTarget:selector:object:" thread_init; "start" thread_start; "isMainThread" thread_is_main; "isFinished" thread_is_done; "main" thread_run; "setName:" ignored; "threadDictionary" thread_table;
-        "isExecuting" thread_is_running; "setStackSize:" ignored;
+        "isExecuting" thread_is_running; "cancel" thread_cancel; "isCancelled" thread_is_cancelled; "setStackSize:" ignored;
     }, class_does: does! {
         "currentThread" thread_this; "mainThread" thread_main; "isMainThread" is_main; "sleepForTimeInterval:" sleep; "sleepUntilDate:" sleep_until;
         "detachNewThreadSelector:toTarget:withObject:" thread_detach; "isMultiThreaded" is_many;
@@ -219,6 +220,9 @@ pub extern "C" fn cancel_all(_: Id, _: Sel, object: Id) {
 }
 pub extern "C" fn cancel(_: Id, _: Sel, object: Id, what: Sel, with: Id) {
     cancel_some(object, |one| one.what.get() == what as usize && super::alike(one.info.get(), with));
+}
+pub extern "C" fn perform_behind(object: Id, name: Sel, what: Sel, with: Id) {
+    thread_detach(objc::class("NSThread").cast(), name, what, object, with);
 }
 /// A message for the first thread, and whether this one waits for it.
 struct Message {
@@ -471,6 +475,13 @@ extern "C" fn thread_is_main(object: Id, _: Sel) -> bool {
 extern "C" fn thread_is_done(object: Id, _: Sel) -> bool {
     kept::<Thread>(object).done.load(Acquire)
 }
+/// It is only told: it looks itself.
+extern "C" fn thread_cancel(object: Id, _: Sel) {
+    kept::<Thread>(object).cancelled.store(true, Release);
+}
+extern "C" fn thread_is_cancelled(object: Id, _: Sel) -> bool {
+    kept::<Thread>(object).cancelled.load(Acquire)
+}
 extern "C" fn thread_is_running(object: Id, _: Sel) -> bool {
     let object = object as usize;
     kept::<Thread>(object as Id).main.get() || THREADS.take().iter().any(|one| one.1 == object)
@@ -536,11 +547,16 @@ extern "C" fn tell_all(object: Id, _: Sel) {
     wake(&it.told, u32::MAX >> 1);
 }
 
+extern "C" fn cf_wake(_: Id) {
+    wake_main();
+}
+
 pub fn find_name(name: &str) -> Option<*const ()> {
     Some(match name {
         "_NSDefaultRunLoopMode" | "_kCFRunLoopDefaultMode" => super::constant("kCFRunLoopDefaultMode"),
         "_NSRunLoopCommonModes" | "_kCFRunLoopCommonModes" => super::constant("kCFRunLoopCommonModes"),
         "_CFRunLoopRun" => cf_run as *const (),
+        "_CFRunLoopWakeUp" => cf_wake as *const (),
         "_CFRunLoopStop" => cf_stop as *const (),
         "_CFRunLoopRunInMode" => cf_run_in as *const (),
         "_CFRunLoopGetCurrent" | "_CFRunLoopGetMain" => cf_loop as *const (),

@@ -97,7 +97,7 @@ use crate::vtd_isolation_probe as probe;
 pub(crate) use crate::vtd_unit::PAGE_BYTES;
 use crate::vtd_unit::{
     CANARY, Described, GSTS_ROOT_TABLE_POINTER, IOVA_WIDTH, MARK, MAX_POLLS, Mapped, PAGE, REASON_WRITE,
-    SECOND_LEVEL_PAGES, Seal, Unitregs, agrees, complete, describe, flush, page_bytes, refused, revoke, source_id,
+    SECOND_LEVEL_PAGES, Seal, Unitregs, agrees, complete, context_of, describe, flush, page_bytes, refused, revoke, source_id,
     table_page,
 };
 use crate::{pmm, serial};
@@ -358,12 +358,13 @@ fn translated(
     let mut owner = claim_vtd_unit(declared).map_err(refused("claim_unit"))?;
     let root_token = publish_and_verify_vtd_root_table(&mut owner, unit, declared, root_phys, MAX_POLLS)
         .map_err(refused("root_publish"))?;
+    let mut contexts = [(device.bus, context)];
     let mut seal = Seal {
         owner,
         declared,
         root: root_token,
         root_table: &root,
-        context: &mut context,
+        contexts: &mut contexts,
         ir: None,
     };
     let mut leases = [None; FRAMES];
@@ -548,13 +549,13 @@ fn translated(
             &seal.root,
             &ir,
             seal.root_table,
-            seal.context,
+            context_of(seal.contexts, device.bus)?,
             retired.detach_target(),
             tables.root_address(),
             MAX_POLLS,
         )
         .map_err(refused("detach"))?;
-        if !detached.queued() || !seal.context.is_absent(device) {
+        if !detached.queued() || !context_of(seal.contexts, device.bus)?.is_absent(device) {
             return Err("detach_not_proven");
         }
         let receipt = ids.release(retired, detached).map_err(|_| "domain_id_release")?;

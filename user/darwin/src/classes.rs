@@ -3,14 +3,14 @@
 use crate::{
     block, dispatch,
     draw::{self, letters},
-    found::{self, bundle, dates, files, list, note, number, run, styled, table, text},
-    kit::{self, writing},
+    found::{self, archive, bundle, dates, files, invoke, list, more, note, number, run, styled, table, task, text, undo, work},
+    kit::{self, nib, writing},
     objc::{Does, Own},
 };
 
 const ALL: &[&[Own]] = &[
     found::CLASSES, block::CLASSES, dispatch::CLASSES, text::CLASSES, list::CLASSES, table::CLASSES, number::CLASSES, dates::CLASSES, note::CLASSES, run::CLASSES, styled::CLASSES,
-    files::CLASSES, bundle::CLASSES,
+    files::CLASSES, bundle::CLASSES, archive::CLASSES, invoke::CLASSES, undo::CLASSES, more::CLASSES, work::CLASSES, task::CLASSES,
     draw::CLASSES, letters::CLASSES,
 ];
 
@@ -20,5 +20,5 @@ pub fn all() -> impl Iterator<Item = &'static Own> {
 
 /// What classes can do besides, once all of them are there.
 pub fn added() -> impl Iterator<Item = &'static (&'static str, &'static [Does])> {
-    letters::ADDED.iter().chain(&[("NSTextField", writing::COMMANDS), ("NSText", writing::COMMANDS)])
+    archive::ADDED.iter().chain(invoke::ADDED).chain(nib::ADDED).chain(kit::bind::ADDED).chain(letters::ADDED).chain(&[("NSTextField", writing::COMMANDS), ("NSText", writing::COMMANDS)])
 }

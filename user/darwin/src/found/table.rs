@@ -140,7 +140,7 @@ pub const CLASSES: &[Own] = &[
         "initWithKeyOptions:valueOptions:capacity:" map_init; "count" count; "objectForKey:" value; "setObject:forKey:" map_set; "removeObjectForKey:" remove; "removeAllObjects" clear;
         "keyEnumerator" walk_keys; "objectEnumerator" walk_values; "countByEnumeratingWithState:objects:count:" go_through;
     }, class_does: does! {
-        "strongToStrongObjectsMapTable" map_strong; "weakToStrongObjectsMapTable" map_weak_keys; "strongToWeakObjectsMapTable" map_weak_values; "weakToWeakObjectsMapTable" map_weak;
+        "strongToStrongObjectsMapTable" map_strong; "mapTableWithStrongToStrongObjects" map_strong; "weakToStrongObjectsMapTable" map_weak_keys; "strongToWeakObjectsMapTable" map_weak_values; "weakToWeakObjectsMapTable" map_weak;
         "mapTableWithKeyOptions:valueOptions:" map_new;
     } },
     Own { name: "NSUserDefaults", parent: "NSObject", keeps: keeping::<Table>(), does: does! {

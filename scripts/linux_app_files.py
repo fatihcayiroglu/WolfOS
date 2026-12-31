@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Make a folder of Linux programs as people get them (ADR-0570, ADR-0571).
+"""Make a folder of Linux programs as people get them (ADR-0570, ADR-0571, ADR-0577).
 
-Packages as Ubuntu published them, in `debs`; the AppImage of Neovim as its authors
+Packages as Ubuntu published them, in `debs`; some as Fedora did, in `rpms`; the AppImage of Neovim as its authors
 published it; and two versions of a package of our own, made by Debian's own tool. They
 only ever run inside WolfOS.
 """
@@ -19,6 +19,8 @@ from linux_programs import POOL
 from windows_programs import checked, fetch
 
 LISTED = Path(__file__).with_name("linux_deb_packages.txt")
+FEDORA = Path(__file__).with_name("linux_rpm_packages.txt")
+FEDORAS = "https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/40/Everything/x86_64/os/Packages"
 NVIM = ("https://github.com/neovim/neovim/releases/download/v0.10.4/nvim-linux-x86_64.appimage",
         "d1b1488ef6a970dc3a2826b788d31d81b2f308ad42ef70ed62d35d0bf6189336")
 CONTROL = """Package: wolf-poem
@@ -67,8 +69,10 @@ def main() -> int:
     out = Path(sys.argv[1])
     try:
         shutil.rmtree(out, ignore_errors=True)
-        (out / "debs").mkdir(parents=True)
-        rows = [(f"{POOL}/{place}", sha256, f"debs/{Path(place).name}") for sha256, place in packages(LISTED)] + [(*NVIM, "nvim.appimage")]
+        for name in ("debs", "rpms"):
+            (out / name).mkdir(parents=True)
+        rows = [(f"{POOL}/{place}", sha256, f"debs/{Path(place).name}") for sha256, place in packages(LISTED)]
+        rows += [(f"{FEDORAS}/{place}", sha256, f"rpms/{Path(place).name}") for sha256, place in packages(FEDORA)] + [(*NVIM, "nvim.appimage")]
         with ThreadPoolExecutor(6) as pool:
             for (_, _, name), content in zip(rows, pool.map(lambda row: checked(fetch(row[0]), row[1], None), rows)):
                 (out / name).write_bytes(content)

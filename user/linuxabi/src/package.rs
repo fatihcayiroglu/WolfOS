@@ -85,7 +85,7 @@ fn word(field: &[u8]) -> Option<&str> {
     core::str::from_utf8(field.split(|&b| b == 0).next()?).ok()
 }
 /// The path from the root on; None if it would leave it.
-fn inside(name: &str) -> Option<String> {
+pub(crate) fn inside(name: &str) -> Option<String> {
     if name.split('/').any(|part| part == "..") || name.contains('\0') {
         return None;
     }

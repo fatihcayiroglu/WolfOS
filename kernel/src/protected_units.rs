@@ -42,7 +42,7 @@ use crate::vtd_ir_layout::{GSTS_IRES, GSTS_QIES, GSTS_TES, REG_IQA};
 use crate::vtd_isolation_probe as vtd_probe;
 use crate::vtd_unit::{
     CANARY, Described, Fault, GSTS_ROOT_TABLE_POINTER, MAX_POLLS, PAGE, REASON_WRITE, SECOND_LEVEL_PAGES, Seal,
-    Unitregs, describe, flush, page_bytes, refused, source_id, table_page,
+    Unitregs, context_of, describe, flush, page_bytes, refused, source_id, table_page,
 };
 
 /// What the session needs of a unit once it translates.
@@ -76,7 +76,6 @@ struct Vtd<'u, 't, 'p> {
     unit: Unitregs<'u>,
     seal: Seal<'t, 'p>,
     root: u64,
-    context: u64,
     /// The one entry of each attached device that has one.
     bells: [Option<VtdIrteInstalled>; SLOTS],
 }
@@ -93,8 +92,9 @@ impl Remapper for Vtd<'_, '_, '_> {
     fn attach(&mut self, device: PciFunction, target: DetachTarget, root: u64) -> Outcome {
         let seal = &mut self.seal;
         let Some(ir) = &seal.ir else { return Err("ir_token_missing") };
+        let context = context_of(seal.contexts, device.bus)?;
         let attached = attach_vtd_domain_queued(
-            &mut seal.owner, &mut self.unit, seal.declared, &seal.root, ir, seal.root_table, seal.context, device,
+            &mut seal.owner, &mut self.unit, seal.declared, &seal.root, ir, seal.root_table, context, device,
             target.domain_id(), root, MAX_POLLS,
         )
         .map_err(refused("attach"))?;
@@ -114,10 +114,14 @@ impl Remapper for Vtd<'_, '_, '_> {
         id: u16,
         tables: &[u64; SECOND_LEVEL_PAGES],
     ) -> Result<DmaIsolationEvidence, &'static str> {
-        let owned: [u64; 2 + SECOND_LEVEL_PAGES] = core::array::from_fn(|index| match index {
+        // Every context table is the kernel's: a root entry pointing at any
+        // other page could not be ruled out as a sharer.
+        context_of(self.seal.contexts, device.bus)?;
+        let contexts = &*self.seal.contexts;
+        let owned: [u64; 1 + CONTEXTS + SECOND_LEVEL_PAGES] = core::array::from_fn(|index| match index {
             0 => self.root,
-            1 => self.context,
-            _ => tables[index - 2],
+            index if index <= CONTEXTS => contexts.get(index - 1).map_or(0, |(_, table)| table.physical_address()),
+            _ => tables[index - 1 - CONTEXTS],
         });
         Ok(vtd_probe::observe(
             self.unit.r32(VTD_REG_GSTS)?,
@@ -141,15 +145,16 @@ impl Remapper for Vtd<'_, '_, '_> {
     fn detach(&mut self, target: DetachTarget, root: u64) -> Result<DetachEvidence, &'static str> {
         let seal = &mut self.seal;
         let Some(ir) = &seal.ir else { return Err("ir_token_missing") };
-        let detached = detach_vtd_domain_queued(
-            &mut seal.owner, &mut self.unit, seal.declared, &seal.root, ir, seal.root_table, seal.context, target,
-            root, MAX_POLLS,
-        )
-        .map_err(refused("detach"))?;
         let device = target.device();
         let device =
             PciFunction { segment: device.segment, bus: device.bus, device: device.device, function: device.function };
-        if !detached.queued() || !seal.context.is_absent(device) {
+        let context = context_of(seal.contexts, device.bus)?;
+        let detached = detach_vtd_domain_queued(
+            &mut seal.owner, &mut self.unit, seal.declared, &seal.root, ir, seal.root_table, context, target,
+            root, MAX_POLLS,
+        )
+        .map_err(refused("detach"))?;
+        if !detached.queued() || !context.is_absent(device) {
             return Err("detach_not_proven");
         }
         Ok(detached.into())
@@ -180,10 +185,15 @@ impl Remapper for Vtd<'_, '_, '_> {
 }
 
 /// Pages of the unit's registers, and frames the kernel keeps for it: the
-/// canary, root table, context table, then the interrupt remapping table, the
-/// invalidation queue and its status.
+/// canary, root table, bus 0's context table, then the interrupt remapping
+/// table, the invalidation queue and its status, and last a context table for
+/// each other bus a recorded device may sit on.
 pub(crate) const VTD_PAGES: usize = 1;
-pub(crate) const VTD_FRAMES: usize = 6;
+pub(crate) const VTD_FRAMES: usize = 6 + OTHER_BUSES;
+/// Buses other than 0 the desktop's devices may sit on, one for each kind.
+const OTHER_BUSES: usize = crate::protected_devices::KINDS_COUNT;
+/// Context tables at most: bus 0's and the others'.
+const CONTEXTS: usize = 1 + OTHER_BUSES;
 
 /// This kernel, or the one that brought it back from the disk, opened the
 /// VT-d unit before and proved its shutdown.
@@ -194,7 +204,7 @@ const GSTS_INTERRUPT_TABLE_POINTER: u32 = crate::vtd_ir::VTD_GSTS_IRTPS;
 /// The desktop behind a VT-d unit, whose registers `window` reaches. `quiet`
 /// says on return that the unit no longer holds any of `frames`.
 pub(crate) fn vtd(setup: &Setup<'_>, mut window: IommuMmioWindow<'_>, frames: &[u64; VTD_FRAMES], quiet: &mut bool) -> Outcome {
-    let [canary, root_phys, context_phys, table, queue, status] = *frames;
+    let [canary, root_phys, context_phys, table, queue, status, other @ ..] = *frames;
     let (hhdm, declared) = (setup.hhdm, setup.declared);
     let width = declared.physical_address_width;
     let Described { version, cap, ecap, caps, fault_records, record_count } =
@@ -220,11 +230,26 @@ pub(crate) fn vtd(setup: &Setup<'_>, mut window: IommuMmioWindow<'_>, frames: &[
     if !unit.clean()? {
         return Err("fault_pending_before_setup");
     }
-    let mut context = VtdContextTable::new(table_page(hhdm, context_phys), context_phys, declared.segment, width)
-        .map_err(|_| "context_table_new")?;
+    // Bus 0's table, then one for each other bus a recorded device sits on.
+    let (others, buses) = setup.buses();
+    let table_of = |phys: u64| {
+        VtdContextTable::new(table_page(hhdm, phys), phys, declared.segment, width).map_err(|_| "context_table_new")
+    };
+    let [a, b, c, d, e] = other;
+    let mut contexts = [
+        (0, table_of(context_phys)?),
+        (others[0], table_of(a)?),
+        (others[1], table_of(b)?),
+        (others[2], table_of(c)?),
+        (others[3], table_of(d)?),
+        (others[4], table_of(e)?),
+    ];
+    let contexts = &mut contexts[..=buses];
     let mut root = VtdRootTable::new(table_page(hhdm, root_phys), root_phys, declared.segment, width)
         .map_err(|_| "root_table_new")?;
-    root.install_context_table(0, &context).map_err(|_| "root_entry")?;
+    for (bus, context) in contexts.iter() {
+        root.install_context_table(*bus, context).map_err(|_| "root_entry")?;
+    }
 
     // From here the unit may hold our tables: only its proven shutdown gives
     // them back.
@@ -237,9 +262,8 @@ pub(crate) fn vtd(setup: &Setup<'_>, mut window: IommuMmioWindow<'_>, frames: &[
         .map_err(refused("root_publish"))?;
     let mut live = Vtd {
         unit,
-        seal: Seal { owner, declared, root: token, root_table: &root, context: &mut context, ir: None },
+        seal: Seal { owner, declared, root: token, root_table: &root, contexts, ir: None },
         root: root_phys,
-        context: context_phys,
         bells: [const { None }; SLOTS],
     };
     let entered = (|| {

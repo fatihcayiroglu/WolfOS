@@ -1,0 +1,16 @@
+[package]
+name = "wolfos-plus"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "WolfBridge's gdiplus.dll, which programs that ask for it load (ADR-0575)"
+
+# build.rs builds it as a Windows library; the host tests what needs no Windows.
+[lib]
+doctest = false
+
+[dependencies]
+libm = "0.2.16"
+wolfos-cocoa = { path = "../cocoa" }
+wolfos-model = { path = "../../model" }

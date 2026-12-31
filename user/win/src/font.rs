@@ -8,7 +8,8 @@
 
 use alloc::{collections::BTreeMap, rc::Rc, vec, vec::Vec};
 use wolfos_model::fit::{self, Fit};
-use wolfos_model::font::{Data, Filler, Font, Pen, Scale, cells};
+pub use wolfos_model::font::Pen;
+use wolfos_model::font::{Data, Filler, Font, Scale, cells};
 
 use crate::global::Global;
 
@@ -231,6 +232,55 @@ fn draw(font: &Font<'_>, glyph: u16, look: Look) -> Option<Letter> {
         letter.left += (cell(look) - natural.min(cell(look))) / 2;
     }
     Some(letter)
+}
+
+/// The way of a letter in 65536ths of a pixel.
+struct Way<'a, P> {
+    to: &'a mut P,
+    look: Look,
+    /// Pixels to an em along each way, units to one, and how far it is moved.
+    across: i64,
+    units: i64,
+    by: i32,
+}
+impl<P> Way<'_, P> {
+    fn point(&self, at: (i32, i32)) -> (i32, i32) {
+        let (x, y) = if self.look.slanted { slant(at) } else { at };
+        let one = |n: i32, em: i64| ((i64::from(n) * em * 65536 + self.units / 2).div_euclid(self.units)) as i32;
+        (one(x, self.across) + self.by, one(y, self.look.em.into()))
+    }
+}
+impl<P: Pen> Pen for Way<'_, P> {
+    fn begin(&mut self, to: (i32, i32)) {
+        self.to.begin(self.point(to));
+    }
+    fn line(&mut self, to: (i32, i32)) {
+        self.to.line(self.point(to));
+    }
+    fn curve(&mut self, by: (i32, i32), to: (i32, i32)) {
+        self.to.curve(self.point(by), self.point(to));
+    }
+}
+/// A letter's outline in 65536ths of a pixel, as large as it looks, but not fitted to pixels. A bold one
+/// is there three times, each a bit further.
+pub fn outline(look: Look, ch: char, to: &mut impl Pen) {
+    let (font, glyph) = {
+        let mut fonts = FONTS.get();
+        let (n, glyph) = fonts.find(ch);
+        let Some(font) = fonts.font(n) else { return };
+        (font, glyph)
+    };
+    let em = i32::from(look.em);
+    let natural = i32::from(font.advance(glyph)) * em / i32::from(font.units);
+    let across = if look.fixed && natural > cell(look) { em * cell(look) / natural } else { em };
+    let room = if look.fixed { (cell(look) - natural.min(cell(look))) / 2 } else { 0 };
+    let bold = i32::from(look.em) * 65536 / 18;
+    for part in 0..if look.bold { 3 } else { 1 } {
+        let mut way = Way { to, look, across: across.into(), units: i64::from(font.units), by: (room << 16) + bold * part / 2 };
+        if font.draw(glyph, &mut way).is_none() {
+            return;
+        }
+    }
 }
 
 pub fn advance(look: Look, ch: char) -> i32 {

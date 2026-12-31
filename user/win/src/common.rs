@@ -222,6 +222,20 @@ pub extern "win64" fn list_replace(list: Word, n: i32, bitmap: Word, mask: Word)
     let Some(new) = from_bitmap(list, bitmap, mask).and_then(|new| new.into_iter().next()) else { return 0 };
     with_list(list, |l| l.all.get_mut(n as usize).map(|old| *old = new)).flatten().is_some().into()
 }
+/// ImageList_Copy: a picture to another place of the list, or both exchanged (1).
+pub extern "win64" fn list_copy(to: Word, n: i32, from: Word, m: i32, flags: u32) -> u32 {
+    if to != from {
+        return 0;
+    }
+    with_list(to, |l| {
+        let (n, m) = (n as usize, m as usize);
+        if n.max(m) >= l.all.len() {
+            return false;
+        }
+        if flags & 1 != 0 { l.all.swap(n, m) } else { l.all[n] = l.all[m].clone() }
+        true
+    }).unwrap_or(false).into()
+}
 /// ImageList_AddIcon is the same with -1.
 pub extern "win64" fn list_icon(list: Word, n: i32, icon: Word) -> i32 {
     let (Some(size), Some(picture)) = (with_list(list, |l| l.size), sign::picture(icon)) else { return -1 };
@@ -755,8 +769,10 @@ fn by_command(window: Word, id: Word) -> Option<usize> {
 /// with what the whole bar is drawn like.
 fn draw_tools(window: Word, dc: Word, all: Place) {
     let style = window::style(window);
-    if style & 0x8000 == 0 || send(window::get_ancestor(window, 1), wm::ERASEBKGND, dc, 0) == 0 {
-        gdi::fill_colour(dc, all, 0xf0f0f0);
+    gdi::fill_colour(dc, all, 0xf0f0f0);
+    // TBSTYLE_TRANSPARENT: what is under it comes from its parent, if that paints anything.
+    if style & 0x8000 != 0 {
+        send(window::get_ancestor(window, 1), wm::ERASEBKGND, dc, 0);
     }
     if top_of(window) != 0 {
         gdi::fill_colour(dc, Place::new(0, 0, all.right, 1), 0xd7d7d7);

@@ -36,7 +36,7 @@ use wolfos_model::clipboard;
 use wolfos_model::console_input;
 use wolfos_model::questions;
 use wolfos_model::power_policy;
-use wolfos_model::{font_service, random_service, rest};
+use wolfos_model::{font_service, part_service, random_service, rest};
 use wolfos_model::screen_modes::SCREENS;
 use wolfos_model::screenshot::Shot;
 use wolfos_model::speech::Speaker;
@@ -1467,6 +1467,13 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
             let mut memory = user_app::WaitingMemory(request.pid);
             let memory: &mut dyn app_files::UserMemory = &mut memory;
             let value = font_service::call(request.args, crate::start_medium::fonts(), memory);
+            let _ = user_app::answer(request.pid, value);
+            continue;
+        }
+        if request.number == part_service::SYS_PART {
+            let mut memory = user_app::WaitingMemory(request.pid);
+            let memory: &mut dyn app_files::UserMemory = &mut memory;
+            let value = part_service::call(request.args, &user_app::PARTS, memory);
             let _ = user_app::answer(request.pid, value);
             continue;
         }

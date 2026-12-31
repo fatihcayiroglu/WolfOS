@@ -1408,6 +1408,8 @@ mod dma_validator;
 mod group_audit;
 #[cfg(not(test))]
 pub(crate) use group_audit::{FirmwareGroupRef, ReadinessTally, audit_led_group};
+#[cfg(all(protected_desktop, not(test)))]
+pub(crate) use group_audit::audit_alone_below_port;
 /// Supervisor readback of a driver's configured registers through the
 /// function's own memory BAR (ADR-0192). No production caller: no
 /// driver loads without keys and DMA isolation evidence.

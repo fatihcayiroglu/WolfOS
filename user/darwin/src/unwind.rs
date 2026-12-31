@@ -6,10 +6,14 @@
 //! what this library called, a button's action for one, leaves behind what the
 //! library had made until then.
 
-use core::{arch::naked_asm, ptr::null};
+use core::{
+    arch::naked_asm,
+    ptr::null,
+    sync::atomic::{AtomicPtr, Ordering::*},
+};
 
-use crate::{load::PROGRAM, raw};
-use wolfos_macho::unwind::{self, Function, RBP, RBX, RIP, RSP, Registers, Tables};
+use crate::{parts::tables, raw};
+use wolfos_macho::unwind::{self, Function, RBP, RBX, RIP, RSP, Registers};
 
 const FOREIGN: i32 = 1;
 const FATAL: i32 = 3;
@@ -101,11 +105,6 @@ from_caller! {
     backtrace rdx backtrace_from;
 }
 
-/// Whose tables tell of the function at an address.
-fn tables(at: u64) -> &'static Tables {
-    let program = PROGRAM.get();
-    if (program.base as u64..program.end as u64).contains(&at) { &program.tables } else { &program.own_tables }
-}
 /// The function `r` goes on in, if anything is known of it.
 fn context(r: Registers) -> Option<Context> {
     let at = r[RIP].checked_sub(1)?;
@@ -130,12 +129,40 @@ fn thrown_at<'a>(at: *mut Thrown) -> &'a mut Thrown {
     unsafe { &mut *at }
 }
 
+/// Where that was thrown which nobody takes: what threw it does not go on.
+static NOBODYS: AtomicPtr<Caller> = AtomicPtr::new(core::ptr::null_mut());
+/// What had called what when it was thrown, the last one first.
+pub fn who_threw() -> alloc::vec::Vec<u64> {
+    let caller = NOBODYS.load(Acquire);
+    let mut all = alloc::vec::Vec::new();
+    if caller.is_null() {
+        return all;
+    }
+    let begin = registers(caller);
+    all.push(begin[RIP]);
+    all.extend(who_called(&begin));
+    all
+}
+pub fn who_called(begin: &Registers) -> alloc::vec::Vec<u64> {
+    let mut all = alloc::vec::Vec::new();
+    let mut now = context(*begin);
+    while let Some(here) = now.filter(|_| all.len() < 24) {
+        // Also where it is not known how that goes on.
+        all.extend(unwind::step(&Own, tables(here.at()), &here.function, &here.r).map(|r| r[RIP]).filter(|&at| at != 0));
+        now = up(&here);
+    }
+    all
+}
+
 /// Only comes back if nobody takes it: why.
 pub extern "C" fn raise_from(thrown: *mut Thrown, caller: *const Caller) -> i32 {
     let begin = registers(caller);
     let mut now = context(begin);
     loop {
-        let Some(mut here) = now else { return END_OF_STACK };
+        let Some(mut here) = now else {
+            NOBODYS.store(caller.cast_mut(), Release);
+            return END_OF_STACK;
+        };
         match ask(&mut here, SEARCH, thrown) {
             FOUND => {
                 thrown_at(thrown).frame = [0, here.r[RSP]];
@@ -228,7 +255,7 @@ pub extern "C" fn no_base(_: &Context) -> u64 {
     0
 }
 pub extern "C" fn enclosing(at: u64) -> *const u8 {
-    unwind::find(&Own, &PROGRAM.get().tables, at).map_or(null(), |f| f.start as *const u8)
+    unwind::find(&Own, tables(at), at).map_or(null(), |f| f.start as *const u8)
 }
 /// The table of the function with `context`, read for where it is.
 pub fn landing(context: &Context) -> Option<Option<unwind::Landing>> {

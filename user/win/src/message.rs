@@ -1355,6 +1355,31 @@ pub fn drag(window: Word, from: Point) {
     });
     release_capture();
 }
+/// Pull a window's edge (HTLEFT 10 to HTBOTTOMRIGHT 17) until the button is let go.
+pub fn stretch(window: Word, from: Point, edge: Word) {
+    let place = window::place_of(window);
+    let (left, right) = (matches!(edge, 10 | 13 | 16), matches!(edge, 11 | 14 | 17));
+    let (top, bottom) = (matches!(edge, 12..=14), matches!(edge, 15..=17));
+    let corner = window::with(window, |w| (w.place.left - place.left, w.place.top - place.top)).unwrap_or((0, 0));
+    set_capture(window);
+    modal(|m| {
+        if captured() != window || matches!(m.what, wm::LBUTTONUP | wm::RBUTTONDOWN) {
+            return false;
+        }
+        if m.what == wm::MOUSEMOVE {
+            const LEAST: i32 = 60;
+            let by = (m.at.0 - from.0, m.at.1 - from.1);
+            let mut p = place;
+            if left { p.left = (p.left + by.0).min(p.right - LEAST) }
+            if right { p.right = (p.right + by.0).max(p.left + LEAST) }
+            if top { p.top = (p.top + by.1).min(p.bottom - LEAST) }
+            if bottom { p.bottom = (p.bottom + by.1).max(p.top + LEAST) }
+            window::set_place(window, 0, p.left + corner.0, p.top + corner.1, p.width(), p.height(), window::NOZORDER | window::NOACTIVATE);
+        }
+        true
+    });
+    release_capture();
+}
 pub extern "win64" fn message_time() -> i32 {
     queue(thread::id(), |q| q.last.1) as i32
 }

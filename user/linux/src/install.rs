@@ -1,8 +1,8 @@
-//! Packages of Debian (ADR-0571): a window that says what one is and asks whether to
+//! Packages of Debian (ADR-0571) and Fedora (ADR-0577): a window that says what one is and asks whether to
 //! install it, and the same from the terminal's words. What is right about a package and
 //! where its files go is `wolfos_linuxabi::install`'s.
 
-use alloc::{format, rc::Rc, string::String, vec, vec::Vec};
+use alloc::{collections::BTreeSet, format, rc::Rc, string::String, vec, vec::Vec};
 use wolfos::{
     EV_BUTTON, EV_CLOSE, EV_KEY, EV_LOOK, EV_RESIZE, Gfx, NewFile, Window,
     access::{Access, Did, Focus, LIVE, Role},
@@ -11,7 +11,7 @@ use wolfos::{
 use wolfos_linuxabi::{
     errno::EIO,
     install::{self, Installed, Kind, No, Package, Root},
-    menu, record,
+    libraries, menu, path, record, rpm,
 };
 
 use crate::{
@@ -62,10 +62,22 @@ impl Root for Files {
         files::follow("/", path, last)
     }
     fn read(&mut self, path: &str) -> Option<Vec<u8>> {
-        crate::said(path)
+        // A library, or the list of all packages: larger than what a program is told.
+        const MOST: u64 = 64 << 20;
+        let body = body(path)?;
+        let mut bytes = vec![0; Some(body.size()).filter(|&size| size <= MOST)? as usize];
+        (body.read(0, &mut bytes) == Ok(bytes.len())).then_some(bytes)
+    }
+    fn head(&mut self, path: &str, to: &mut [u8]) -> bool {
+        body(path).is_some_and(|body| body.size() >= to.len() as u64 && body.read_all(0, to).is_ok())
     }
     fn names(&mut self, folder: &str) -> Vec<String> {
-        files::entries(folder).unwrap_or_default().into_iter().map(|(name, _)| name).collect()
+        // A link is a file of its own there; once a file goes before it, both may be.
+        let own = |(name, is_folder): (String, bool)| match name.strip_suffix(path::LINK) {
+            Some(link) if !is_folder => link.into(),
+            _ => name,
+        };
+        files::entries(folder).unwrap_or_default().into_iter().map(own).collect::<BTreeSet<String>>().into_iter().collect()
     }
     fn begin(&mut self, path: &str) -> Result<(), u64> {
         let was_link = files::link(path).is_some();
@@ -119,11 +131,11 @@ fn body(full: &str) -> Option<Rc<Body>> {
 /// Whether this file is such a package.
 pub fn is_package(full: &str) -> bool {
     let mut begin = [0; 21];
-    body(full).is_some_and(|body| body.read_all(0, &mut begin).is_ok()) && &begin == b"!<arch>\ndebian-binary"
+    body(full).is_some_and(|body| body.read_all(0, &mut begin).is_ok()) && (&begin == b"!<arch>\ndebian-binary" || rpm::is_rpm(&begin))
 }
 /// Those in a folder, by their names.
 pub fn packages(folder: &str) -> Vec<String> {
-    let mut all: Vec<String> = files::entries(folder).unwrap_or_default().into_iter().filter(|(name, is_folder)| !is_folder && name.ends_with(".deb")).map(|(name, _)| format!("{}/{name}", folder.trim_end_matches('/'))).collect();
+    let mut all: Vec<String> = files::entries(folder).unwrap_or_default().into_iter().filter(|(name, is_folder)| !is_folder && (name.ends_with(".deb") || name.ends_with(".rpm"))).map(|(name, _)| format!("{}/{name}", folder.trim_end_matches('/'))).collect();
     all.sort();
     all
 }
@@ -148,6 +160,13 @@ fn complain(no: &No) {
     println!("linux: {what} {}", of.join(", "));
 }
 
+/// The desktop's menu and the list of libraries, as they are now.
+fn renew(root: &mut Files) {
+    menu::renew(root);
+    if let Err(errno) = libraries::renew(root) {
+        println!("linux: /etc/ld.so.cache is not written: error {errno}");
+    }
+}
 /// `--packages`: what is installed.
 pub fn list() -> i32 {
     for (name, version, is_whole) in Installed::read(&mut Files::default()).all() {
@@ -169,12 +188,12 @@ pub fn remove(names: &[String]) -> i32 {
             }
             Err(no) => {
                 complain(&no);
-                menu::renew(&mut root);
+                renew(&mut root);
                 return 1;
             }
         }
     }
-    menu::renew(&mut root);
+    renew(&mut root);
     0
 }
 /// What starts the program that the desktop's menu shows by this name.
@@ -354,7 +373,7 @@ pub fn install(paths: &[String]) -> i32 {
         }
         sources.extend(source);
     }
-    if let Err(no) = install::check(&packages, &installed) {
+    if let Err(no) = install::check(&mut root, &packages, &installed) {
         return asking.refuse("Not installed", &no);
     }
     let mut lines = Vec::new();
@@ -409,7 +428,7 @@ pub fn install(paths: &[String]) -> i32 {
         }
         before += package.size();
     }
-    menu::renew(&mut root);
+    renew(&mut root);
     let _ = files::sync();
     (asking.far, asking.focus.on) = (None, 1);
     lines.splice(0..0, packages.iter().map(|package| format!("{} {}", package.name(), package.version())));

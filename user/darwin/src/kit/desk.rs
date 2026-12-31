@@ -499,6 +499,10 @@ pub fn close(of: Id) {
         for id in [window.top, window.xdg, window.surface] {
             desk.out.ask(id, 0);
         }
+        // The key that closed it goes up in no window: it would be held for good.
+        if desk.board == Some(of) {
+            desk.again = None;
+        }
         for held in [&mut desk.pointer, &mut desk.board] {
             if *held == Some(of) {
                 *held = None;
@@ -622,6 +626,18 @@ pub fn has_text() -> bool {
 /// How often the clipboard got something else.
 pub fn copied() -> isize {
     with(|desk| desk.changes).unwrap_or(0)
+}
+/// Whose the clipboard is: another number for each that got it.
+pub fn whose() -> (u32, isize) {
+    with(|desk| desk.source.as_ref().map_or((0, desk.changes), |source| (source.0, 0))).unwrap_or_default()
+}
+/// What this program had put there is there no more.
+pub fn take_back() {
+    with(|desk| {
+        if let Some((old, _)) = desk.source.take() {
+            desk.out.ask(old, 1);
+        }
+    });
 }
 pub fn paste() -> Option<String> {
     let file = with(|desk| {

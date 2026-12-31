@@ -1,7 +1,7 @@
 //! `NSWindow`: what is in a window, who in it has the keyboard and the mouse,
 //! and drawing what changed.
 
-use alloc::{rc::Rc, string::String, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, string::String, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
     ptr::null_mut,
@@ -13,7 +13,7 @@ use wolfos_cocoa::{
 };
 
 use super::{
-    Known, app, colour, desk,
+    Known, app, colour, desk, document,
     event,
     holds, layout, menu, props, view,
 };
@@ -31,6 +31,7 @@ pub enum Then {
     Message(usize, usize, usize),
     /// The same, but it is told which alert that was.
     Alert(usize, usize, usize, usize),
+    Own(Box<dyn FnOnce(isize)>),
 }
 
 pub struct Window {
@@ -73,11 +74,20 @@ pub struct Window {
     autosave: Held,
     shadow: Cell<bool>,
     title_hidden: Cell<isize>,
+    /// Who made it, and who has what is in it.
+    controller: Known,
+    undo: Held,
+    edited: Cell<bool>,
+    inside: Held,
 }
 impl Default for Window {
     fn default() -> Self {
         static COUNT: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(1);
         Self {
+            controller: Known::default(),
+            undo: Held::default(),
+            edited: Cell::default(),
+            inside: Held::default(),
             title: Held::default(),
             style: Cell::default(),
             at: Cell::default(),
@@ -124,6 +134,7 @@ const TITLE: f64 = 22.;
 pub const CLASSES: &[Own] = &[
     Own { name: "NSWindow", parent: "NSResponder", keeps: keeping::<Window>(), does: does! {
         "initWithContentRect:styleMask:backing:defer:" init; "initWithContentRect:styleMask:backing:defer:screen:" init; "dealloc" dealloc; "contentView" content; "setContentView:" set_content; "title" title;
+        "registerForDraggedTypes:" view::say_no; "unregisterDraggedTypes" crate::block::nothing;
         "setTitle:" set_title; "delegate" delegate; "setDelegate:" set_delegate; "styleMask" style; "setStyleMask:" set_style; "frame" frame; "setFrame:display:" set_frame; "setFrame:display:animate:" set_frame;
         "setFrameOrigin:" set_place; "setFrameTopLeftPoint:" set_top_left; "cascadeTopLeftFromPoint:" cascade; "center" center; "setContentSize:" set_size; "contentRectForFrameRect:" inner; "frameRectForContentRect:" outer;
         "contentLayoutRect" layout_rect; "minSize" least; "setMinSize:" set_least; "maxSize" most; "setMaxSize:" set_most; "contentMinSize" least; "setContentMinSize:" set_least; "contentMaxSize" most;
@@ -142,12 +153,12 @@ pub const CLASSES: &[Own] = &[
         "collectionBehavior" zero; "setCollectionBehavior:" set_whole; "performWindowDragWithEvent:" view::say_no; "isMovableByWindowBackground" view::no; "setMovableByWindowBackground:" set_flag; "setMovable:" set_flag;
         "isOpaque" is_full; "setOpaque:" set_full; "hasShadow" shadow; "setHasShadow:" set_shadow; "invalidateShadow" block::nothing; "alphaValue" alpha; "setAlphaValue:" set_alpha; "ignoresMouseEvents" ignores;
         "setIgnoresMouseEvents:" set_ignores; "titleVisibility" title_hidden; "setTitleVisibility:" set_title_hidden; "setTitlebarAppearsTransparent:" set_flag; "setAnimationBehavior:" set_whole; "setTabbingMode:" set_whole;
-        "standardWindowButton:" no_button; "setShowsToolbarButton:" set_flag; "setRepresentedFilename:" view::say_no; "setRepresentedURL:" view::say_no; "setDocumentEdited:" set_flag; "isDocumentEdited" view::no;
+        "standardWindowButton:" no_button; "setShowsToolbarButton:" set_flag; "setRepresentedFilename:" view::say_no; "setRepresentedURL:" view::say_no; "setDocumentEdited:" set_edited; "isDocumentEdited" edited; "undo:" undo; "redo:" redo; "validateMenuItem:" can; "validateUserInterfaceItem:" can;
         "setFrameAutosaveName:" set_autosave; "frameAutosaveName" autosave; "setFrameUsingName:" no_with; "saveFrameUsingName:" view::say_no; "setRestorable:" set_flag; "identifier" name; "setIdentifier:" set_name;
-        "setHidesOnDeactivate:" set_flag; "setCanHide:" set_flag; "childWindows" none_there; "addChildWindow:ordered:" add_child; "removeChildWindow:" view::say_no; "parentWindow" sheet_parent; "undoManager" crate::found::none;
+        "setHidesOnDeactivate:" set_flag; "setCanHide:" set_flag; "childWindows" none_there; "addChildWindow:ordered:" add_child; "removeChildWindow:" view::say_no; "parentWindow" sheet_parent; "undoManager" undo_manager;
         "setDefaultButtonCell:" view::say_no; "disableFlushWindow" block::nothing; "enableFlushWindow" block::nothing; "flushWindow" block::nothing; "inLiveResize" view::no; "occlusionState" seen;
         "setContentBorderThickness:forEdge:" no_border; "setAutorecalculatesContentBorderThickness:forEdge:" no_border; "setContentAspectRatio:" no_shape; "setAspectRatio:" no_shape; "effectiveAppearance" crate::found::none;
-        "setAppearance:" view::say_no; "toolbar" crate::found::none; "setToolbar:" view::say_no; "contentViewController" crate::found::none; "resizeIncrements" one_each; "setResizeIncrements:" no_shape; "runToolbarCustomizationPalette:" view::say_no;
+        "setAppearance:" view::say_no; "toolbar" crate::found::none; "setToolbar:" view::say_no; "contentViewController" inside; "setContentViewController:" set_inside; "windowController" controller; "setWindowController:" set_controller; "resizeIncrements" one_each; "setResizeIncrements:" no_shape; "runToolbarCustomizationPalette:" view::say_no;
         "dataWithPDFInsideRect:" no_print; "print:" view::say_no; "nextResponder" next;
     }, class_does: does! { "frameRectForContentRect:styleMask:" outer_of; "contentRectForFrameRect:styleMask:" inner_of; "minFrameWidthWithTitle:styleMask:" least_wide; } },
     Own { name: "NSPanel", parent: "NSWindow", keeps: None, does: does! {
@@ -218,6 +229,26 @@ extern "C" fn init(object: Id, _: Sel, r: Rect, style: usize, _: usize, _: bool)
     let new = objc::autorelease(send!(send!(objc::class("NSView").cast(), "alloc"), "initWithFrame:", Rect { at: Point::default(), size: own.size.get() }));
     set_content(object, sel!("setContentView:"), new);
     object
+}
+extern "C" fn controller(object: Id, _: Sel) -> Id {
+    it(object).controller.get()
+}
+extern "C" fn set_controller(object: Id, _: Sel, new: Id) {
+    it(object).controller.set(new);
+}
+extern "C" fn inside(object: Id, _: Sel) -> Id {
+    it(object).inside.get()
+}
+extern "C" fn set_inside(object: Id, name: Sel, new: Id) {
+    it(object).inside.set(new);
+    if !new.is_null() {
+        let view = send!(new, "view");
+        let size = view::view(view).frame.get().size;
+        set_content(object, name, view);
+        if size.width > 0. && size.height > 0. {
+            set_size(object, name, size);
+        }
+    }
 }
 fn whole(size: Size) -> Size {
     Size { width: libm::round(size.width).clamp(1., desk::most().0.into()), height: libm::round(size.height).clamp(1., desk::most().1.into()) }
@@ -290,7 +321,54 @@ extern "C" fn set_title(object: Id, name: Sel, value: Id) {
 }
 fn shown_title(object: Id) -> String {
     let own = text::shown(it(object).title.get());
-    if own.is_empty() { app::title() } else { own }
+    let own = if own.is_empty() { app::title() } else { own };
+    if it(object).edited.get() { own + " — Edited" } else { own }
+}
+extern "C" fn edited(object: Id, _: Sel) -> bool {
+    it(object).edited.get()
+}
+extern "C" fn set_edited(object: Id, _: Sel, is: bool) {
+    if it(object).edited.replace(is) != is && it(object).shown.get() {
+        desk::title(object, &shown_title(object));
+    }
+}
+/// Its delegate's, that of its document, or its own.
+pub extern "C" fn undo_manager(object: Id, _: Sel) -> Id {
+    let own = it(object);
+    let who = own.delegate.get();
+    if objc::responds(who, sel!("windowWillReturnUndoManager:")) {
+        let its = send!(who, "windowWillReturnUndoManager:", object);
+        if !its.is_null() {
+            return its;
+        }
+    }
+    let document = if own.controller.get().is_null() { null_mut() } else { send!(own.controller.get(), "document") };
+    if objc::responds(document, sel!("undoManager")) {
+        return send!(document, "undoManager");
+    }
+    if own.undo.get().is_null() {
+        own.undo.set(objc::autorelease(objc::new("NSUndoManager")));
+    }
+    own.undo.get()
+}
+extern "C" fn undo(object: Id, _: Sel, _: Id) {
+    let manager = send!(object, "undoManager");
+    if !manager.is_null() && send!(manager, "canUndo"; bool) {
+        send!(manager, "undo"; ());
+    }
+}
+extern "C" fn redo(object: Id, _: Sel, _: Id) {
+    let manager = send!(object, "undoManager");
+    if !manager.is_null() && send!(manager, "canRedo"; bool) {
+        send!(manager, "redo"; ());
+    }
+}
+extern "C" fn can(object: Id, _: Sel, item: Id) -> bool {
+    let what = menu::action_of(item).0;
+    if what == sel!("undo:") || what == sel!("redo:") {
+        return crate::found::undo::in_menu(send!(object, "undoManager"), item, what == sel!("undo:"));
+    }
+    true
 }
 extern "C" fn set_style(object: Id, name: Sel, style: usize) {
     set_style_only(object, name, style);
@@ -467,7 +545,16 @@ pub fn front(object: Id) {
     if own.first.get().is_null() {
         // Where one can write is where the person is at first.
         let begin = own.begins.get();
-        let begin = if begin.is_null() { keys_of(object).into_iter().find(|&one| super::field::writes(one)).unwrap_or(null_mut()) } else { begin };
+        let begin = if begin.is_null() {
+            // Else it is at what the program draws itself, or a list: a button is
+            // only for the keys once the person goes there.
+            let is = |one: Id, class: &str| objc::is_kind(one, objc::class(class));
+            let all = keys_of(object);
+            let own = || all.iter().find(|&&one| !is(one, "NSControl") || is(one, "NSTableView"));
+            all.iter().find(|&&one| super::field::writes(one)).or_else(own).copied().unwrap_or(null_mut())
+        } else {
+            begin
+        };
         if !begin.is_null() {
             send!(object, "makeFirstResponder:", begin; bool);
         }
@@ -510,12 +597,19 @@ pub extern "C" fn close(object: Id, _: Sel) {
     }
     hide(object);
     let is_panel = objc::is_kind(object, objc::class("NSPanel"));
+    document::closed(object);
     if it(object).ends.get() {
         objc::autorelease(object);
     }
     if was && !is_panel && !all().into_iter().any(|one| it(one).shown.get() && !objc::is_kind(one, objc::class("NSPanel"))) {
         app::no_windows();
     }
+    if was && !any_shown() {
+        app::nothing_shown();
+    }
+}
+pub fn any_shown() -> bool {
+    all().into_iter().any(|one| it(one).shown.get())
 }
 /// The person does not want it any more.
 pub fn wants_to_close(object: Id) {
@@ -526,7 +620,7 @@ pub fn wants_to_close(object: Id) {
 extern "C" fn perform_close(object: Id, _: Sel, _: Id) {
     let who = it(object).delegate.get();
     let may = if objc::responds(who, sel!("windowShouldClose:")) { app::ask(who, "windowShouldClose:", object, true) } else { app::ask(object, "windowShouldClose:", object, true) };
-    if may {
+    if may && !document::asks(object) {
         send!(object, "close"; ());
     }
 }
@@ -598,6 +692,7 @@ pub fn end_sheet(sheet: Id, answer: isize) {
             let does: extern "C" fn(usize, usize, usize, isize, usize) = unsafe { core::mem::transmute(objc::msg_send as *const ()) };
             does(who, what, alert, answer, with);
         }
+        Some(Then::Own(then)) => then(answer),
         _ => {}
     }
 }
