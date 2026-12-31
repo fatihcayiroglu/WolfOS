@@ -3498,6 +3498,23 @@ pub mod desk {
             Ok(())
         }
 
+        /// Where a window's shadow may fall: on the screen the window is on, if
+        /// it is on one alone, and not on the bar at its top.
+        fn shadow_room(&self, (x, y, width, height): (i32, i32, u32, u32)) -> Option<(i32, i32, i32, i32)> {
+            let (right, foot) = (x + width as i32, y + height as i32);
+            let area = (0..SCREENS as u8).filter_map(|n| self.outputs.area(n)).find(|area| {
+                x >= area.x && y >= area.y && right <= area.x + area.w as i32 && foot <= area.y + area.h as i32
+            })?;
+            let mut top = area.y;
+            if let Ok((bar, over, _, high)) = self.desktop.bounds(STATUS_ID)
+                && (bar, over) == (area.x, area.y)
+                && y >= over + high as i32
+            {
+                top = over + high as i32;
+            }
+            Some((area.x, top, area.x + area.w as i32, area.y + area.h as i32))
+        }
+
         /// What is behind all windows: a plain ground, or WolfOS's own land
         /// on every screen.
         #[inline(never)]
@@ -3543,7 +3560,7 @@ pub mod desk {
                     if painter.covers(x - more, y - more, width + 2 * more as u32, height + 2 * more as u32) != Covers::Nothing
                         && painter.covers_round(x, y, width, height, style.corner()) != Covers::All
                     {
-                        window_frame::shadow(painter, (x, y, width, height), style);
+                        window_frame::shadow(painter, (x, y, width, height), self.shadow_room((x, y, width, height)), style);
                     }
                 }
                 if painter.covers(x, y, width, height) != Covers::Nothing {
@@ -4162,7 +4179,7 @@ pub mod desk {
             self.desktop.move_to(VIEW_ID, x, top)?;
             self.desktop.set_hidden(VIEW_ID, false)?;
             self.desktop.focus(VIEW_ID)?;
-            self.desktop.raise(TASKBAR_ID)?;
+            self.desktop.raise_all(&[TASKBAR_ID])?;
             self.helper.view = Some(View { from, chosen: from, held: None, over: None, on, naming: None, shown: None });
             self.view_settle()
         }
@@ -5969,7 +5986,7 @@ pub mod desk {
             let at = if below > last { top - h0 - 2 } else { below };
             self.desktop.move_to(INPUT_ID, left.clamp(wx, (wx + ww as i32 - w0).max(wx)), at.clamp(wy, last))?;
             self.desktop.set_hidden(INPUT_ID, false)?;
-            self.desktop.raise(INPUT_ID)?;
+            self.desktop.raise_all(&[INPUT_ID])?;
             Ok(())
         }
 
@@ -6036,30 +6053,29 @@ pub mod desk {
         }
 
         fn focus_app(&mut self, app: u32) -> Result<(), DeskError> {
-            self.desktop.focus(app)?;
+            self.desktop.give_keys(app)?;
             self.raise(app)
         }
 
         /// Bring an application to the top with its frame right below it;
         /// the taskbar stays above every window.
         fn raise(&mut self, app: u32) -> Result<(), DeskError> {
-            self.desktop.raise(app + FRAME)?;
-            self.desktop.raise(app)?;
+            self.desktop.raise_all(&[app + FRAME, app])?;
             self.raise_bars()
         }
 
         /// What stays above every window.
         fn raise_bars(&mut self) -> Result<(), DeskError> {
             if self.setup.ease.reader {
-                self.desktop.raise(CAPTION_ID)?;
+                self.desktop.raise_all(&[CAPTION_ID])?;
             }
             if self.helper.boarded {
-                self.desktop.raise(BOARD_ID)?;
+                self.desktop.raise_all(&[BOARD_ID])?;
             }
-            self.desktop.raise(TASKBAR_ID)?;
+            self.desktop.raise_all(&[TASKBAR_ID])?;
             // Nothing of a program's may lie over a question about one.
             if self.helper.shown_question.is_some() {
-                self.desktop.raise(QUESTION_ID)?;
+                self.desktop.raise_all(&[QUESTION_ID])?;
             }
             Ok(())
         }
@@ -6702,7 +6718,7 @@ pub mod desk {
             self.show_launcher()?;
             let from = self.focused();
             self.desktop.set_hidden(LAUNCHER_ID, false)?;
-            self.desktop.raise(LAUNCHER_ID)?;
+            self.desktop.raise_all(&[LAUNCHER_ID])?;
             self.desktop.focus(LAUNCHER_ID)?;
             self.launched_from = Some(from);
             Ok(())
@@ -8184,7 +8200,7 @@ pub mod desk {
                 self.desktop.resize_painted(id, w, h)?;
                 self.desktop.move_to(id, x, y)?;
                 self.desktop.set_hidden(id, false)?;
-                self.desktop.raise(id)?;
+                self.desktop.raise_all(&[id])?;
             }
             Ok(())
         }
@@ -8250,7 +8266,7 @@ pub mod desk {
             self.desktop.resize_painted(id, w, h)?;
             self.desktop.move_to(id, x, y)?;
             self.desktop.set_hidden(id, false)?;
-            Ok(self.desktop.raise(id)?)
+            Ok(self.desktop.raise_all(&[id])?)
         }
 
         /// Nothing is on its way any more: what it stood for is seen.
@@ -8387,9 +8403,14 @@ pub mod desk {
                 }
             }
             for app in APPS {
-                if self.active.is_none() || self.active == Some(app) || now == Some(app) {
-                    let (_, _, width, height) = self.desktop.bounds(app + FRAME)?;
+                let (_, _, width, height) = self.desktop.bounds(app + FRAME)?;
+                if self.active.is_none() {
                     self.desktop.changed(app + FRAME, Rect { x: 0, y: 0, width, height })?;
+                } else if self.active == Some(app) || now == Some(app) {
+                    // What is in the frame stays as it is.
+                    for (x, y, width, height) in window_frame::around(width, height) {
+                        self.desktop.changed(app + FRAME, Rect { x, y, width, height })?;
+                    }
                 }
             }
             self.active = now;
@@ -9266,7 +9287,7 @@ pub mod desk {
             self.helper.shown_question = first.map(|number| Shown { number, since: self.now, yes: false, from });
             self.desktop.set_hidden(QUESTION_ID, first.is_none())?;
             if first.is_some() {
-                self.desktop.raise(QUESTION_ID)?;
+                self.desktop.raise_all(&[QUESTION_ID])?;
             }
             self.show_question()
         }

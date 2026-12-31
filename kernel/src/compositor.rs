@@ -880,6 +880,30 @@ impl<'a, const N: usize> Compositor<'a, N> {
         Ok(())
     }
 
+    /// Bring windows to the top, the last of them topmost, that stand above
+    /// each other in this order already. Only where another one was over
+    /// them, or over what their shadows fall on, does a pixel change.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn raise_all(&mut self, ids: &[u32]) -> Result<(), Error> {
+        for &id in ids {
+            self.find(id)?;
+        }
+        for &id in ids {
+            let index = self.find(id)?;
+            let area = Area::seen(self.window(index));
+            let shown = !self.window(index).hidden;
+            for above in index + 1..self.count {
+                let other = self.window(above);
+                if shown && !other.hidden && !ids.contains(&other.id) {
+                    let over = area.intersect(Area::seen(other));
+                    self.damage(over);
+                }
+            }
+            self.stack[index..self.count].rotate_left(1);
+        }
+        Ok(())
+    }
+
     /// The window's pixels in `part` (window coordinates) have changed.
     #[cfg(any(
         test,
@@ -994,6 +1018,16 @@ impl<'a, const N: usize> Compositor<'a, N> {
             return Err(Error::Hidden);
         }
         self.raise(id)?;
+        self.focus = Some(id);
+        Ok(())
+    }
+
+    /// Give a window the keyboard where it stands.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn give_keys(&mut self, id: u32) -> Result<(), Error> {
+        if self.hidden(id)? {
+            return Err(Error::Hidden);
+        }
         self.focus = Some(id);
         Ok(())
     }
@@ -1582,7 +1616,8 @@ mod tests {
                     let within: &[u32] = if id == 1 { &[5] } else { &[] };
                     let _ = match rng.range(0, 9) {
                         0 => c.move_to(id, rng.range(-20, W as i32), rng.range(-20, H as i32)),
-                        1 => c.raise(id).and_then(|()| if id == 1 { c.raise(5) } else { Ok(()) }),
+                        1 if id == 1 => c.raise_all(&[1, 5]),
+                        1 => c.raise_all(&[id]),
                         2 => c.set_hidden(id, rng.range(0, 1) == 0),
                         _ => c.slide(id, within, by),
                     };

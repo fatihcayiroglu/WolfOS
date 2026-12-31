@@ -89,6 +89,10 @@ pub struct Dress {
 /// below the content, and what a resizable one is held by.
 pub const GRIP: u32 = 6;
 
+/// No corner of a frame is rounder than this.
+#[cfg(any(test, wolfos_desktop))]
+const ROUND: u32 = 10;
+
 /// The frame's size around content of `width` x `height`.
 pub const fn outer(width: u32, height: u32) -> (u32, u32) {
     (width + 2 * BORDER, height + TITLE_H + GRIP)
@@ -102,6 +106,16 @@ pub const fn outer_resizable(width: u32, height: u32) -> (u32, u32) {
 /// The content size inside a resizable frame of `width` x `height`.
 pub const fn inner_resizable(width: u32, height: u32) -> (u32, u32) {
     (width.saturating_sub(2 * BORDER), height.saturating_sub(TITLE_H + GRIP))
+}
+
+/// A frame without its content, each part as its left, top, width and height:
+/// the title, both edges and the foot, as high as its corners are round: they
+/// reach over the content.
+#[cfg(any(test, wolfos_desktop))]
+pub fn around(width: u32, height: u32) -> [(u32, u32, u32, u32); 4] {
+    let foot = height.saturating_sub(ROUND);
+    let sides = foot.saturating_sub(TITLE_H);
+    [(0, 0, width, TITLE_H.min(height)), (0, TITLE_H, BORDER, sides), (width.saturating_sub(BORDER), TITLE_H, BORDER, sides), (0, foot, width, height - foot)]
 }
 
 /// Where the content sits inside its frame.
@@ -297,11 +311,17 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, height: u32, title: &[u8
     Some(())
 }
 
-/// Draw a window's shadow around it, on what is behind.
-pub fn shadow(painter: &mut Painter<'_, '_>, (x, y, width, height): (i32, i32, u32, u32), style: Style) {
+/// Draw a window's shadow around it, on what is behind, and nothing of it
+/// outside of `room`, a left, a top, a right and a foot: neither on the bar
+/// at the top, which does not lie under the windows, nor on another screen.
+pub fn shadow(painter: &mut Painter<'_, '_>, (x, y, width, height): (i32, i32, u32, u32), room: Option<(i32, i32, i32, i32)>, style: Style) {
     let (reach, down) = SHADOW;
     let more = wolfos_model::theme::SHADOW_REACH;
-    painter.enter(x - more as i32, y - more as i32, width + 2 * more, height + 2 * more);
+    let (left, top) = (x - more as i32, y - more as i32);
+    let (right, foot) = (left + (width + 2 * more) as i32, top + (height + 2 * more) as i32);
+    let (x0, y0, x1, y1) = room.map_or((left, top, right, foot), |room| (left.max(room.0), top.max(room.1), right.min(room.2), foot.min(room.3)));
+    painter.enter(x0, y0, (x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32);
+    painter.start_at(left, top);
     painter.shadow(more as i32, more as i32, width, height, style.corner(), (reach, down, style.tokens().shadow));
 }
 
@@ -381,6 +401,31 @@ mod tests {
 
     fn at(p: &[u32], x: u32, y: u32) -> u32 {
         p[(y * W + x) as usize]
+    }
+
+    #[test]
+    fn the_focus_changes_nothing_but_the_parts_around_the_content() {
+        for (width, height) in [(W, H), (200, 120), (90, 40)] {
+            let look = |focused| {
+                let mut p = vec![0; (width * height) as usize];
+                picture(&mut p, width, height, width, |painter| {
+                    paint(painter, width, height, b"Title", (focused, Style::default()), (true, Dress::default()))?;
+                    // The content goes over the frame, and the edge over that.
+                    painter.fill(BORDER as i32, TITLE_H as i32, width - 2 * BORDER, height - TITLE_H - GRIP, 0xff12_3456);
+                    edge(painter, width, height, (focused, Style::default()));
+                    Some(())
+                })
+                .unwrap();
+                p
+            };
+            let (on, off) = (look(true), look(false));
+            for (n, (on, off)) in on.iter().zip(&off).enumerate() {
+                let (x, y) = (n as u32 % width, n as u32 / width);
+                let within = around(width, height).iter().any(|&(left, top, w, h)| (left..left + w).contains(&x) && (top..top + h).contains(&y));
+                assert!(on == off || within, "{x} {y} of {width}x{height}");
+            }
+            assert_ne!(on, off);
+        }
     }
 
     #[test]
@@ -599,5 +644,28 @@ mod tests {
                 assert_eq!(at(&p, x, y), ACTIVE().title, "{x},{y}");
             }
         }
+    }
+
+    #[test]
+    fn a_shadow_stays_in_its_room() {
+        const GROUND: u32 = 0xff80_8080;
+        let look = |room| {
+            let mut p = vec![GROUND; 200 * 120];
+            picture(&mut p, 200, 120, 200, |painter| {
+                painter.clear(GROUND);
+                shadow(painter, (50, 40, 80, 40), room, Style::default());
+                Some(())
+            })
+            .unwrap();
+            p
+        };
+        let (free, kept) = (look(None), look(Some((40, 34, 140, 90))));
+        for (n, (&free, &kept)) in free.iter().zip(&kept).enumerate() {
+            let inside = (40..140).contains(&(n % 200)) && (34..90).contains(&(n / 200));
+            assert_eq!(kept, if inside { free } else { GROUND }, "{n}");
+        }
+        assert!(free[..34 * 200].iter().any(|&pixel| pixel != GROUND));
+        assert_eq!(look(Some((-50, -50, 500, 500))), free);
+        assert!(look(Some((150, 100, 90, 60))).iter().all(|&pixel| pixel == GROUND));
     }
 }
