@@ -665,6 +665,7 @@ fn value_of(object: Id, sorted: bool, depth: usize) -> Option<Value> {
         return Some(match number::number(object) {
             number::Number::Truth(is) => Value::Truth(is),
             number::Number::Real(value, _) if !value.is_finite() => return None,
+            number::Number::Decimal(None) => return None,
             _ => Value::Number(text::shown(send!(object, "stringValue"))),
         });
     }

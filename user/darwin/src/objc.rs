@@ -171,7 +171,7 @@ macro_rules! kinds {
 kinds! {
     (): "v"; bool: "B"; i8: "c"; u8: "C"; i16: "s"; u16: "S"; i32: "i"; u32: "I"; i64: "q"; u64: "Q"; isize: "q"; usize: "Q"; f32: "f"; f64: "d"; char: "I";
     wolfos_cocoa::shape::Point: "{CGPoint=dd}"; wolfos_cocoa::shape::Size: "{CGSize=dd}"; wolfos_cocoa::shape::Rect: "{CGRect={CGPoint=dd}{CGSize=dd}}";
-    wolfos_cocoa::shape::Matrix: "{CGAffineTransform=dddddd}"; crate::found::Range: "{_NSRange=QQ}";
+    wolfos_cocoa::shape::Matrix: "{CGAffineTransform=dddddd}"; crate::found::Range: "{_NSRange=QQ}"; wolfos_macho::decimal::Raw: "{?=b8b4b1b1b18[8S]}";
 }
 // A name is written so; what else is only looked at is taken for one, which does no harm.
 impl<T> Kind for *const T {

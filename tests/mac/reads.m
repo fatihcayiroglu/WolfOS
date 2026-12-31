@@ -1,0 +1,274 @@
+/* What programs read: patterns, JSON, addresses, letters and numbers (ADR-0584). Ends with 62. */
+#include "foundation.h"
+
+#define MUST(what) do { if (!(what)) { printf("reads: line %d: %s (errno %d)\n", __LINE__, #what, errno); exit(__LINE__ & 0x7f ? __LINE__ & 0x7f : 1); } } while (0)
+#define SAME(a, b) [(a) isEqual:(b)]
+#define ALL(text) NSMakeRange(0, [(text) length])
+#define IS(range, a, b) ({ NSRange here = (range); here.location == (NSUInteger)(a) && here.length == (NSUInteger)(b); })
+#define NOWHERE 0x7fffffffffffffffUL
+#define OWN(object) [(object) autorelease]
+@interface NSArray (Here)
+- (id)lastObject;
+@end
+@interface NSMutableArray (Here)
++ (id)array;
+@end
+@interface NSNumber (Here)
+- (unsigned long long)unsignedLongLongValue;
+@end
+
+@interface NSCharacterSet : NSObject
++ (NSCharacterSet *)characterSetWithCharactersInString:(NSString *)all;
++ (NSCharacterSet *)letterCharacterSet;
++ (NSCharacterSet *)URLQueryAllowedCharacterSet;
++ (NSCharacterSet *)characterSetWithBitmapRepresentation:(NSData *)bits;
+- (NSData *)bitmapRepresentation;
+- (BOOL)longCharacterIsMember:(unsigned)letter;
+@end
+@interface NSData (Here)
+- (id)initWithBase64EncodedString:(NSString *)text options:(NSUInteger)how;
+- (NSString *)base64EncodedStringWithOptions:(NSUInteger)how;
+- (NSRange)rangeOfData:(NSData *)what options:(NSUInteger)how range:(NSRange)range;
+@end
+@interface NSString (Here)
+- (NSData *)dataUsingEncoding:(NSUInteger)encoding;
+- (id)initWithData:(NSData *)data encoding:(NSUInteger)encoding;
+- (NSRange)rangeOfString:(NSString *)what options:(NSUInteger)how;
+- (NSString *)stringByReplacingOccurrencesOfString:(NSString *)what withString:(NSString *)by options:(NSUInteger)how range:(NSRange)range;
+- (NSString *)stringByFoldingWithOptions:(NSUInteger)how locale:(id)locale;
+- (BOOL)localizedStandardContainsString:(NSString *)what;
+- (NSRange)lineRangeForRange:(NSRange)range;
+- (void)getLineStart:(NSUInteger *)from end:(NSUInteger *)end contentsEnd:(NSUInteger *)says forRange:(NSRange)range;
+- (void)enumerateLinesUsingBlock:(void (^)(NSString *, BOOL *))what;
+- (void)enumerateSubstringsInRange:(NSRange)range options:(NSUInteger)how usingBlock:(void (^)(NSString *, NSRange, NSRange, BOOL *))what;
+- (NSString *)commonPrefixWithString:(NSString *)other options:(NSUInteger)how;
+- (NSString *)stringByAddingPercentEncodingWithAllowedCharacters:(NSCharacterSet *)set;
+- (NSString *)stringByRemovingPercentEncoding;
+- (NSRange)rangeOfComposedCharacterSequenceAtIndex:(NSUInteger)at;
+@end
+@interface NSError : NSObject
+- (NSInteger)code;
+- (NSString *)domain;
+@end
+@class NSURL;
+@interface NSURL : NSObject
++ (id)URLWithString:(NSString *)text;
++ (id)URLWithString:(NSString *)text relativeToURL:(NSURL *)base;
++ (id)fileURLWithPath:(NSString *)path;
++ (id)fileURLWithPath:(NSString *)path isDirectory:(BOOL)is;
+- (NSString *)absoluteString; - (NSString *)relativeString; - (NSString *)path; - (NSString *)host; - (NSString *)user; - (NSString *)password; - (NSString *)query; - (NSString *)fragment; - (NSString *)scheme;
+- (NSNumber *)port;
+- (NSURL *)baseURL; - (NSURL *)absoluteURL; - (NSURL *)URLByDeletingLastPathComponent; - (NSURL *)URLByDeletingPathExtension; - (NSURL *)standardizedURL;
+- (NSURL *)URLByAppendingPathComponent:(NSString *)part; - (NSURL *)URLByAppendingPathExtension:(NSString *)part;
+- (NSString *)lastPathComponent; - (NSString *)pathExtension; - (NSArray *)pathComponents; - (BOOL)hasDirectoryPath; - (BOOL)isFileURL;
+@end
+@interface NSURLQueryItem : NSObject
++ (id)queryItemWithName:(NSString *)name value:(NSString *)value;
+- (NSString *)name; - (NSString *)value;
+@end
+@interface NSURLComponents : NSObject
++ (id)componentsWithString:(NSString *)text;
+@property(copy) NSString *scheme, *host, *path, *query, *percentEncodedQuery;
+@property(copy) NSArray *queryItems;
+@property(copy) NSNumber *port;
+- (NSURL *)URL; - (NSString *)string; - (NSRange)rangeOfHost;
+@end
+@interface NSTextCheckingResult : NSObject
+- (NSRange)range; - (NSRange)rangeAtIndex:(NSUInteger)n; - (NSUInteger)numberOfRanges; - (NSRange)rangeWithName:(NSString *)name;
+@end
+@interface NSRegularExpression : NSObject
++ (id)regularExpressionWithPattern:(NSString *)pattern options:(NSUInteger)how error:(NSError **)why;
++ (NSString *)escapedPatternForString:(NSString *)text;
+- (NSArray *)matchesInString:(NSString *)text options:(NSUInteger)how range:(NSRange)range;
+- (NSTextCheckingResult *)firstMatchInString:(NSString *)text options:(NSUInteger)how range:(NSRange)range;
+- (NSUInteger)numberOfMatchesInString:(NSString *)text options:(NSUInteger)how range:(NSRange)range;
+- (NSString *)stringByReplacingMatchesInString:(NSString *)text options:(NSUInteger)how range:(NSRange)range withTemplate:(NSString *)by;
+- (void)enumerateMatchesInString:(NSString *)text options:(NSUInteger)how range:(NSRange)range usingBlock:(void (^)(NSTextCheckingResult *, NSUInteger, BOOL *))what;
+- (NSUInteger)numberOfCaptureGroups;
+@end
+@interface NSJSONSerialization : NSObject
++ (id)JSONObjectWithData:(NSData *)data options:(NSUInteger)how error:(NSError **)why;
++ (NSData *)dataWithJSONObject:(id)object options:(NSUInteger)how error:(NSError **)why;
++ (BOOL)isValidJSONObject:(id)object;
+@end
+@interface NSNull : NSObject
++ (NSNull *)null;
+@end
+typedef struct { unsigned about; unsigned short parts[8]; } NSDecimal;
+NSUInteger NSDecimalAdd(NSDecimal *, const NSDecimal *, const NSDecimal *, NSUInteger), NSDecimalDivide(NSDecimal *, const NSDecimal *, const NSDecimal *, NSUInteger), NSDecimalNormalize(NSDecimal *, NSDecimal *, NSUInteger);
+void NSDecimalRound(NSDecimal *, const NSDecimal *, NSInteger, NSUInteger);
+NSInteger NSDecimalCompare(const NSDecimal *, const NSDecimal *);
+NSString *NSDecimalString(const NSDecimal *, id);
+extern NSString *const NSDecimalNumberDivideByZeroException;
+@interface NSNumber (Decimal)
+- (NSDecimal)decimalValue;
+- (NSString *)stringValue;
+@end
+@interface NSValue (Here)
++ (id)valueWithBytes:(const void *)bytes objCType:(const char *)kind;
+- (void)getValue:(void *)to;
+@end
+@interface NSDecimalNumber : NSNumber
++ (NSDecimalNumber *)decimalNumberWithString:(NSString *)text;
++ (NSDecimalNumber *)decimalNumberWithDecimal:(NSDecimal)value;
++ (NSDecimalNumber *)decimalNumberWithMantissa:(unsigned long long)digits exponent:(short)power isNegative:(BOOL)minus;
++ (NSDecimalNumber *)notANumber;
+- (NSDecimalNumber *)decimalNumberByAdding:(NSDecimalNumber *)other;
+- (NSDecimalNumber *)decimalNumberByDividingBy:(NSDecimalNumber *)other;
+- (NSDecimalNumber *)decimalNumberByDividingBy:(NSDecimalNumber *)other withBehavior:(id)how;
+- (NSDecimalNumber *)decimalNumberByRaisingToPower:(NSUInteger)to;
+- (NSInteger)compare:(NSNumber *)other;
+@end
+@interface NSDecimalNumberHandler : NSObject
++ (id)decimalNumberHandlerWithRoundingMode:(NSUInteger)how scale:(short)places raiseOnExactness:(BOOL)exact raiseOnOverflow:(BOOL)big raiseOnUnderflow:(BOOL)small raiseOnDivideByZero:(BOOL)zero;
+@end
+@interface NSScanner : NSObject
++ (id)scannerWithString:(NSString *)text;
+- (void)setCharactersToBeSkipped:(NSCharacterSet *)set;
+- (BOOL)scanString:(NSString *)what intoString:(NSString **)to; - (BOOL)scanUpToString:(NSString *)what intoString:(NSString **)to; - (BOOL)scanCharactersFromSet:(NSCharacterSet *)set intoString:(NSString **)to;
+- (BOOL)scanInt:(int *)to; - (BOOL)scanDouble:(double *)to; - (BOOL)scanHexInt:(unsigned *)to; - (BOOL)scanLongLong:(long long *)to;
+- (BOOL)isAtEnd; - (NSUInteger)scanLocation;
+@end
+@interface NSAutoreleasePool : NSObject
+- (void)drain;
+@end
+
+static void patterns(void)
+{
+    NSError *why = nil;
+    NSString *text = @"Akela led 12 wolves; Grey led 7. 🐺 Raksha led 3";
+    NSRegularExpression *led = [NSRegularExpression regularExpressionWithPattern:@"(?<who>\\p{Lu}\\w+) led (\\d+)(x)?" options:0 error:&why];
+    MUST(led && !why && [led numberOfCaptureGroups] == 3 && [led numberOfMatchesInString:text options:0 range:ALL(text)] == 3);
+    NSTextCheckingResult *last = [[led matchesInString:text options:0 range:ALL(text)] lastObject];
+    MUST(SAME([text substringWithRange:[last range]], @"Raksha led 3") && SAME([text substringWithRange:[last rangeWithName:@"who"]], @"Raksha"));
+    MUST([last numberOfRanges] == 4 && [last rangeAtIndex:3].location == NOWHERE);
+    MUST(SAME([led stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0, 20) withTemplate:@"$2 of ${who}"], @"12 of Akela wolves; Grey led 7. 🐺 Raksha led 3"));
+    __block int count = 0;
+    [led enumerateMatchesInString:text options:0 range:ALL(text) usingBlock:^(NSTextCheckingResult *one, NSUInteger how, BOOL *stop) { count += [one range].length && !how; *stop = count == 2; }];
+    MUST(count == 2 && ![led firstMatchInString:@"nobody" options:0 range:NSMakeRange(0, 6)]);
+    MUST(![NSRegularExpression regularExpressionWithPattern:@"(den" options:0 error:&why] && [why code] == 2048);
+    NSRegularExpression *plain = [NSRegularExpression regularExpressionWithPattern:[NSRegularExpression escapedPatternForString:@"a.b(c)"] options:1 error:NULL];
+    MUST([plain numberOfMatchesInString:@"A.B(C) axb(c)" options:0 range:NSMakeRange(0, 13)] == 1);
+    MUST(IS([text rangeOfString:@"[0-9]+" options:1024], 10, 2) && IS([text rangeOfString:@"GREY" options:1], 21, 4));
+    MUST(SAME([@"a1b22" stringByReplacingOccurrencesOfString:@"([0-9])" withString:@"<$1>" options:1024 range:NSMakeRange(0, 5)], @"a<1>b<2><2>"));
+}
+static NSString *json(id object, NSUInteger how)
+{
+    return OWN([[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:object options:how error:NULL] encoding:4]);
+}
+static void trees(void)
+{
+    NSError *why = nil;
+    NSString *text = @"{\"name\":\"Çiğ\\u0021\",\"big\":18446744073709551615,\"real\":-1.5e2,\"is\":true,\"none\":null,\"all\":[1,{\"a\":[]}]}";
+    id tree = [NSJSONSerialization JSONObjectWithData:[text dataUsingEncoding:4] options:1 error:&why];
+    MUST(tree && SAME(tree[@"name"], @"Çiğ!") && [tree[@"big"] unsignedLongLongValue] == ~0ULL && [tree[@"real"] doubleValue] == -150 && tree[@"none"] == [NSNull null]);
+    [tree[@"all"] addObject:@2];
+    MUST(SAME(json(tree, 2), @"{\"all\":[1,{\"a\":[]},2],\"big\":18446744073709551615,\"is\":true,\"name\":\"Çiğ!\",\"none\":null,\"real\":-150}"));
+    MUST(SAME(json(@[@{@"a/b": @YES}], 1 | 8), @"[\n  {\n    \"a/b\" : true\n  }\n]"));
+    MUST(![NSJSONSerialization JSONObjectWithData:[@"{\"a\":}" dataUsingEncoding:4] options:0 error:&why] && [why code] == 3840);
+    MUST(![NSJSONSerialization isValidJSONObject:@{@1: @2}] && ![NSJSONSerialization isValidJSONObject:@[[NSObject class]]] && [NSJSONSerialization isValidJSONObject:@[]]);
+    MUST(SAME([NSJSONSerialization JSONObjectWithData:[@" 7" dataUsingEncoding:10] options:4 error:NULL], @7));
+}
+static void addresses(void)
+{
+    NSURL *all = [NSURL URLWithString:@"https://grey:ho%20wl@den.org:8080/a/b%20c.txt?x=1&y#top"];
+    MUST(SAME([all host], @"den.org") && SAME([all user], @"grey") && SAME([all password], @"ho wl") && [[all port] intValue] == 8080 && SAME([all path], @"/a/b c.txt"));
+    MUST(SAME([all query], @"x=1&y") && SAME([all fragment], @"top") && SAME([all lastPathComponent], @"b c.txt") && SAME([all pathExtension], @"txt") && ![all isFileURL]);
+    MUST(SAME([[all URLByDeletingLastPathComponent] absoluteString], @"https://grey:ho%20wl@den.org:8080/a/?x=1&y#top"));
+    MUST(![NSURL URLWithString:@"no good"] && ![[NSURL URLWithString:@"a"] scheme]);
+    NSURL *part = [NSURL URLWithString:@"../c?z" relativeToURL:[NSURL URLWithString:@"http://den.org/a/b/d"]];
+    MUST(SAME([part absoluteString], @"http://den.org/a/c?z") && SAME([part relativeString], @"../c?z") && [part baseURL] && ![[part absoluteURL] baseURL]);
+    NSURL *file = [NSURL fileURLWithPath:@"/pack/çığ 1.txt"];
+    MUST(SAME([file absoluteString], @"file:///pack/%C3%A7%C4%B1%C4%9F%201.txt") && SAME([file path], @"/pack/çığ 1.txt") && [[file pathComponents] count] == 3);
+    MUST(SAME([[file URLByDeletingPathExtension] path], @"/pack/çığ 1") && SAME([[[file URLByDeletingPathExtension] URLByAppendingPathExtension:@"md"] lastPathComponent], @"çığ 1.md"));
+    NSURL *folder = [NSURL fileURLWithPath:@"/pack" isDirectory:YES];
+    MUST([folder hasDirectoryPath] && SAME([folder absoluteString], @"file:///pack/") && SAME([folder path], @"/pack") && SAME([[folder URLByAppendingPathComponent:@"a b"] absoluteString], @"file:///pack/a%20b"));
+    MUST(SAME([[[NSURL URLWithString:@"file:///a/./b/../c"] standardizedURL] path], @"/a/c"));
+
+    NSURLComponents *parts = [NSURLComponents componentsWithString:@"https://den.org/a?q=1%262&r"];
+    MUST([parts.queryItems count] == 2 && SAME([parts.queryItems[0] value], @"1&2") && ![parts.queryItems[1] value] && IS([parts rangeOfHost], 8, 7));
+    parts.path = @"/ç d";
+    parts.queryItems = @[[NSURLQueryItem queryItemWithName:@"a b" value:@"c&d=é"]];
+    parts.port = @81;
+    MUST(SAME([parts string], @"https://den.org:81/%C3%A7%20d?a%20b=c%26d%3D%C3%A9"));
+    parts.path = @"none";
+    MUST(![parts URL] && ![parts string]);
+    MUST(SAME([@"a b&é" stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]], @"a%20b&%C3%A9") && SAME([@"a%20b" stringByRemovingPercentEncoding], @"a b") && ![@"%" stringByRemovingPercentEncoding]);
+}
+static void letters(void)
+{
+    NSString *text = @"one\r\ntwo three\n";
+    NSUInteger from, end, says;
+    [text getLineStart:&from end:&end contentsEnd:&says forRange:NSMakeRange(6, 0)];
+    MUST(from == 5 && end == 15 && says == 14 && IS([text lineRangeForRange:NSMakeRange(0, 6)], 0, 15));
+    __block int count = 0;
+    [text enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) { MUST(SAME(line, count++ ? @"two three" : @"one") && !*stop); }];
+    MUST(count == 2);
+    NSMutableArray *words = [NSMutableArray array];
+    [@"Don't howl, 狼!" enumerateSubstringsInRange:NSMakeRange(0, 13) options:3 usingBlock:^(NSString *word, NSRange at, NSRange around, BOOL *stop) {
+        MUST(at.length == [word length] && around.location <= at.location && !*stop);
+        [words addObject:word];
+    }];
+    MUST(SAME(words, (@[@"Don't", @"howl", @"狼"])));
+    __block int faces = 0;
+    [@"👩‍👩‍👧é🇹🇷" enumerateSubstringsInRange:ALL(@"👩‍👩‍👧é🇹🇷") options:2 | 256 | 512 usingBlock:^(NSString *none, NSRange at, NSRange around, BOOL *stop) { MUST(!none && at.length == around.length && !*stop); faces++; }];
+    MUST(faces == 3 && IS([@"👩‍👩‍👧é" rangeOfComposedCharacterSequenceAtIndex:3], 0, 8));
+    MUST(SAME([@"ÇİĞ Ａ" stringByFoldingWithOptions:1 | 128 | 256 locale:nil], @"cig a") && [@"Die Größe" localizedStandardContainsString:@"grosse"] == NO && [@"Le Café" localizedStandardContainsString:@"cafe"]);
+    MUST(SAME([@"wolfram" commonPrefixWithString:@"Wolves" options:1], @"wol"));
+
+    NSData *data = OWN([[NSData alloc] initWithBase64EncodedString:@"d29s\nZg==" options:1]);
+    MUST(SAME(data, [@"wolf" dataUsingEncoding:4]) && SAME([data base64EncodedStringWithOptions:0], @"d29sZg==") && ![[NSData alloc] initWithBase64EncodedString:@"d29s\nZg==" options:0]);
+    MUST(IS([data rangeOfData:[@"l" dataUsingEncoding:4] options:0 range:ALL(data)], 2, 1));
+    NSCharacterSet *some = [NSCharacterSet characterSetWithBitmapRepresentation:[[NSCharacterSet characterSetWithCharactersInString:@"wé狼"] bitmapRepresentation]];
+    MUST([some longCharacterIsMember:'w'] && [some longCharacterIsMember:0x72fc] && ![some longCharacterIsMember:'o']);
+
+    NSScanner *scan = [NSScanner scannerWithString:@"  width: 12.5px 0xFF -9999999999 end"];
+    NSString *found = nil;
+    double real;
+    unsigned hex;
+    int small;
+    MUST([scan scanString:@"WIDTH" intoString:&found] && SAME(found, @"width") && [scan scanString:@":" intoString:NULL] && [scan scanDouble:&real] && real == 12.5);
+    MUST(![scan scanInt:&small] && [scan scanCharactersFromSet:[NSCharacterSet letterCharacterSet] intoString:&found] && SAME(found, @"px") && [scan scanHexInt:&hex] && hex == 255);
+    MUST([scan scanInt:&small] && small == -2147483648 && [scan scanUpToString:@"!" intoString:&found] && SAME(found, @"end") && [scan isAtEnd]);
+}
+
+static void money(void)
+{
+#define N(text) [NSDecimalNumber decimalNumberWithString:text]
+    NSDecimalNumber *a = N(@"0.1"), *b = N(@"0.2"), *zero = N(@"0");
+    MUST(SAME([[a decimalNumberByAdding:b] stringValue], @"0.3") && SAME([a decimalNumberByAdding:b], N(@"0.30")) && [a compare:b] == -1 && [a compare:@0] == 1);
+    MUST(SAME([[N(@"1.05") decimalNumberByRaisingToPower:10] stringValue], @"1.62889462677744140625") && [N(@"12.75") intValue] == 12 && [N(@"12.75") doubleValue] == 12.75 && [N(@"9007199254740993") unsignedLongLongValue] == 9007199254740993);
+    MUST(SAME([[NSDecimalNumber decimalNumberWithMantissa:1999 exponent:-2 isNegative:YES] stringValue], @"-19.99") && SAME([N(@"wolf") stringValue], @"NaN") && SAME([[NSDecimalNumber notANumber] decimalNumberByAdding:a], N(@"x")));
+    id cents = [NSDecimalNumberHandler decimalNumberHandlerWithRoundingMode:0 scale:2 raiseOnExactness:NO raiseOnOverflow:NO raiseOnUnderflow:NO raiseOnDivideByZero:NO];
+    MUST(SAME([[N(@"20") decimalNumberByDividingBy:N(@"3") withBehavior:cents] stringValue], @"6.67") && SAME([[a decimalNumberByDividingBy:zero withBehavior:cents] stringValue], @"NaN"));
+    BOOL is = NO;
+    @try {
+        [a decimalNumberByDividingBy:zero];
+    } @catch (NSException *why) {
+        is = SAME([why name], NSDecimalNumberDivideByZeroException);
+    }
+    MUST(is);
+    NSDecimal one = [@7 decimalValue], two = [@-0.5 decimalValue], out;
+    MUST(NSDecimalAdd(&out, &one, &two, 0) == 0 && SAME(NSDecimalString(&out, nil), @"6.5") && NSDecimalCompare(&out, &one) == -1);
+    struct { NSDecimal value; char after; } kept = { .after = 'w' };
+    typedef struct { unsigned power : 8, count : 4, minus : 1, compact : 1, rest : 18; unsigned short parts[8]; } fields;
+    MUST(sizeof(fields) == 20 && strcmp(@encode(fields), "{?=b8b4b1b1b18[8S]}") == 0);
+    [[NSValue valueWithBytes:&out objCType:@encode(fields)] getValue:&kept];
+    MUST(NSDecimalCompare(&kept.value, &out) == 0 && kept.after == 'w');
+    NSDecimalRound(&out, &out, 0, 3);
+    MUST(SAME(NSDecimalString(&out, nil), @"6") && NSDecimalNormalize(&out, &two, 0) == 0 && out.parts[0] == 60 && SAME([[NSDecimalNumber decimalNumberWithDecimal:two] stringValue], @"-0.5"));
+    MUST(NSDecimalDivide(&out, &one, &two, 0) == 0 && SAME(NSDecimalString(&out, nil), @"-14") && SAME(json(@[a, @1], 0), @"[0.1,1]"));
+}
+
+int main(void)
+{
+    NSAutoreleasePool *pool = [NSAutoreleasePool new];
+    patterns();
+    trees();
+    addresses();
+    letters();
+    money();
+    [pool drain];
+    printf("reads: all is as it should be\n");
+    return 62;
+}

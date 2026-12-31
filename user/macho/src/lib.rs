@@ -12,6 +12,7 @@ extern crate std;
 pub mod abi;
 pub mod address;
 pub mod date;
+pub mod decimal;
 pub mod fix;
 pub mod image;
 pub mod json;
