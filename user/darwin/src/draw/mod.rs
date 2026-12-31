@@ -18,7 +18,7 @@ use wolfos_cocoa::{
 use crate::{
     found::{self, list, number, text::shown},
     lock::Shared,
-    objc::{self, Id, Own, does, keeping, keeps, kept},
+    objc::{self, Id, Own, does, keeping, keeps, kept, send},
     raw::{get, maybe, put},
     sys::sys,
 };
@@ -106,7 +106,13 @@ impl Default for Context {
 }
 keeps!(Context);
 
+/// A context whose picture is painted elsewhere, and how large it is.
+#[derive(Default)]
+struct Layer(found::Held, Cell<Size>);
+keeps!(Layer);
+
 pub const CLASSES: &[Own] = &[
+    Own { name: "CGLayer", parent: "NSObject", keeps: keeping::<Layer>(), does: &[], class_does: &[] },
     Own { name: "__NSCFColor", parent: "NSObject", keeps: keeping::<Ink>(), does: does! { "isEqual:" same_ink; }, class_does: &[] },
     Own { name: "CGPath", parent: "NSObject", keeps: keeping::<Shape>(), does: &[], class_does: &[] },
     Own { name: "CGGradient", parent: "NSObject", keeps: keeping::<Run>(), does: &[], class_does: &[] },
@@ -390,6 +396,31 @@ fn lines(path: &mut Path, all: *const Point, count: usize) {
 extern "C" fn path_arc(path: Id, by: *const Matrix, x: f64, y: f64, radius: f64, from: f64, to: f64, clockwise: bool) {
     add_to(path, by, |path| path.arc(Point { x, y }, radius, from, to, clockwise));
 }
+extern "C" fn path_arc_to(path: Id, by: *const Matrix, ax: f64, ay: f64, x: f64, y: f64, radius: f64) {
+    // The circle is one before the matrix, so where the path is comes back through it.
+    let Some(back) = matrix(by).back() else { return };
+    if !path.is_null() {
+        let mut path = kept::<Shape>(path).0.borrow_mut();
+        let from = path.here();
+        let mut corner = Path::default();
+        if let Some(from) = from {
+            let from = back.of(from);
+            corner.go(from.x, from.y);
+        }
+        corner.arc_to(Point { x: ax, y: ay }, Point { x, y }, radius);
+        let steps = corner.moved(&matrix(by)).0;
+        path.0.extend(steps.into_iter().skip(usize::from(from.is_some())));
+    }
+}
+extern "C" fn path_arc_by(path: Id, by: *const Matrix, x: f64, y: f64, radius: f64, from: f64, turn: f64) {
+    add_to(path, by, |path| path.arc(Point { x, y }, radius, from, from + turn, turn < 0.));
+}
+extern "C" fn path_add_rects(path: Id, by: *const Matrix, all: *const Rect, count: usize) {
+    add_to(path, by, |path| rects(path, all, count));
+}
+fn rects(path: &mut Path, all: *const Rect, count: usize) {
+    (0..count).for_each(|n| path.rect(get(all.wrapping_add(n))));
+}
 extern "C" fn path_add(path: Id, by: *const Matrix, other: Id) {
     let other = path_of(other);
     if !path.is_null() {
@@ -449,6 +480,39 @@ struct Told {
     points: *const Point,
 }
 
+// Kept as tables, as property lists can have them.
+
+fn said(all: &[(&str, f64)]) -> Id {
+    let all: Vec<(Id, Id)> = all.iter().map(|&(name, value)| (found::text::make(name), found::number::real(value))).collect();
+    objc::retain(found::table::make(&all))
+}
+extern "C" fn point_said(p: Point) -> Id {
+    said(&[("X", p.x), ("Y", p.y)])
+}
+extern "C" fn size_said(size: Size) -> Id {
+    said(&[("Width", size.width), ("Height", size.height)])
+}
+extern "C" fn rect_said(r: Rect) -> Id {
+    said(&[("X", r.at.x), ("Y", r.at.y), ("Width", r.size.width), ("Height", r.size.height)])
+}
+fn read_said<const N: usize>(from: Id, names: [&str; N], to: *mut [f64; N]) -> bool {
+    let all = names.map(|name| found::table::get_value(from, name));
+    let is = all.iter().all(|&one| !one.is_null() && objc::is_kind(one, objc::class("NSNumber")));
+    if is {
+        put(to, all.map(|one| send!(one, "doubleValue"; f64)));
+    }
+    is
+}
+extern "C" fn point_read(from: Id, to: *mut [f64; 2]) -> bool {
+    read_said(from, ["X", "Y"], to)
+}
+extern "C" fn size_read(from: Id, to: *mut [f64; 2]) -> bool {
+    read_said(from, ["Width", "Height"], to)
+}
+extern "C" fn rect_read(from: Id, to: *mut [f64; 4]) -> bool {
+    read_said(from, ["X", "Y", "Width", "Height"], to)
+}
+
 // Colours.
 
 pub fn ink(colour: Colour) -> Id {
@@ -483,6 +547,15 @@ extern "C" fn space_named(name: Id) -> Id {
     let name = shown(name);
     space(if name.contains("Gray") { 1 } else if name.contains("CMYK") { 4 } else { 3 })
 }
+/// Whether it is of greys, of red, green and blue, or of inks.
+extern "C" fn space_model(object: Id) -> i32 {
+    [0, 0, 1, 1, 2][parts_of(object).min(4)]
+}
+/// None here goes by a table.
+extern "C" fn space_table_count(_: Id) -> usize {
+    0
+}
+extern "C" fn space_table(_: Id, _: *mut u8) {}
 extern "C" fn space_parts(object: Id) -> usize {
     parts_of(object)
 }
@@ -579,6 +652,19 @@ extern "C" fn image_cut(object: Id, r: Rect) -> Id {
     let Some(mut new) = Canvas::new(w, h).filter(|new| !new.pixels.is_empty()) else { return null_mut() };
     for (row, out) in new.pixels.chunks_exact_mut(w).enumerate() {
         out.copy_from_slice(&from.pixels[(y + row) * from.width + x..][..w]);
+    }
+    image(Rc::new(new))
+}
+/// A copy in which nothing is where each part of a colour is between the two it is given.
+extern "C" fn image_without(object: Id, limits: *const f64) -> Id {
+    let Some(from) = canvas_of(object) else { return null_mut() };
+    let limits: [f64; 6] = core::array::from_fn(|n| get(limits.wrapping_add(n)));
+    let mut new = (*from).clone();
+    for pixel in &mut new.pixels {
+        let [_, rgb @ ..] = pixel.to_be_bytes();
+        if rgb.iter().zip(limits.chunks_exact(2)).all(|(&part, limit)| (limit[0]..=limit[1]).contains(&f64::from(part))) {
+            *pixel = 0;
+        }
     }
     image(Rc::new(new))
 }
@@ -821,6 +907,23 @@ impl Context {
         let mask = cover(&path.moved(&now.by), false, self.reach(&now));
         self.put(&now, &mask, &Paint::Picture { from, back }, now.alpha * alpha);
     }
+    /// The same picture again and again, from `first` on all ways, over all that may be painted.
+    fn tiles(&self, from: &Canvas, first: Rect) {
+        let all = self.clip_bounds();
+        let count = |from: f64, to: f64, first: f64, long: f64| (libm::floor((from - first) / long), libm::ceil((to - first) / long));
+        let (left, right) = count(all.at.x, all.right(), first.at.x, first.size.width);
+        let (low, top) = count(all.at.y, all.top(), first.at.y, first.size.height);
+        // None of them is smaller than a part of a pixel that can be seen.
+        if !((right - left) * (top - low) <= 1e6) {
+            return;
+        }
+        for y in low as i64..top as i64 {
+            for x in left as i64..right as i64 {
+                let at = Point { x: first.at.x + x as f64 * first.size.width, y: first.at.y + y as f64 * first.size.height };
+                self.picture(from, Rect { at, size: first.size }, false, 1.);
+            }
+        }
+    }
     /// What was painted until now.
     pub fn seen(&self) -> Canvas {
         self.canvas.borrow().borrow().clone()
@@ -828,6 +931,30 @@ impl Context {
     fn take_path(&self) -> Path {
         self.path.take()
     }
+}
+
+impl Layer {
+    fn picture(&self) -> Canvas {
+        kept::<Context>(self.0.get()).seen()
+    }
+}
+extern "C" fn layer_new(_: Id, size: Size, _: Id) -> Id {
+    let (width, height) = (libm::ceil(size.width), libm::ceil(size.height));
+    if !(width >= 1. && height >= 1.) {
+        return null_mut();
+    }
+    let Some(canvas) = Canvas::new(width as usize, height as usize) else { return null_mut() };
+    let new = objc::create(objc::class("CGLayer"), 0);
+    let it = kept::<Layer>(new);
+    it.0.set(objc::autorelease(context_for(Rc::new(RefCell::new(canvas)))));
+    it.1.set(Size { width, height });
+    new
+}
+extern "C" fn layer_size(object: Id) -> Size {
+    kept::<Layer>(object).1.get()
+}
+extern "C" fn layer_context(object: Id) -> Id {
+    kept::<Layer>(object).0.get()
 }
 
 macro_rules! contexts {
@@ -855,6 +982,10 @@ contexts! {
     add_path(it, path: Id) { it.path.borrow_mut().add(&path_of(path), &Matrix::SAME); }
     curve(it, ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) { it.path.borrow_mut().curve(Point { x: ax, y: ay }, Point { x: bx, y: by }, Point { x, y }); }
     bow(it, ax: f64, ay: f64, x: f64, y: f64) { it.path.borrow_mut().bow(Point { x: ax, y: ay }, Point { x, y }); }
+    arc_to(it, ax: f64, ay: f64, x: f64, y: f64, radius: f64) { it.path.borrow_mut().arc_to(Point { x: ax, y: ay }, Point { x, y }, radius); }
+    add_rects(it, all: *const Rect, count: usize) { rects(&mut it.path.borrow_mut(), all, count); }
+    clip_rects(it, all: *const Rect, count: usize) { let mut path = Path::default(); rects(&mut path, all, count); it.clip_to(&path, false); }
+    fill_rects(it, all: *const Rect, count: usize) { let mut path = Path::default(); rects(&mut path, all, count); it.fill(&path, false); }
     arc(it, x: f64, y: f64, radius: f64, from: f64, to: f64, clockwise: i32) { it.path.borrow_mut().arc(Point { x, y }, radius, from, to, clockwise != 0); }
     fill(it) { let path = it.take_path(); it.fill(&path, false); }
     fill_odd(it) { let path = it.take_path(); it.fill(&path, true); }
@@ -912,6 +1043,9 @@ contexts! {
         it.colours(&kept::<Run>(colours).0.borrow(), Way::Circles(a, from, b, to), (on & 1 != 0, on & 2 != 0));
     }
     draw_image(it, r: Rect, image: Id) { if let Some(from) = canvas_of(image) { it.picture(&from, straight(r), false, 1.); } }
+    draw_tiles(it, r: Rect, image: Id) { if let Some(from) = canvas_of(image) { it.tiles(&from, straight(r)); } }
+    draw_layer(it, r: Rect, layer: Id) { if !layer.is_null() { it.picture(&kept::<Layer>(layer).picture(), straight(r), false, 1.); } }
+    draw_layer_at(it, at: Point, layer: Id) { if !layer.is_null() { it.picture(&kept::<Layer>(layer).picture(), Rect { at, size: kept::<Layer>(layer).1.get() }, false, 1.); } }
     flush(it) { it.give(); }
     set_shadow(it, by: Size, far: f64) { it.set_shade(by, far, Some(Colour::new(0., 0., 0., 1. / 3.))); }
     set_shadow_colour(it, by: Size, far: f64, colour: Id) { it.set_shade(by, far, (!colour.is_null()).then(|| colour_of(colour))); }
@@ -1041,18 +1175,24 @@ pub fn find_name(name: &str) -> Option<*const ()> {
             "CGPathCreateCopy" | "CGPathCreateMutableCopy" path_copy; "CGPathCreateCopyByTransformingPath" | "CGPathCreateMutableCopyByTransformingPath" path_copy_by;
             "CGPathMoveToPoint" path_go; "CGPathAddLineToPoint" path_line; "CGPathAddCurveToPoint" path_curve; "CGPathAddQuadCurveToPoint" path_bow; "CGPathCloseSubpath" path_close;
             "CGPathAddRect" path_add_rect; "CGPathAddEllipseInRect" path_add_oval; "CGPathAddRoundedRect" path_add_round; "CGPathAddLines" path_add_lines; "CGPathAddArc" path_arc; "CGPathAddPath" path_add;
+            "CGPathAddArcToPoint" path_arc_to; "CGPathAddRelativeArc" path_arc_by; "CGPathAddRects" path_add_rects;
             "CGPathIsEmpty" path_is_empty; "CGPathGetCurrentPoint" path_here; "CGPathGetBoundingBox" | "CGPathGetPathBoundingBox" path_bounds; "CGPathEqualToPath" path_same; "CGPathContainsPoint" path_has;
             "CGPathCreateCopyByDashingPath" path_dashed; "CGPathCreateCopyByStrokingPath" path_stroked; "CGPathApply" path_each;
             "CGColorCreate" ink_new; "CGColorCreateGenericRGB" | "CGColorCreateSRGB" ink_rgb; "CGColorCreateGenericGray" ink_grey; "CGColorCreateCopyWithAlpha" ink_alpha; "CGColorGetConstantColor" ink_named;
             "CGColorGetAlpha" ink_get_alpha; "CGColorGetComponents" ink_parts; "CGColorGetNumberOfComponents" ink_count; "CGColorGetColorSpace" ink_space; "CGColorEqualToColor" ink_same;
             "CGColorSpaceCreateDeviceRGB" space_rgb; "CGColorSpaceCreateDeviceGray" space_grey; "CGColorSpaceCreateDeviceCMYK" space_cmyk; "CGColorSpaceCreateWithName" space_named;
-            "CGColorSpaceGetNumberOfComponents" space_parts; "CGGradientCreateWithColorComponents" run_of_parts; "CGGradientCreateWithColors" run_of_colours;
-            "CGImageCreate" image_new; "CGImageGetWidth" image_width; "CGImageGetHeight" image_height; "CGImageCreateWithImageInRect" image_cut;
+            "CGColorSpaceGetNumberOfComponents" space_parts; "CGColorSpaceGetModel" space_model; "CGColorSpaceGetColorTableCount" space_table_count; "CGColorSpaceGetColorTable" space_table;
+            "CGGradientCreateWithColorComponents" run_of_parts; "CGGradientCreateWithColors" run_of_colours;
+            "CGImageCreate" image_new; "CGImageGetWidth" image_width; "CGImageGetHeight" image_height; "CGImageCreateWithImageInRect" image_cut; "CGImageCreateWithMaskingColors" image_without;
             "CGDataProviderCreateWithCFData" provider_of_data; "CGDataProviderCreateWithData" provider_of_bytes;
             "CGBitmapContextCreate" context_new; "CGBitmapContextCreateImage" make_image; "CGBitmapContextGetWidth" context_width; "CGBitmapContextGetHeight" context_height; "CGBitmapContextGetData" context_data;
             "CGContextSaveGState" save; "CGContextRestoreGState" restore; "CGContextTranslateCTM" move_by; "CGContextScaleCTM" scale_by; "CGContextRotateCTM" turn_by; "CGContextConcatCTM" concat;
             "CGContextGetCTM" get_matrix; "CGContextBeginPath" begin_path; "CGContextMoveToPoint" go; "CGContextAddLineToPoint" line; "CGContextClosePath" close; "CGContextAddRect" add_rect;
             "CGContextAddEllipseInRect" add_oval; "CGContextAddLines" add_lines; "CGContextAddPath" add_path; "CGContextAddCurveToPoint" curve; "CGContextAddQuadCurveToPoint" bow; "CGContextAddArc" arc;
+            "CGContextAddArcToPoint" arc_to; "CGContextAddRects" add_rects; "CGContextClipToRects" clip_rects; "CGContextFillRects" fill_rects; "CGContextDrawTiledImage" draw_tiles;
+            "CGLayerCreateWithContext" layer_new; "CGLayerGetSize" layer_size; "CGLayerGetContext" layer_context; "CGContextDrawLayerInRect" draw_layer; "CGContextDrawLayerAtPoint" draw_layer_at;
+            "CGPointCreateDictionaryRepresentation" point_said; "CGSizeCreateDictionaryRepresentation" size_said; "CGRectCreateDictionaryRepresentation" rect_said;
+            "CGPointMakeWithDictionaryRepresentation" point_read; "CGSizeMakeWithDictionaryRepresentation" size_read; "CGRectMakeWithDictionaryRepresentation" rect_read;
             "CGContextFillPath" fill; "CGContextEOFillPath" fill_odd; "CGContextStrokePath" stroke; "CGContextDrawPath" draw_path; "CGContextClip" clip; "CGContextEOClip" clip_odd; "CGContextClipToRect" clip_rect;
             "CGContextFillRect" fill_rect; "CGContextFillEllipseInRect" fill_oval; "CGContextStrokeRect" stroke_rect; "CGContextStrokeRectWithWidth" stroke_rect_wide; "CGContextStrokeEllipseInRect" stroke_oval;
             "CGContextStrokeLineSegments" stroke_pairs; "CGContextClearRect" clear_rect; "CGContextReplacePathWithStrokedPath" stroked_path;
@@ -1069,8 +1209,8 @@ pub fn find_name(name: &str) -> Option<*const ()> {
             "CGContextSetShadow" set_shadow; "CGContextSetShadowWithColor" set_shadow_colour; "CGContextBeginTransparencyLayer" begin_layer; "CGContextBeginTransparencyLayerWithRect" begin_layer_in;
             "CGContextEndTransparencyLayer" end_layer; "CGContextShowGlyphsAtPositions" letters::show_at; "CGContextShowGlyphsWithAdvances" letters::show_along; "CGContextShowGlyphs" letters::show_glyphs;
             "CGContextRelease" context_release; "CGMainDisplayID" main_screen; "CGDisplayBounds" screen_bounds;
-            "CGPathRetain" | "CGColorRetain" | "CGColorSpaceRetain" | "CGGradientRetain" | "CGImageRetain" | "CGContextRetain" | "CGDataProviderRetain" retain;
-            "CGPathRelease" | "CGColorRelease" | "CGColorSpaceRelease" | "CGGradientRelease" | "CGImageRelease" | "CGDataProviderRelease" release;
+            "CGPathRetain" | "CGColorRetain" | "CGColorSpaceRetain" | "CGGradientRetain" | "CGImageRetain" | "CGContextRetain" | "CGDataProviderRetain" | "CGLayerRetain" retain;
+            "CGPathRelease" | "CGColorRelease" | "CGColorSpaceRelease" | "CGGradientRelease" | "CGImageRelease" | "CGDataProviderRelease" | "CGLayerRelease" release;
         },
     })
 }
