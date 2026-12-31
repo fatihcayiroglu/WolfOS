@@ -504,6 +504,86 @@ static void gathered(void)
     MUST([[of(200, leap) measurementByConvertingToUnit:[NSUnitLength kilometers]] doubleValue] == 1);
 }
 
+typedef struct { double x, y; } point;
+typedef struct { double x, y, width, height; } rect;
+typedef struct context *context;
+context CGBitmapContextCreate(void *, size_t, size_t, size_t, size_t, void *, unsigned), CGLayerGetContext(void *);
+void *CGColorSpaceCreateDeviceRGB(void), *CGBitmapContextCreateImage(context), *CGLayerCreateWithContext(context, point, void *), *CGImageCreateWithMaskingColors(void *, const double *);
+int CGColorSpaceGetModel(void *);
+void CGContextSetRGBFillColor(context, double, double, double, double), CGContextFillRects(context, const rect *, size_t), CGContextClipToRects(context, const rect *, size_t), CGContextFillPath(context), CGContextFlush(context);
+void CGContextMoveToPoint(context, double, double), CGContextAddLineToPoint(context, double, double), CGContextAddArcToPoint(context, double, double, double, double, double), CGContextClearRect(context, rect);
+void CGContextDrawTiledImage(context, rect, void *), CGContextDrawLayerAtPoint(context, point, void *), CGContextDrawImage(context, rect, void *), CGContextSaveGState(context), CGContextRestoreGState(context), CGContextRelease(context), CGImageRelease(void *), CGLayerRelease(void *);
+NSDictionary *CGRectCreateDictionaryRepresentation(rect);
+BOOL CGRectMakeWithDictionaryRepresentation(NSDictionary *, rect *);
+int backtrace(void **, int);
+char **backtrace_symbols(void *const *, int);
+
+/* A function of its own, so that there are two on the way. */
+static __attribute__((noinline)) int calls_here(void **calls, int most)
+{
+    int count = backtrace(calls, most);
+    calls[count] = 0;
+    return count;
+}
+
+static void drawn(void)
+{
+    /* Eight by eight, the upper row first; places go up. */
+    static unsigned char bits[8][8][4];
+    context to = CGBitmapContextCreate(bits, 8, 8, 8, 32, CGColorSpaceCreateDeviceRGB(), 1);
+    rect all = { 0, 0, 8, 8 };
+#define RED(x, y) (bits[7 - (y)][x][0] > 250)
+#define NONE(x, y) (bits[7 - (y)][x][3] == 0)
+    MUST(to && CGColorSpaceGetModel(CGColorSpaceCreateDeviceRGB()) == 1);
+    CGContextSetRGBFillColor(to, 1, 0, 0, 1);
+    CGContextFillRects(to, (rect[]){{ 0, 0, 2, 2 }, { 6, 6, 2, 2 }}, 2);
+    CGContextFlush(to);
+    MUST(RED(1, 1) && RED(7, 7) && NONE(3, 3) && NONE(1, 7));
+    CGContextClearRect(to, all);
+
+    CGContextMoveToPoint(to, 0, 0);
+    CGContextAddArcToPoint(to, 8, 0, 8, 8, 6);
+    CGContextAddLineToPoint(to, 8, 8);
+    CGContextAddLineToPoint(to, 0, 8);
+    CGContextFillPath(to);
+    CGContextFlush(to);
+    MUST(RED(0, 0) && RED(7, 7) && RED(0, 7) && NONE(7, 0) && RED(3, 3));
+    CGContextClearRect(to, all);
+
+    void *layer = CGLayerCreateWithContext(to, (point){ 2, 2 }, 0);
+    CGContextSetRGBFillColor(CGLayerGetContext(layer), 1, 0, 0, 1);
+    CGContextFillRects(CGLayerGetContext(layer), &(rect){ 0, 0, 1, 1 }, 1);
+    CGContextDrawLayerAtPoint(to, (point){ 4, 4 }, layer);
+    CGContextFlush(to);
+    MUST(RED(4, 4) && NONE(5, 5) && NONE(4, 5) && NONE(3, 3));
+    CGContextClearRect(to, all);
+
+    void *image = CGBitmapContextCreateImage(CGLayerGetContext(layer));
+    CGContextSaveGState(to);
+    CGContextClipToRects(to, (rect[]){{ 0, 0, 4, 8 }}, 1);
+    CGContextDrawTiledImage(to, (rect){ 1, 1, 2, 2 }, image);
+    CGContextRestoreGState(to);
+    CGContextFlush(to);
+    MUST(RED(1, 1) && RED(3, 3) && RED(3, 7) && NONE(0, 0) && NONE(2, 2) && NONE(5, 5) && NONE(2, 1));
+    CGContextClearRect(to, all);
+    void *less = CGImageCreateWithMaskingColors(image, (double[]){ 200, 255, 0, 0, 0, 0 });
+    CGContextDrawImage(to, all, less);
+    CGContextFlush(to);
+    MUST(NONE(0, 0) && NONE(7, 7));
+    CGImageRelease(image);
+    CGImageRelease(less);
+    CGLayerRelease(layer);
+    CGContextRelease(to);
+
+    rect back;
+    MUST(CGRectMakeWithDictionaryRepresentation(CGRectCreateDictionaryRepresentation((rect){ 1, 2.5, 3, 4 }), &back) && back.y == 2.5 && back.height == 4 && !CGRectMakeWithDictionaryRepresentation(@{}, &back));
+    void *calls[64];
+    int count = calls_here(calls, 63);
+    char **said = backtrace_symbols(calls, count);
+    MUST(count >= 2 && backtrace(calls, 1) == 1 && strstr(said[0], "reads") && strstr(said[1], "reads"));
+    free(said);
+}
+
 int main(void)
 {
     NSAutoreleasePool *pool = [NSAutoreleasePool new];
@@ -514,6 +594,7 @@ int main(void)
     money();
     days();
     gathered();
+    drawn();
     [pool drain];
     printf("reads: all is as it should be\n");
     return 62;

@@ -204,6 +204,8 @@ names! {
     "__Unwind_Resume_or_Rethrow" unwind::raise;
     "__Unwind_DeleteException" unwind::delete;
     "__Unwind_Backtrace" unwind::backtrace;
+    "_backtrace" unwind::calls;
+    "_backtrace_symbols" unwind::calls_shown;
     "__Unwind_Resume" unwind::resume;
     "__Unwind_FindEnclosingFunction" unwind::enclosing;
     "__Unwind_GetCFA" unwind::get_stack;

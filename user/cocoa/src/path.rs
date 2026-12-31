@@ -153,6 +153,26 @@ impl Path {
             self.curve(at(p.x - k * libm::sin(a), p.y + k * libm::cos(a)), at(q.x + k * libm::sin(b), q.y - k * libm::cos(b)), q);
         }
     }
+    /// A round corner: towards `a` and from there towards `b`, by a circle that touches
+    /// both ways. It goes on from where the circle ends.
+    pub fn arc_to(&mut self, a: Point, b: Point, radius: f64) {
+        let from = self.here().unwrap_or(a);
+        let (u, v) = ((from.x - a.x, from.y - a.y), (b.x - a.x, b.y - a.y));
+        let (long, wide) = (libm::hypot(u.0, u.1), libm::hypot(v.0, v.1));
+        let cross = u.0 * v.1 - u.1 * v.0;
+        // There is no corner where both ways are one, or nowhere to go.
+        if ![long, wide, cross, radius].iter().all(|n| n.is_finite()) || cross.abs() < 1e-12 * long * wide || long * wide == 0. || radius <= 0. {
+            self.line(a.x, a.y);
+            return;
+        }
+        let half = libm::atan2(cross.abs(), u.0 * v.0 + u.1 * v.1) / 2.;
+        let (near, far) = (radius / libm::tan(half), radius / libm::sin(half));
+        let (p, q) = ((u.0 / long, u.1 / long), (v.0 / wide, v.1 / wide));
+        let middle = libm::hypot(p.0 + q.0, p.1 + q.1);
+        let center = at(a.x + (p.0 + q.0) / middle * far, a.y + (p.1 + q.1) / middle * far);
+        let angle = |way: (f64, f64)| libm::atan2(a.y + way.1 * near - center.y, a.x + way.0 * near - center.x);
+        self.arc(center, radius, angle(p), angle(q), cross > 0.);
+    }
     pub fn add(&mut self, other: &Self, by: &Matrix) {
         self.0.extend(other.moved(by).0);
     }
@@ -474,8 +494,23 @@ mod tests {
     }
 
     #[test]
+    fn corners_are_round() {
+        for (a, b, end) in [(at(10., 0.), at(10., 10.), at(10., 2.)), (at(10., 0.), at(10., -10.), at(10., -2.)), (at(10., 0.), at(0., 0.), at(10., 0.)), (at(10., 0.), at(20., 0.), at(10., 0.))] {
+            let mut path = Path::default();
+            path.go(0., 0.);
+            path.arc_to(a, b, 2.);
+            let here = path.here().unwrap();
+            assert!((here.x - end.x).abs() < 1e-9 && (here.y - end.y).abs() < 1e-9, "{b:?} {here:?}");
+            // It leaves the first way where the circle touches it, and stays inside of the corner.
+            let bounds = path.bounds().unwrap();
+            assert!(bounds.at.x >= -1e-9 && bounds.right() <= 10. + 1e-9 && bounds.size.height <= 2. + 1e-9);
+        }
+    }
+    #[test]
     fn strange_numbers() {
         let mut path = Path::default();
+        path.arc_to(at(f64::NAN, 1.), at(1e300, -1e300), 1e300);
+        path.arc_to(at(0., 0.), at(0., 0.), 0.);
         path.close();
         path.curve(at(f64::NAN, 0.), at(1., 1.), at(2., f64::INFINITY));
         path.line(1., 2.);
