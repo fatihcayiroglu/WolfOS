@@ -62,6 +62,25 @@ pub extern "win64" fn enter_context(_context: Word, cookie: *mut Word) -> u32 {
     put(cookie, 1);
     1
 }
+/// `QueryActCtxW`: which context it is, and that nothing is special about it. A
+/// program built with MFC asks before it makes its first window.
+pub extern "win64" fn about_context(_flags: u32, _context: Word, _inside: Word, class: u32, to: *mut Word, size: Word, wrote: *mut Word) -> u32 {
+    const BASIC: Word = 2 * crate::WORD as Word;
+    if class != 1 {
+        set_error(INVALID_PARAMETER);
+        return 0;
+    }
+    if !wrote.is_null() {
+        put(wrote, BASIC);
+    }
+    if to.is_null() || size < BASIC {
+        set_error(122);
+        return 0;
+    }
+    put(to, CONTEXT);
+    put(to.wrapping_add(1), 0);
+    1
+}
 /// ERROR_SXS_KEY_NOT_FOUND
 pub extern "win64" fn no_such_context<const N: usize>(_: Unread<N>) -> u32 {
     set_error(14007);
@@ -298,6 +317,30 @@ pub extern "win64" fn no_object_named(_name: Word, _with: Word, _kind: Word, to:
 pub extern "win64" fn no_type_library(_name: Word, to: *mut Word) -> u32 {
     maybe(to, 0);
     0x8002_9c4a
+}
+/// TYPE_E_LIBNOTREGISTERED: nothing writes one down in the registry.
+pub extern "win64" fn no_known_types(_class: Word, _major: u16, _minor: u16, _language: u32, to: *mut Word) -> u32 {
+    maybe(to, 0);
+    0x8002_801d
+}
+pub extern "win64" fn forget_types(_class: Word, _major: u16, _minor: u16, _language: u32, _kind: u32) -> u32 {
+    0x8002_801d
+}
+/// `RegisterTypeLib`: of a library, that nobody could have got.
+pub extern "win64" fn know_types(_library: Word, _path: Word, _help: Word) -> u32 {
+    0x8007_0057
+}
+/// `VarUI4FromStr`: in tens, or in sixteens after `&H` or `0x`.
+pub extern "win64" fn number_of_text(from: *const u16, _language: u32, _flags: u32, to: *mut u32) -> u32 {
+    let text = wide(from).trim().to_ascii_lowercase();
+    let read = match text.strip_prefix("&h").or(text.strip_prefix("0x")) {
+        Some(digits) => u64::from_str_radix(digits, 16),
+        None => text.parse(),
+    };
+    let Ok(number) = read else { return MISMATCH };
+    let Ok(number) = u32::try_from(number) else { return TOO_LARGE };
+    put(to, number);
+    OK
 }
 struct Kept {
     /// The program's filter for calls from outside, of which there are none.

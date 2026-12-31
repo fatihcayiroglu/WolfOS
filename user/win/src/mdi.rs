@@ -211,7 +211,6 @@ fn marks(client: Word, frame: Word, on: bool) {
 /// List the documents at the end of the window menu.
 fn list(client: Word) {
     let Some((at, first, listed, children, active)) = state(client, |c: &mut Client| {
-        c.children.retain(|&w| window::is_window(w) != 0);
         (c.menu, c.first, c.listed, c.children.clone(), c.active)
     }) else { return };
     for (n, &child) in children.iter().enumerate() {

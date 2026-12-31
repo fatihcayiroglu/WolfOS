@@ -51,6 +51,8 @@ def rest(desktop, person: Person, words: str) -> tuple[int, float, int, int, int
     at = len(desktop.output)
     desktop.deadline = time.monotonic() + 120
     desktop.enter(f"run {words} &", "WOLFOS_APP_SPAWN name=")
+    # The rest of that line may still be on its way.
+    desktop.wait(" frames=", desktop.output.index(b"WOLFOS_APP_SPAWN name=", at))
     shell = int(SPAWNED.search(bytes(desktop.output), at)[1])
     pid = title(desktop, PROGRAMS[words][0], at)
     person.press("alt", "tab")

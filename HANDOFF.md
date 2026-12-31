@@ -1,5 +1,18 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme (32) — 2026-12-31, 05.20 UTC: WinMerge (ADR-0576), RPM (ADR-0577), geniş adresler (ADR-0578)
+
+- **PR #717** (taslak): 0565 … 0574, dal `claude/sweet-darwin-ihya4k` = `a65e871c`. Son düzeltme maliyet sınamasındaki okuma yarışı; önceki başlıkta diğer bütün
+  masaüstü sınamaları ve `compare` geçti. Dört iş yeşil olunca squash ile birleştirilir, sonra main CI beklenir.
+- Yerel dal `rpm` (bu yedeğin kaynağı), #717'den sonra tek yeni PR (0575 … 0578):
+  - 0576 (commit'li): MDI, yollar, OLE panosu, VARIANT, Marlett. `office.exe` ve tam Windows sınaması 32/64 bit, 1/2 işlemci geçti; WinMerge iki dosyayı karşılaştırıyor.
+  - 0577 (commit'li): `.rpm` kurma, kaldırma, `/etc/ld.so.cache`. `make desktop-apps-smoke` geçti (20 Ubuntu + 6 Fedora paketi).
+  - 0578 (**commit'siz**): WolfLinux/WolfDarwin geniş pencereyi kullanır (`linuxabi/src/space.rs` seyrek sayfa kaydı, `linux/src/{memory,open,load}.rs`).
+    Neden: glibc'nin iş parçacığı yığını 128 MiB adres ayırır; reddedilince her istek ayrı sayfa oluyordu, GTK 4 açılmıyordu. Host sınamaları geçti, QEMU bekliyor.
+- GTK 4: `scripts/linux_gtk4_{programs.py,packages.txt}` henüz depoda değil; paketler Ubuntu 24.04 `gtk-4-examples` + bağımlılıkları (71 paket).
+- Eksik: `make test`, bütün QEMU sınamaları ve uyarı denetimi 0575-0578 birlikte iken; sonra GTK 4, Qt 6, sürükle-bırak, yazdırma/PDF, Node eksikleri, macOS çerçeveleri.
+- Boş: ADR 0579, sistem çağrısı 108 (donanım oturumu ADR 0600-0606 kullanıyor).
+
 ## Güncelleme (31) — 2026-12-31, 04.40 UTC: PR #717, GDI+ (ADR-0575), MDI (ADR-0576)
 
 - **PR #717** (taslak): 0565 … 0574, dal `claude/sweet-darwin-ihya4k` = `9528c5d4`. İki iş kırmızı: `desktop-programs` (GTK sınamasında tıklama yanına düşüyordu)

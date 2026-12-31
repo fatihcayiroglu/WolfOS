@@ -769,8 +769,10 @@ fn by_command(window: Word, id: Word) -> Option<usize> {
 /// with what the whole bar is drawn like.
 fn draw_tools(window: Word, dc: Word, all: Place) {
     let style = window::style(window);
-    if style & 0x8000 == 0 || send(window::get_ancestor(window, 1), wm::ERASEBKGND, dc, 0) == 0 {
-        gdi::fill_colour(dc, all, 0xf0f0f0);
+    gdi::fill_colour(dc, all, 0xf0f0f0);
+    // TBSTYLE_TRANSPARENT: what is under it comes from its parent, if that paints anything.
+    if style & 0x8000 != 0 {
+        send(window::get_ancestor(window, 1), wm::ERASEBKGND, dc, 0);
     }
     if top_of(window) != 0 {
         gdi::fill_colour(dc, Place::new(0, 0, all.right, 1), 0xd7d7d7);

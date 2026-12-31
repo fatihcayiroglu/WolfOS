@@ -1192,12 +1192,6 @@ fn make_with(class: usize, new: New<'_>, name: Word, class_at: Word) -> Word {
             sized: child,
             going: false,
         });
-        let list = match windows.all.get_mut(&parent) {
-            Some(parent) => &mut parent.children,
-            None => &mut windows.top,
-        };
-        // New children are over the others, and so are new windows.
-        if child { list.push(window) } else { list.insert(0, window) }
         window
     };
     if !child {
@@ -1232,6 +1226,24 @@ fn make_with(class: usize, new: New<'_>, name: Word, class_at: Word) -> Word {
         return 0;
     }
     renew_client(window);
+    // Only now others find it: a parent may put its children in their places meanwhile,
+    // and this one could not take that yet.
+    {
+        let mut windows = all();
+        match windows.get(window).map(|w| w.parent) {
+            None => return 0,
+            Some(0) => windows.top.insert(0, window),
+            Some(parent) => match windows.all.get_mut(&parent) {
+                // New children are under the others.
+                Some(parent) => parent.children.push(window),
+                None => {
+                    drop(windows);
+                    forget(window);
+                    return 0;
+                }
+            },
+        }
+    }
     if send(window, wm::CREATE, 0, at) == -1 {
         destroy(window);
         return 0;

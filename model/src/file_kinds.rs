@@ -66,7 +66,7 @@ pub fn kind(name: &str) -> &'static str {
         ("picture", &["bmp", "png", "jpg", "jpeg", "gif"]),
         ("sound", &["wav", "flac", "mp3"]),
         ("program", &["elf", "exe"]),
-        ("package", &["wpkg", "deb"]),
+        ("package", &["wpkg", "deb", "rpm"]),
         ("text", &["txt", "md", "conf", "log", "c", "h", "rs", "py", "toml", "json", "csv"]),
     ];
     KINDS.iter().find(|(_, endings)| endings.iter().any(|ending| ends(name, ending))).map_or("file", |&(kind, _)| kind)
@@ -114,7 +114,7 @@ mod tests {
     fn a_name_tells_the_kind() {
         for (name, is, by) in [
             ("a.png", "picture", Some("view")), ("A.JPEG", "picture", Some("view")), ("x.gif", "picture", None), ("t.wav", "sound", Some("media")), ("t.FLAC", "sound", Some("media")), ("a.b.mp3", "sound", Some("media")),
-            ("hello.elf", "program", None), ("plot.wpkg", "package", Some("store")), ("jq_1.7_amd64.deb", "package", Some("linux")), ("Setup.EXE", "program", Some("win")), ("notes.txt", "text", None), ("png", "file", None), ("a.png.bak", "file", None), ("", "file", None),
+            ("hello.elf", "program", None), ("plot.wpkg", "package", Some("store")), ("jq_1.7_amd64.deb", "package", Some("linux")), ("jq-1.7.1-4.fc40.x86_64.rpm", "package", Some("linux")), ("Setup.EXE", "program", Some("win")), ("notes.txt", "text", None), ("png", "file", None), ("a.png.bak", "file", None), ("", "file", None),
         ] {
             assert_eq!((kind(name), shown_by(name)), (is, by), "{name}");
             assert!(kind(name).len() <= KIND);

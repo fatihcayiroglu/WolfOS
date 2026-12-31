@@ -95,6 +95,7 @@ unsafe extern "system" {
     fn GlobalFindAtomW(name: *const u16) -> u16;
     fn GlobalAddAtomW(name: *const u16) -> u16;
     fn GlobalLock(at: Handle) -> *mut u16;
+    fn QueryActCtxW(flags: u32, context: Handle, inside: usize, class: u32, to: *mut usize, size: usize, wrote: *mut usize) -> i32;
     fn WriteFile(file: Handle, from: *const u8, count: u32, written: *mut u32, at: usize) -> i32;
 }
 #[cfg_attr(target_arch = "x86", link(name = "user32", kind = "raw-dylib", import_name_type = "undecorated"))]
@@ -107,6 +108,7 @@ unsafe extern "system" {
     fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, wide: i32, high: i32, parent: Handle, menu: usize, instance: Handle, with: *const c_void) -> Handle;
     fn DefFrameProcW(frame: Handle, client: Handle, what: u32, w: usize, l: isize) -> isize;
     fn DefMDIChildProcW(child: Handle, what: u32, w: usize, l: isize) -> isize;
+    fn DefWindowProcW(window: Handle, what: u32, w: usize, l: isize) -> isize;
     fn DestroyWindow(window: Handle) -> i32;
     fn EmptyClipboard() -> i32;
     fn GetClientRect(window: Handle, to: *mut Place) -> i32;
@@ -114,6 +116,7 @@ unsafe extern "system" {
     fn GetMenuItemCount(menu: Handle) -> i32;
     fn GetMenuState(menu: Handle, which: u32, flags: u32) -> u32;
     fn GetMenuStringW(menu: Handle, which: u32, to: *mut u16, most: i32, flags: u32) -> i32;
+    fn GetWindow(window: Handle, which: u32) -> Handle;
     fn GetWindowRect(window: Handle, to: *mut Place) -> i32;
     fn GetWindowTextW(window: Handle, to: *mut u16, most: i32) -> i32;
     fn IsWindow(window: Handle) -> i32;
@@ -133,6 +136,7 @@ unsafe extern "system" {
     fn CloseFigure(dc: Handle) -> i32;
     fn CreateBitmap(wide: i32, high: i32, planes: u32, bits: u32, from: *const c_void) -> Handle;
     fn CreateCompatibleDC(dc: Handle) -> Handle;
+    fn CreateFontW(high: i32, wide: i32, turn: i32, slope: i32, weight: i32, italic: u32, under: u32, through: u32, set: u32, out: u32, clip: u32, quality: u32, pitch: u32, face: *const u16) -> Handle;
     fn CreateSolidBrush(colour: u32) -> Handle;
     fn DeleteDC(dc: Handle) -> i32;
     fn DeleteObject(object: Handle) -> i32;
@@ -151,7 +155,14 @@ unsafe extern "system" {
     fn RoundRect(dc: Handle, left: i32, top: i32, right: i32, bottom: i32, wide: i32, high: i32) -> i32;
     fn SelectObject(dc: Handle, object: Handle) -> Handle;
     fn StrokePath(dc: Handle) -> i32;
+    fn TextOutW(dc: Handle, x: i32, y: i32, text: *const u16, count: i32) -> i32;
 }
+#[cfg_attr(target_arch = "x86", link(name = "comctl32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "comctl32", kind = "raw-dylib"))]
+unsafe extern "system" {
+    fn InitCommonControls();
+}
+
 #[cfg_attr(target_arch = "x86", link(name = "shlwapi", kind = "raw-dylib", import_name_type = "undecorated"))]
 #[cfg_attr(not(target_arch = "x86"), link(name = "shlwapi", kind = "raw-dylib"))]
 unsafe extern "system" {
@@ -270,10 +281,21 @@ extern "system" fn frame_proc(window: Handle, what: u32, w: usize, l: isize) -> 
     // SAFETY: what is left of the messages goes on.
     unsafe { DefFrameProcW(window, CLIENT.load(SeqCst) as Handle, what, w, l) }
 }
+/// Whether a document is among those in the client window.
+fn is_inside(window: Handle) -> bool {
+    // GW_CHILD, and from there GW_HWNDNEXT
+    // SAFETY: only asks.
+    let next = |of, which| Some(unsafe { GetWindow(of, which) }).filter(|next| !next.is_null());
+    core::iter::successors(next(CLIENT.load(SeqCst) as Handle, 5), |one| next(*one, 2)).any(|one| one == window)
+}
 extern "system" fn paper_proc(window: Handle, what: u32, w: usize, l: isize) -> isize {
     match what {
-        // SAFETY: a CREATESTRUCT, whose first word is the MDICREATESTRUCT.
-        NCCREATE => WITH.store(unsafe { (*(*(l as *const Create)).with).with } as usize, SeqCst),
+        NCCREATE => {
+            // SAFETY: a CREATESTRUCT, whose first word is the MDICREATESTRUCT.
+            WITH.store(unsafe { (*(*(l as *const Create)).with).with } as usize, SeqCst);
+            check("nobody finds one that only begins", !is_inside(window));
+        }
+        1 => check("from here on they do", is_inside(window)),
         ACTIVATE => {
             TURNS.fetch_add(1, SeqCst);
         }
@@ -457,6 +479,52 @@ fn paths() {
     }
 }
 
+/// A window that says it painted its field, and did not.
+extern "system" fn bare_proc(window: Handle, what: u32, w: usize, l: isize) -> isize {
+    // SAFETY: as it was called. WM_ERASEBKGND
+    if what == 0x14 { 1 } else { unsafe { DefWindowProcW(window, what, w, l) } }
+}
+/// What a program draws itself between controls: signs of a font that has only those, and
+/// a bar that lets its parent's field through.
+fn signs() {
+    // SAFETY: pictures and windows of this program.
+    unsafe {
+        let drawn = |face: &str, letter: &str| {
+            let (dc, font) = (CreateCompatibleDC(null_mut()), CreateFontW(-24, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, wide::<16>(face).as_ptr()));
+            let bitmap = CreateBitmap(32, 32, 1, 32, null());
+            let before = (SelectObject(dc, bitmap), SelectObject(dc, font));
+            PatBlt(dc, 0, 0, 32, 32, 0xff_0062);
+            TextOutW(dc, 0, 0, wide::<2>(letter).as_ptr(), 1);
+            let dark: [u32; 32] = core::array::from_fn(|y| (0..32).fold(0, |row, x| row << 1 | u32::from(GetPixel(dc, x, y as i32) & 0xff < 0x80)));
+            SelectObject(dc, before.0);
+            SelectObject(dc, before.1);
+            for object in [bitmap, font] {
+                DeleteObject(object);
+            }
+            DeleteDC(dc);
+            dark
+        };
+        let close = drawn("Marlett", "r");
+        check("the sign that closes", close != [0; 32] && close == drawn("Tahoma", "\u{d7}") && close != drawn("Tahoma", "r"));
+
+        InitCommonControls();
+        let name = wide::<16>("wolf bare");
+        RegisterClassW(&Class { style: 0, proc: Some(bare_proc), extra: [0; 2], instance: null_mut(), icon: null_mut(), cursor: null_mut(), background: null_mut(), menu: null(), name: name.as_ptr() });
+        let parent = CreateWindowExW(0, name.as_ptr(), null(), 0x80_0000, 0, 0, 200, 100, null_mut(), 0, null_mut(), null());
+        // TBSTYLE_FLAT and TBSTYLE_TRANSPARENT
+        let bar = CreateWindowExW(0, wide::<16>("ToolbarWindow32").as_ptr(), null(), 0x5000_8800, 0, 0, 200, 30, parent, 0, null_mut(), null());
+        let (dc, bitmap) = (CreateCompatibleDC(null_mut()), CreateBitmap(200, 100, 1, 32, null()));
+        let before = SelectObject(dc, bitmap);
+        // WM_PRINTCLIENT
+        SendMessageW(bar, 0x318, dc as usize, 4);
+        check("a bar's own field", !bar.is_null() && GetPixel(dc, 100, 12) == 0xf0_f0f0);
+        SelectObject(dc, before);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        DestroyWindow(parent);
+    }
+}
+
 /// Values of automation as each other, dates, and texts.
 fn values() {
     // SAFETY: values and texts of this program.
@@ -485,6 +553,9 @@ fn values() {
         let mut text = [0; 32];
         check("a number for people", GetNumberFormatW(0x409, 0, wide::<16>("-1234567.891").as_ptr(), 0, text.as_mut_ptr(), 32) == 14 && says(&text, "-1,234,567.89"));
         check("names with numbers", StrCmpLogicalW(wide::<8>("page 9").as_ptr(), wide::<8>("Page 10").as_ptr()) < 0);
+        let (mut context, mut wrote) = ([usize::MAX; 2], 0);
+        check("no room for the context", QueryActCtxW(0x8000_0010, null_mut(), 0, 1, context.as_mut_ptr(), size_of::<usize>(), &mut wrote) == 0 && wrote == size_of_val(&context));
+        check("the context", QueryActCtxW(0x8000_0010, null_mut(), 0, 1, context.as_mut_ptr(), wrote, &mut wrote) == 1 && context[0] != usize::MAX && context[1] == 0);
         let mut most = 32;
         let url = wide::<32>("file:///C:/a%20b.txt");
         check("a file's address", UrlIsW(url.as_ptr(), 3) == 1 && PathCreateFromUrlW(url.as_ptr(), text.as_mut_ptr(), &mut most, 0) == 0 && says(&text, "C:\\a b.txt"));
@@ -545,6 +616,7 @@ fn clipboard() {
 extern "C" fn mainCRTStartup() -> ! {
     documents();
     paths();
+    signs();
     values();
     clipboard();
     let failed = FAILED.load(SeqCst);

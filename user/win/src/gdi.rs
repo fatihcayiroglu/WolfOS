@@ -6,7 +6,7 @@
 //! draw on besides the program's own windows: a device context of the screen
 //! can be asked what it is like, but drawing with it is refused.
 
-use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, collections::BTreeMap, vec, vec::Vec};
 use core::{
     mem,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
@@ -2346,6 +2346,30 @@ fn dc_look(hdc: Word) -> Option<(Dc, Font, Look)> {
     let look = dc.look(&font);
     Some((dc, font, look))
 }
+/// What a text of this font shows. The letters of Marlett are the signs of windows: they
+/// are taken from where all fonts have them.
+fn shown<'a>(font: &Font, from: &'a [u16]) -> Cow<'a, [u16]> {
+    let is_signs = font.face.iter().take_while(|&&unit| unit != 0).copied().map(small_letter).eq("marlett".encode_utf16());
+    if !is_signs {
+        return Cow::Borrowed(from);
+    }
+    Cow::Owned(from.iter().map(|&unit| match u8::try_from(unit).unwrap_or(0) {
+        b'0' => 0x5f,
+        b'1' | b'2' => 0x25a1,
+        b'3' => 0x25c0,
+        b'4' | b'8' => 0x25b6,
+        b'5' | b't' => 0x25b2,
+        b'6' | b'u' => 0x25bc,
+        b'a' | b'b' => 0x2713,
+        b'h' | b'i' | b'n' => 0x25cf,
+        b'r' => 0xd7,
+        b's' => 0x3f,
+        _ => 0x20,
+    }).collect())
+}
+fn small_letter(unit: u16) -> u16 {
+    u8::try_from(unit).map_or(unit, |byte| byte.to_ascii_lowercase().into())
+}
 /// How far each unit of a text goes, in pixels.
 fn steps(dc: &Dc, look: Look, from: &[u16]) -> Vec<i32> {
     let mut all = Vec::with_capacity(from.len());
@@ -2362,13 +2386,15 @@ fn steps(dc: &Dc, look: Look, from: &[u16]) -> Vec<i32> {
 }
 /// A text's width and height in the program's units.
 pub fn extent(hdc: Word, from: &[u16]) -> Point {
-    let Some((dc, _, look)) = dc_look(hdc) else { return (0, 0) };
+    let Some((dc, font, look)) = dc_look(hdc) else { return (0, 0) };
+    let from = &*shown(&font, from);
     let (up, down) = font::height(look);
     dc.map.back_size((steps(&dc, look, from).iter().sum(), up + down))
 }
 /// ExtTextOut: 2 fills the place, 4 stays in it.
 fn write(hdc: Word, x: i32, y: i32, options: u32, place: Option<Place>, from: &[u16], distances: Option<Vec<i32>>) -> bool {
     let Some((dc, font, look)) = dc_look(hdc) else { return false };
+    let from = &*shown(&font, from);
     let (up, down) = font::height(look);
     let steps = distances.map_or_else(|| steps(&dc, look, from), |d| d.iter().map(|&d| dc.map.size((d, 0)).0).collect());
     let wide = steps.iter().sum::<i32>();
@@ -2478,7 +2504,8 @@ pub extern "win64" fn text_extent_w(hdc: Word, from: *const u16, count: i32, to:
     change(hdc, 0, |_| 1)
 }
 fn extent_ex(hdc: Word, from: &[u16], most: i32, fits: *mut i32, sums: *mut i32, to: *mut Point) -> u32 {
-    let Some((dc, _, look)) = dc_look(hdc) else { return 0 };
+    let Some((dc, font, look)) = dc_look(hdc) else { return 0 };
+    let from = &*shown(&font, from);
     let mut sum = 0;
     let mut count = 0;
     for (n, step) in steps(&dc, look, from).into_iter().enumerate() {
