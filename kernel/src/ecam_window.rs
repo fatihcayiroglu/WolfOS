@@ -1,14 +1,19 @@
-//! Read-only PCIe enhanced configuration (ECAM) window (ADR-0128).
+//! PCIe enhanced configuration (ECAM) window (ADR-0128).
 //!
 //! One function's 4 KiB configuration page, inside a region the firmware
 //! declared in MCFG, is mapped at a dedicated slot as supervisor-only,
 //! read-only, non-executable and uncached, read through
 //! [`ExtConfigRead`], then unmapped and checked gone before the call
-//! returns. Nothing here writes configuration space: there is no write
-//! path, and the mapping has no WRITABLE bit, so a stray store faults.
+//! returns. The mapping has no WRITABLE bit, so a stray store faults.
 //! The window never outlives the closure that reads it.
+//!
+//! The one write: [`enable_root_port_acs`] turns on a root port's ACS
+//! controls and nothing else (ADR-0608), through a writable mapping that
+//! exists only for that store and its read-back.
 
 use core::ptr::read_volatile;
+#[cfg(protected_desktop)]
+use core::ptr::write_volatile;
 use limine::memmap::Entry;
 use x86_64::structures::paging::{
     Mapper, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
@@ -78,6 +83,68 @@ pub fn with_function<R>(
     function: u8,
     read: impl FnOnce(&MappedFunction) -> R,
 ) -> Result<R, EcamError> {
+    mapped(hhdm, entries, mcfg, (segment, bus, device, function), false, read)
+}
+
+/// What [`enable_root_port_acs`] found and did.
+#[cfg(protected_desktop)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcsEnabled {
+    /// The controls were on already: nothing was written.
+    AlreadyOn,
+    /// ACS Control was written once and reads back as written.
+    Written,
+}
+
+/// Turn on the ACS controls an endpoint below this root port needs
+/// (ADR-0608): [`acs_enable_plan`] decides, from the page itself, which
+/// 16-bit register is written and with what, and the register must then
+/// read back exactly that. Nothing else in the page is written. Under the
+/// same rules as [`with_function`]; the page is mapped writable only for
+/// this call.
+#[cfg(protected_desktop)]
+pub fn enable_root_port_acs(
+    hhdm: u64,
+    entries: &[&Entry],
+    mcfg: &McfgSummary,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> Result<Result<AcsEnabled, &'static str>, EcamError> {
+    use crate::driver_security::pcie_acs::{AcsRefusal, acs_enable_plan};
+    mapped(hhdm, entries, mcfg, (0, bus, device, function), true, |page| {
+        let plan = acs_enable_plan(page).map_err(|refusal| match refusal {
+            AcsRefusal::NoAcs => "root_port_without_acs",
+            AcsRefusal::AcsControlsMissing { .. } => "root_port_acs_incomplete",
+            AcsRefusal::UnexpectedRole(_) => "not_a_root_port",
+            _ => "root_port_unreadable",
+        })?;
+        let Some(value) = plan.write else { return Ok(AcsEnabled::AlreadyOn) };
+        // `acs_enable_plan` names the ACS Control register: two bytes inside
+        // the extended space, at an even offset.
+        let offset = u64::from(plan.control_offset);
+        if !(0x100..PAGE_BYTES - 1).contains(&offset) || offset % 2 != 0 {
+            return Err("root_port_unreadable");
+        }
+        // SAFETY: the page is this root port's, mapped writable, UC and NX
+        // for this closure only; the offset is in bounds and aligned.
+        unsafe { write_volatile((ECAM_VIRTUAL_ADDRESS + offset) as *mut u16, value) };
+        let back = page.read_u32(plan.control_offset - 2);
+        if back == u32::MAX || (back >> 16) as u16 != value || back as u16 != plan.now.capability {
+            return Err("root_port_acs_did_not_stick");
+        }
+        Ok(AcsEnabled::Written)
+    })
+}
+
+fn mapped<R>(
+    hhdm: u64,
+    entries: &[&Entry],
+    mcfg: &McfgSummary,
+    (segment, bus, device, function): (u16, u8, u8, u8),
+    writable: bool,
+    read: impl FnOnce(&MappedFunction) -> R,
+) -> Result<R, EcamError> {
     if x86_64::instructions::interrupts::are_enabled() {
         return Err(EcamError::InterruptsEnabled);
     }
@@ -110,11 +177,15 @@ pub fn with_function<R>(
         return Err(EcamError::SlotOccupied);
     }
 
-    // Read-only, supervisor-only, NX and uncached (PCD|PWT -> PAT entry 3).
-    let flags = PageTableFlags::PRESENT
+    // Supervisor-only, NX and uncached (PCD|PWT -> PAT entry 3); writable
+    // only for `enable_root_port_acs`.
+    let mut flags = PageTableFlags::PRESENT
         | PageTableFlags::NO_CACHE
         | PageTableFlags::WRITE_THROUGH
         | PageTableFlags::NO_EXECUTE;
+    if writable {
+        flags |= PageTableFlags::WRITABLE;
+    }
     let page = Page::<Size4KiB>::containing_address(slot);
     let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(physical));
     // SAFETY: the slot is vacant, the frame is one function's page inside

@@ -89,6 +89,8 @@ static mut FIRMWARE: Firmware =
 /// display (1234:1111), the one tried. Any other display the unit translates
 /// may fetch its picture by DMA, as an integrated GPU does, and would go dark.
 const DISPLAYS_WITHOUT_DMA: [u32; 1] = [0x1111_1234];
+/// How many kinds of device the desktop drives.
+pub(crate) const KINDS_COUNT: usize = KINDS.len();
 const KINDS: [(&str, u32); 5] = [
     (Usb::NAME, Usb::CLASS),
     (Nvme::NAME, Nvme::CLASS),
@@ -966,6 +968,23 @@ pub(crate) struct Setup<'a> {
     entries: &'a [&'a Entry],
     endpoints: &'a [Option<TranslatedEndpoint>; KINDS.len()],
     tables: &'a Cell<usize>,
+}
+
+impl Setup<'_> {
+    /// The buses other than 0 that recorded devices sit on, each once, and
+    /// how many there are.
+    pub(crate) fn buses(&self) -> ([u8; KINDS.len()], usize) {
+        let mut buses = [0; KINDS.len()];
+        let mut count = 0;
+        for endpoint in self.endpoints.iter().flatten() {
+            let bus = endpoint.bus();
+            if bus != 0 && !buses[..count].contains(&bus) {
+                buses[count] = bus;
+                count += 1;
+            }
+        }
+        (buses, count)
+    }
 }
 
 fn session(hhdm: u64, entries: &[&Entry], firmware: &Firmware, (family, base, width): (Family, u64, u8)) -> Outcome {

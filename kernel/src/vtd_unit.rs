@@ -311,8 +311,17 @@ pub(crate) struct Seal<'t, 'p> {
     pub(crate) declared: DeclaredUnit,
     pub(crate) root: VtdRootTableVerified,
     pub(crate) root_table: &'t VtdRootTable<'p>,
-    pub(crate) context: &'t mut VtdContextTable<'p>,
+    /// The context table of each bus the root table points at, with its bus.
+    pub(crate) contexts: &'t mut [(u8, VtdContextTable<'p>)],
     pub(crate) ir: Option<VtdIrEnabled>,
+}
+
+/// The context table the root table points at for `bus`.
+pub(crate) fn context_of<'a, 'p>(
+    contexts: &'a mut [(u8, VtdContextTable<'p>)],
+    bus: u8,
+) -> Result<&'a mut VtdContextTable<'p>, &'static str> {
+    contexts.iter_mut().find(|(of, _)| *of == bus).map(|(_, table)| table).ok_or("no_context_table_for_bus")
 }
 
 /// A sealed producer refused: say which, with its error, for the log.
@@ -354,6 +363,7 @@ pub(crate) fn flush(
     seal: &mut Seal<'_, '_>,
     applied: DmaTablesApplied,
 ) -> Result<VtdDomainIotlbFlushed, &'static str> {
+    let context = &*context_of(seal.contexts, applied.request().device().bus)?;
     match &seal.ir {
         #[cfg(protected_desktop)]
         None => Err("ir_token_missing"),
@@ -364,7 +374,7 @@ pub(crate) fn flush(
                 &seal.root,
                 unit,
                 seal.root_table,
-                &*seal.context,
+                context,
                 applied,
                 MAX_POLLS,
             )
@@ -380,7 +390,7 @@ pub(crate) fn flush(
                 &seal.root,
                 ir,
                 seal.root_table,
-                &*seal.context,
+                context,
                 applied,
                 MAX_POLLS,
             )
