@@ -24,7 +24,7 @@ pub struct Own {
     functions: fn() -> &'static [Function],
 }
 
-static ALL: [Own; 36] = [
+static ALL: [Own; 37] = [
     Own {
         name: "kernel32.dll",
         also: &["kernelbase.dll", "api-ms-win-core-", "ext-ms-win-core-"],
@@ -119,6 +119,7 @@ static ALL: [Own; 36] = [
     Own { name: "dwmapi.dll", also: &[], numbers: &[], functions: || &COMPOSER.0 },
     Own { name: "sensapi.dll", also: &[], numbers: &[], functions: || &NETWORK.0 },
     Own { name: "wininet.dll", also: &[], numbers: &[], functions: || &WEB.0 },
+    Own { name: "mpr.dll", also: &[], numbers: &[], functions: || &FOLDERS.0 },
     Own { name: "winspool.drv", also: &[], numbers: &[(203, "GetDefaultPrinterW")], functions: || &PRINTERS.0 },
     Own { name: "userenv.dll", also: &[], numbers: &[], functions: || &PERSON.0 },
     Own { name: "netapi32.dll", also: &[], numbers: &[], functions: || &DOMAIN.0 },
@@ -1083,7 +1084,7 @@ static GDI: Table<188> = Table([
     ("UnrealizeObject", extra::is_so::<1> as *const ()),
     ("UpdateColors", extra::is_so::<1> as *const ()),
 ]);
-static USER: Table<440> = Table([
+static USER: Table<441> = Table([
     ("AddClipboardFormatListener", user::add_listener as *const ()),
     ("AdjustWindowRect", window::adjust_rect as *const ()),
     ("AdjustWindowRectEx", window::adjust_rect_ex as *const ()),
@@ -1401,6 +1402,7 @@ static USER: Table<440> = Table([
     ("PostQuitMessage", message::post_quit as *const ()),
     ("PostThreadMessageA", message::post_thread as *const ()),
     ("PostThreadMessageW", message::post_thread as *const ()),
+    ("PrintWindow", window::print_window as *const ()),
     ("PtInRect", user::in_rect as *const ()),
     ("RedrawWindow", window::redraw_window as *const ()),
     ("RegisterClassA", window::register_class_a as *const ()),
@@ -2637,6 +2639,25 @@ static NETWORK: Table<2> = Table([
 ]);
 static WEB: Table<1> = Table([
     ("InternetCrackUrlW", link::crack_url_w as *const ()),
+]);
+static FOLDERS: Table<17> = Table([
+    ("WNetAddConnection2A", extra::no_network::<4> as *const ()),
+    ("WNetAddConnection2W", extra::no_network::<4> as *const ()),
+    ("WNetCancelConnection2A", extra::not_connected::<3> as *const ()),
+    ("WNetCancelConnection2W", extra::not_connected::<3> as *const ()),
+    ("WNetCloseEnum", extra::no_network::<1> as *const ()),
+    ("WNetEnumResourceA", extra::no_network::<4> as *const ()),
+    ("WNetEnumResourceW", extra::no_network::<4> as *const ()),
+    ("WNetGetConnectionA", extra::not_connected::<3> as *const ()),
+    ("WNetGetConnectionW", extra::not_connected::<3> as *const ()),
+    ("WNetGetResourceInformationA", extra::no_network::<4> as *const ()),
+    ("WNetGetResourceInformationW", extra::no_network::<4> as *const ()),
+    ("WNetGetResourceParentA", extra::no_network::<3> as *const ()),
+    ("WNetGetResourceParentW", extra::no_network::<3> as *const ()),
+    ("WNetGetUniversalNameA", extra::not_connected::<4> as *const ()),
+    ("WNetGetUniversalNameW", extra::not_connected::<4> as *const ()),
+    ("WNetOpenEnumA", extra::no_network::<5> as *const ()),
+    ("WNetOpenEnumW", extra::no_network::<5> as *const ()),
 ]);
 static PRINTERS: Table<7> = Table([
     ("ClosePrinter", extra::no_printer::<1> as *const ()),

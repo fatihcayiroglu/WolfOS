@@ -12,7 +12,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
-use crate::{Long, Unread, Word, either};
+use crate::{Long, Unread, WORD, Word, either};
 use crate::font::{self, Look};
 use crate::global::Global;
 use crate::raw::{bytes, get, maybe, put, room};
@@ -2431,7 +2431,7 @@ pub extern "win64" fn placement(hdc: Word, from: *const u16, count: i32, _most: 
     }
     for n in 0..room_ {
         let before = if n == 0 { 0 } else { sums[n - 1] };
-        let to = |of: usize, each: usize| if list(of) == 0 { 0 } else { list(of) + n * each };
+        let to = |of: usize, each: usize| if list(of) == 0 { 0 } else { list(of) + (n * each) as Word };
         maybe(to(0, 2) as *mut u16, from[n]);
         maybe(to(1, 4) as *mut u32, n as u32);
         maybe(to(2, 4) as *mut i32, sums[n] - before);

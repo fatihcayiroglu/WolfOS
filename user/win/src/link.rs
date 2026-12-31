@@ -8,27 +8,27 @@ use crate::io::answer;
 use crate::raw::{get, give, maybe, put};
 use crate::text;
 
-/// A part of an address as URL_COMPONENTS has it: where it goes, or where it is.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Part {
-    at: Word,
-    count: u32,
-}
-/// URL_COMPONENTSW
+/// URL_COMPONENTSW: of each part where it goes, or where it is, and how long it is.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Parts {
     size: u32,
-    scheme: Part,
+    scheme: Word,
+    scheme_count: u32,
     kind: i32,
-    host: Part,
+    host: Word,
+    host_count: u32,
     port: u16,
-    user: Part,
-    password: Part,
-    path: Part,
-    extra: Part,
+    user: Word,
+    user_count: u32,
+    password: Word,
+    password_count: u32,
+    path: Word,
+    path_count: u32,
+    extra: Word,
+    extra_count: u32,
 }
+as_large!(Parts: 60, 104);
 
 /// ERROR_INTERNET_UNRECOGNIZED_SCHEME, ERROR_INTERNET_INVALID_URL
 const NO_SCHEME: u32 = 12006;
@@ -63,28 +63,28 @@ fn crack(from: *const u16, count: u32, to: *mut Parts) -> Result<(), u32> {
         Some(digits) => alloc::string::String::from_utf16_lossy(digits).parse().map_err(|_| INVALID_URL)?,
     };
     let mut parts = get(to);
-    let put_part = |part: &mut Part, start: usize, end: usize| {
-        if part.count == 0 {
+    let put_part = |to: &mut Word, count: &mut u32, start: usize, end: usize| {
+        if *count == 0 {
             return Ok(());
         }
-        if part.at == 0 {
-            part.at = from.wrapping_add(start) as Word;
+        if *to == 0 {
+            *to = from.wrapping_add(start) as Word;
         } else {
-            if part.count as usize <= end - start {
+            if *count as usize <= end - start {
                 return Err(crate::files::error::INSUFFICIENT_BUFFER);
             }
-            give(part.at as *mut u16, &all[start..end]);
+            give(*to as *mut u16, &all[start..end]);
         }
-        part.count = (end - start) as u32;
+        *count = (end - start) as u32;
         Ok(())
     };
-    put_part(&mut parts.scheme, 0, colon)?;
-    put_part(&mut parts.user, start, user_end)?;
-    put_part(&mut parts.password, (user_end + 1).min(at.unwrap_or(start).max(user_end)), at.unwrap_or(user_end))?;
-    put_part(&mut parts.host, host, host_end)?;
+    put_part(&mut parts.scheme, &mut parts.scheme_count, 0, colon)?;
+    put_part(&mut parts.user, &mut parts.user_count, start, user_end)?;
+    put_part(&mut parts.password, &mut parts.password_count, (user_end + 1).min(at.unwrap_or(start).max(user_end)), at.unwrap_or(user_end))?;
+    put_part(&mut parts.host, &mut parts.host_count, host, host_end)?;
     // Without a place of its own for it, what follows belongs to the path.
-    put_part(&mut parts.path, end, if parts.extra.count == 0 { all.len() } else { extra })?;
-    put_part(&mut parts.extra, extra, all.len())?;
+    put_part(&mut parts.path, &mut parts.path_count, end, if parts.extra_count == 0 { all.len() } else { extra })?;
+    put_part(&mut parts.extra, &mut parts.extra_count, extra, all.len())?;
     (parts.kind, parts.port) = (kind, port);
     put(to, parts);
     Ok(())

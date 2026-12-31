@@ -507,6 +507,15 @@ pub extern "win64" fn printers(_flags: u32, _name: Word, _level: u32, _to: Word,
     maybe(count, 0);
     1
 }
+/// Shared folders of other computers: ERROR_NO_NETWORK, or this one is not connected.
+pub extern "win64" fn no_network<const N: usize>(_: Unread<N>) -> u32 {
+    set_error(1222);
+    1222
+}
+pub extern "win64" fn not_connected<const N: usize>(_: Unread<N>) -> u32 {
+    set_error(2250);
+    2250
+}
 /// ERROR_INVALID_PRINTER_NAME
 pub extern "win64" fn no_printer<const N: usize>(_: Unread<N>) -> u32 {
     answer(Err(1801))

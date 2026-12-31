@@ -26,6 +26,7 @@ macro_rules! as_large {
 
 mod array;
 mod ask;
+mod boxes;
 mod calls;
 #[cfg_attr(target_pointer_width = "32", path = "short/catch.rs")]
 mod catch;

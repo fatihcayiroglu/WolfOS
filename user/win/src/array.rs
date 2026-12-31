@@ -18,7 +18,7 @@ const NO_INTERFACE: u32 = 0x8000_4002;
 /// before it have the kind of its elements.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Array {
+pub struct Array {
     dimensions: u16,
     features: u16,
     each: u32,
@@ -34,7 +34,7 @@ pub struct Bound {
 /// FADF_HAVEVARTYPE, and what elements own.
 const HAS_KIND: u16 = 0x80;
 
-fn size_of(kind: u16) -> Option<(usize, u16)> {
+fn element_of(kind: u16) -> Option<(usize, u16)> {
     Some(match kind {
         16 | 17 => (1, 0),
         2 | 11 | 18 => (2, 0),
@@ -62,7 +62,7 @@ fn count(array: *const Array) -> usize {
 
 /// `SafeArrayCreate`: 0 is nothing for the caller.
 pub extern "win64" fn create(kind: u16, dimensions: u32, from: *const Bound) -> Word {
-    let Some((each, features)) = size_of(kind).filter(|_| (1..=60).contains(&dimensions) && !from.is_null()) else { return 0 };
+    let Some((each, features)) = element_of(kind).filter(|_| (1..=60).contains(&dimensions) && !from.is_null()) else { return 0 };
     let bounds: Vec<Bound> = (0..dimensions as usize).rev().map(|n| get(from.wrapping_add(n))).collect();
     let Some(size) = bounds.iter().try_fold(each, |size, bound| size.checked_mul(bound.count as usize)).filter(|size| *size < 1 << 30) else { return 0 };
     let at = memory::take(16 + HEAD + bounds.len() * 8, 8);
@@ -76,7 +76,7 @@ pub extern "win64" fn create(kind: u16, dimensions: u32, from: *const Bound) -> 
     let array = at + 16;
     put((array - 4) as *mut u32, kind.into());
     put(array as *mut Array, Array { dimensions: dimensions as u16, features: features | HAS_KIND, each: each as u32, locks: 0, data });
-    bounds.iter().enumerate().for_each(|(n, bound)| put(((array + HEAD) as *mut Bound).wrapping_add(n), *bound));
+    bounds.iter().enumerate().for_each(|(n, bound)| put(((array + HEAD as Word) as *mut Bound).wrapping_add(n), *bound));
     array
 }
 pub extern "win64" fn create_vector(kind: u16, low: i32, count: u32) -> Word {
@@ -132,7 +132,7 @@ pub extern "win64" fn destroy(array: *mut Array) -> u32 {
     }
     let kind = kind(array);
     for n in 0..count(array) {
-        drop_one(kind, (all.data + n * all.each as usize) as *mut u8);
+        drop_one(kind, (all.data + (n * all.each as usize) as Word) as *mut u8);
     }
     memory::give(all.data);
     memory::give(array as Word - 16);
@@ -200,7 +200,7 @@ fn place(array: *const Array, numbers: *const i32) -> Result<*mut u8, u32> {
         at += number * step;
         step *= bound.count as usize;
     }
-    Ok((all.data + at * all.each as usize) as *mut u8)
+    Ok((all.data + (at * all.each as usize) as Word) as *mut u8)
 }
 pub extern "win64" fn pointer(array: *const Array, numbers: *const i32, to: *mut Word) -> u32 {
     match place(array, numbers) {
