@@ -174,6 +174,82 @@ extern NSString *const NSCalendarIdentifierISO8601, *const NSCalendarIdentifierH
 - (id)objectForKey:(NSString *)key;
 @end
 extern NSString *const NSLocaleCountryCode, *const NSLocaleLanguageCode;
+@interface NSSet : NSObject
++ (id)setWithArray:(NSArray *)all;
+- (NSUInteger)count;
+- (id)member:(id)one;
+- (BOOL)containsObject:(id)one;
+@end
+@interface NSMutableSet : NSSet
+- (void)addObject:(id)one;
+- (void)removeObject:(id)one;
+@end
+@interface NSOrderedSet : NSObject
+- (NSUInteger)countByEnumeratingWithState:(void *)state objects:(id *)room count:(NSUInteger)most;
++ (id)orderedSetWithArray:(NSArray *)all;
+- (NSUInteger)count;
+- (NSArray *)array;
+- (NSUInteger)indexOfObject:(id)one;
+- (id)objectAtIndexedSubscript:(NSUInteger)at;
+@end
+@interface NSMutableOrderedSet : NSOrderedSet
+- (void)addObject:(id)one;
+- (void)insertObject:(id)one atIndex:(NSUInteger)at;
+- (void)moveObjectsAtIndexes:(id)places toIndex:(NSUInteger)to;
+- (void)minusSet:(NSSet *)other;
+@end
+@interface NSHashTable : NSObject
++ (NSHashTable *)weakObjectsHashTable;
++ (NSHashTable *)hashTableWithOptions:(NSUInteger)how;
+- (void)addObject:(id)one;
+- (BOOL)containsObject:(id)one;
+- (NSArray *)allObjects;
+@end
+@interface NSMapTable : NSObject
++ (NSMapTable *)strongToWeakObjectsMapTable;
++ (NSMapTable *)weakToStrongObjectsMapTable;
++ (NSMapTable *)mapTableWithKeyOptions:(NSUInteger)keys valueOptions:(NSUInteger)values;
+- (void)setObject:(id)value forKey:(id)key;
+- (id)objectForKey:(id)key;
+- (NSUInteger)count;
+- (id)keyEnumerator;
+@end
+@interface NSEnumerator : NSObject
+- (NSArray *)allObjects;
+@end
+@interface NSIndexSet (Here)
++ (id)indexSetWithIndex:(NSUInteger)at;
+@end
+@interface NSIndexPath : NSObject
++ (NSIndexPath *)indexPathForItem:(NSInteger)item inSection:(NSInteger)section;
+- (NSIndexPath *)indexPathByAddingIndex:(NSUInteger)at;
+- (NSInteger)item;
+- (NSUInteger)indexAtPosition:(NSUInteger)at;
+- (NSInteger)compare:(NSIndexPath *)other;
+@end
+@interface NSUnitConverterLinear : NSObject
+- (id)initWithCoefficient:(double)times;
+@end
+@interface NSUnit : NSObject
+- (id)initWithSymbol:(NSString *)sign converter:(id)by;
+- (NSString *)symbol;
+@end
+@interface NSDimension : NSUnit
+@end
+@interface NSUnitLength : NSDimension
++ (id)miles;
++ (id)kilometers;
+@end
+@interface NSUnitTemperature : NSDimension
++ (id)celsius;
++ (id)fahrenheit;
+@end
+@interface NSMeasurement : NSObject
+- (id)initWithDoubleValue:(double)value unit:(NSUnit *)unit;
+- (NSMeasurement *)measurementByConvertingToUnit:(NSUnit *)unit;
+- (BOOL)canBeConvertedToUnit:(NSUnit *)unit;
+- (double)doubleValue;
+@end
 @interface NSScanner : NSObject
 + (id)scannerWithString:(NSString *)text;
 - (void)setCharactersToBeSkipped:(NSCharacterSet *)set;
@@ -362,6 +438,72 @@ static void days(void)
     MUST(SAME([here objectForKey:NSLocaleCountryCode], @"TR") && SAME([here objectForKey:NSLocaleLanguageCode], @"tr"));
 }
 
+static void gathered(void)
+{
+    /* Many in a set: each is found, and what goes is gone. */
+    NSMutableSet *set = OWN([NSMutableSet new]);
+    for (int n = 0; n < 20000; n++)
+        [set addObject:[NSString stringWithFormat:@"wolf %d", n % 10000]];
+    MUST([set count] == 10000 && [set containsObject:@"wolf 9999"] && ![set containsObject:@"wolf 10000"]);
+    for (int n = 0; n < 10000; n += 2)
+        [set removeObject:[NSString stringWithFormat:@"wolf %d", n]];
+    MUST([set count] == 5000 && ![set member:@"wolf 42"] && SAME([set member:@"wolf 43"], @"wolf 43"));
+
+    NSMutableOrderedSet *order = OWN([NSMutableOrderedSet new]);
+    for (NSString *one in @[@"b", @"a", @"b", @"c", @"a", @"d"])
+        [order addObject:one];
+    MUST(SAME([order array], (@[@"b", @"a", @"c", @"d"])) && [order indexOfObject:@"c"] == 2 && SAME(order[3], @"d"));
+    [order moveObjectsAtIndexes:[NSIndexSet indexSetWithIndex:3] toIndex:0];
+    [order insertObject:@"a" atIndex:0];
+    [order minusSet:[NSSet setWithArray:@[@"b", @"x"]]];
+    MUST(SAME(order, ([NSOrderedSet orderedSetWithArray:@[@"d", @"a", @"c", @"d"]])));
+    int count = 0;
+    for (NSString *one in order)
+        count += [one length];
+    MUST(count == 3);
+
+    /* What is held weakly is gone when it is gone. */
+    NSHashTable *weak = [NSHashTable weakObjectsHashTable];
+    NSMapTable *values = [NSMapTable strongToWeakObjectsMapTable], *keys = [NSMapTable weakToStrongObjectsMapTable];
+    NSObject *stays = OWN([NSObject new]);
+    @autoreleasepool {
+        NSObject *goes = OWN([NSObject new]);
+        [weak addObject:goes];
+        [weak addObject:stays];
+        [values setObject:goes forKey:@"goes"];
+        [values setObject:stays forKey:@"stays"];
+        [keys setObject:@1 forKey:goes];
+        [keys setObject:@2 forKey:stays];
+        MUST([[weak allObjects] count] == 2 && [weak containsObject:goes] && [values objectForKey:@"goes"] == goes && SAME([keys objectForKey:goes], @1));
+    }
+    MUST(SAME([weak allObjects], @[stays]) && ![values objectForKey:@"goes"] && [values objectForKey:@"stays"] == stays && SAME([[keys keyEnumerator] allObjects], @[stays]));
+    /* And its places are used again, however many come and go. */
+    for (int n = 0; n < 5000; n++)
+        @autoreleasepool {
+            [values setObject:OWN([NSObject new]) forKey:@(n)];
+        }
+    MUST([values count] < 100 && [values objectForKey:@"stays"] == stays);
+    /* By their address, and needed all the same. */
+    NSMapTable *same = [NSMapTable mapTableWithKeyOptions:0x200 valueOptions:0];
+    NSString *one = [NSString stringWithFormat:@"%s", "a wolf that is long"], *two = [NSString stringWithFormat:@"%s", "a wolf that is long"];
+    [same setObject:@1 forKey:one];
+    MUST(SAME(one, two) && SAME([same objectForKey:one], @1) && ![same objectForKey:two]);
+    NSMapTable *texts = [NSMapTable mapTableWithKeyOptions:0x302 valueOptions:0];
+    char first[] = "den", second[] = "den";
+    [texts setObject:@3 forKey:(__bridge id)(void *)first];
+    MUST(SAME([texts objectForKey:(__bridge id)(void *)second], @3));
+
+    NSIndexPath *path = [NSIndexPath indexPathForItem:4 inSection:2];
+    MUST([path item] == 4 && [[path indexPathByAddingIndex:9] indexAtPosition:2] == 9 && [path compare:[path indexPathByAddingIndex:0]] == -1 && SAME(path, [NSIndexPath indexPathForItem:4 inSection:2]));
+
+    NSMeasurement *(^of)(double, id) = ^(double value, id unit) { return OWN([[NSMeasurement alloc] initWithDoubleValue:value unit:unit]); };
+    double heat = [[of(100, [NSUnitTemperature celsius]) measurementByConvertingToUnit:[NSUnitTemperature fahrenheit]] doubleValue];
+    MUST(heat > 211.99 && heat < 212.01 && SAME(of(1609.344, [NSUnitLength kilometers]), of(1000, [NSUnitLength miles])));
+    MUST(![of(1, [NSUnitLength miles]) canBeConvertedToUnit:[NSUnitTemperature celsius]] && SAME([[NSUnitLength miles] symbol], @"mi"));
+    NSUnit *leap = OWN([[NSUnitLength alloc] initWithSymbol:@"leap" converter:OWN([[NSUnitConverterLinear alloc] initWithCoefficient:5])]);
+    MUST([[of(200, leap) measurementByConvertingToUnit:[NSUnitLength kilometers]] doubleValue] == 1);
+}
+
 int main(void)
 {
     NSAutoreleasePool *pool = [NSAutoreleasePool new];
@@ -371,6 +513,7 @@ int main(void)
     letters();
     money();
     days();
+    gathered();
     [pool drain];
     printf("reads: all is as it should be\n");
     return 62;
