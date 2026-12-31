@@ -12,7 +12,7 @@ use super::{alike, bundle, files, list, number, one_for_all, raise, text};
 use crate::{
     block,
     objc::{self, Id, Own, Sel, does, keeping, keeps, kept, sel, send},
-    raw::{get, put},
+    raw::{self, get, put},
 };
 
 /// What is done with a key or a value.
@@ -21,10 +21,40 @@ enum How {
     /// An object, which this needs.
     #[default]
     Object,
-    /// An object that others need.
-    Foreign,
+    /// An object that others need: gone from here when they no longer do. What is kept is
+    /// the place that holds it.
+    Weak,
     /// An address, or a number.
     Plain,
+}
+/// When two keys are the same one.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Same {
+    /// They say so.
+    #[default]
+    Equal,
+    Address,
+    /// C texts with the same letters.
+    Text,
+}
+impl How {
+    fn hold(self, one: Id) -> Id {
+        match self {
+            Self::Object => objc::retain(one),
+            Self::Weak => objc::weak_new(one).cast(),
+            Self::Plain => one,
+        }
+    }
+    fn look(self, held: Id) -> Id {
+        if self == Self::Weak { objc::weak_get(held.cast()) } else { held }
+    }
+    fn end(self, held: Id) {
+        match self {
+            Self::Object => objc::release(held),
+            Self::Weak => objc::weak_end(held.cast()),
+            Self::Plain => {}
+        }
+    }
 }
 #[derive(Default)]
 struct Table {
@@ -32,27 +62,46 @@ struct Table {
     all: RefCell<BTreeMap<usize, Vec<(Id, Id)>>>,
     count: Cell<usize>,
     changed: Cell<usize>,
+    /// How many there were when those that are gone were looked for.
+    looked: Cell<usize>,
     keys: Cell<How>,
     values: Cell<How>,
+    same: Cell<Same>,
     /// Whether keys are copied, as a dictionary's are.
     copies: Cell<bool>,
 }
 keeps!(Table);
 impl Table {
     fn hash(&self, key: Id) -> usize {
-        if self.keys.get() == How::Object { send!(key, "hash"; usize) } else { key as usize }
+        match self.same.get() {
+            Same::Equal => send!(key, "hash"; usize),
+            Same::Address => key as usize,
+            Same::Text => raw::text(key).iter().fold(5381, |all, &byte| all.wrapping_mul(33) ^ usize::from(byte)),
+        }
     }
-    fn same(&self, a: Id, b: Id) -> bool {
-        a == b || self.keys.get() == How::Object && alike(a, b)
+    /// Whether what is held, if it is still there, is this one.
+    fn same(&self, held: Id, key: Id) -> bool {
+        let held = self.keys.get().look(held);
+        held == key || match self.same.get() {
+            Same::Equal => !held.is_null() && alike(held, key),
+            Same::Address => false,
+            Same::Text => !held.is_null() && raw::text(held) == raw::text(key),
+        }
     }
-    fn find(&self, key: Id) -> Option<Id> {
-        if key.is_null() && self.keys.get() == How::Object {
+    fn find_pair(&self, key: Id) -> Option<(Id, Id)> {
+        if key.is_null() && self.same.get() != Same::Address {
             return None;
         }
         let near = self.all.borrow().get(&self.hash(key)).cloned()?;
-        near.into_iter().find(|one| self.same(one.0, key)).map(|one| one.1)
+        near.into_iter().find(|one| self.same(one.0, key)).map(|one| (self.keys.get().look(one.0), self.values.get().look(one.1)))
+    }
+    fn find(&self, key: Id) -> Option<Id> {
+        self.find_pair(key).map(|pair| pair.1)
     }
     fn take(&self, key: Id) {
+        if key.is_null() && self.same.get() != Same::Address {
+            return;
+        }
         let hash = self.hash(key);
         let near = self.all.borrow().get(&hash).cloned().unwrap_or_default();
         let Some(at) = near.iter().position(|one| self.same(one.0, key)) else { return };
@@ -70,41 +119,60 @@ impl Table {
         self.let_go(old);
     }
     fn let_go(&self, (key, value): (Id, Id)) {
-        if self.keys.get() == How::Object {
-            objc::release(key);
-        }
-        if self.values.get() == How::Object {
-            objc::release(value);
-        }
+        self.keys.get().end(key);
+        self.values.get().end(value);
     }
     fn put(&self, key: Id, value: Id) {
-        if self.values.get() == How::Object {
-            objc::retain(value);
-        }
+        self.forget();
+        let value = self.values.get().hold(value);
         let hash = self.hash(key);
         let near = self.all.borrow().get(&hash).cloned().unwrap_or_default();
         let known = near.iter().position(|one| self.same(one.0, key));
         if let Some(at) = known {
             let old = self.all.borrow_mut().get_mut(&hash).map(|near| core::mem::replace(&mut near[at].1, value));
-            if let (How::Object, Some(old)) = (self.values.get(), old) {
-                objc::release(old);
+            if let Some(old) = old {
+                self.values.get().end(old);
             }
             return;
         }
-        let key = match (self.keys.get(), self.copies.get()) {
-            (How::Object, true) => send!(key, "copy"),
-            (How::Object, false) => objc::retain(key),
-            _ => key,
-        };
+        let key = if self.copies.get() && self.keys.get() == How::Object { send!(key, "copy") } else { self.keys.get().hold(key) };
         self.all.borrow_mut().entry(hash).or_default().push((key, value));
         self.count.set(self.count.get() + 1);
         self.touch();
+    }
+    /// Those whose key or value is gone are no longer there, once there are twice as many as
+    /// at the last look.
+    fn forget(&self) {
+        let (weak_keys, weak_values) = (self.keys.get() == How::Weak, self.values.get() == How::Weak);
+        if !weak_keys && !weak_values || self.count.get() < self.looked.get() * 2 + 8 {
+            return;
+        }
+        let mut gone = Vec::new();
+        self.all.borrow_mut().retain(|_, near| {
+            near.retain(|&(key, value)| {
+                let stays = !(weak_keys && How::Weak.look(key).is_null() || weak_values && How::Weak.look(value).is_null());
+                if !stays {
+                    gone.push((key, value));
+                }
+                stays
+            });
+            !near.is_empty()
+        });
+        self.count.set(self.count.get() - gone.len());
+        self.looked.set(self.count.get());
+        for pair in gone {
+            self.let_go(pair);
+        }
     }
     fn touch(&self) {
         self.changed.set(self.changed.get() + 1);
     }
     fn pairs(&self) -> Vec<(Id, Id)> {
-        self.all.borrow().values().flatten().copied().collect()
+        let (keys, values) = (self.keys.get(), self.values.get());
+        let all: Vec<(Id, Id)> = self.all.borrow().values().flatten().copied().collect();
+        // What was held weakly may be gone.
+        let is_there = |&(key, value): &(Id, Id)| (keys != How::Weak || !key.is_null()) && (values != How::Weak || !value.is_null());
+        all.into_iter().map(|(key, value)| (keys.look(key), values.look(value))).filter(is_there).collect()
     }
     fn clear(&self) {
         let all = self.all.take();
@@ -143,6 +211,11 @@ pub const CLASSES: &[Own] = &[
         "strongToStrongObjectsMapTable" map_strong; "mapTableWithStrongToStrongObjects" map_strong; "weakToStrongObjectsMapTable" map_weak_keys; "strongToWeakObjectsMapTable" map_weak_values; "weakToWeakObjectsMapTable" map_weak;
         "mapTableWithKeyOptions:valueOptions:" map_new;
     } },
+    Own { name: "NSHashTable", parent: "NSObject", keeps: keeping::<Table>(), does: does! {
+        "initWithOptions:capacity:" hashes_init; "count" count; "addObject:" hashes_add; "removeObject:" remove; "removeAllObjects" clear; "containsObject:" hashes_have; "member:" hashes_member;
+        "anyObject" hashes_any; "allObjects" hashes_all; "setRepresentation" hashes_set; "objectEnumerator" walk_keys; "countByEnumeratingWithState:objects:count:" go_through; "unionHashTable:" hashes_union;
+        "minusHashTable:" hashes_minus; "intersectHashTable:" hashes_keep; "intersectsHashTable:" hashes_meet; "isSubsetOfHashTable:" hashes_part; "copyWithZone:" hashes_copy;
+    }, class_does: does! { "weakObjectsHashTable" hashes_weak; "hashTableWithWeakObjects" hashes_weak; "hashTableWithOptions:" hashes_new; } },
     Own { name: "NSUserDefaults", parent: "NSObject", keeps: keeping::<Table>(), does: does! {
         "init" block::same; "initWithSuiteName:" block::same; "objectForKey:" chosen; "valueForKey:" chosen; "stringForKey:" chosen_text; "arrayForKey:" chosen; "stringArrayForKey:" chosen; "dictionaryForKey:" chosen; "dataForKey:" chosen;
         "setObject:forKey:" choose; "setValue:forKey:" choose; "removeObjectForKey:" unchoose; "integerForKey:" whole; "dictionaryRepresentation" all_chosen;
@@ -328,17 +401,25 @@ extern "C" fn remove_these(object: Id, name: Sel, keys: Id) {
 // Tables that say how they hold what is in them.
 
 fn how(options: usize) -> How {
-    match options & 0x705 {
-        0 | 0x200 => How::Object,
-        // Nobody is told here when a foreign object is gone; its place stays.
-        5 => How::Foreign,
+    match (options & 0xff, options >> 8 & 7) {
+        // Objects, by what they say or by their address.
+        (0, 0 | 2) => How::Object,
+        (1 | 5, 0 | 2) => How::Weak,
         _ => How::Plain,
+    }
+}
+fn same(options: usize) -> Same {
+    match (how(options), options >> 8 & 7) {
+        (_, 3) => Same::Text,
+        (How::Object | How::Weak, 0) => Same::Equal,
+        _ => Same::Address,
     }
 }
 extern "C" fn map_init(object: Id, _: Sel, keys: usize, values: usize, _: usize) -> Id {
     let table = kept::<Table>(object);
     table.keys.set(how(keys));
     table.values.set(how(values));
+    table.same.set(same(keys));
     object
 }
 extern "C" fn map_new(class: Id, name: Sel, keys: usize, values: usize) -> Id {
@@ -355,6 +436,70 @@ extern "C" fn map_weak_values(class: Id, name: Sel) -> Id {
 }
 extern "C" fn map_weak(class: Id, name: Sel) -> Id {
     map_new(class, name, 5, 5)
+}
+// The same without values.
+
+extern "C" fn hashes_init(object: Id, name: Sel, options: usize, _: usize) -> Id {
+    map_init(object, name, options, 0x502, 0)
+}
+extern "C" fn hashes_new(class: Id, name: Sel, options: usize) -> Id {
+    objc::autorelease(hashes_init(send!(class, "alloc"), name, options, 0))
+}
+extern "C" fn hashes_weak(class: Id, name: Sel) -> Id {
+    hashes_new(class, name, 5)
+}
+extern "C" fn hashes_add(object: Id, _: Sel, item: Id) {
+    let table = kept::<Table>(object);
+    if !item.is_null() && table.find_pair(item).is_none() {
+        table.put(item, null_mut());
+    }
+}
+extern "C" fn hashes_member(object: Id, _: Sel, item: Id) -> Id {
+    kept::<Table>(object).find_pair(item).map_or(null_mut(), |pair| pair.0)
+}
+extern "C" fn hashes_have(object: Id, name: Sel, item: Id) -> bool {
+    !hashes_member(object, name, item).is_null()
+}
+extern "C" fn hashes_any(object: Id, _: Sel) -> Id {
+    all_keys(object).first().copied().unwrap_or(null_mut())
+}
+extern "C" fn hashes_all(object: Id, _: Sel) -> Id {
+    list::make(&all_keys(object))
+}
+extern "C" fn hashes_set(object: Id, name: Sel) -> Id {
+    send!(objc::class("NSSet").cast(), "setWithArray:", hashes_all(object, name))
+}
+extern "C" fn hashes_union(object: Id, name: Sel, other: Id) {
+    for item in all_keys(other) {
+        hashes_add(object, name, item);
+    }
+}
+extern "C" fn hashes_minus(object: Id, _: Sel, other: Id) {
+    for item in all_keys(other) {
+        kept::<Table>(object).take(item);
+    }
+}
+extern "C" fn hashes_keep(object: Id, name: Sel, other: Id) {
+    for item in all_keys(object) {
+        if !hashes_have(other, name, item) {
+            kept::<Table>(object).take(item);
+        }
+    }
+}
+extern "C" fn hashes_meet(object: Id, name: Sel, other: Id) -> bool {
+    all_keys(object).into_iter().any(|item| hashes_have(other, name, item))
+}
+extern "C" fn hashes_part(object: Id, name: Sel, other: Id) -> bool {
+    all_keys(object).into_iter().all(|item| hashes_have(other, name, item))
+}
+extern "C" fn hashes_copy(object: Id, name: Sel, _: usize) -> Id {
+    let new = objc::new("NSHashTable");
+    let (from, to) = (kept::<Table>(object), kept::<Table>(new));
+    to.keys.set(from.keys.get());
+    to.values.set(from.values.get());
+    to.same.set(from.same.get());
+    hashes_union(new, name, object);
+    new
 }
 extern "C" fn map_set(object: Id, _: Sel, value: Id, key: Id) {
     kept::<Table>(object).put(key, value);

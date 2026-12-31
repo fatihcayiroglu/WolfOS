@@ -3,14 +3,14 @@
 use crate::{
     block, dispatch,
     draw::{self, letters},
-    found::{self, address, archive, bundle, calendar, dates, decimal, files, invoke, list, more, note, number, pattern, reading, run, styled, table, task, text, undo, work},
+    found::{self, address, archive, bundle, calendar, dates, decimal, files, invoke, list, more, note, number, pattern, reading, run, styled, table, task, text, undo, units, work},
     kit::{self, nib, writing},
     objc::{Does, Own},
 };
 
 const ALL: &[&[Own]] = &[
     found::CLASSES, block::CLASSES, dispatch::CLASSES, text::CLASSES, list::CLASSES, table::CLASSES, number::CLASSES, dates::CLASSES, calendar::CLASSES, note::CLASSES, run::CLASSES, styled::CLASSES,
-    address::CLASSES, reading::CLASSES, pattern::CLASSES, decimal::CLASSES, files::CLASSES, bundle::CLASSES, archive::CLASSES, invoke::CLASSES, undo::CLASSES, more::CLASSES, work::CLASSES, task::CLASSES,
+    address::CLASSES, reading::CLASSES, pattern::CLASSES, decimal::CLASSES, files::CLASSES, bundle::CLASSES, archive::CLASSES, invoke::CLASSES, undo::CLASSES, units::CLASSES, more::CLASSES, work::CLASSES, task::CLASSES,
     draw::CLASSES, letters::CLASSES,
 ];
 

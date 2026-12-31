@@ -943,7 +943,10 @@ pub fn class_of(object: Id) -> *mut Class {
     if object.is_null() { null_mut() } else { get(object.cast()) }
 }
 pub fn is_kind(object: Id, wanted: *mut Class) -> bool {
-    let mut class = class_of(object);
+    is_below(class_of(object), wanted)
+}
+/// Whether a class is this one, or one made from it.
+pub fn is_below(mut class: *mut Class, wanted: *mut Class) -> bool {
     while !class.is_null() {
         if class == wanted {
             return true;
@@ -1246,6 +1249,22 @@ extern "C" fn copy_weak(to: *mut Id, from: *mut Id) {
 extern "C" fn move_weak(to: *mut Id, from: *mut Id) {
     copy_weak(to, from);
     destroy_weak(from);
+}
+
+/// A place that holds an object weakly, until `weak_end`.
+pub fn weak_new(object: Id) -> *mut Id {
+    let place = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(null_mut()));
+    init_weak(place, object);
+    place
+}
+/// None if it is gone.
+pub fn weak_get(place: *mut Id) -> Id {
+    load_weak(place)
+}
+pub fn weak_end(place: *mut Id) {
+    destroy_weak(place);
+    // SAFETY: `weak_new` made it.
+    drop(unsafe { alloc::boxed::Box::from_raw(place) });
 }
 
 // Bound to an object from outside.

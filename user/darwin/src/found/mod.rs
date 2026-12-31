@@ -25,6 +25,7 @@ pub mod invoke;
 pub mod list;
 pub mod more;
 pub mod undo;
+pub mod units;
 pub mod work;
 pub mod task;
 pub mod note;
