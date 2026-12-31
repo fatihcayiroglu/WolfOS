@@ -68,7 +68,7 @@ sockets behind Linux' system calls, is all such a library stands on.
 ## Limits
 
 - Only for x86-64, not for Apple's own processors. Windows, with what Cocoa they
-  need, came later (ADR-0560). Libraries a program brings along are not loaded.
+  need, came later (ADR-0560). Libraries a program brings along came with ADR-0580.
 - Of the C++ library there are no streams but those three, and only for what
   goes out, no file system and no locale but C's. Nothing can be
   thrown out of a function that the library itself calls, as `qsort` does.

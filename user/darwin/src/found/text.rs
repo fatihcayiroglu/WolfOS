@@ -67,7 +67,7 @@ pub const CLASSES: &[Own] = &[
         "intValue" int_value; "integerValue" long_value; "longLongValue" long_value; "doubleValue" double_value; "floatValue" float_value; "boolValue" bool_value;
         "stringByReplacingOccurrencesOfString:withString:" replaced; "stringByReplacingCharactersInRange:withString:" replaced_in; "stringByTrimmingCharactersInSet:" trimmed;
         "lastPathComponent" last_part; "pathExtension" extension; "stringByDeletingLastPathComponent" folder; "stringByDeletingPathExtension" without_extension;
-        "stringByAppendingPathComponent:" with_part; "stringByAppendingPathExtension:" with_extension; "stringByExpandingTildeInPath" block_home; "stringByStandardizingPath" block::same;
+        "stringByAppendingPathComponent:" with_part; "stringByAppendingPathExtension:" with_extension; "stringByExpandingTildeInPath" block_home; "stringByStandardizingPath" standard;
         "isAbsolutePath" is_absolute; "fileSystemRepresentation" utf8; "pathComponents" parts; "dataUsingEncoding:" data; "dataUsingEncoding:allowLossyConversion:" data;
         "lengthOfBytesUsingEncoding:" bytes_length; "maximumLengthOfBytesUsingEncoding:" most_bytes; "getCString:maxLength:encoding:" give;
         "rangeOfComposedCharacterSequenceAtIndex:" composed; "stringByPaddingToLength:withString:startingAtIndex:" padded;
@@ -625,6 +625,9 @@ extern "C" fn block_home(object: Id, _: Sel) -> Id {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => make(&format!("{}{rest}", home().trim_end_matches('/'))),
         _ => make(cut(&path)),
     }
+}
+extern "C" fn standard(object: Id, name: Sel) -> Id {
+    make(&wolfos_macho::places::plain(&shown(block_home(object, name))))
 }
 extern "C" fn is_absolute(object: Id, _: Sel) -> bool {
     shown(object).starts_with(['/', '~'])

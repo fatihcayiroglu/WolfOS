@@ -13,9 +13,35 @@ pub enum Fix<'a> {
     Moves { at: u64 },
     /// `to` as the file has it belongs there, moved; `high` is its first byte.
     Is { at: u64, to: u64, high: u8 },
-    /// The address of what is called `name`, and `add` more. If `own` the program
-    /// may have it itself: see [`own`].
-    Named { at: u64, name: &'a str, add: i64, may_miss: bool, own: bool },
+    /// The address of what is called `name`, and `add` more.
+    Named { at: u64, name: &'a str, add: i64, may_miss: bool, whose: Whose },
+}
+
+/// Who has something of a name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Whose {
+    /// The one that asks: see [`own`].
+    Own,
+    /// A library by its number in the image's list, from 0 on.
+    Library(usize),
+    Program,
+    /// The first that has it.
+    Anyone,
+    /// The same; and if nobody has, all is well as it is.
+    Shared,
+}
+impl Whose {
+    /// As it is said by a number, with the last ones below 0.
+    fn of(number: i64) -> Option<Self> {
+        Some(match number {
+            0 => Self::Own,
+            1.. => Self::Library(usize::try_from(number - 1).ok()?),
+            -1 => Self::Program,
+            // By name alone, and what all share.
+            -3..=-2 => Self::Anyone,
+            _ => return None,
+        })
+    }
 }
 
 struct Words<'a>(&'a [u8]);
@@ -60,8 +86,9 @@ impl<'a> Words<'a> {
 pub fn each<'a>(image: &Image, file: &'a [u8], with: &mut dyn FnMut(Fix<'a>)) -> Option<()> {
     let part = |(at, length): Part| file.get(at..at.checked_add(length)?);
     moves(image, part(image.fixes.rebase)?, with)?;
-    names(image, part(image.fixes.bind)?, false, with)?;
-    names(image, part(image.fixes.lazy)?, true, with)?;
+    names(image, part(image.fixes.bind)?, List::Now, with)?;
+    names(image, part(image.fixes.lazy)?, List::Late, with)?;
+    names(image, part(image.fixes.shared)?, List::Shared, with)?;
     chains(image, file, part(image.fixes.chains)?, with)
 }
 
@@ -75,11 +102,9 @@ fn fair(image: &Image, count: u64) -> Option<u64> {
     (count <= (image.end - image.base) / 8).then_some(count)
 }
 
-/// The address `by` behind the begin of a segment, which is counted with the
-/// one that nothing may touch.
+/// The address `by` behind the begin of a segment, by its number in the file.
 fn place(image: &Image, segment: u8, by: u64) -> Option<u64> {
-    let first = usize::from(segment).checked_sub(1)?;
-    image.segments.get(first)?.at.checked_add(by)
+    image.begins.get(usize::from(segment))?.checked_add(by)
 }
 
 fn moves<'a>(image: &Image, words: &[u8], with: &mut dyn FnMut(Fix<'a>)) -> Option<()> {
@@ -116,27 +141,33 @@ fn moves<'a>(image: &Image, words: &[u8], with: &mut dyn FnMut(Fix<'a>)) -> Opti
     Some(())
 }
 
-/// Lazy ones end each for itself.
-fn names<'a>(image: &Image, words: &'a [u8], lazy: bool, with: &mut dyn FnMut(Fix<'a>)) -> Option<()> {
+/// The three lists of names. Late ones end each for itself.
+#[derive(Clone, Copy, PartialEq)]
+enum List {
+    Now,
+    Late,
+    Shared,
+}
+fn names<'a>(image: &Image, words: &'a [u8], list: List, with: &mut dyn FnMut(Fix<'a>)) -> Option<()> {
     let (mut words, mut at) = (Words(words), 0u64);
-    let (mut name, mut add, mut may_miss, mut own) = ("", 0i64, false, false);
+    let (mut name, mut add, mut may_miss) = ("", 0i64, false);
+    let mut whose = if list == List::Shared { Whose::Shared } else { Whose::Own };
     while let Some(byte) = words.byte() {
         let low = u64::from(byte & 15);
         let (count, skip) = match byte >> 4 {
-            0 if lazy => (0, 0),
+            0 if list == List::Late => (0, 0),
             0 => return Some(()),
-            // Whose it is: a library's, and there is only one here that has
-            // all, or in the third case whoever's.
+            // Whose it is
             1 => {
-                own = false;
+                whose = Whose::of(low as i64)?;
                 (0, 0)
             }
             2 => {
-                (own, _) = (false, words.number()?);
+                whose = Whose::of(i64::try_from(words.number()?).ok()?)?;
                 (0, 0)
             }
             3 => {
-                own = true;
+                whose = Whose::of(if low == 0 { 0 } else { low as i64 - 16 })?;
                 (0, 0)
             }
             4 => {
@@ -163,7 +194,7 @@ fn names<'a>(image: &Image, words: &'a [u8], lazy: bool, with: &mut dyn FnMut(Fi
             _ => return None,
         };
         for _ in 0..fair(image, count)? {
-            with(Fix::Named { at: fits(image, at)?, name, add, may_miss, own });
+            with(Fix::Named { at: fits(image, at)?, name, add, may_miss, whose });
             at = at.wrapping_add(8).wrapping_add(skip);
         }
     }
@@ -189,14 +220,14 @@ fn chains<'a>(image: &Image, file: &[u8], from: &'a [u8], with: &mut dyn FnMut(F
         };
         let at = imports.checked_add((n < count).then_some(n)?.checked_mul(size)?)?;
         // The last numbers of libraries are no libraries.
-        let (own, may_miss, name, add) = if format == 3 {
+        let (whose, may_miss, name, add) = if format == 3 {
             let word = word64(from, at)?;
-            (word as u16 == 0 || word as u16 > 0xfff0, word >> 16 & 1 != 0, (word >> 32) as usize, word64(from, at + 8)? as i64)
+            (if word as u16 > 0xfff0 { i64::from(word as i16) } else { i64::from(word as u16) }, word >> 16 & 1 != 0, (word >> 32) as usize, word64(from, at + 8)? as i64)
         } else {
             let word = word32(from, at)?;
-            (word as u8 == 0 || word as u8 > 0xf0, word >> 8 & 1 != 0, (word >> 9) as usize, if format == 2 { i64::from(word32(from, at + 4)? as i32) } else { 0 })
+            (if word as u8 > 0xf0 { i64::from(word as i8) } else { i64::from(word as u8) }, word >> 8 & 1 != 0, (word >> 9) as usize, if format == 2 { i64::from(word32(from, at + 4)? as i32) } else { 0 })
         };
-        Some((text(from, names.checked_add(name)?)?, add, may_miss, own))
+        Some((text(from, names.checked_add(name)?)?, add, may_miss, Whose::of(whose)?))
     };
     for n in 0..word(starts)? {
         let segment = word(starts.checked_add(4 + n * 4)?)?;
@@ -220,8 +251,8 @@ fn chains<'a>(image: &Image, file: &[u8], from: &'a [u8], with: &mut dyn FnMut(F
                 let behind = fits(image, at)?.checked_sub(holds.at)?;
                 let value = word64(file, usize::try_from(holds.offset.checked_add(behind)?).ok()?)?;
                 if value >> 63 != 0 {
-                    let (name, add, may_miss, own) = import(value as usize & 0xff_ffff)?;
-                    with(Fix::Named { at, name, add: add + (value >> 24 & 0xff) as i64, may_miss, own });
+                    let (name, add, may_miss, whose) = import(value as usize & 0xff_ffff)?;
+                    with(Fix::Named { at, name, add: add + (value >> 24 & 0xff) as i64, may_miss, whose });
                 } else {
                     let to = value & ((1 << 36) - 1);
                     with(Fix::Is { at, to: if kind == 6 { image.base.checked_add(to)? } else { to }, high: (value >> 36) as u8 });
@@ -236,26 +267,39 @@ fn chains<'a>(image: &Image, file: &[u8], from: &'a [u8], with: &mut dyn FnMut(F
     Some(())
 }
 
-/// Where the program itself has something called `name`, as the file has it: a
-/// distance from its begin. `from` is a tree: each branch has some of a name's
-/// letters.
-pub fn own(from: &[u8], name: &str) -> Option<u64> {
+/// Where a name leads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Known<'a> {
+    /// A distance from the image's begin.
+    At(u64),
+    /// Another library has it, by its number from 0 on, and maybe by another name.
+    Of(usize, &'a str),
+}
+
+/// Where the image itself has something called `name`. `from` is a tree: each branch has
+/// some of a name's letters.
+pub fn own<'a>(from: &'a [u8], name: &'a str) -> Option<Known<'a>> {
     let (mut at, mut left) = (0, name.as_bytes());
-    // Every branch has a letter at least, but a damaged file may say otherwise.
-    for _ in 0..=name.len() {
+    // Every branch has a letter, but for one: where a name is the begin of another, a branch
+    // without letters may lead to its end.
+    for _ in 0..=name.len() + 1 {
         let mut words = Words(from.get(at..)?);
         let size = usize::try_from(words.number()?).ok()?;
-        if left.is_empty() {
+        if left.is_empty() && size != 0 {
             let mut words = Words(words.0.get(..size)?);
-            // 8: another library's by another name.
-            let flags = words.number()?;
-            return if flags & 8 == 0 { words.number() } else { None };
+            // 8: another library's.
+            let (flags, number) = (words.number()?, words.number()?);
+            if flags & 8 == 0 {
+                return Some(Known::At(number));
+            }
+            let other = words.text()?;
+            return Some(Known::Of(usize::try_from(number).ok()?.checked_sub(1)?, if other.is_empty() { name } else { other }));
         }
         words.0 = words.0.get(size..)?;
         let count = words.byte()?;
         at = (0..count).find_map(|_| {
             let (letters, next) = (words.text()?, words.number()?);
-            left = left.strip_prefix(letters.as_bytes())?;
+            left = left.strip_prefix(letters.as_bytes()).filter(|_| !letters.is_empty() || left.is_empty())?;
             usize::try_from(next).ok()
         })?;
     }
@@ -273,14 +317,28 @@ mod tests {
 
     const DATA: u64 = BASE + 4096;
 
+    #[test]
+    fn a_name_may_be_the_begin_of_another() {
+        // `ab` ends behind a branch without letters, and `abc` in the other.
+        let tree = b"\0\x01ab\0\x06\0\x02\0\x0dc\0\x11\x02\0\x05\0\x02\0\x07\0";
+        assert_eq!(["ab", "abc", "a", "abd"].map(|name| own(tree, name)), [Some(Known::At(5)), Some(Known::At(7)), None, None]);
+    }
+
     fn all(file: &[u8]) -> Option<Vec<String>> {
         let (image, mut found) = (parse(file).ok()?, Vec::new());
         each(&image, file, &mut |fix| {
             found.push(match fix {
                 Fix::Moves { at } => format!("{:x} moves", at - BASE),
                 Fix::Is { at, to, high } => format!("{:x} is {:x} {high:x}", at - BASE, to - BASE),
-                Fix::Named { at, name, add, may_miss, own } => {
-                    format!("{:x} {name}{add:+}{}{}", at - BASE, if may_miss { "?" } else { "" }, if own { "!" } else { "" })
+                Fix::Named { at, name, add, may_miss, whose } => {
+                    let whose = match whose {
+                        Whose::Own => "!".into(),
+                        Whose::Library(n) => format!("@{n}"),
+                        Whose::Program => "*".into(),
+                        Whose::Anyone => ".".into(),
+                        Whose::Shared => "=".into(),
+                    };
+                    format!("{:x} {name}{add:+}{}{whose}", at - BASE, if may_miss { "?" } else { "" })
                 }
             })
         })?;
@@ -299,8 +357,8 @@ mod tests {
         assert_eq!(
             found,
             [
-                "1008 moves", "1010 moves", "1020 moves", "1038 moves", "1048 moves", "1080 _one+0!", "1088 _two-1?", "1098 _two-1?", "10a8 _two-1?", "10b8 _two-1?", "1020 _three+0",
-                "1028 _four+0"
+                "1008 moves", "1010 moves", "1020 moves", "1038 moves", "1048 moves", "1080 _one+0.", "1088 _two-1?@0", "1098 _two-1?@0", "10a8 _two-1?@0", "10b8 _two-1?@0", "1020 _three+0@0",
+                "1028 _four+0@0"
             ]
         );
         // Not outside of the program, and nothing unknown.
@@ -308,6 +366,15 @@ mod tests {
         assert_eq!(all(&program(Some([&[0x2f, 0, 0x51], b"", b""]), b"", b"")), None);
         assert_eq!(all(&program(Some([&[0xf0], b"", b""]), b"", b"")), None);
         assert_eq!(all(&program(Some([&[0x22, 0, 0x60, 0xff, 0xff, 0xff, 0xff, 0x7f], b"", b""]), b"", b"")), None);
+    }
+
+    #[test]
+    fn whose_a_name_is() {
+        // Three lists: this one's own, the program's, anyone's, the 300th library's.
+        let names = b"\x40_a\0\x72\x08\x30\x90\x3f\x90\x3d\x90\x20\xac\x02\x90\0";
+        let found = all(&program(Some([b"", names, b""]), b"", b"")).unwrap();
+        assert_eq!(found, ["1008 _a+0!", "1010 _a+0*", "1018 _a+0.", "1020 _a+0@299"]);
+        assert_eq!(all(&program(Some([b"", b"\x40_a\0\x72\x08\x34\x90\0", b""]), b"", b"")), None);
     }
 
     fn chained(kind: u16) -> (Vec<u8>, Vec<u8>) {
@@ -332,11 +399,12 @@ mod tests {
 
     #[test]
     fn the_programs_own_names_are_found() {
-        // "_ab" at 0x90, "_abc" of another library, "_b" at 5.
-        let tree = b"\0\x01_\0\x05\0\x02ab\0\x0eb\0\x19\x03\0\x90\x01\x01c\0\x16\x01\x08\0\x02\0\x05\0";
-        assert_eq!(own(tree, "_ab"), Some(0x90));
-        assert_eq!(own(tree, "_b"), Some(5));
-        for none in ["", "_", "_a", "_abc", "_abd", "_bb", "x"] {
+        // "_ab" at 0x90, "_abc" is the second library's "_z", "_b" at 5.
+        let tree = b"\0\x01_\0\x05\0\x02ab\0\x0eb\0\x1d\x03\0\x90\x01\x01c\0\x16\x05\x08\x02_z\0\0\x02\0\x05\0";
+        assert_eq!(own(tree, "_ab"), Some(Known::At(0x90)));
+        assert_eq!(own(tree, "_b"), Some(Known::At(5)));
+        assert_eq!(own(tree, "_abc"), Some(Known::Of(1, "_z")));
+        for none in ["", "_", "_a", "_abd", "_bb", "x"] {
             assert_eq!(own(tree, none), None, "{none}");
         }
         assert_eq!(own(b"", "_a"), None);
@@ -355,7 +423,7 @@ mod tests {
     fn chains_are_followed() {
         for kind in [2, 6] {
             let (from, data) = chained(kind);
-            assert_eq!(all(&program(None, &from, &data)).unwrap(), ["1008 is 123 7f", "1018 _two+5?", "1020 _one+0!"]);
+            assert_eq!(all(&program(None, &from, &data)).unwrap(), ["1008 is 123 7f", "1018 _two+5?@0", "1020 _one+0."]);
         }
         assert_eq!(DATA, BASE + 4096);
         let (from, data) = chained(1);

@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-use crate::{block, cxx, cxxcount, cxxlib, cxxthread, dispatch, file, folder, found, load, lookup, math, memory, objc, options, person, process, queue, signal, socket, spawn, stdio, stream, string, system, terminal, thread, time, unwind};
+use crate::{block, cxx, cxxcount, cxxlib, cxxthread, dispatch, file, folder, found, lookup, math, memory, objc, options, parts, person, process, queue, signal, socket, spawn, stdio, stream, string, system, terminal, thread, time, unwind};
 
 /// Something at an address of this program.
 struct Place(*const ());
@@ -32,7 +32,6 @@ names! {
         fsync ftruncate futimens futimes getcwd ioctl isatty lchown link lseek madvise mkdir mkdirat mkdtemp mkstemp mmap mprotect msync munmap
         open openat pathconf pipe poll posix_madvise pread pselect pwrite read readlink readlinkat readv realpath renameat rmdir select symlink truncate
         umask unlink unlinkat utimensat utimes write writev]
-    [load dladdr dlclose dlerror dlopen dlsym]
     [math
         acos acosf acosh acoshf asin asinf asinh asinhf atan atan2 atan2f atanf atanh atanhf cbrt cbrtf ceil ceilf copysign copysignf cos cosf
         cosh coshf erf erfc erfcf erff exp exp2 exp2f expf expm1 expm1f fabs fabsf fdim fdimf floor floorf fma fmaf fmax fmaxf fmin fminf fmod
@@ -47,6 +46,7 @@ names! {
         accept bind connect getpeername getsockname getsockopt if_indextoname if_nametoindex listen recv recvfrom recvmsg send sendmsg
         sendto setsockopt shutdown socket socketpair]
     [options getopt getopt_long]
+    [parts dladdr dlclose dlerror dlopen dlsym]
     [person
         getegid geteuid getgid getgrgid getgrgid_r getgrnam getgrnam_r getgroups getpwnam getpwnam_r getpwuid getpwuid_r getuid setgid
         setgroups setuid]
@@ -159,11 +159,13 @@ names! {
     "__NSGetArgc" process::words_count;
     "__NSGetArgv" process::words;
     "__NSGetEnviron" process::around_at;
-    "__NSGetExecutablePath" load::executable_path;
-    "__dyld_image_count" load::image_count;
-    "__dyld_get_image_header" load::image_header;
-    "__dyld_get_image_name" load::image_name;
-    "__dyld_get_image_vmaddr_slide" load::image_moved;
+    "__NSGetExecutablePath" parts::executable_path;
+    "__dyld_image_count" parts::image_count;
+    "__dyld_get_image_header" parts::image_header;
+    "__dyld_get_image_name" parts::image_name;
+    "__dyld_get_image_vmaddr_slide" parts::image_moved;
+    "__dyld_register_func_for_add_image" parts::hear_of_images;
+    "__dyld_register_func_for_remove_image" parts::hear_of_images_that_go;
     "_stat$INODE64" file::stat;
     "_lstat$INODE64" file::lstat;
     "_fstat$INODE64" file::fstat;

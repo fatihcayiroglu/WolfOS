@@ -7,8 +7,9 @@ use alloc::{format, string::String, vec::Vec};
 use core::{cell::Cell, ptr::null_mut};
 
 use crate::{
-    block, load,
+    block,
     objc::{self, Class, Id, Imp, Own, Protocol, Sel, does, keeping, keeps, kept, sel, send},
+    parts,
     raw::{self, get, put},
     say, thread,
 };
@@ -409,8 +410,7 @@ extern "C" fn wrong_says(object: Id, _: Sel) -> Id {
 // The process.
 
 fn path() -> String {
-    let path = &load::PROGRAM.get().path;
-    String::from_utf8_lossy(&path[..path.len() - 1]).into_owned()
+    parts::program().path()
 }
 /// One of a class for all.
 pub fn only(class: &str, place: &core::sync::atomic::AtomicPtr<u8>) -> Id {
