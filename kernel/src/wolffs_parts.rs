@@ -374,6 +374,13 @@ impl<const FILES: usize> VolumeOf<FILES> {
         Ok(Step::Went)
     }
 
+    /// How much of a file that is copied a part at a time is done, in percent.
+    pub fn copied(&self, from: u64) -> Option<u8> {
+        let hold = &self.holds[self.held(from).ok()?];
+        let blocks = blocks_for(hold.size, self.block_size).max(1);
+        Some((hold.file?.1.min(blocks) * 100 / blocks) as u8)
+    }
+
     /// Hold it no longer. A draft is gone with that.
     pub fn let_go(&mut self, id: u64) {
         if let Ok(at) = self.held(id) {

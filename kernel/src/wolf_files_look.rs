@@ -28,6 +28,9 @@ pub const LOOKS: usize = 7;
 /// Bytes of a text that are shown beside it.
 pub(super) const PEEK: usize = 384;
 
+/// The kinds of files that can be shown alone, one after the other.
+const ONLY: [&str; 5] = ["picture", "sound", "text", "page", "program"];
+
 /// In what order files are, after the folders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order {
@@ -98,7 +101,7 @@ pub enum Act {
 }
 
 /// The most entries of the menu.
-pub const ACTS: usize = 12;
+pub const ACTS: usize = 13;
 
 /// An entry shown as a large sign.
 pub struct Tile {
@@ -135,7 +138,9 @@ impl Files<'_> {
 
     /// Columns of what the chosen entry is like, 0 where there is no room.
     fn like(&self) -> usize {
-        if self.grid.0 >= WIDEST && self.viewing.is_none() { LIKE } else { 0 }
+        // A smaller one shows it while it is asked for.
+        let least = if self.note == Note::Properties { WIDE + 10 } else { WIDEST };
+        if self.grid.0 >= least && self.viewing.is_none() { LIKE } else { 0 }
     }
 
     /// Where those begin, 0 if there are none.
@@ -146,6 +151,11 @@ impl Files<'_> {
     /// Columns of the list itself.
     pub(super) fn wide(&self) -> usize {
         self.grid.0 - self.side() - self.like()
+    }
+
+    /// The one kind of files that is shown in this folder.
+    pub(super) fn only(&self) -> Option<&'static str> {
+        self.only.filter(|only| only.1 == self.dir && self.archive_dir == ArchiveDir::Primary).map(|only| only.0)
     }
 
     /// Whether entries are shown as large signs.
@@ -337,6 +347,13 @@ impl Files<'_> {
             }
             KEY_G if !self.ctrl && self.viewing.is_none() => {
                 (self.tiles, self.first) = (!self.tiles, 0);
+                Event::Changed
+            }
+            KEY_K if !self.ctrl && self.viewing.is_none() => {
+                // One kind after the other, and then all again.
+                let at = self.only().map_or(0, |only| ONLY.iter().position(|&own| own == only).map_or(0, |at| at + 1));
+                self.only = ONLY.get(at).map(|&kind| (kind, self.dir));
+                (self.selected, self.first) = (0, 0);
                 Event::Changed
             }
             LEFT | RIGHT | UP | DOWN if self.tiled() && count > 0 => {
@@ -543,6 +560,32 @@ impl Files<'_> {
                 w.put(&text[..16])?;
             }
         }
+        if self.note == Note::Properties {
+            // Where it is, how it is kept, and who may read it.
+            let mut path = [0; PATH_BYTES];
+            next(w)?;
+            w.put(b"/")?;
+            w.shorten(self.path(&mut path), room - 1)?;
+            if let BrowserEntry::Primary(entry) = &entry && !entry.is_dir() {
+                next(w)?;
+                w.number(entry.count)?;
+                w.say(b" blocks, CRC 0x")?;
+                w.hex(entry.crc)?;
+                if let Some(by) = shown_by(entry.name()) {
+                    next(w)?;
+                    w.say(b"Opens with")?;
+                    w.put(b" ")?;
+                    w.put(by.as_bytes())?;
+                }
+            }
+            for line in [&b"Programs read it only"[..], b"when you let them."] {
+                next(w)?;
+                w.put(b"\x1b[90m")?;
+                w.say_in(line, room)?;
+                w.put(b"\x1b[m")?;
+            }
+            return Some(());
+        }
         let slot = self.row_at(self.selected);
         if let Some(peek) = self.peek.as_ref().filter(|peek| Some(peek.of.1) == slot) {
             next(w)?;
@@ -606,6 +649,7 @@ impl Files<'_> {
             for (order, label) in [(Order::Name, "Sort by name"), (Order::Size, "Sort by size"), (Order::Kind, "Sort by kind"), (Order::Date, "Sort by date")] {
                 add(self.order != order, label, Act::Order(order));
             }
+            add(own, if self.only().is_none() { "Show one kind only" } else { "Show the next kind" }, key(KEY_K));
             add(true, if self.tiles { "Show as a list" } else { "Show large signs" }, key(KEY_G));
         }
         (acts, count)
@@ -706,6 +750,47 @@ mod tests {
         }
         assert!(shown[0].contains("\u{2190}") && !shown[0].contains("[ \u{2190} ]") && shown[0].contains("  /"), "{}", shown[0]);
         assert!(shown[2][SIDE..].starts_with("   docs/"), "{shown:?}");
+    }
+
+    #[test]
+    fn one_kind_of_files_is_shown_beside_the_folders() {
+        let mut files = started();
+        files.grid = (90, 16);
+        for name in ["a.png", "b.wav", "c.bin"] {
+            files.write_file(name, b"x").unwrap();
+        }
+        let names = |files: &Files<'_>| screen(files)[2..].iter().filter_map(|row| row[SIDE..].split_whitespace().find(|word| word.contains('.')).map(str::to_string)).collect::<Vec<_>>();
+        assert_eq!(names(&files), ["a.png", "b.wav", "c.bin", "hello.txt"]);
+        for (kind, want) in [("picture", "a.png"), ("sound", "b.wav"), ("text", "hello.txt")] {
+            files.press(KEY_K);
+            let shown = screen(&files);
+            assert!(shown[1].contains(&format!("Shown: folders and {kind}")) && shown.iter().any(|row| row.contains("docs/")), "{shown:?}");
+            assert_eq!(names(&files), [want]);
+        }
+        // Another folder shows all, and so does the press after the last kind.
+        files.go_to("docs");
+        assert_eq!((files.only(), names(&files).len()), (None, 2));
+        files.go_to("");
+        assert_eq!(files.only(), Some("text"));
+        for _ in 3..=ONLY.len() { files.press(KEY_K); }
+        assert_eq!((files.only(), names(&files).len()), (None, 4));
+    }
+
+    #[test]
+    fn properties_say_where_a_file_is_and_how_it_is_kept() {
+        let mut files = started();
+        files.write_file("docs/a.png", b"picture").unwrap();
+        files.go_to("docs");
+        for (cols, words) in [(90, Language::English), (90, Language::Turkish), (130, Language::English)] {
+            (files.grid, files.words) = ((cols, 20), words);
+            files.select(|entry| entry.name() == "a.png");
+            files.press(KEY_I);
+            assert!(files.split() != 0);
+            let shown = screen(&files).iter().map(|row| row.chars().skip(files.split()).collect::<String>()).collect::<Vec<_>>().join("\n");
+            for part in ["a.png", "/docs", "7 B", "view", words::own("picture", words), words::own("Programs read it only", words)] {
+                assert!(shown.contains(part), "{part}: {shown}");
+            }
+        }
     }
 
     #[test]

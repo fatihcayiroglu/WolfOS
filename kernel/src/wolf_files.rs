@@ -87,7 +87,7 @@ pub const SEED: [(&str, Option<&[u8]>); 6] = [
     ),
     (
         "docs/keys.txt",
-        Some(b"Alt-Tab      switch windows, with Shift the other way\nLeft GUI     open the launcher\nTab, Up/Down move in a list; Home, End and Page too\nEnter        open a folder or file\nBackspace    up one folder, or close a file\nAlt-F4       close a window\nLeft GUI-Tab all windows side by side: arrows and Enter,\n             Delete closes one, 1-4 another desktop\n\nIn WolfFiles Space marks, Ctrl-A all, Escape none.\nCtrl-T opens a tab, Ctrl-W closes it, Ctrl-Tab goes on.\n\nWith Left GUI held:\n1-5          WolfTerminal, WolfMonitor, WolfSettings,\n             WolfFiles, WolfEditor\nT            the taskbar, by the arrows\nL            lock the desktop (\"vault set\" first)\nUp/Down      a window as large as the screen, and back\nLeft/Right   half of it, then Up/Down a quarter;\n             with Shift the other screen\nAlt-arrows   move a window; with Shift change its size\nCtrl-arrows  the desktop beside; Shift takes a window along\nCtrl-1 to 4  a desktop\n+ and -      the magnifier\nR, P         read all of a window; hold the voice\nPage         the reader's words before and after\nLeft Ctrl alone hushes the voice.\n\"access\" in WolfTerminal sets the rest.\n\nShift-Page, Shift-Home and the wheel show WolfTerminal's older lines.\nIn it Ctrl-Shift-F finds, Ctrl-Shift-C and V copy and paste;\nthere and in WolfEditor Ctrl with +, - and 0 sizes the text.\nIn WolfSettings type a part of a setting's name to find it.\n"),
+        Some(b"Alt-Tab      switch windows, with Shift the other way\nLeft GUI     open the launcher\nTab, Up/Down move in a list; Home, End and Page too\nEnter        open a folder or file\nBackspace    up one folder, or close a file\nAlt-F4       close a window\nLeft GUI-Tab all windows side by side: arrows and Enter,\n             Delete closes one, 1-4 another desktop\n\nIn WolfFiles Space marks, Ctrl-A all, Escape none.\nK shows one kind of files, I what one is like.\nCtrl-T opens a tab, Ctrl-W closes it, Ctrl-Tab goes on.\n\nWith Left GUI held:\n1-5          WolfTerminal, WolfMonitor, WolfSettings,\n             WolfFiles, WolfEditor\nT            the taskbar, by the arrows\nL            lock the desktop (\"vault set\" first)\nUp/Down      a window as large as the screen, and back\nLeft/Right   half of it, then Up/Down a quarter;\n             with Shift the other screen\nAlt-arrows   move a window; with Shift change its size\nCtrl-arrows  the desktop beside; Shift takes a window along\nCtrl-1 to 4  a desktop\n+ and -      the magnifier\nR, P         read all of a window; hold the voice\nPage         the reader's words before and after\nLeft Ctrl alone hushes the voice.\n\"access\" in WolfTerminal sets the rest.\n\nShift-Page, Shift-Home and the wheel show WolfTerminal's older lines.\nIn it Ctrl-Shift-F finds, C and V copy and paste, T opens a tab,\nW closes it, D puts two side by side;\nthere and in WolfEditor Ctrl with +, - and 0 sizes the text.\nIn WolfSettings type a part of a setting's name to find it.\n"),
     ),
     ("notes/today.txt", Some(b"Try WolfFiles from the taskbar or the launcher.\n")),
     ("hello.txt", Some(b"Hello from WolfFS.\n")),
@@ -381,6 +381,7 @@ const KEY_E: u16 = 0x08;
 const KEY_F: u16 = 0x09;
 const KEY_G: u16 = 0x0a;
 const KEY_I: u16 = 0x0c;
+const KEY_K: u16 = 0x0e;
 const KEY_L: u16 = 0x0f;
 const KEY_N: u16 = 0x11;
 const KEY_R: u16 = 0x15;
@@ -601,6 +602,8 @@ macro_rules! closed {
             copied: None,
             search: None,
             order: Order::Name,
+            only: None,
+            shown_copied: 0,
             tiles: false,
             trail: Trail::NEW,
             peek: None,
@@ -689,6 +692,11 @@ pub struct Files<'a> {
     /// How files are in order, and whether they show as large signs
     /// (ADR-0623).
     order: Order,
+    /// The one kind of files that is shown beside the folders, and where: in
+    /// another folder all are shown.
+    only: Option<(&'static str, u16)>,
+    /// The percent of a copy the window shows.
+    shown_copied: u8,
     tiles: bool,
     /// The folders shown before, for the way back.
     trail: Trail,
@@ -2160,6 +2168,7 @@ impl<'a> Files<'a> {
             generation: self.volume.as_ref().map(|volume| volume.generation()),
             dir: self.dir,
             order: self.order,
+            only: self.only(),
             archive: self.archive_mounted().then_some(self.archive_dir),
             search: self.search.as_ref().map(|search| Held::of(search.as_str())),
         });
@@ -2190,6 +2199,7 @@ impl<'a> Files<'a> {
         let Some(volume) = &self.volume else { return };
         let wanted = self.search.as_ref().map(Prompt::as_str);
         let matches = |name: &str| wanted.is_none_or(|w| unicode_text::contains(name, w));
+        let of_kind = |entry: &Entry| entry.is_dir() || self.only().is_none_or(|only| kind(entry.name()) == only);
         if self.archive_dir == ArchiveDir::Primary {
             // The trash is shown by T, and what it keeps for itself never.
             let trash = self.trash_id();
@@ -2202,7 +2212,7 @@ impl<'a> Files<'a> {
             for slot in 0..MAX_ENTRIES {
                 let Some(entry) = volume.at(slot) else { continue };
                 let shown = below.as_ref().map_or(entry.parent() == self.dir, |below| below.holds(entry.parent()));
-                if shown && !own(&entry) && matches(entry.name()) {
+                if shown && !own(&entry) && of_kind(&entry) && matches(entry.name()) {
                     rows.push(slot);
                 }
             }
@@ -2347,11 +2357,24 @@ impl<'a> Files<'a> {
         }
         let (usage, about) = self.waits?;
         if !self.ready(BY_FILES, about.as_str(), usage == KEY_V) {
-            return None;
+            // A copy goes on: how far, when that is another number.
+            let done = self.copied()?;
+            return (core::mem::replace(&mut self.shown_copied, done) != done).then_some(Event::Changed);
         }
         (self.waits, self.note) = (None, Note::None);
         // The folder may have changed under it.
         Some(if self.reads(usage).is_some_and(|now| now.as_str() == about.as_str()) { self.press(usage) } else { Event::Changed })
+    }
+
+    /// How much of the large file that V copies is done, in percent.
+    fn copied(&self) -> Option<u8> {
+        #[cfg(any(test, wolfos_desktop))]
+        {
+            let copy = self.copy.as_ref().filter(|copy| copy.who == BY_FILES && self.waits.is_some_and(|(_, about)| about.as_str() == copy.from.as_str()))?;
+            self.volume.as_ref()?.copied(copy.source)
+        }
+        #[cfg(not(any(test, wolfos_desktop)))]
+        None
     }
 
     /// Where Home, End and the Page keys go in a list of `count`.
@@ -2667,6 +2690,14 @@ impl<'a> Files<'a> {
             w.line()?;
             w.say(b" Boot archive (read-only)")?;
         } else {
+            if let Some(only) = self.only() {
+                // Whoever misses a file sees why.
+                w.line()?;
+                w.say(b" Shown: folders and")?;
+                w.put(b" ")?;
+                w.say(only.as_bytes())?;
+                return self.list_text(&mut w, cols, rows);
+            }
             // In MiB where the numbers would be long, and without the count of
             // transactions where the row has no room for it.
             let (mut unit, mut name) = (1024, &b" KiB free, "[..]);
@@ -2716,6 +2747,11 @@ impl<'a> Files<'a> {
                 w.say(name)?;
             }
         }
+        self.list_text(&mut w, cols, rows)
+    }
+
+    /// The file shown or the listing, with what is said below it.
+    fn list_text(&self, w: &mut Writer<'_>, cols: usize, rows: usize) -> Option<()> {
         // The last row is kept for the note.
         let room = rows.saturating_sub(3 + self.above());
         if let Some(text) = self.viewed() {
@@ -2745,9 +2781,9 @@ impl<'a> Files<'a> {
             w.say(b" (empty)")?;
         }
         if self.tiled() {
-            self.tiles_text(&mut w)?;
-            self.like_text(&mut w)?;
-            return self.note_text(&mut w, rows, cols);
+            self.tiles_text(w)?;
+            self.like_text(w)?;
+            return self.note_text(w, rows, cols);
         }
         // The selection stays in view.
         let first = self.first_row(rows, rows_shown.len);
@@ -2798,8 +2834,8 @@ impl<'a> Files<'a> {
                 w.put(b"\x1b[m")?;
             }
         }
-        self.like_text(&mut w)?;
-        self.note_text(&mut w, rows, cols)
+        self.like_text(w)?;
+        self.note_text(w, rows, cols)
     }
 
     /// The note, alone on the last row.
@@ -2888,6 +2924,16 @@ impl<'a> Files<'a> {
             w.put(b": ")?;
             w.number(done.into())?;
             w.say(b" done. Escape stops.")?;
+            return w.put(b"\x1b[m");
+        }
+        if self.note == Note::Reading && let (Some(done), Some((_, about))) = (self.copied(), self.waits) {
+            let (before, after) = (&b" Copying "[..], &b"%. Escape stops."[..]);
+            w.clear(rows)?;
+            w.say(before)?;
+            w.fit(about.name().as_bytes(), cols.saturating_sub(words::width(before, self.words) + words::width(after, self.words) + 6))?;
+            w.put(b": ")?;
+            w.number(done.into())?;
+            w.say(after)?;
             return w.put(b"\x1b[m");
         }
         // Done as WolfFS sees it; the disk may be behind (ADR-0482).
@@ -2989,6 +3035,7 @@ struct Shown {
     generation: Option<u64>,
     dir: u16,
     order: Order,
+    only: Option<&'static str>,
     archive: Option<ArchiveDir>,
     search: Option<Held>,
 }
@@ -4915,6 +4962,31 @@ mod tests {
         let copied = |files: &mut Files, who| (0..100).find(|_| files.ready(who, "film", true)).expect("it ends");
         assert_eq!(copied(&mut files, BY_SHELL), 2_500_000usize.div_ceil(wolffs::CHECK_BLOCKS * BLOCK));
         assert!(files.copy_went() && !files.copy_went());
+        // Who copies it in the window sees how far it is, and can stop it.
+        files.make_folder("to").unwrap();
+        files.select(|entry| entry.name() == "film");
+        files.key(KEY_C, true, b"");
+        files.select(|entry| entry.name() == "to");
+        files.key(ENTER, true, b"");
+        files.stop_copy();
+        assert_eq!(files.key(KEY_V, true, b""), Event::Changed);
+        assert!(text(&files).contains("%. Escape stops."), "{}", text(&files));
+        let mut last = 0;
+        while files.copied().is_some_and(|done| done < 50) {
+            if files.go_on() == Some(Event::Changed) {
+                let done = files.copied().unwrap();
+                assert!(done > last && text(&files).contains(&format!("Copying film: {done}%")));
+                last = done;
+            }
+        }
+        files.key(ESCAPE, true, b"");
+        files.forget_copy();
+        files.forget_copy();
+        assert!(files.copy.is_none() && !files.exists("to/film") && files.go_on().is_none());
+        files.key(KEY_V, true, b"");
+        while files.go_on() != Some(Event::Committed) {}
+        assert!(files.exists("to/film"));
+        files.remove("to/film").unwrap();
         // Another waits its turn; a name that is taken is found at the end.
         assert!(!files.ready(BY_FILES, "film", true));
         assert_eq!(files.copy_file("film", "film"), Err(Error::AlreadyExists));
