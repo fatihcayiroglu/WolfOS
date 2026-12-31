@@ -608,6 +608,10 @@ impl<const N: usize> DmaDomain<N> {
             TranslationClaim::DmarEndpoint | TranslationClaim::DmarIncludeAll => {
                 IommuFamily::IntelVtd
             }
+            #[cfg(any(test, protected_desktop))]
+            TranslationClaim::DmarSubHierarchy => {
+                IommuFamily::IntelVtd
+            }
             TranslationClaim::IvrsSpecific | TranslationClaim::IvrsAll => IommuFamily::AmdVi,
         };
         // Instances only identify objects. They do not publish mappings or

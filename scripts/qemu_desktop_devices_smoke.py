@@ -10,9 +10,11 @@ starts, on machines whose devices it may use and on some where it may not.
 3. The machine of boot 1 with an AMD-Vi unit (ADR-0475): the files are there
    again, the recording is played and the machine is powered off.
 4. The machine of boot 1 without a remapping unit: no device is touched.
-5. The machine of boot 1 with a PCIe root port on bus 0 and a second NVMe
-   disk behind it (ADR-0607): the root port is closed with the rest, the
-   devices on bus 0 are used, and the disk behind the port is never written.
+5. The disk of boot 1 behind a PCIe root port (ADR-0608): the port is closed
+   with the rest, its ACS controls are turned on and the path audited, and
+   the disk is used, the port passing its requests on only while it is. Behind
+   a root port without ACS, or beside a second NVMe disk, it is left out and
+   never written.
 6. The machine of boot 1 with firmware tables of another maker: the unit's
    own registers decide, not who made the tables, so the devices are used.
 
@@ -32,6 +34,7 @@ from protected_desktop_smoke import (
     AMD_CLOSED, AMD_UNIT, AMD_UNIT_DEVICE, ATTACHED, DEVICES, DISK_BYTES, FORBIDDEN, NETWORK, TONE, UNIT, UNIT_DEVICE, WAV_BYTES, Desktop, check_tone, nvme, require, sound)
 from wolfaudio_iommu_smoke import sample
 
+BELOW = re.compile(r"^WOLFOS_DEVICE_BELOW_PORT name=nvme bdf=([0-9a-f]{2}):00\.0 port=00:([0-9a-f]{2})\.0 acs=turned_on\r?$", re.M)
 QUIET = re.compile(r"^WOLFOS_DEVICES_QUIET bus_masters_stopped=(\d+) bridges_closed=(\d+)\r?$", re.M)
 CLOSED = re.compile(r"^WOLFOS_DEVICE_CLOSED name=(\w+) domain=(\d+) mappings_revoked=(\d+) detached=1 bus_master_left=0$")
 UNIT_OFF = re.compile(r"^WOLFOS_DEVICES_OK served=(\d+) iotlb_queued=(\d+) iotlb_register=0 iec_queued=1 iqa_latched=[01] canary_intact=1 te=0 ir=0$")
@@ -60,12 +63,28 @@ def check_used(output: str, devices: tuple[str, ...], last: str, amd: bool = Fal
     if [match[1] for _, match in attached] != list(devices) or [match[1] for _, match in closed] != list(reversed(devices)):
         return f"attached {[match[0] for _, match in attached]}, closed {[match[0] for _, match in closed]}"
     frames = [DEVICES[name][0] for name in devices]
-    if [int(match[5]) for _, match in attached] != list(range(1, len(devices) + 1)) or [int(match[7]) for _, match in attached] != frames:
+    if [int(match[6]) for _, match in attached] != list(range(1, len(devices) + 1)) or [int(match[8]) for _, match in attached] != frames:
         return "a device's domain or frames are not its own"
     if [int(match[3]) for _, match in closed] != frames[::-1] or (int(off[0][1][1]), int(off[0][1][2])) != (len(devices), 2 * sum(frames)):
         return "not every mapping was revoked"
     order = [place for step in (begun, attached, ready, ended, closed, off, returned, left) for place, _ in step]
     return None if order == sorted(order) else "evidence out of order"
+
+
+def check_disk_left_out(output: str, reason: str) -> str | None:
+    """The NVMe disk was left out for `reason` before anything was attached,
+    the unit was set up and shut down, and the desktop ran and powered off."""
+    for marker in FORBIDDEN + ("WOLFOS_DEVICE_ATTACHED name=nvme", "WOLFOS_DEVICE_FAULT", "_denied=1", "_FAIL "):
+        if marker in output:
+            return f"forbidden marker {marker}"
+    lines = [line.rstrip("\r") for line in output.splitlines()]
+    left = [place for place, line in enumerate(lines) if line == f"WOLFOS_DEVICE_LEFT_OUT name=nvme reason={reason}"]
+    begun = [place for place, line in enumerate(lines) if UNIT.match(line)]
+    off = [place for place, line in enumerate(lines) if UNIT_OFF.match(line)]
+    ready = [place for place, line in enumerate(lines) if line.startswith("WOLFOS_DESKTOP_READY ")]
+    if any(len(once) != 1 for once in (left, begun, off, ready)) or "WOLFOS_ACPI_POWEROFF " not in output:
+        return "the disk, the unit and the desktop were not there once each"
+    return None if left[0] < begun[0] < ready[0] < off[0] else "evidence out of order"
 
 
 def check_left_alone(output: str, reason: str) -> str | None:
@@ -167,18 +186,38 @@ def proof(iso: Path) -> None:
                 raise ValueError(f"{what} a disk was written")
             print(f"PASS: {what} no device was touched and the desktop ran", flush=True)
 
-        behind = root / "behind.img"
-        behind.write_bytes(bytes(DISK_BYTES))
-        bridge = ["-device", "pcie-root-port,id=bridge,chassis=1", "-drive", f"file={behind},format=raw,if=none,id=behind",
-                  "-device", "nvme,serial=BEHIND,drive=behind,bus=bridge"]
-        output = boot(lambda desktop: again(desktop, "poweroff", "WOLFOS_ACPI_POWEROFF "), [*UNIT_DEVICE, *whole, *bridge], environment)
+        port = ["-device", "pcie-root-port,id=bridge,chassis=1"]
+        behind = ["-drive", f"file={image},format=raw,if=none,id=behind", "-device", "nvme,serial=BEHIND,drive=behind,bus=bridge"]
+        output = boot(lambda desktop: again(desktop, "poweroff", "WOLFOS_ACPI_POWEROFF "), [*UNIT_DEVICE, *port, *behind, *NETWORK, *audio], environment)
         require(check_used(output, ("nvme", "e1000e", "hda"), "WOLFOS_ACPI_POWEROFF "))
+        below = BELOW.findall(output)
+        if len(below) != 1 or below[0][0] == "00":
+            raise ValueError(f"the disk was not proven alone below its root port: {below}")
         quiet = QUIET.findall(output)
         if len(quiet) != 1 or quiet[0][1] != "1":
-            raise ValueError(f"the root port was not closed: {quiet}")
-        if behind.read_bytes() != bytes(DISK_BYTES):
-            raise ValueError("the disk behind the root port was written")
-        print("PASS: with a root port on bus 0 the port was closed, the devices on bus 0 were used and the disk behind it was left alone", flush=True)
+            raise ValueError(f"the root port was not closed first: {quiet}")
+        if "WOLFOS_DESKTOP_FILES volume=wolffs storage=disk " not in output:
+            raise ValueError("the volume was not mounted from the disk behind the root port")
+        print("PASS: behind a root port whose ACS controls it turned on, the disk of boot 1 was used and let go", flush=True)
+
+        def online(desktop):
+            desktop.wait(ONLINE)
+            return leave(desktop, "poweroff", "WOLFOS_ACPI_POWEROFF ")
+
+        before = image.read_bytes()
+        bare = ["-device", "pcie-root-port,id=bridge,chassis=1,disable-acs=on"]
+        second = root / "second.img"
+        second.write_bytes(bytes(DISK_BYTES))
+        beside = [*port, *behind, "-drive", f"file={second},format=raw,if=none,id=second", "-device", "nvme,serial=SECOND,drive=second"]
+        for what, machine, reason in (
+            ("behind a root port without ACS", [*bare, *behind], "root_port_without_acs"),
+            ("beside a second NVMe disk", beside, "several_of_this_kind"),
+        ):
+            output = boot(online, [*UNIT_DEVICE, *machine, *NETWORK, *audio], environment)
+            require(check_disk_left_out(output, reason))
+            if image.read_bytes() != before or second.read_bytes() != bytes(DISK_BYTES):
+                raise ValueError(f"{what} a disk was written")
+            print(f"PASS: {what} the disk was left out and not written, and the desktop ran", flush=True)
 
         maker = ["-machine", "x-oem-id=WOLFPC"]
         output = boot(lambda desktop: again(desktop, "poweroff", "WOLFOS_ACPI_POWEROFF "), [*UNIT_DEVICE, *maker, *whole], environment)

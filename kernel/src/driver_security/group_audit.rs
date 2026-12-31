@@ -599,6 +599,29 @@ fn audit_paths(
     Ok(())
 }
 
+/// The hardware check for a function below a root port that the desktop
+/// is to drive alone (ADR-0608): every port above it passes the ACS hop and
+/// order checks, nothing else answers on its bus, and it is a type-0
+/// endpoint whose requests carry no other requester ID. Reads only; the
+/// unit's claim on the function is the caller's to prove.
+#[cfg(any(test, protected_desktop))]
+pub(crate) fn audit_alone_below_port(config: &impl PciConfigRead, location: PciLocation) -> Result<(), &'static str> {
+    let PciLocation { segment, bus, device, function } = location;
+    audit_function_path(segment, bus, device, function, config).map_err(|refusal| match refusal {
+        PathRefusal::PeerOutsideGroup => "another_function_on_its_bus",
+        PathRefusal::Port(_) => "port_without_acs",
+        PathRefusal::PortUnreachable => "port_unreachable",
+        PathRefusal::TooManyBridges | PathRefusal::TooDeep | PathRefusal::CardBus | PathRefusal::Malformed => {
+            "path_malformed"
+        }
+    })?;
+    let header = config.read_u32(segment, bus, device, function, CONFIG_HEADER) >> 16;
+    if header == 0xffff || header & HEADER_TYPE_MASK != HEADER_TYPE_ENDPOINT {
+        return Err("not_an_endpoint");
+    }
+    audit_requester_aliases(config, segment, bus, device, function).map_err(|_| "requester_id_aliases")
+}
+
 /// Audit one firmware group for `target` and return the number of
 /// members verified isolated (the whole group, or a refusal).
 #[cfg(test)]
@@ -1453,7 +1476,7 @@ mod tests {
         PathRefusal, MAX_PATH_DEPTH,
     };
     use super::super::pcie_acs::{AcsRefusal, PcieRole, PhantomFunctions, ACS_REQUIRED, ACS_UF};
-    use super::{card_removed, function_removal, FunctionRemoval, NativeHotplugGrant, PciConfigRead};
+    use super::{audit_alone_below_port, card_removed, function_removal, FunctionRemoval, NativeHotplugGrant, PciConfigRead};
     use super::super::PciLocation;
 
     const SEGMENT: u16 = 2;
@@ -1705,6 +1728,30 @@ mod tests {
             Err(PathRefusal::PeerOutsideGroup)
         );
         assert_eq!(audit_function_path(SEGMENT, 1, 32, 0, &config), Err(PathRefusal::Malformed));
+    }
+
+    #[test]
+    fn a_function_alone_below_a_root_port_needs_its_controls_on_and_no_peer() {
+        let functions = [
+            FakeFunction::bridge(SEGMENT, 0, 0x10, 0, 1, 1, Some((ROOT, Some((0x5f, 0))))),
+            FakeFunction::bridge(SEGMENT, 0, 0x11, 0, 2, 2, Some((ROOT, None))),
+            member_at(1),
+            member_at(2),
+        ];
+        let at = |bus| PciLocation { segment: SEGMENT, bus, device: 0, function: 0 };
+        // The controls offered but off, as QEMU's root port leaves them.
+        assert_eq!(audit_alone_below_port(&FakeConfig::new(&functions), at(1)), Err("port_without_acs"));
+        assert_eq!(audit_alone_below_port(&FakeConfig::new(&functions), at(2)), Err("port_without_acs"));
+        let mut isolating = functions;
+        isolating[0].express = Some((ROOT, FULL));
+        assert_eq!(audit_alone_below_port(&FakeConfig::new(&isolating), at(1)), Ok(()));
+        let mut peer = member_at(1);
+        peer.device = 1;
+        let crowded = [isolating[0], isolating[1], isolating[2], isolating[3], peer];
+        assert_eq!(audit_alone_below_port(&FakeConfig::new(&crowded), at(1)), Err("another_function_on_its_bus"));
+        // A bridge is not driven, even alone below a port.
+        let below = [isolating[0], FakeFunction::bridge(SEGMENT, 1, 0, 0, 2, 2, Some((UP, None)))];
+        assert_eq!(audit_alone_below_port(&FakeConfig::new(&below), at(1)), Err("not_an_endpoint"));
     }
 
     #[test]

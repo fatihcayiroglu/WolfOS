@@ -129,7 +129,7 @@ pub(crate) fn qemu_single_function_on_bus0(identity: u32) -> Option<PciAddress> 
 /// QEMU-only driver proofs: the single function on bus 0 whose class,
 /// subclass and programming interface are `class` (as the top 24 bits of
 /// configuration dword 0x08). None if absent or if more than one matches.
-#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke", vtd_driver_proof, amdvi_driver_proof, feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke"))]
+#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke", all(vtd_driver_proof, not(protected_desktop)), amdvi_driver_proof, feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke"))]
 pub(crate) fn qemu_single_class_on_bus0(class: u32) -> Option<PciAddress> {
     let mut found = None;
     for device in 0..32u8 {
@@ -173,6 +173,40 @@ pub(crate) fn for_each_on_bus0(mut each: impl FnMut(PciAddress, u32, u32)) {
             }
         }
     }
+}
+
+/// Clear one function's Bus Master Enable and read it back; whether it was
+/// on (ADR-0608).
+#[cfg(protected_desktop)]
+pub(crate) fn stop_bus_master(address: PciAddress) -> Result<bool, &'static str> {
+    const BUS_MASTER: u16 = 1 << 2;
+    let command = config_read_u32(address, 0x04) as u16;
+    let on = command & BUS_MASTER != 0;
+    if on {
+        crate::qemu_pci_write::config_write_u16(address, 0x04, command & !BUS_MASTER);
+    }
+    if config_read_u32(address, 0x04) as u16 & BUS_MASTER != 0 {
+        return Err("bus_master_stuck_on");
+    }
+    Ok(on)
+}
+
+/// Let a bridge forward the memory requests of the devices behind it
+/// upstream, or stop it (its Bus Master Enable, as in `quiesce_bus0`), and
+/// read it back (ADR-0608). No other bit of its Command register changes.
+#[cfg(protected_desktop)]
+pub(crate) fn bridge_forwarding(bridge: PciAddress, on: bool) -> Result<(), &'static str> {
+    const BUS_MASTER: u16 = 1 << 2;
+    if config_read_u32(bridge, 0x08) >> 16 != 0x06_04 {
+        return Err("not_a_bridge");
+    }
+    let command = config_read_u32(bridge, 0x04) as u16;
+    let wanted = if on { command | BUS_MASTER } else { command & !BUS_MASTER };
+    crate::qemu_pci_write::config_write_u16(bridge, 0x04, wanted);
+    if config_read_u32(bridge, 0x04) as u16 & BUS_MASTER != wanted & BUS_MASTER {
+        return Err("bridge_forwarding_stuck");
+    }
+    Ok(())
 }
 
 /// Stop bus mastering on every bus-0 function that `stop` names (ADR-0607).

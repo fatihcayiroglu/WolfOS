@@ -72,7 +72,10 @@ not signed by a key the firmware knows, and no key is added to make it so.
 | A VT-d or AMD-Vi unit of any maker | used when its own registers show what the driver needs, read before anything is written (ADR-0607) | host, QEMU with another OEM ID |
 | Several VT-d units (an Intel PC's GPU unit and the rest) | the unit for the rest is used; the others are left alone (ADR-0607) | host, QEMU tables |
 | RMRR regions | keep the unit off only when they name a device it translates; each is logged (ADR-0603, ADR-0607) | host, QEMU tables |
-| PCIe root ports and bridges on bus 0 | closed, cutting off what is behind them; devices on bus 0 are used, nothing behind a bridge yet (ADR-0607) | QEMU |
+| PCIe root ports and bridges on bus 0 | closed first, cutting off what is behind them (ADR-0607) | QEMU |
+| A disk, network card, USB or sound controller alone right below a bus-0 root port | used when the port offers standard ACS: WolfOS turns its SV, RR, CR and UF controls on, reads them back and audits the path; the port forwards only while the device is driven (ADR-0608) | QEMU |
+| A device below a root port without standard ACS (many Intel chipsets), below a switch, or beside another function on its bus | left out, with the reason (`WOLFOS_DEVICE_LEFT_OUT`) (ADR-0608) | QEMU `disable-acs=on` |
+| Two devices of one kind (two NVMe disks, two USB controllers) | that kind is left out (`several_of_this_kind`) (ADR-0608) | QEMU |
 | Several AMD-Vi units, IVMD regions | devices stay off and the reason is shown | host, QEMU |
 | Serial log | COM1 at 0x3f8 | QEMU |
 | No HPET (VirtualBox's default PIIX3 chipset, some firmware) | the desktop starts without the network (ADR-0605) | QEMU `hpet=off` |
