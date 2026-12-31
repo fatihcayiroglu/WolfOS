@@ -42,6 +42,7 @@ struct Memory {
     arrows: [Arrow; SCREENS],
     large_arrows: [Arrow; SCREENS],
     type_setter: Typesetter,
+    land: [paint::shape::Column; paint::shape::COLUMNS],
 }
 
 static mut MEMORY: Memory = Memory {
@@ -52,6 +53,7 @@ static mut MEMORY: Memory = Memory {
     arrows: [const { Arrow::new() }; SCREENS],
     large_arrows: [const { Arrow::new() }; SCREENS],
     type_setter: Typesetter::new(),
+    land: [paint::shape::Column::NONE; paint::shape::COLUMNS],
 };
 
 /// What a PNG picture is packed in, for the widest one the viewer reads.
@@ -179,6 +181,7 @@ impl<'a> Shown<'a> {
         let count = fonts.map_or(0, |file| memory.type_setter.load(file));
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_FONTS count={count} bytes={}\n", fonts.map_or(0, <[u8]>::len)));
         glyphs.type_setter = Some(&mut memory.type_setter);
+        glyphs.land = Some(&mut memory.land);
         // SAFETY: as above, for GLYPHS.
         let glyphs = unsafe { (*(&raw mut GLYPHS)).write(RefCell::new(glyphs)) };
         Self {

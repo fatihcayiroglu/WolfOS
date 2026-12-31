@@ -420,6 +420,10 @@ opt-level = 2
 [profile.release.package.wolfos-wolfdx]
 opt-level = 3
 
+# The desktop is painted by the processor, and mostly in here (ADR-0626).
+[profile.release.package.wolfos-model]
+opt-level = 3
+
 # Pages wait for it (ADR-0559).
 [profile.release.package.wolfos-script]
 opt-level = 3

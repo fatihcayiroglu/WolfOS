@@ -118,6 +118,9 @@ fn joined(script: Script) -> bool {
         | Sinhala | Khmer | Myanmar | Tibetan | Syriac | Mongolian)
 }
 
+/// The line of a bolder letter is wider by this part of its size.
+const BOLDER: i32 = 20;
+
 impl Typesetter {
     /// Without a font.
     pub const fn new() -> Self {
@@ -226,12 +229,17 @@ impl Typesetter {
         }
         let scale = Scale { across: across * unit as u32, down: down * unit as u32, per: u32::from(font.units) * 2560, shift: 0, fit: fit::DOWN | fit::ACROSS };
         let line = row + (line * unit + 1280) / 2560;
-        let apart = (down as i32 * unit / 10 / 20).max(64);
-        for by in 0..=i32::from(bold) {
-            let at = (origin + by * apart + 32).div_euclid(64) * 64;
-            let scale = Scale { shift: at.rem_euclid(256) as u8, ..scale };
-            let area = self.touched(self.even, &font, glyph, scale);
-            painter.outline_glyph((self.even, &font), glyph, scale, area, (at, line), rows, &mut self.cells, colour);
+        // A bolder letter is drawn again a whole pixel on, as strongly as its
+        // lines are to be wider: so each of them stays as sharp and as wide
+        // as the others.
+        let wider = if bold { down as i32 * unit / 10 / BOLDER } else { 0 };
+        let (whole, rest) = (wider >> 8, wider & 0xff);
+        let first = (origin + 32).div_euclid(64) * 64 - whole / 2 * 256;
+        let scale = Scale { shift: first.rem_euclid(256) as u8, ..scale };
+        let area = self.touched(self.even, &font, glyph, scale);
+        for by in 0..=whole + i32::from(rest != 0) {
+            let part = if by > whole { rest as u8 } else { 255 };
+            painter.outline_glyph((self.even, &font), glyph, scale, area, (first + by * 256, line), rows, &mut self.cells, (colour, part));
         }
         true
     }
@@ -495,7 +503,7 @@ impl Typesetter {
             let area = self.touched(piece.font, &font, glyph.glyph, scale);
             let colour = self.pieces[usize::from(self.of[usize::from(glyph.cluster).min(chars - 1)])].fg;
             painter.outline_glyph(
-                (piece.font, &font), glyph.glyph, scale, area, (at, line - up(glyph.dy, scale)), rows, &mut self.cells, colour,
+                (piece.font, &font), glyph.glyph, scale, area, (at, line - up(glyph.dy, scale)), rows, &mut self.cells, (colour, 255),
             );
         }
     }
@@ -557,7 +565,7 @@ impl Typesetter {
                     let at = (at + 32).div_euclid(64) * 64;
                     let scale = Scale { shift: at.rem_euclid(256) as u8, ..scale };
                     let area = self.touched(n, &font, glyph, scale);
-                    painter.outline_glyph((n, &font), glyph, scale, area, (at, line), rows, &mut self.cells, colour);
+                    painter.outline_glyph((n, &font), glyph, scale, area, (at, line), rows, &mut self.cells, (colour, 255));
                 }
             }
             if last {

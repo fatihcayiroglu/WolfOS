@@ -257,7 +257,7 @@ pub struct Changes {
 
 #[cfg(any(test, wolfos_desktop))]
 impl Changes {
-    const MOST: usize = 8;
+    const MOST: usize = 16;
     const NONE: Self = Self { areas: [Rect { x: 0, y: 0, width: 0, height: 0 }; Self::MOST], count: 0, slide: None };
 
     pub fn iter(&self) -> impl Iterator<Item = Rect> + '_ {
@@ -920,6 +920,11 @@ impl<'a, const N: usize> Compositor<'a, N> {
             x1: window.x as i64 + part.x as i64 + part.width as i64,
             y1: window.y as i64 + part.y as i64 + part.height as i64,
         };
+        // It is painted when it is shown.
+        #[cfg(any(test, wolfos_desktop))]
+        if window.hidden {
+            return Ok(());
+        }
         // One that is another altogether may have another shadow.
         #[cfg(any(test, wolfos_desktop))]
         if area == Area::of(window) {
@@ -1018,6 +1023,17 @@ impl<'a, const N: usize> Compositor<'a, N> {
             return Err(Error::Hidden);
         }
         self.raise(id)?;
+        self.focus = Some(id);
+        Ok(())
+    }
+
+    /// The same, painting only what others were over: the desktop's way.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn front(&mut self, id: u32) -> Result<(), Error> {
+        if self.hidden(id)? {
+            return Err(Error::Hidden);
+        }
+        self.raise_all(&[id])?;
         self.focus = Some(id);
         Ok(())
     }

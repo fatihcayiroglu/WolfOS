@@ -5,7 +5,7 @@
 //! Every shape is worked out for each pixel by itself, so a tile painted
 //! alone is the same as that part of the whole screen.
 
-use super::{Covers, Painter, Span, mix};
+use super::{Covers, Painter, Span, mix, mix_all};
 use crate::typeset::Letters;
 
 /// 256ths of a pixel.
@@ -103,6 +103,38 @@ impl Painter<'_, '_> {
         }
     }
 
+    /// The same for a shape that is one colour along each row from `x0` to `x1`.
+    fn rows(&mut self, part: Span, (x0, x1): (i32, i32), mut at: impl FnMut(i64, i64) -> (u32, u32)) {
+        let part = part.within(self.clip);
+        if part.empty() {
+            return;
+        }
+        let (x0, x1) = (x0.clamp(part.x0, part.x1), x1.clamp(part.x0, part.x1));
+        if x0 >= x1 {
+            return self.each(part, at);
+        }
+        self.each(Span { x1: x0, ..part }, &mut at);
+        self.each(Span { x0: x1, ..part }, &mut at);
+        for row in part.y0..part.y1 {
+            let (colour, cover) = at(i64::from(x0) * ONE + ONE / 2, i64::from(row) * ONE + ONE / 2);
+            let cover = cover * (colour >> 24) / 255 * u32::from(self.strength) / 255;
+            match cover {
+                0 => {}
+                255 => self.row_mut(row, x0, x1).fill(colour),
+                _ => mix_all(colour, self.row_mut(row, x0, x1), cover),
+            }
+        }
+    }
+
+    /// The same for one that is one colour down each column.
+    fn columns(&mut self, part: Span, mut at: impl FnMut(i64) -> (u32, u32)) {
+        let part = part.within(self.clip);
+        for x in part.x0..part.x1 {
+            let is = at(i64::from(x) * ONE + ONE / 2);
+            self.each(Span { x0: x, x1: x + 1, ..part }, |_, _| is);
+        }
+    }
+
     fn fine_area(part: Span) -> (i64, i64, i64, i64) {
         (i64::from(part.x0) * ONE, i64::from(part.y0) * ONE, i64::from(part.x1) * ONE, i64::from(part.y1) * ONE)
     }
@@ -129,8 +161,11 @@ impl Painter<'_, '_> {
         let radius = self.corner(radius, area);
         let tall = (area.3 - area.1).max(1);
         let alpha = |colour: u32| i64::from(colour >> 24);
-        // The rows between the corners need no roots.
-        self.each(part, |px, py| {
+        // The rows between the corners need no roots, and neither does what is
+        // between them in the others.
+        let deep = ((radius + ONE - 1) / ONE) as i32;
+        let (upper, lower) = ((part.y0 + deep).min(part.y1), (part.y1 - deep).max(part.y0 + deep).min(part.y1));
+        let at = |px, py| {
             let colour = if top == bottom {
                 top
             } else {
@@ -140,7 +175,11 @@ impl Painter<'_, '_> {
             };
             let straight = py - area.1 >= radius && area.3 - py >= radius || px - area.0 >= radius && area.2 - px >= radius;
             (colour, if straight { 255 } else { cover(off(px, py, area, radius)) })
-        });
+        };
+        for side in [Span { y1: upper, ..part }, Span { y0: lower, ..part }] {
+            self.rows(side, (part.x0 + deep, part.x1 - deep), at);
+        }
+        self.rows(Span { y0: upper, y1: lower, ..part }, (part.x0, part.x1), at);
     }
 
     /// Fill from one colour at the left to another at the right.
@@ -177,7 +216,7 @@ impl Painter<'_, '_> {
             Span { y0: top, y1: bottom, x1: (part.x0 + wide).min(part.x1), ..part },
             Span { y0: top, y1: bottom, x0: (part.x1 - wide).max(part.x0 + wide).min(part.x1), ..part },
         ] {
-            self.each(side, |px, py| {
+            self.rows(side, (part.x0 + deep, part.x1 - deep), |px, py| {
                 let off = off(px, py, area, radius);
                 (colour, cover(off) - cover(off + thick).min(cover(off)))
             });
@@ -199,17 +238,23 @@ impl Painter<'_, '_> {
         // Where the window itself will be nothing of it is seen, but for its
         // corners.
         let (top, bottom) = (own.y0 + deep, (own.y1 - deep).max(own.y0 + deep));
-        for side in [
-            Span { y1: top, ..all }, Span { y0: bottom, ..all },
-            Span { y0: top, y1: bottom, x1: own.x0, ..all }, Span { y0: top, y1: bottom, x0: own.x1, ..all },
-        ] {
-            self.each(side, |px, py| {
-                if off(px, py, whole, round) < -ONE {
-                    return (0, 0);
-                }
-                let near = (reach - off(px, py, area, corner).max(0)).max(0) * 255 / reach;
-                (colour, (near * near / 255) as u32)
-            });
+        let at = |px, py| {
+            if off(px, py, whole, round) < -ONE {
+                return (0, 0);
+            }
+            let near = (reach - off(px, py, area, corner).max(0)).max(0) * 255 / reach;
+            (colour, (near * near / 255) as u32)
+        };
+        for side in [Span { y1: top, ..all }, Span { y0: bottom, ..all }] {
+            self.rows(side, (own.x0 + deep, own.x1 - deep), at);
+        }
+        // Beside the window it is the same all the way down, but for the
+        // corners of what is lower.
+        let turn = (top.max(top + low + 1).min(bottom), bottom);
+        for side in [Span { x1: own.x0, ..all }, Span { x0: own.x1, ..all }] {
+            self.each(Span { y0: top, y1: turn.0, ..side }, at);
+            let middle = i64::from(turn.0) * ONE + ONE / 2;
+            self.columns(Span { y0: turn.0, y1: turn.1, ..side }, |px| at(px, middle));
         }
     }
 
@@ -282,74 +327,155 @@ fn hill(x: i64, step: i64, seed: u32) -> i64 {
     top(n) + (top(n + 1) - top(n)) * smooth / 1024
 }
 
-impl Painter<'_, '_> {
-    /// Draw the land in the `width` x `height` units entered.
-    pub fn scenery(&mut self, width: u32, height: u32, land: &Scenery) {
-        let whole = self.part(0, 0, width, height);
-        let (left, top, right, bottom) = Self::fine_area(whole);
-        let (wide, tall) = ((right - left).max(1), (bottom - top).max(1));
-        // Everything is as large as the screen is high, so that a wide one
-        // shows more of the same land.
-        let moon = (left + wide * 78 / 100, top + tall * 20 / 100, tall * 9 / 200);
-        let clip = whole.within(self.clip);
-        for column in clip.x0..clip.x1 {
-            let x = (i64::from(column) * ONE + ONE / 2 - left) * 4096 / tall;
-            let rise = |step: i64, seed, low: i64, high: i64| top + tall - tall * (low * 1024 + high * hill(x, step, seed)) / (1000 * 1024);
-            let ridges = [
+/// How high the hills and the light are in one column of a screen `tall` high,
+/// in 256ths of a pixel from its top: the same wherever a tile begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Column {
+    x: i32,
+    tall: i32,
+    ridges: [i32; 3],
+    light: i32,
+}
+
+impl Column {
+    pub const NONE: Self = Self { x: 0, tall: 0, ridges: [0; 3], light: 0 };
+
+    pub(super) fn is(&self, x: i32, tall: i32) -> bool {
+        (self.x, self.tall) == (x, tall)
+    }
+
+    pub(super) fn new(at: i32, tall: i32) -> Self {
+        let (own, tall) = (tall, i64::from(tall));
+        let x = (i64::from(at) * ONE + ONE / 2) * 4096 / tall;
+        let rise = |step: i64, seed, low: i64, high: i64| tall - tall * (low * 1024 + high * hill(x, step, seed)) / (1000 * 1024);
+        Self {
+            x: at,
+            tall: own,
+            ridges: [
                 rise(610, 3, 300, 130) - tall * hill(x, 170, 91) / (1024 * 60),
                 rise(890, 40, 190, 130) - tall * hill(x, 230, 17) / (1024 * 70),
                 rise(1400, 77, 70, 110),
-            ];
-            let light = top + tall * (300 + 120 * hill(x, 1700, 9) / 1024) / 1000;
-            let part = Span { x0: column, x1: column + 1, ..clip };
-            self.each(part, |px, py| {
-                // Behind the nearest ridge that hides all, nothing is worked
-                // out: most of the land is painted by itself.
-                let first = ridges.iter().rposition(|&ridge| py >= ridge + ONE).unwrap_or(0);
-                let hills = |mut colour: u32| {
-                    for (&ridge, ground) in ridges.iter().zip(land.ridges).skip(first) {
-                        if py + ONE <= ridge {
-                            continue;
+            ].map(|ridge| ridge as i32),
+            light: (tall * (300 + 120 * hill(x, 1700, 9) / 1024) / 1000) as i32,
+        }
+    }
+}
+
+/// 255ths of a length: exact for all up to it, and up to four times it, while
+/// it is below 2048 pixels, without a division for each.
+struct Share(u64);
+
+impl Share {
+    fn new(all: i32) -> Self {
+        Self((255u64 << 40).div_ceil(all.max(1) as u64))
+    }
+
+    #[inline]
+    fn of(&self, part: i32) -> u32 {
+        (part as u64 * self.0 >> 40) as u32
+    }
+}
+
+/// Columns worked out at a time, and those that [`super::Glyphs`] can keep.
+const STRIP: usize = 64;
+pub const COLUMNS: usize = 4096;
+
+impl Painter<'_, '_> {
+    /// Draw the land in the `width` x `height` units entered.
+    pub fn scenery(&mut self, width: u32, height: u32, land: &Scenery) {
+        const ONE: i32 = self::ONE as i32;
+        let whole = self.part(0, 0, width, height);
+        let (wide, tall) = (((whole.x1 - whole.x0) * ONE).max(1), ((whole.y1 - whole.y0) * ONE).max(1));
+        // Everything is as large as the screen is high, so that a wide one
+        // shows more of the same land. All of it is counted from its corner.
+        let share = |of: i32, part: i64, all: i64| (i64::from(of) * part / all) as i32;
+        let moon = (share(wide, 78, 100), share(tall, 20, 100), share(tall, 9, 200));
+        let (deep, side) = ((tall / 3).max(1), (tall / 40).max(1));
+        // A ridge's foot fades into the mist before the next one, down to where
+        // it stays as it is.
+        let steep = Share::new(deep);
+        let mist = |ridge: i32, y: i32| steep.of((y - ridge).max(0)).min(70);
+        let misted = (70 * deep + 254) / 255;
+        let far = land.ridges.map(|ground| between(ground, land.sky.1, 70) | 0xff00_0000);
+        // How far the light reaches below and above where it is.
+        let reaches = [(tall / 4).max(1), (tall / 9).max(1)].map(|reach| (reach, Share::new(reach)));
+        let clip = whole.within(self.clip);
+        let strength = self.strength;
+        for x0 in (clip.x0..clip.x1).step_by(STRIP) {
+            let x1 = (x0 + STRIP as i32).min(clip.x1);
+            let mut columns = [Column::NONE; STRIP];
+            for (x, column) in (x0 - whole.x0..x1 - whole.x0).zip(&mut columns) {
+                *column = self.glyphs.column(x, tall);
+            }
+            for row in clip.y0..clip.y1 {
+                let y = (row - whole.y0) * ONE + ONE / 2;
+                let sky = between(land.sky.0, land.sky.1, (i64::from(y) * 4 * 255 / i64::from(tall) / 3) as u32);
+                let my = y - moon.1;
+                // The square of the sky a star may be in: until where it is, and
+                // the star's place and size.
+                let along = y.div_euclid(side);
+                let (mut until, mut star) = (i32::MIN, None);
+                let pixels = self.row_mut(row, x0, x1);
+                for ((n, column), pixel) in (x0 - whole.x0..).zip(&columns).zip(pixels) {
+                    let x = n * ONE + ONE / 2;
+                    let ridges = column.ridges;
+                    // Behind the nearest ridge that hides all, nothing is worked
+                    // out: most of the land is painted by itself.
+                    let below = |n: usize| y >= ridges[n] + ONE;
+                    let first = if below(2) { Some(2) } else if below(1) { Some(1) } else if below(0) { Some(0) } else { None };
+                    let colour = match first {
+                        Some(first) if y - ridges[first] >= misted && (first == 2 || y + ONE <= ridges[2] && (first == 1 || y + ONE <= ridges[1])) => far[first],
+                        _ => {
+                            let mut colour = sky;
+                            if first.is_none() {
+                                // A curtain of light, sharp below and soft above.
+                                let from = y - column.light;
+                                let (reach, shares) = &reaches[usize::from(from > 0)];
+                                if from.abs() < *reach {
+                                    let near = shares.of(reach - from.abs());
+                                    colour = between(colour, land.glow | 0xff00_0000, near * near / 255 * (land.glow >> 24) / 255);
+                                }
+                                if land.stars && y < column.light {
+                                    // One in some of the squares of the sky.
+                                    if x >= until {
+                                        let across = x.div_euclid(side);
+                                        until = (across + 1) * side;
+                                        let dice = (across.wrapping_mul(7919).wrapping_add(along.wrapping_mul(104_729)) as u32)
+                                            .wrapping_mul(0x9e37_79b9).rotate_left(11).wrapping_mul(0xc2b2_ae35);
+                                        star = (dice >> 29 == 0).then(|| {
+                                            let place = |bits: u32| side / 8 + share((bits & 0xff) as i32, i64::from(side) * 3 / 4, 256);
+                                            let size = tall / 1400 + (dice >> 16 & 3) as i32 * tall / 4000;
+                                            (across * side + place(dice), along * side + place(dice >> 8), size.max(ONE / 3), 90 + (dice >> 18 & 0x7f))
+                                        });
+                                    }
+                                    if let Some((sx, sy, size, light)) = star {
+                                        let (x, y) = (i64::from(x - sx), i64::from(y - sy));
+                                        let size = i64::from(size);
+                                        if x.abs() < size + 256 && y.abs() < size + 256 {
+                                            colour = between(colour, land.moon | 0xff00_0000, cover(root(x * x + y * y) - size) * light / 255);
+                                        }
+                                    }
+                                }
+                                let mx = x - moon.0;
+                                if mx.abs() < moon.2 * 3 && my.abs() < moon.2 * 3 {
+                                    let (mx, my, own) = (i64::from(mx), i64::from(my), i64::from(moon.2));
+                                    let far = root(mx * mx + my * my) - own;
+                                    let halo = (own * 2 - far.max(0)).max(0) * 255 / (own * 2);
+                                    colour = between(colour, land.moon | 0xff00_0000, (halo * halo / 255) as u32 * 40 / 255);
+                                    colour = between(colour, land.moon | 0xff00_0000, cover(far) * (land.moon >> 24) / 255);
+                                }
+                            }
+                            for (&ridge, ground) in ridges.iter().zip(land.ridges).skip(first.unwrap_or(0)) {
+                                if y + ONE > ridge {
+                                    colour = between(colour, between(ground, land.sky.1, mist(ridge, y)), cover(i64::from(ridge - y)));
+                                }
+                            }
+                            colour | 0xff00_0000
                         }
-                        // Its foot fades into the mist before the next one.
-                        let mist = ((py - ridge).max(0) * 255 / (tall / 3)).min(70) as u32;
-                        colour = between(colour, between(ground, land.sky.1, mist), cover(ridge - py));
-                    }
-                    (colour | 0xff00_0000, 255)
-                };
-                if py >= ridges[first] + ONE {
-                    return hills(land.sky.1);
+                    };
+                    *pixel = if strength == 255 { colour } else { mix(colour, *pixel, strength.into()) };
                 }
-                let down = ((py - top) * 4 * 255 / tall / 3).clamp(0, 255) as u32;
-                let mut colour = between(land.sky.0, land.sky.1, down);
-                // A curtain of light, sharp below and soft above.
-                let from = py - light;
-                let reach = if from > 0 { tall / 9 } else { tall / 4 };
-                if from.abs() < reach {
-                    let near = (reach - from.abs()) * 255 / reach;
-                    colour = between(colour, land.glow | 0xff00_0000, (near * near / 255) as u32 * (land.glow >> 24) / 255);
-                }
-                if land.stars && py < light {
-                    // One in some of the squares of the sky.
-                    let side = tall / 40;
-                    let (across, along) = ((px - left).div_euclid(side), (py - top).div_euclid(side));
-                    let dice = ((across * 7919 + along * 104_729) as u32).wrapping_mul(0x9e37_79b9).rotate_left(11).wrapping_mul(0xc2b2_ae35);
-                    if dice >> 29 == 0 {
-                        let place = |bits: u32| side / 8 + i64::from(bits & 0xff) * side * 3 / 4 / 256;
-                        let (x, y) = (px - left - across * side - place(dice), py - top - along * side - place(dice >> 8));
-                        let size = tall / 1400 + i64::from(dice >> 16 & 3) * tall / 4000;
-                        colour = between(colour, land.moon | 0xff00_0000, cover(root(x * x + y * y) - size.max(ONE / 3)) * (90 + (dice >> 18 & 0x7f)) / 255);
-                    }
-                }
-                let (mx, my) = (px - moon.0, py - moon.1);
-                if mx.abs() < moon.2 * 3 && my.abs() < moon.2 * 3 {
-                    let far = root(mx * mx + my * my) - moon.2;
-                    let halo = (moon.2 * 2 - far.max(0)).max(0) * 255 / (moon.2 * 2);
-                    colour = between(colour, land.moon | 0xff00_0000, (halo * halo / 255) as u32 * 40 / 255);
-                    colour = between(colour, land.moon | 0xff00_0000, cover(far) * (land.moon >> 24) / 255);
-                }
-                hills(colour)
-            });
+            }
         }
     }
 }
@@ -479,6 +605,16 @@ mod tests {
     }
 
     #[test]
+    fn a_share_is_what_dividing_gives() {
+        for all in [1, 255, 256, 12_345, 68_266, 92_160, 276_480, 368_640] {
+            let shares = Share::new(all);
+            for part in (0..4 * all).step_by(1 + all as usize / 997).chain([all - 1, all]) {
+                assert_eq!(shares.of(part), (i64::from(part) * 255 / i64::from(all)) as u32, "{part} of {all}");
+            }
+        }
+    }
+
+    #[test]
     fn the_land_has_a_sky_hills_and_a_moon() {
         let p = drawn((640, 480), 100, (128, 64), |p| p.scenery(640, 480, &LAND));
         assert!(p.iter().all(|&pixel| pixel >> 24 == 0xff));
@@ -492,5 +628,29 @@ mod tests {
         let tops: Vec<_> = (0..640).map(|x| (0..480).find(|&y| p[y * 640 + x] & 0xff < 128).unwrap()).collect();
         assert!(tops.iter().max().unwrap() - tops.iter().min().unwrap() > 15, "{tops:?}");
         assert!(tops.windows(2).all(|w| w[0].abs_diff(w[1]) <= 2), "{tops:?}");
+    }
+
+    /// How it was when each pixel was worked out by itself, before that was only
+    /// done where pixels differ: the quicker ways change none.
+    #[test]
+    fn what_is_painted_quickly_is_the_same_to_the_last_pixel() {
+        let marks = [(100, (200, 160)), (100, (640, 480)), (125, (800, 600)), (150, (300, 700)), (200, (1280, 960)), (175, (1120, 840))].map(|(percent, size)| {
+            let land = drawn(size, percent, (300, 64), |p| p.scenery(640, 480, &LAND));
+            let shapes = drawn(size, percent, (173, 64), |p| {
+                p.shadow(20, 20, 80, 50, 8, (14, 4, 0xa000_0000));
+                p.shadow(60, 90, 300, 200, 9, (22, 6, 0x8010_2030));
+                p.fade(60, 90, 300, 200, 9, (0xff30_4050, 0xc010_2030));
+                p.round(70, 100, 100, 24, 6, 0xffe0_9040);
+                p.round(180, 100, 100, 24, 6, 0xa0e0_9040);
+                p.strength(120);
+                p.round(180, 130, 100, 24, 90, INK);
+                p.fade(70, 130, 100, 1, 9, (INK, 0));
+                p.strength(255);
+                p.ring(60, 90, 300, 200, 9, (2, INK));
+                p.sweep(60, 120, 300, 2, (INK, 0));
+            });
+            [land, shapes].map(|pixels| pixels.iter().fold(0xcbf2_9ce4_8422_2325u64, |mark, &pixel| (mark ^ u64::from(pixel)).wrapping_mul(0x100_0000_01b3)))
+        });
+        assert_eq!(marks, [[0x929c90fab1a69ee, 0x94c84b2a3351a362], [0x6fc7c7afbea7d09f, 0x9b1c69be923e479b], [0xa9d571a4bb34af87, 0xc81ab58285119649], [0x6fe16284e36222e8, 0xde43e785249b8d10], [0x7446e53490d0ce83, 0xea166ba4705849b9], [0x9684da73c24a87e3, 0xb059834c20231eba]]);
     }
 }

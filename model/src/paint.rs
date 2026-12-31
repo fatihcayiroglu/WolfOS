@@ -102,13 +102,28 @@ pub struct Glyphs<'a> {
     pub type_setter: Option<&'a mut Typesetter>,
     /// How what is drawn next is smoothed (ADR-0503).
     pub edges: Edges,
+    /// Room for [`shape::COLUMNS`] columns of the land, which are the same
+    /// each time it is drawn; without it they are worked out each time.
+    pub land: Option<&'a mut [shape::Column]>,
 }
 
 impl<'a> Glyphs<'a> {
     /// In the caller's memory: `SLOTS`, `SAMPLES` and `POOL` long.
     pub fn new(slots: &'a mut [Option<Slot>], samples: &'a mut [u16], pool: &'a mut [u8]) -> Self {
         slots.fill(None);
-        Self { slots, count: 0, used: 0, samples, pool, type_setter: None, edges: Edges::Grey }
+        Self { slots, count: 0, used: 0, samples, pool, type_setter: None, edges: Edges::Grey, land: None }
+    }
+
+    /// The land's column `x` where it is `tall` high.
+    fn column(&mut self, x: i32, tall: i32) -> shape::Column {
+        let Some(kept) = self.land.as_deref_mut().and_then(|land| {
+            let count = land.len();
+            land.get_mut((x as usize).checked_rem(count)?)
+        }) else { return shape::Column::new(x, tall) };
+        if !kept.is(x, tall) {
+            *kept = shape::Column::new(x, tall);
+        }
+        *kept
     }
 
     /// How much of each of `width` x `height` pixels the pattern covers, in
@@ -428,6 +443,12 @@ impl<'a, 'g> Painter<'a, 'g> {
         self.origin = (x, y);
     }
 
+    /// Leave what is outside of a part of the canvas as it is, until another
+    /// window is entered.
+    pub fn only(&mut self, x: i32, y: i32, width: u32, height: u32) {
+        self.clip = self.span(x, y, width, height).within(self.clip);
+    }
+
     /// Draw in a part of the window that was entered, given in its units at 100%,
     /// as if that were a window: also in a picture of it.
     pub fn enter_part(&mut self, x: i32, y: i32, width: u32, height: u32) {
@@ -506,7 +527,7 @@ impl<'a, 'g> Painter<'a, 'g> {
             let pixels = self.row_mut(row, part.x0, part.x1);
             match strength {
                 255 => pixels.fill(colour),
-                _ => pixels.iter_mut().for_each(|pixel| *pixel = mix(colour, *pixel, strength)),
+                _ => mix_all(colour, pixels, strength),
             }
         }
     }
@@ -591,17 +612,17 @@ impl<'a, 'g> Painter<'a, 'g> {
 
     /// Draw a glyph's outline, its origin at `x` (in 256ths of a pixel) and
     /// `y`, only in the rows from `rows.0` to before `rows.1`. `area` is
-    /// what [`Fit::pixels`] says of it.
+    /// what [`Fit::pixels`] says of it, and `part` how strong it is, of 255.
     pub(crate) fn outline_glyph(
         &mut self, font: (u8, &Font<'_>), glyph: u16, scale: Scale, area: (i32, i32, u32, u32), (x, y): (i32, i32), rows: (i32, i32),
-        cells: &mut [i32], colour: u32,
+        cells: &mut [i32], (colour, part): (u32, u8),
     ) {
         // The stripes next to it tell a third of a pixel of it too.
         let mut edges = self.glyphs.edges;
         let area = if edges == Edges::Grey { area } else { (area.0 - 1, area.1, area.2 + 2, area.3) };
         let (left, top) = (x.div_euclid(256) + area.0, y + area.1);
-        let part = Span { x0: left, y0: top.max(rows.0), x1: left + area.2 as i32, y1: (top + area.3 as i32).min(rows.1) }.within(self.clip);
-        if part.empty() || area.2.max(area.3) > 1 << 12 || area.2 as usize * area.3 as usize > SAMPLES.min(self.glyphs.pool.len() / 3) {
+        let shown = Span { x0: left, y0: top.max(rows.0), x1: left + area.2 as i32, y1: (top + area.3 as i32).min(rows.1) }.within(self.clip);
+        if shown.empty() || area.2.max(area.3) > 1 << 12 || area.2 as usize * area.3 as usize > SAMPLES.min(self.glyphs.pool.len() / 3) {
             return;
         }
         if crate::font::cells(3 * area.2, area.3) > cells.len() {
@@ -623,7 +644,8 @@ impl<'a, 'g> Painter<'a, 'g> {
         });
         let Some(mask) = made else { return };
         let tile_width = (self.tile.x1 - self.tile.x0) as usize;
-        cover(self.pixels, tile_width, self.tile, (left, top, area.2), part, (mask, edges), (colour, self.strength));
+        let strength = (u32::from(self.strength) * u32::from(part) / 255) as u8;
+        cover(self.pixels, tile_width, self.tile, (left, top, area.2), shown, (mask, edges), (colour, strength));
     }
 
     /// Show an image in `width` x `height` units from the window's corner. It
@@ -749,17 +771,59 @@ fn mix_each(over: u32, under: u32, covers: [u32; 3]) -> u32 {
 }
 
 /// `cover` 255ths of `over`, the rest of `under`.
+#[inline]
 pub fn mix(over: u32, under: u32, cover: u32) -> u32 {
-    let part = |shift: u32| {
-        let (a, b) = (over >> shift & 0xff, under >> shift & 0xff);
-        ((a * cover + b * (255 - cover) + 127) / 255) << shift
-    };
-    0xff00_0000 | part(16) | part(8) | part(0)
+    Over::new(over, cover).on(under)
+}
+
+/// The same for each of `pixels`.
+fn mix_all(over: u32, pixels: &mut [u32], cover: u32) {
+    let over = Over::new(over, cover);
+    for pixel in pixels {
+        *pixel = over.on(*pixel);
+    }
+}
+
+/// A part of a colour to be put over others: red and blue are worked out at
+/// once, each in half of a number, with no carry between them.
+#[derive(Clone, Copy)]
+struct Over {
+    red_blue: u32,
+    green: u32,
+    rest: u32,
+}
+
+impl Over {
+    #[inline]
+    fn new(colour: u32, cover: u32) -> Self {
+        Self { red_blue: (colour & 0xff_00ff) * cover + 0x7f_007f, green: (colour >> 8 & 0xff) * cover + 0x7f, rest: 255 - cover }
+    }
+
+    #[inline]
+    fn on(self, under: u32) -> u32 {
+        // A 255th, exactly, of all that can be here.
+        let red_blue = (under & 0xff_00ff) * self.rest + self.red_blue;
+        let red_blue = (red_blue + 0x1_0001 + (red_blue >> 8 & 0xff_00ff)) >> 8 & 0xff_00ff;
+        let green = (under >> 8 & 0xff) * self.rest + self.green;
+        let green = (green + 1 + (green >> 8)) & 0xff00;
+        0xff00_0000 | red_blue | green
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_colours_are_mixed_to_the_nearest() {
+        for cover in 0..=255u32 {
+            for (a, b) in (0..=255u32).flat_map(|a| [0, 1, 7, 127, 128, 200, 254, 255].map(|b| (a, b))) {
+                let part = |a: u32, b: u32| (a * cover + b * (255 - cover) + 127) / 255;
+                let want = 0xff00_0000 | part(a, b) << 16 | part(b, a) << 8 | part(255 - a, b);
+                assert_eq!(mix(a << 16 | b << 8 | (255 - a), b << 16 | a << 8 | b, cover), want, "{cover} {a} {b}");
+            }
+        }
+    }
 
     #[test]
     fn stripes_tell_thirds_of_a_pixel_and_are_as_light_as_the_pixel() {
@@ -799,7 +863,7 @@ mod tests {
                 let glyph = font.glyph('W').unwrap();
                 let area = Fit::none(scale).pixels(font.bounds(glyph).unwrap());
                 let mut cells = vec![0; crate::font::cells(3 * (area.2 + 2), area.3)];
-                painter.outline_glyph((0, &font), glyph, scale, area, (10 * 256, 45), (0, 60), &mut cells, 0xffff_ffff);
+                painter.outline_glyph((0, &font), glyph, scale, area, (10 * 256, 45), (0, 60), &mut cells, (0xffff_ffff, 255));
             }
             pixels
         };
