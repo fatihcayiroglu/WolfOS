@@ -39,8 +39,14 @@ pub struct Plan<'a> {
     pub pane: Option<Pane<'a>>,
     /// The row from which on text is less than what is above it, if not 0.
     pub soft: usize,
-    /// A row where letters are written, drawn as a field.
-    pub field: Option<usize>,
+    /// A row where letters are written, drawn as a field, from this column on
+    /// for so many.
+    pub field: Option<(usize, usize, usize)>,
+    /// The column from which on something else stands beside the rows, if not
+    /// 0.
+    pub split: usize,
+    /// Rows whose text before that is drawn by others.
+    pub bare: (usize, usize),
 }
 
 /// Where an application can go (ADR-0622).
@@ -101,13 +107,17 @@ pub fn paint<const COLS: usize, const ROWS: usize, const NAMES: usize>(
             sign.draw(painter, (3 * EDGE, y + ((ch - side) / 2) as i32), side, (if on { t.ink } else { t.soft }, style.accent()));
         }
     }
-    if let Some(row) = plan.field {
-        let (x, y) = (left as i32 + EDGE, (row as u32 * ch) as i32);
-        let wide = width - left - 2 * EDGE as u32;
+    if plan.split != 0 {
+        let (from, to) = plan.card;
+        painter.fill((plan.split as u32 * cw) as i32 + EDGE, (from as u32 * ch) as i32, 1, to.saturating_sub(from) as u32 * ch, t.line);
+    }
+    if let Some((row, from, cols)) = plan.field {
+        let (x, y) = ((from as u32 * cw) as i32 + EDGE, (row as u32 * ch) as i32);
+        let wide = cols as u32 * cw - 2 * EDGE as u32;
         painter.round(x, y + 1, wide, ch - 2, style.inner().min(ch / 2 - 1), t.sunk);
         painter.round_edge(x, y + 1, wide, ch - 2, style.inner().min(ch / 2 - 1), t.line);
     }
-    if plan.card.0 < plan.card.1 && !style.strong() {
+    if plan.card.0 < plan.card.1 && plan.split == 0 && !style.strong() {
         let (y, high) = ((plan.card.0 as u32 * ch) as i32, (plan.card.1 - plan.card.0) as u32 * ch);
         painter.round(left as i32 + EDGE, y - 2, width - left - 2 * EDGE as u32, high + 4, style.inner(), t.sunk);
     }
@@ -159,6 +169,11 @@ struct Line<'a, const COLS: usize, const ROWS: usize, const NAMES: usize> {
 }
 
 impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Line<'_, COLS, ROWS, NAMES> {
+    /// Where the rows end: at what stands beside them.
+    fn right(&self) -> i32 {
+        if self.plan.split != 0 && (self.plan.card.0..self.plan.card.1).contains(&self.n) { (self.plan.split as u32 * self.cw) as i32 } else { self.width as i32 }
+    }
+
     /// The column after the pane.
     fn left(&self) -> usize {
         self.plan.pane.map_or(0, |pane| pane.cols)
@@ -166,7 +181,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Line<'_, COLS, RO
 
     /// Whether a column begins here, in this row.
     fn begins(&self, col: usize) -> bool {
-        (col != 0 && col == self.left()) || (self.plan.values || (self.plan.card.0..self.plan.card.1).contains(&self.n)) && self.plan.columns.contains(&col)
+        (col != 0 && (col == self.left() || col == self.plan.split)) || (self.plan.values || (self.plan.card.0..self.plan.card.1).contains(&self.n)) && self.plan.columns.contains(&col)
     }
 
     fn attrs(&self, col: usize) -> (u8, u8) {
@@ -263,7 +278,9 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Line<'_, COLS, RO
         let mut em = em(ch);
         let ink = |plain: u32| if whole { style.on_accent() } else { plain };
         match chosen {
-            Some((.., true)) => painter.round(pane + EDGE, y, (self.width as i32 - pane - 2 * EDGE) as u32, ch, radius, style.accent()),
+            // Drawn by others, as its text is.
+            Some(_) if (self.plan.bare.0..self.plan.bare.1).contains(&self.n) => {}
+            Some((.., true)) => painter.round(pane + EDGE, y, (self.right() - pane - 2 * EDGE) as u32, ch, radius, style.accent()),
             // A blank that is chosen is where letters are written.
             Some((from, to, _)) if to > from + 1 => {
                 painter.round(from as i32 * cw, y, (to - from) as u32 * self.cw, ch, radius, style.accent());
@@ -299,21 +316,26 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Line<'_, COLS, RO
             if whole && part.from < left + 3 && text == b">" {
                 continue;
             }
+            let beside = self.plan.split != 0 && part.from >= self.plan.split;
+            if !beside && (self.plan.bare.0..self.plan.bare.1).contains(&self.n) {
+                continue;
+            }
             // What is marked, with or without being chosen.
             if part.from < left + 3 && text == b"*" {
                 let side = ch / 3;
                 painter.round(pane + EDGE + 2, y + ((ch - side) / 2) as i32, side, side, side / 2, ink(style.accent()));
                 continue;
             }
+            let bold = attrs & BOLD != 0;
             let colour = match () {
-                () if whole || attrs & INVERSE != 0 => style.on_accent(),
+                () if whole && !beside || attrs & INVERSE != 0 => style.on_accent(),
                 () if fg != DEFAULT_FG => readable(terminal_render::palette(style.theme)[usize::from(fg & 15)], t.surface, 45),
+                () if beside => if bold { t.ink } else { t.soft },
                 () if self.plan.soft != 0 && self.n >= self.plan.soft => t.soft,
                 () if attrs & BOLD != 0 || (names == 0) != self.plan.values => t.ink,
                 () => t.soft,
             };
             names += 1;
-            let bold = attrs & BOLD != 0;
             if let Some(label) = text.strip_prefix(b"[ ").and_then(|text| text.strip_suffix(b" ]")) {
                 // A button.
                 let wide = (part.to - part.from) as u32 * self.cw;
@@ -335,13 +357,13 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Line<'_, COLS, RO
             };
             let x = if n != 0 && parts[n - 1].from >= left && self.follows(parts[n - 1], part) {
                 self.place(part.from).max(written + 5)
-            } else if part.from >= self.plan.ends {
-                (part.to as i32 * cw).min(last) - window_frame::words_width(painter, text, em) as i32
+            } else if part.from >= self.plan.ends && !beside {
+                (part.to as i32 * cw).min(last).min(self.right() - END) - window_frame::words_width(painter, text, em) as i32
             } else {
                 // Never on the sign.
                 self.place(part.from).max(if names == 1 { signed } else { 0 }).max(if left == 0 { 0 } else { pane + 2 * EDGE })
             };
-            let room = if part.from >= self.plan.ends { self.width } else { (next - x - 3).max(0) as u32 };
+            let room = if part.from >= self.plan.ends && !beside { self.width } else { (next - x - 3).max(0) as u32 };
             written = x + words(painter, (x, y), ch, room, text, Letters { em, colour, bold }) as i32;
             em = self::em(ch);
         }

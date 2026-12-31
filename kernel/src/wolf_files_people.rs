@@ -21,7 +21,8 @@ impl Files<'_> {
         self.view.fill(0);
         self.origins.fill(0);
         (self.undo, self.last, self.work, self.marks, self.tabs) = (None, None, None, Marks::NEW, Tabs::NEW);
-        (self.edit, self.waits, self.copied, self.by_size) = (None, None, None, false);
+        (self.edit, self.waits, self.copied, self.order) = (None, None, None, Order::Name);
+        (self.trail, self.peek) = (Trail::NEW, None);
         Ok(())
     }
 

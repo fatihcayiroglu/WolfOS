@@ -393,6 +393,15 @@ fn pause(ms: u16, step: isize) -> u16 {
     PAUSES[(at + step).rem_euclid(PAUSES.len() as isize) as usize]
 }
 
+impl Settings {
+    /// Show the settings about `kind`, by its name in `KINDS`.
+    pub fn show_kind(&mut self, kind: &str) {
+        if let Some(kind) = KINDS.iter().position(|own| own.0 == kind) {
+            (self.long, self.row, self.first) = (0, of_kind(kind).0, 0);
+        }
+    }
+}
+
 /// How many rows are above this one.
 #[cfg(test)]
 pub fn above(row: Row) -> usize {

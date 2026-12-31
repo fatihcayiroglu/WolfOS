@@ -19,6 +19,8 @@ mod trash_folder;
 mod marks;
 #[path = "wolf_files_tabs.rs"]
 mod tabs;
+#[path = "wolf_files_look.rs"]
+mod look;
 #[cfg(any(test, wolfos_desktop))]
 #[path = "wolf_files_people.rs"]
 mod whose;
@@ -31,6 +33,8 @@ pub use trash_folder::TRASH;
 use marks::{Marks, Slots};
 pub use marks::Pick;
 use tabs::Tabs;
+pub use look::{Act, LOOKS, Order, PATH_FROM, TILE};
+use look::{Peek, Trail};
 use trash_folder::{Below, ORIGINS, ORIGINS_BYTES, SHOWN, Work, within};
 pub use wolffs::PATH_BYTES;
 pub use wolffs::Disk;
@@ -337,6 +341,8 @@ pub enum Event {
 }
 
 const UP: u16 = 0x52;
+const LEFT: u16 = 0x50;
+const RIGHT: u16 = 0x4f;
 const HOME: u16 = 0x4a;
 const PAGE_UP: u16 = 0x4b;
 const END: u16 = 0x4d;
@@ -358,7 +364,9 @@ const KEY_V: u16 = 0x19;
 const KEY_C: u16 = 0x06;
 const KEY_E: u16 = 0x08;
 const KEY_F: u16 = 0x09;
+const KEY_G: u16 = 0x0a;
 const KEY_I: u16 = 0x0c;
+const KEY_L: u16 = 0x0f;
 const KEY_N: u16 = 0x11;
 const KEY_R: u16 = 0x15;
 const KEY_S: u16 = 0x16;
@@ -374,12 +382,14 @@ pub enum Ask {
     NewFile,
     Rename,
     Search,
+    /// The path of a folder to show.
+    Go,
 }
 
 #[derive(Clone, Copy)]
 struct Prompt {
     ask: Ask,
-    line: Line<NAME_BYTES>,
+    line: Line<PATH_BYTES>,
 }
 
 impl Prompt {
@@ -393,6 +403,7 @@ impl Prompt {
             Ask::NewFile => " New file: ",
             Ask::Rename => " Rename to: ",
             Ask::Search => " Search: ",
+            Ask::Go => " ",
         }
     }
 }
@@ -573,7 +584,11 @@ macro_rules! closed {
             prompt: None,
             copied: None,
             search: None,
-            by_size: false,
+            order: Order::Name,
+            tiles: false,
+            trail: Trail::NEW,
+            peek: None,
+            alt: false,
             rows: RefCell::new((None, Rows::new())),
             other_rows: RefCell::new(Rows::new()),
             edit: None,
@@ -650,11 +665,19 @@ pub struct Files<'a> {
     note: Note,
     /// A name or search being typed.
     prompt: Option<Prompt>,
-    copied: Option<Line<NAME_BYTES>>,
+    copied: Option<Line<PATH_BYTES>>,
     /// Only entries whose names contain this are listed.
     search: Option<Prompt>,
-    /// Files by size, largest first, instead of by name.
-    by_size: bool,
+    /// How files are in order, and whether they show as large signs
+    /// (ADR-0623).
+    order: Order,
+    tiles: bool,
+    /// The folders shown before, for the way back.
+    trail: Trail,
+    /// The beginning of the chosen text.
+    peek: Option<Peek>,
+    /// Whether Alt is held, as the caller has it.
+    pub alt: bool,
     /// The rows that are shown, and what they are the rows of (ADR-0535).
     rows: RefCell<(Option<Shown>, Rows)>,
     /// Those of a folder somebody else asks for.
@@ -828,7 +851,7 @@ impl<'a> Files<'a> {
         self.home();
         self.cut = None;
         self.copying = false;
-        self.by_size = false;
+        (self.order, self.trail, self.peek) = (Order::Name, Trail::NEW, None);
         self.edit = None;
         (self.undo, self.work, self.marks, self.tabs) = (None, None, Marks::NEW, Tabs::NEW);
         if let Err(error) = self.seed() {
@@ -1533,6 +1556,7 @@ impl<'a> Files<'a> {
             self.home();
             self.dir = dir;
             self.archive_dir = archive.unwrap_or(ArchiveDir::Primary);
+            self.visit();
         }
     }
 
@@ -1550,7 +1574,7 @@ impl<'a> Files<'a> {
         for (slot, _) in volume.children_at(dir) {
             rows.push(slot);
         }
-        rows.sort(|slot| volume.at(slot).map(BrowserEntry::Primary), false, dir);
+        rows.sort(|slot| volume.at(slot).map(BrowserEntry::Primary), Order::Name, dir);
         for entry in rows.as_slice().iter().filter_map(|&slot| volume.at(usize::from(slot))) {
             each(&entry);
         }
@@ -1573,6 +1597,7 @@ impl<'a> Files<'a> {
         volume.remove(&mut self.disk, &mut self.scratch, path)?;
         self.unmark(slot);
         self.tabs.forget(id);
+        self.trail.forget(id);
         Ok(())
     }
 
@@ -1586,6 +1611,7 @@ impl<'a> Files<'a> {
         volume.rename(&mut self.disk, &mut self.scratch, from, to)?;
         slots.into_iter().for_each(|slot| self.unmark(slot));
         self.tabs.forget(id);
+        self.trail.forget(id);
         Ok(())
     }
 
@@ -1610,7 +1636,10 @@ impl<'a> Files<'a> {
     /// where WolfFS is changed.
     fn answer(&mut self, prompt: Prompt) -> Event {
         // A name has one spelling, however it was typed.
-        let mut spelled = [0; 3 * NAME_BYTES];
+        if prompt.ask == Ask::Go {
+            return self.go_there(prompt.as_str());
+        }
+        let mut spelled = [0; 3 * PATH_BYTES];
         let name = unicode_text::nfc(prompt.as_str(), &mut spelled).unwrap_or("");
         if prompt.ask == Ask::Search {
             self.search = (!name.is_empty()).then_some(prompt);
@@ -1641,7 +1670,7 @@ impl<'a> Files<'a> {
                 Some(from) => self.rename(from.as_str(), path.as_str()),
                 None => Err(Error::NotFound),
             },
-            Ask::Search => unreachable!(),
+            Ask::Search | Ask::Go => unreachable!(),
         };
         if let Err(error) = done {
             return self.refused(error);
@@ -1682,22 +1711,11 @@ impl<'a> Files<'a> {
         }
     }
 
-    /// The first row of the list to show in a window of `rows`: the one it
-    /// was, unless what is chosen is not to be seen then.
-    fn first_row(&self, rows: usize, len: usize) -> usize {
-        let room = rows.saturating_sub(3 + self.above()).max(1);
-        self.first.clamp((self.selected + 1).saturating_sub(room), self.selected).min(len.saturating_sub(room))
-    }
-
+    /// Have the chosen entry in view, and the beginning of it where there is
+    /// room for that.
     fn follow(&mut self) {
         self.first = self.first_row(self.grid.1, self.rows_len());
-    }
-
-    /// The entry in the window's row `row`.
-    fn at_row(&self, row: i32) -> Option<usize> {
-        let row = usize::try_from(row).ok()?.checked_sub(2 + self.above()).filter(|&row| row < self.grid.1.saturating_sub(3 + self.above()))?;
-        let len = self.rows_len();
-        Some(self.first_row(self.grid.1, len) + row).filter(|&at| at < len)
+        self.peek_at();
     }
 
     /// The pointer pressed the window's row `row` (ADR-0491): chooses the
@@ -1708,8 +1726,23 @@ impl<'a> Files<'a> {
         if self.asking() || self.working() || self.volume.is_none() {
             return Event::None;
         }
-        if row == 0 && self.above() > 0 {
+        let asks = match self.note {
+            Note::ConfirmTrash | Note::ConfirmDelete | Note::ConfirmMarked => Some(DELETE),
+            Note::ConfirmEmpty => Some(KEY_E),
+            _ => None,
+        };
+        if let Some(usage) = asks.filter(|_| row + 1 == self.grid.1 as i32) {
+            // The question itself answers it.
+            let shift = core::mem::replace(&mut self.shift, self.confirm.is_some_and(|asked| asked.1));
+            let event = self.key(usage, true, b"");
+            self.shift = shift;
+            return event;
+        }
+        if row == 0 && self.above() > 0 && self.col >= self.side() as i32 {
             return self.press_tab();
+        }
+        if let Some(event) = self.press_around(row) {
+            return event;
         }
         if row == self.above() as i32 && twice {
             return self.key(BACKSPACE, true, b"");
@@ -1728,6 +1761,7 @@ impl<'a> Files<'a> {
         self.selected = at;
         self.note = Note::None;
         self.carried = self.selected_path().filter(|_| carries).map(|path| (path, false));
+        self.peek_at();
         Event::Changed
     }
 
@@ -1736,6 +1770,9 @@ impl<'a> Files<'a> {
     fn target(&self, row: i32, carried: &Held) -> Option<Held> {
         if self.archive_dir != ArchiveDir::Primary {
             return None;
+        }
+        if self.col < self.side() as i32 {
+            return self.place_target(row);
         }
         if row == 0 && self.above() > 0 {
             return self.tab_target();
@@ -1805,7 +1842,7 @@ impl<'a> Files<'a> {
 
     /// What was copied from the prompt since this was asked last, for the
     /// clipboard.
-    pub fn take_copied(&mut self) -> Option<Line<NAME_BYTES>> {
+    pub fn take_copied(&mut self) -> Option<Line<PATH_BYTES>> {
         self.copied.take()
     }
 
@@ -1844,7 +1881,12 @@ impl<'a> Files<'a> {
                 let mut at = 0;
                 while at < text.len() {
                     let end = unicode_text::next_cluster(text, at);
-                    if &text[at..end] != "/" && prompt.line.key(prompt.lead(), &typed[at..end]) == Did::Full {
+                    let path = prompt.ask == Ask::Go;
+                    let chosen = prompt.line.selected().map_or(0, str::len);
+                    if !path && prompt.as_str().len() - chosen + end - at > NAME_BYTES {
+                        break;
+                    }
+                    if (path || &text[at..end] != "/") && prompt.line.key(prompt.lead(), &typed[at..end]) == Did::Full {
                         break;
                     }
                     at = end;
@@ -2024,7 +2066,7 @@ impl<'a> Files<'a> {
         let now = Some(Shown {
             generation: self.volume.as_ref().map(|volume| volume.generation()),
             dir: self.dir,
-            by_size: self.by_size,
+            order: self.order,
             archive: self.archive_mounted().then_some(self.archive_dir),
             search: self.search.as_ref().map(|search| Held::of(search.as_str())),
         });
@@ -2090,7 +2132,7 @@ impl<'a> Files<'a> {
                 return;
             }
         }
-        rows.sort(|row| self.row(row), self.by_size, self.dir);
+        rows.sort(|row| self.row(row), self.order, self.dir);
     }
 
     /// What a row of `listing` stands for: a slot of the volume, or past
@@ -2152,6 +2194,7 @@ impl<'a> Files<'a> {
         if event != Event::None {
             self.keep_shown();
             self.follow();
+            self.visit();
         }
         event
     }
@@ -2220,7 +2263,8 @@ impl<'a> Files<'a> {
 
     /// Where Home, End and the Page keys go in a list of `count`.
     fn paged(&self, usage: u16, count: usize) -> usize {
-        let page = self.grid.1.saturating_sub(4 + self.above()).max(1);
+        let (per, high) = self.per();
+        let page = (self.grid.1.saturating_sub(4 + self.above()) / high).max(1) * per;
         match usage {
             HOME => 0,
             END => count - 1,
@@ -2234,6 +2278,9 @@ impl<'a> Files<'a> {
         // Any other key than a second Delete, or E, takes back the question.
         if usage != DELETE && usage != KEY_E && usage < FIRST_MODIFIER && self.confirm.take().is_some() {
             self.note = Note::None;
+        }
+        if let Some(event) = self.look_key(usage) {
+            return event;
         }
         if self.ctrl && let Some(event) = self.tabs_key(usage) {
             return event;
@@ -2308,7 +2355,7 @@ impl<'a> Files<'a> {
                 self.not_here()
             }
             KEY_S if self.viewing.is_none() => {
-                self.by_size = !self.by_size;
+                self.order = if self.order == Order::Name { Order::Size } else { Order::Name };
                 self.selected = 0;
                 Event::Changed
             }
@@ -2430,11 +2477,11 @@ impl<'a> Files<'a> {
     /// The sign of the entry in row `n` of the text (ADR-0620).
     pub fn sign(&self, n: usize) -> Row {
         let above = self.above();
-        if n == above {
+        if n == above && self.side() == 0 {
             return Row { sign: Some(if self.in_trash() { Icon::Archive } else { Icon::Files }), bright: true, ..Row::default() };
         }
         let Some(n) = n.checked_sub(2 + above).filter(|&n| n < self.grid.1.saturating_sub(3 + above)) else { return Row::default() };
-        if self.viewing.is_some() || self.summary().is_none() {
+        if self.viewing.is_some() || self.tiled() || self.summary().is_none() {
             return Row::default();
         }
         let rows = self.listing();
@@ -2449,10 +2496,20 @@ impl<'a> Files<'a> {
     /// shown. `cols` x `rows` is the window's grid. Returns the bytes
     /// written, or `None` if `out` is too small.
     pub fn text_to(&self, cols: usize, rows: usize, sink: &mut dyn FnMut(&[u8]) -> Option<()>) -> Option<()> {
-        let mut w = Writer { sink, own: self.words };
+        let mut w = Writer { sink, own: self.words, left: self.side() };
         w.put(b"\x1b[?25l\x1b[H\x1b[2J")?;
+        let cols = cols - self.side() - self.split().min(1) * (self.grid.0 - self.split());
+        if self.side() > 0 {
+            self.around_text(&mut w)?;
+            w.place(1, 1 + self.side())?;
+        }
         if self.above() > 0 {
             self.tabs_text(&mut w, cols)?;
+        }
+        let (path_cols, path_at) = self.path_room();
+        let path_cols = if path_at == 0 { cols } else { path_cols };
+        if path_at > 0 {
+            w.place(1 + self.above(), 1 + path_at)?;
         }
         w.put(b"\x1b[1m /")?;
         let mut path = [0u8; PATH_BYTES];
@@ -2461,7 +2518,7 @@ impl<'a> Files<'a> {
             w.say(b"Trash")?;
             shown = shown.strip_prefix(TRASH).unwrap_or(shown);
         }
-        let cols_left = cols.saturating_sub(if self.in_trash() { words::width(b"Trash", self.words) } else { 0 });
+        let cols_left = path_cols.saturating_sub(if self.in_trash() { words::width(b"Trash", self.words) } else { 0 });
         // Of a long one its end, which tells folders apart.
         let mut from = 0;
         while unicode_text::text_width(&shown[from..]) + 3 + usize::from(from > 0) > cols_left && from < shown.len() {
@@ -2473,12 +2530,14 @@ impl<'a> Files<'a> {
         w.fit(shown[from..].as_bytes(), cols_left.saturating_sub(3))?;
         w.put(b"\x1b[m")?;
         let Some((generation, files, free)) = self.summary() else {
-            w.say(b"\r\n no volume: ")?;
+            w.line()?;
+            w.say(b" no volume: ")?;
             w.say(error_name(self.error.unwrap_or(Error::NotFormatted)))?;
             return Some(());
         };
         if self.archive_dir != ArchiveDir::Primary {
-            w.say(b"\r\n Boot archive (read-only)")?;
+            w.line()?;
+            w.say(b" Boot archive (read-only)")?;
         } else {
             // In MiB where the numbers would be long, and without the count of
             // transactions where the row has no room for it.
@@ -2498,7 +2557,8 @@ impl<'a> Files<'a> {
             let wide = |text: &[u8]| words::width(text, self.words);
             let counted = wide(b" gen ") + digits(generation);
             let long = counted + digits(files as u64) + digits(free) + digits(all) + wide(place) + wide(name) + wide(b" files, ") + wide(b" of ") + b" WolfFS, ".len();
-            w.put(b"\r\n ")?;
+            w.line()?;
+            w.put(b" ")?;
             if long - counted <= cols {
                 w.say(b"WolfFS")?;
                 if long <= cols {
@@ -2534,14 +2594,14 @@ impl<'a> Files<'a> {
             // The file's lines, a long one going on in the next row.
             let wide = cols.saturating_sub(1);
             for line in rows_of(text, wide).skip(self.top).take(room) {
-                w.put(b"\r\n ")?;
+                w.line()?;
+                w.put(b" ")?;
                 w.fit(line, wide)?;
             }
             let all = rows_of(text, wide).count();
             if all > room {
-                w.put(b"\x1b[")?;
-                w.number(rows as u64)?;
-                w.put(b";1H\x1b[7m ")?;
+                w.at(rows)?;
+                w.put(b"\x1b[7m ")?;
                 w.number(self.top as u64 + 1)?;
                 w.put(b"-")?;
                 w.number((self.top + room).min(all) as u64)?;
@@ -2553,13 +2613,19 @@ impl<'a> Files<'a> {
         }
         let rows_shown = self.listing();
         if rows_shown.len == 0 {
-            w.say(b"\r\n (empty)")?;
+            w.line()?;
+            w.say(b" (empty)")?;
+        }
+        if self.tiled() {
+            self.tiles_text(&mut w)?;
+            self.like_text(&mut w)?;
+            return self.note_text(&mut w, rows, cols);
         }
         // The selection stays in view.
         let first = self.first_row(rows, rows_shown.len);
         for (index, &row) in rows_shown.as_slice().iter().enumerate().skip(first).take(room) {
             let Some(entry) = self.row(usize::from(row)) else { continue };
-            w.put(b"\r\n")?;
+            w.line()?;
             let selected = index == self.selected;
             w.put(match (selected, self.marks.shown.has(row.into())) {
                 (true, false) => b"\x1b[7m > ",
@@ -2604,16 +2670,26 @@ impl<'a> Files<'a> {
                 w.put(b"\x1b[m")?;
             }
         }
-        self.note_text(&mut w, rows, cols)?;
-        Some(())
+        self.like_text(&mut w)?;
+        self.note_text(&mut w, rows, cols)
     }
 
     /// The note, alone on the last row.
     fn note_text(&self, w: &mut Writer<'_>, rows: usize, cols: usize) -> Option<()> {
         if let Some(prompt) = &self.prompt {
-            w.put(b"\x1b[")?;
-            w.number(rows as u64)?;
-            w.put(b";1H\x1b[2K\x1b[7m")?;
+            // A path is written where the path stands.
+            let (row, room, at) = match (prompt.ask, self.path_room()) {
+                (Ask::Go, (_, 0)) => (1 + self.above(), cols, 0),
+                (Ask::Go, (room, at)) => (1 + self.above(), room, at),
+                _ => (rows, cols, self.side()),
+            };
+            if at > self.side() {
+                w.place(row, 1 + at)?;
+                w.put(b"\x1b[7m")?;
+            } else {
+                w.clear(row)?;
+            }
+            let (rows, cols) = (row, room);
             let lead = prompt.lead();
             w.say(lead.as_bytes())?;
             let lead = words::width(lead.as_bytes(), self.words);
@@ -2638,14 +2714,13 @@ impl<'a> Files<'a> {
             w.put(b"\x1b[m\x1b[")?;
             w.number(rows as u64)?;
             w.put(b";")?;
-            w.number((lead + unicode_text::text_width(&text[from..cursor]) + 1) as u64)?;
+            w.number((at + lead + unicode_text::text_width(&text[from..cursor]) + 1) as u64)?;
             return w.put(b"H\x1b[?25h");
         }
         if self.note == Note::Properties {
             let entry = self.selected_entry()?;
-            w.put(b"\x1b[")?;
-            w.number(rows as u64)?;
-            w.put(b";1H\x1b[2K\x1b[7m ")?;
+            w.clear(rows)?;
+            w.put(b" ")?;
             w.fit(entry.name().as_bytes(), cols / 3)?;
             if entry.read_only() {
                 if entry.is_dir() { w.say(b": mount folder, read-only")?; }
@@ -2666,12 +2741,10 @@ impl<'a> Files<'a> {
         if self.in_batch() || self.marks.shown.any() || matches!(self.note, Note::Taken | Note::Told | Note::ConfirmMarked) {
             // Said only once it is known that there is something to say.
             let mut some = false;
-            let went = self.marks_text(&mut Writer { own: self.words, sink: &mut |bytes| {
+            let went = self.marks_text(&mut Writer { own: self.words, left: self.side(), sink: &mut |bytes| {
                 if !some {
                     some = true;
-                    w.put(b"\x1b[")?;
-                    w.number(rows as u64)?;
-                    w.put(b";1H\x1b[2K\x1b[7m")?;
+                    w.clear(rows)?;
                 }
                 w.put(bytes)
             } }, cols);
@@ -2681,9 +2754,7 @@ impl<'a> Files<'a> {
             }
         }
         if let Some((does, what, done)) = self.work_text() {
-            w.put(b"\x1b[")?;
-            w.number(rows as u64)?;
-            w.put(b";1H\x1b[2K\x1b[7m")?;
+            w.clear(rows)?;
             w.say(does)?;
             w.fit(what.name().as_bytes(), cols.saturating_sub(words::width(does, self.words) + words::width(b" done. Escape stops.", self.words) + 8))?;
             w.put(b": ")?;
@@ -2702,9 +2773,7 @@ impl<'a> Files<'a> {
             Note::None => match &self.search {
                 // The search stays on the last row while it filters.
                 Some(search) => {
-                    w.put(b"\x1b[")?;
-                    w.number(rows as u64)?;
-                    w.put(b";1H\x1b[2K\x1b[7m")?;
+                    w.clear(rows)?;
                     w.say(b" Search: ")?;
                     w.fit(search.as_str().as_bytes(), cols.saturating_sub(30))?;
                     w.say(b" (Escape clears)")?;
@@ -2743,9 +2812,7 @@ impl<'a> Files<'a> {
             Note::Refused(Error::AlreadyExists) => (b" Not done: that name is taken there.", None, b""),
             Note::Refused(error) => (b" Not done: ", None, error_name(error)),
         };
-        w.put(b"\x1b[")?;
-        w.number(rows as u64)?;
-        w.put(b";1H\x1b[2K\x1b[7m")?;
+        w.clear(rows)?;
         let mut left = cols;
         // Where it is again, not only what.
         let whole = matches!(self.note, Note::PutBack | Note::Above);
@@ -2793,7 +2860,7 @@ fn join(folder: &str, name: &str) -> Option<Held> {
 struct Shown {
     generation: Option<u64>,
     dir: u16,
-    by_size: bool,
+    order: Order,
     archive: Option<ArchiveDir>,
     search: Option<Held>,
 }
@@ -2818,14 +2885,20 @@ impl Rows {
         &self.row[..self.len]
     }
 
-    /// Folders first, then files by name, or by size, largest first. What a
+    /// Folders first, then files, by name where `order` leaves it open. What a
     /// search found below the folder `here` comes after what is in it.
-    fn sort(&mut self, entry: impl Fn(usize) -> Option<BrowserEntry>, by_size: bool, here: u16) {
+    fn sort(&mut self, entry: impl Fn(usize) -> Option<BrowserEntry>, order: Order, here: u16) {
         let below = |entry: &BrowserEntry| matches!(entry, BrowserEntry::Primary(entry) if entry.parent() != here);
         self.row[..self.len].sort_unstable_by(|at, other| {
             let (Some(a), Some(b)) = (entry(usize::from(*at)), entry(usize::from(*other))) else { return at.cmp(other) };
-            let size = if by_size { b.size().cmp(&a.size()) } else { core::cmp::Ordering::Equal };
-            below(&a).cmp(&below(&b)).then(b.is_dir().cmp(&a.is_dir())).then(size).then_with(|| a.name().cmp(b.name())).then(at.cmp(other))
+            let date = |entry: &BrowserEntry| if let BrowserEntry::Primary(entry) = entry { entry.date() } else { None };
+            let first = match order {
+                Order::Name => core::cmp::Ordering::Equal,
+                Order::Size => b.size().cmp(&a.size()),
+                Order::Kind => kind(a.name()).cmp(kind(b.name())),
+                Order::Date => date(&b).cmp(&date(&a)),
+            };
+            below(&a).cmp(&below(&b)).then(b.is_dir().cmp(&a.is_dir())).then(first).then_with(|| a.name().cmp(b.name())).then(at.cmp(other))
         });
     }
 }
@@ -2860,11 +2933,45 @@ struct Writer<'o> {
     sink: &'o mut dyn FnMut(&[u8]) -> Option<()>,
     /// The language of what isn't a name.
     own: Language,
+    /// Columns before the first it writes in.
+    left: usize,
 }
 
 impl Writer<'_> {
     fn put(&mut self, bytes: &[u8]) -> Option<()> {
         (self.sink)(bytes)
+    }
+
+    /// Go to a place of the window, both counted from 1.
+    fn place(&mut self, row: usize, col: usize) -> Option<()> {
+        self.put(b"\x1b[")?;
+        self.number(row as u64)?;
+        self.put(b";")?;
+        self.number(col as u64)?;
+        self.put(b"H")
+    }
+
+    /// To where row `row` begins.
+    fn at(&mut self, row: usize) -> Option<()> {
+        self.place(row, 1 + self.left)
+    }
+
+    /// The same, with nothing in the row but what comes, which stands out.
+    fn clear(&mut self, row: usize) -> Option<()> {
+        self.at(row)?;
+        self.put(if self.left == 0 { b"\x1b[2K" } else { b"\x1b[K" })?;
+        self.put(b"\x1b[7m")
+    }
+
+    /// To where the next row begins.
+    fn line(&mut self) -> Option<()> {
+        self.put(b"\r\n")?;
+        if self.left == 0 {
+            return Some(());
+        }
+        self.put(b"\x1b[")?;
+        self.number(self.left as u64)?;
+        self.put(b"C")
     }
 
     /// One of its own words, in its language.
@@ -2969,7 +3076,7 @@ impl Writer<'_> {
 mod tests {
     use super::*;
 
-    fn started() -> Files<'static> {
+    pub(super) fn started() -> Files<'static> {
         Files::start(Box::leak(vec![0u8; RAM_BYTES].into_boxed_slice()))
     }
 
@@ -4216,11 +4323,11 @@ mod tests {
         assert!(shown[0].starts_with(" many") && shown[0].contains("[notes]") && shown[1] == " /notes", "{shown:?}");
         // Back and forth, each as it was left.
         assert_eq!(ctrl(&mut files, TAB), Event::Changed);
-        assert_eq!((files.path(&mut path), files.selected, files.by_size), ("many", 5, false));
+        assert_eq!((files.path(&mut path), files.selected, files.order), ("many", 5, Order::Name));
         files.shift = true;
         ctrl(&mut files, TAB);
         files.shift = false;
-        assert_eq!((files.path(&mut path), files.by_size), ("notes", true));
+        assert_eq!((files.path(&mut path), files.order), ("notes", Order::Size));
         // What was cut in one goes to the other.
         ctrl(&mut files, TAB);
         files.key(KEY_X, true, b"x");

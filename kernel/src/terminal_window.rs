@@ -1063,6 +1063,8 @@ pub mod desk {
     const TAB: u16 = 0x2b;
     const SPACE: u16 = 0x2c;
     const F4: u16 = 0x3d;
+    const F10: u16 = 0x43;
+    const MENU_KEY: u16 = 0x65;
     const ESCAPE: u16 = 0x29;
     const LEFT_CTRL: u16 = 0xe0;
     const RIGHT_CTRL: u16 = 0xe4;
@@ -1363,6 +1365,9 @@ pub mod desk {
         /// lit for a notice.
         /// The launcher's menu.
         menu: Menu,
+        /// What its entries do if it is about something, and what of.
+        acts: [Do; launcher::ACTS],
+        about: (u32, i32, i32),
         patience: Patience,
         /// The outline on its way (ADR-0501), and where each window shown
         /// stood last, and whether as a part of the screen.
@@ -1482,6 +1487,8 @@ pub mod desk {
                 spaces: Spaces::new(),
                 notices: Notices::new(wolf_settings::QUICK.len()),
                 menu: Menu::new(),
+                acts: [Do::Lock; launcher::ACTS],
+                about: (0, 0, 0),
                 patience: Patience::NEW,
                 glide: None,
                 stood: [None; APPS.len()],
@@ -1501,6 +1508,30 @@ pub mod desk {
                 images: [None; IMAGES],
             }
         }
+    }
+
+    /// What an entry of a menu about something does (ADR-0623).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Do {
+        Files(wolf_files::Act),
+        /// What a key that writes this would do in WolfEditor.
+        Edit(&'static [u8]),
+        /// The same in WolfTerminal.
+        Type(&'static [u8]),
+        Find,
+        /// Larger letters, or smaller ones.
+        Letters(u16),
+        /// Bring up, or start.
+        Go(u32),
+        Settings(&'static str),
+        Hide(u32),
+        Whole(u32),
+        Side(u32, Way),
+        /// To the desktop after this one, or before it.
+        Send(u32, bool),
+        Close(u32),
+        View,
+        Lock,
     }
 
     /// What decides what the keys of the keyboard on the screen show: Shift,
@@ -3224,9 +3255,7 @@ pub mod desk {
             self.desktop.resize_painted(STATUS_ID, width, BELOW_STATUS)?;
             self.desktop.move_to(STATUS_ID, bars.x, bars.y)?;
             self.set_letters()?;
-            let (_, _, menu_w, menu_h) = self.desktop.bounds(LAUNCHER_ID)?;
-            let menu = bars.x + (taskbar::start_x(width) + taskbar::START_W) as i32 - menu_w as i32;
-            self.desktop.move_to(LAUNCHER_ID, menu, bar - menu_h as i32)?;
+            self.fit_menu()?;
             let (_, _, panel_w, _) = self.desktop.bounds(PANEL_ID)?;
             self.desktop.move_to(PANEL_ID, bars.x + width as i32 - panel_w as i32, bars.y + BELOW_STATUS as i32)?;
             let (_, _, question_w, _) = self.desktop.bounds(QUESTION_ID)?;
@@ -3344,6 +3373,9 @@ pub mod desk {
             self.lay_out()?;
             for app in [TERMINAL_ID, EDITOR_ID] {
                 self.first_size(app)?;
+            }
+            if self.even {
+                self.first_size(FILES_ID)?;
             }
             self.facts = self.complete(facts);
             let reply = self.shell.start();
@@ -3788,7 +3820,7 @@ pub mod desk {
                     let (count, on) = self.settings.shows();
                     let signs = KINDS.map(|kind| kind.1);
                     let pane = sheet::Pane { cols: SIDE, first: FIRST, signs: &signs, on };
-                    let plan = Plan { columns: &[SIDE + SETTINGS_VALUES], ends: usize::MAX, sign: SIDE + 1, card: (FIRST, FIRST + count), pane: Some(pane), field: Some(0), soft: wolf_settings::HELP, ..Plan::default() };
+                    let plan = Plan { columns: &[SIDE + SETTINGS_VALUES], ends: usize::MAX, sign: SIDE + 1, card: (FIRST, FIRST + count), pane: Some(pane), field: Some((0, SIDE, wolf_settings::COLS - SIDE)), soft: wolf_settings::HELP, ..Plan::default() };
                     let row = |n: usize| match n {
                         0 => Row { sign: Some(Icon::Search), ..Row::default() },
                         _ => self.settings.seen(n).map_or(Row::default(), |row| self.settings.shown(row, self.audio, self.setup)),
@@ -3797,9 +3829,7 @@ pub mod desk {
                 }
                 FILES_ID if self.files.viewed().is_some() => self.files_window.paint_on((ground, theme), painter),
                 FILES_ID => {
-                    let ends = self.files_window.grid().0 - wolf_files::SIZE;
-                    let plan = Plan { ends, sign: 1, ..Plan::default() };
-                    self.files_window.paint_sheet(style, plan, &|n| self.files.sign(n), painter);
+                    self.paint_files(style, painter);
                 }
                 EDITOR_ID => self.editor_window.paint_on((ground, theme), painter),
                 _ => {
@@ -3807,6 +3837,55 @@ pub mod desk {
                         painter.image(width, height, detail, pixels);
                     }
                 }
+            }
+        }
+
+        /// Draw WolfFiles' list, or its large signs, between the places and
+        /// what the chosen entry is like (ADR-0623).
+        #[inline(never)]
+        fn paint_files(&self, style: Style, painter: &mut Painter<'_, '_>) {
+            let (side, split) = (self.files.side(), self.files.split());
+            let (cols, _) = self.files_window.grid();
+            let listed = self.files.listed();
+            let (signs, count, on) = self.files.place_signs();
+            let end = if split == 0 { cols } else { split };
+            let plan = Plan {
+                ends: end - wolf_files::SIZE,
+                sign: side + 1,
+                card: if split == 0 { (0, 0) } else { listed },
+                pane: (side != 0).then_some(sheet::Pane { cols: side, first: 1, signs: &signs[..count], on }),
+                field: (side != 0).then(|| (listed.0 - 2, side + wolf_files::PATH_FROM - 1, cols - side - wolf_files::PATH_FROM - wolf_files::LOOKS)),
+                split,
+                bare: if self.files.tiled() { listed } else { (0, 0) },
+                ..Plan::default()
+            };
+            self.files_window.paint_sheet(style, plan, &|n| self.files.sign(n), painter);
+            let (cw, ch) = self.files_window.pitch;
+            let t = style.tokens();
+            let (_, seen) = painter.cells((cw, ch));
+            for tile in (0..).map_while(|n| self.files.tile(n)) {
+                let (x, y) = ((tile.at.1 as u32 * cw) as i32 + 4, (tile.at.0 as u32 * ch) as i32 + 3);
+                let (w, h) = (wolf_files::TILE.0 as u32 * cw - 8, wolf_files::TILE.1 as u32 * ch - 6);
+                if tile.at.0 >= seen.end + 1 || tile.at.0 + wolf_files::TILE.1 < seen.start {
+                    continue;
+                }
+                if tile.chosen || tile.marked {
+                    painter.round(x, y, w, h, style.corner(), style.tinted(t.surface, if tile.chosen { 70 } else { 40 }));
+                }
+                if tile.chosen {
+                    painter.ring(x, y, w, h, style.corner(), (if style.strong() { 2 } else { 1 }, style.accent()));
+                }
+                let sign = (h - ch - 10).min(64);
+                let ink = if tile.folder { style.accent() } else { t.soft };
+                tile.sign.draw(painter, (x + ((w - sign) / 2) as i32, y + 5), sign, (ink, style.accent()));
+                if tile.marked {
+                    painter.round(x + 6, y + 6, 10, 10, 5, style.accent());
+                }
+                let em = sheet::em(ch);
+                let name = tile.name().as_bytes();
+                let room = w - 8;
+                let wide = window_frame::words_width(painter, name, em).min(room);
+                let _ = window_frame::words(painter, (x + ((w - wide) / 2) as i32, y + (h - ch) as i32 - 2), ch, room, name, Letters { em, colour: t.ink, bold: false });
             }
         }
 
@@ -4559,7 +4638,7 @@ pub mod desk {
             // Window shortcuts: Alt+F4 closes the focused application (as
             // its close button does).
             let focused_app = self.focused().and_then(app_of);
-            if down && !self.launcher_open() {
+            if down && !self.menu_open() {
                 if let Some(app) = focused_app {
                     match usage {
                         F4 if self.alt => {
@@ -4575,6 +4654,9 @@ pub mod desk {
                 return quiet(self, screen);
             }
             if self.input_key(usage, down)? {
+                return quiet(self, screen);
+            }
+            if down && (usage == MENU_KEY || usage == F10 && self.shift) && self.about_key()? {
                 return quiet(self, screen);
             }
             let delivery = self.router.handle(
@@ -4635,7 +4717,7 @@ pub mod desk {
                     let typed = delivery.and_then(|d| self.files_window.deliver(d));
                     let typed = typed.as_ref().map_or(&b""[..], super::Encoded::as_bytes);
                     let mut pasted = [0u8; PASTE_BYTES];
-                    (self.files.shift, self.files.ctrl) = (self.shift && (!tabbed || self.ctrl), self.ctrl);
+                    (self.files.shift, self.files.ctrl, self.files.alt) = (self.shift && (!tabbed || self.ctrl), self.ctrl, self.alt);
                     let event = self.files.key(code as u16, down, paste(typed, self.editor.clipboard(), &mut pasted));
                     if let Some(copied) = self.files.take_copied() {
                         self.editor.set_clipboard(copied.as_str());
@@ -4645,12 +4727,7 @@ pub mod desk {
                 Some(Delivery::Key { id: EDITOR_ID | TERMINAL_ID, code, down: true }) if self.type_key(code as u16)? => {}
                 Some(Delivery::Key { id: EDITOR_ID, .. }) => {
                     if let Some(bytes) = delivery.and_then(|d| self.editor_window.deliver(d)) {
-                        match self.editor.input(bytes.as_bytes()) {
-                            wolf_editor::Request::None => {}
-                            wolf_editor::Request::Changed => self.show_editor()?,
-                            wolf_editor::Request::Save => self.save_editor()?,
-                            wolf_editor::Request::Close => self.close(EDITOR_ID)?,
-                        }
+                        self.edit(bytes.as_bytes())?;
                     }
                 }
                 Some(Delivery::Key { id: SETTINGS_ID, code, down }) => {
@@ -6164,7 +6241,11 @@ pub mod desk {
                         self.place(FILES_ID, restore.x, restore.y)?;
                     }
                     let on = self.home(FILES_ID)?;
-                    self.resize_app(FILES_ID, on, FILES_COLS, FILES_ROWS)?;
+                    if self.even {
+                        self.first_size(FILES_ID)?;
+                    } else {
+                        self.resize_app(FILES_ID, on, FILES_COLS, FILES_ROWS)?;
+                    }
                     self.files.home();
                     self.show_files()?;
                 }
@@ -6329,6 +6410,11 @@ pub mod desk {
 
         /// Whether the launcher's menu is open.
         pub fn launcher_open(&self) -> bool {
+            self.menu_open() && !self.helper.menu.is_about()
+        }
+
+        /// Whether that is, or a menu about something.
+        fn menu_open(&self) -> bool {
             self.launched_from.is_some()
         }
 
@@ -6500,6 +6586,10 @@ pub mod desk {
         fn open_launcher(&mut self) -> Result<(), DeskError> {
             self.close_panel(true)?;
             self.find_programs();
+            self.show_menu()
+        }
+
+        fn show_menu(&mut self) -> Result<(), DeskError> {
             self.show_launcher()?;
             let from = self.focused();
             self.desktop.set_hidden(LAUNCHER_ID, false)?;
@@ -6527,8 +6617,10 @@ pub mod desk {
         }
 
         fn toggle_launcher(&mut self) -> Result<(), DeskError> {
-            if self.launcher_open() {
-                self.close_launcher(true)
+            let open = self.launcher_open();
+            self.close_launcher(true)?;
+            if open {
+                Ok(())
             } else {
                 self.open_launcher()
             }
@@ -6537,8 +6629,12 @@ pub mod desk {
         /// Do what a launcher entry says: launch or bring up an
         /// application, or ask the kernel to restart or power off.
         fn choose(&mut self, entry: Entry) -> Result<(Option<&'static str>, Action), DeskError> {
-            self.close_launcher(false)?;
+            self.close_launcher(matches!(entry, Entry::Act(_)))?;
             Ok(match entry {
+                Entry::Act(n) => match self.helper.acts.get(n) {
+                    Some(&act) => self.do_act(act)?,
+                    None => (None, Action::None),
+                },
                 Entry::App(index) => {
                     self.launch(APPS[index])?;
                     (None, Action::None)
@@ -6586,8 +6682,214 @@ pub mod desk {
             self.hint(text.strip_prefix(b"\r\n").unwrap_or(text))
         }
 
+        /// The other button was pressed on something of the desktop's own
+        /// that has a menu, or the menu key in its window. Whether it was.
+        #[inline(never)]
+        fn about_at(&mut self, (px, py): (i32, i32)) -> Result<bool, DeskError> {
+            let id = self.desktop.hit(px, py);
+            if self.helper.view.is_some() || self.trying.is_some() || matches!(id, Some(PANEL_ID | QUESTION_ID | INPUT_ID | BOARD_ID | LAUNCHER_ID)) {
+                return Ok(false);
+            }
+            self.close_launcher(true)?;
+            let (wx, wy) = id.and_then(|id| self.desktop.bounds(id).ok()).map_or((0, 0), |(x, y, ..)| (x, y));
+            let mut acts = [("", Do::Lock); launcher::ACTS];
+            let mut count = 0;
+            let mut add = |does: bool, label: &'static str, act: Do| {
+                if does && let Some(place) = acts.get_mut(count) {
+                    *place = (label, act);
+                    count += 1;
+                }
+            };
+            let mut title = Line::<64>::new();
+            match id {
+                Some(FILES_ID) => {
+                    self.focus_app(FILES_ID)?;
+                    let at = self.cell_at(FILES_ID, px - wx, py - wy);
+                    self.files.col = at.1;
+                    let (does, many) = self.files.acts(at.0);
+                    if many == 0 {
+                        return Ok(true);
+                    }
+                    if !self.files.name_at(at.0, &mut |name| title.put(name)) {
+                        title.put(self.own("This folder"));
+                    }
+                    does[..many].iter().for_each(|&(label, act)| add(true, label, Do::Files(act)));
+                    self.show_files()?;
+                }
+                Some(EDITOR_ID) => {
+                    self.focus_app(EDITOR_ID)?;
+                    title.put(b"WolfEditor");
+                    let chosen = self.editor.has_chosen();
+                    let clip = !self.editor.clipboard().is_empty();
+                    add(chosen, "Cut out", Do::Edit(b"\x18"));
+                    add(chosen, "Copy", Do::Edit(b"\x03"));
+                    add(clip, "Paste", Do::Edit(b"\x16"));
+                    add(true, "Choose all", Do::Edit(b"\x01"));
+                    add(true, "Undo", Do::Edit(b"\x1a"));
+                    add(true, "Redo", Do::Edit(b"\x19"));
+                    add(true, "Save", Do::Edit(b"\x13"));
+                    add(self.even, "Larger letters", Do::Letters(PLUS[0]));
+                    add(self.even, "Smaller letters", Do::Letters(MINUS[0]));
+                }
+                Some(TERMINAL_ID) => {
+                    self.focus_app(TERMINAL_ID)?;
+                    title.put(b"WolfTerminal");
+                    add(self.term.terminal().has_chosen(), "Copy", Do::Type(b"\x03"));
+                    add(!self.editor.clipboard().is_empty(), "Paste", Do::Type(b"\x16"));
+                    add(true, "Find", Do::Find);
+                    add(self.even, "Larger letters", Do::Letters(PLUS[0]));
+                    add(self.even, "Smaller letters", Do::Letters(MINUS[0]));
+                }
+                Some(TASKBAR_ID) => {
+                    let (apps, count) = self.bar_apps();
+                    let Some(app) = taskbar::button_at(px - wx, py - wy, count).map(|n| apps[n]) else { return Ok(false) };
+                    title.put(label(self.windows, app));
+                    self.window_acts(app, &mut add);
+                    add(true, "All windows", Do::View);
+                }
+                Some(id) if id.checked_sub(FRAME).is_some_and(|app| APPS.contains(&app)) => {
+                    let app = id - FRAME;
+                    self.focus_app(app)?;
+                    title.put(label(self.windows, app));
+                    self.window_acts(app, &mut add);
+                }
+                None => {
+                    title.put(b"WolfOS");
+                    add(true, "Files", Do::Go(FILES_ID));
+                    add(true, "Terminal", Do::Go(TERMINAL_ID));
+                    add(true, "All windows", Do::View);
+                    add(true, "Screen settings", Do::Settings("Display"));
+                    add(true, "Look of the desktop", Do::Settings("Personalisation"));
+                    add(true, "Lock the screen", Do::Lock);
+                }
+                Some(_) => return Ok(false),
+            }
+            self.close_panel(true)?;
+            self.helper.acts = acts.map(|act| act.1);
+            let labels = acts.map(|act| act.0);
+            self.helper.menu.about(core::str::from_utf8(title.as_bytes()).unwrap_or(""), &labels[..count]);
+            self.helper.about = (id.unwrap_or(0), px, py);
+            self.show_menu()?;
+            Ok(true)
+        }
+
+        /// What can be done with an application's window.
+        fn window_acts(&self, app: u32, add: &mut dyn FnMut(bool, &'static str, Do)) {
+            let state = self.state(app);
+            let shown = matches!(state, State::Open | State::Focused);
+            let on = self.home(app).unwrap_or(self.main);
+            add(state != State::Focused, if state == State::Closed { "Start" } else { "Bring up" }, Do::Go(app));
+            add(shown, "Minimise", Do::Hide(app));
+            add(shown && resizable(app), if self.is_maximized(app) { "Size as before" } else { "Fill the screen" }, Do::Whole(app));
+            add(shown, "To the left half", Do::Side(app, Way::Left));
+            add(shown, "To the right half", Do::Side(app, Way::Right));
+            add(shown && self.helper.spaces.beside(on, true).is_some(), "To the next desktop", Do::Send(app, true));
+            add(shown && self.helper.spaces.beside(on, false).is_some(), "To the desktop before", Do::Send(app, false));
+            add(state != State::Closed, "Close", Do::Close(app));
+        }
+
+        /// The menu key: about what is chosen in the window with the
+        /// keyboard, below it. Whether there was a menu.
+        fn about_key(&mut self) -> Result<bool, DeskError> {
+            if !matches!(self.focused(), Some(FILES_ID | EDITOR_ID | TERMINAL_ID)) {
+                return Ok(false);
+            }
+            let Some(spot) = self.spot() else { return Ok(false) };
+            self.about_at((spot.x as i32 + 1, (spot.y + spot.height / 2) as i32))
+        }
+
+        #[inline(never)]
+        fn do_act(&mut self, act: Do) -> Result<(Option<&'static str>, Action), DeskError> {
+            match act {
+                Do::Files(act) => {
+                    let event = self.files.act(act);
+                    if let Some(copied) = self.files.take_copied() {
+                        self.editor.set_clipboard(copied.as_str());
+                    }
+                    self.files_event(event)?;
+                }
+                Do::Edit(bytes) => self.edit(bytes)?,
+                Do::Type(bytes) => {
+                    let facts = self.facts;
+                    return self.terminal_input(Some(bytes), || facts);
+                }
+                Do::Find => self.find_in_terminal(Seek::Here)?,
+                Do::Letters(usage) => {
+                    let ctrl = core::mem::replace(&mut self.ctrl, true);
+                    let done = self.type_key(usage);
+                    self.ctrl = ctrl;
+                    done?;
+                }
+                Do::Go(app) => match self.state(app) {
+                    State::Focused => {}
+                    State::Open => self.focus_app(app)?,
+                    _ => self.launch(app)?,
+                },
+                Do::Settings(kind) => {
+                    self.settings.show_kind(kind);
+                    self.launch(SETTINGS_ID)?;
+                    self.show_settings()?;
+                }
+                Do::Hide(app) => self.hide(app)?,
+                Do::Whole(app) => self.toggle_maximize(app)?,
+                Do::Side(app, way) => {
+                    self.unsnap_to_before(app)?;
+                    self.snap_key(app, way)?;
+                }
+                Do::Send(app, after) => {
+                    let on = self.home(app)?;
+                    if let Some(to) = self.helper.spaces.beside(on, after) {
+                        self.helper.spaces.send(slot(app), to);
+                        self.seen_or_not(app)?;
+                        if let Some(top) = self.topmost() {
+                            self.focus_app(top)?;
+                        }
+                    }
+                }
+                Do::Close(app) => self.close_button(app)?,
+                Do::View => self.toggle_view()?,
+                Do::Lock => self.lock()?,
+            }
+            Ok((None, Action::None))
+        }
+
+        /// WolfEditor hears what was typed.
+        fn edit(&mut self, bytes: &[u8]) -> Result<(), DeskError> {
+            match self.editor.input(bytes) {
+                wolf_editor::Request::None => Ok(()),
+                wolf_editor::Request::Changed => self.show_editor(),
+                wolf_editor::Request::Save => self.save_editor(),
+                wolf_editor::Request::Close => self.close(EDITOR_ID),
+            }
+        }
+
+        /// Give the menu the room its rows take, and its place: above its
+        /// button, or where the pointer pressed.
+        fn fit_menu(&mut self) -> Result<(), DeskError> {
+            let menu = &mut self.helper.launcher_window;
+            menu.resize(&mut self.desktop, launcher::COLS, self.helper.menu.rows())?;
+            let (w, h) = menu.pixel_size();
+            let (w, h) = (w + 2 * INPUT_MARGIN as u32, h + 2 * INPUT_MARGIN as u32);
+            self.desktop.resize_painted(LAUNCHER_ID, w, h)?;
+            let (x, y) = if self.helper.menu.is_about() {
+                let (_, px, py) = self.helper.about;
+                let on = self.outputs.locate(px, py).map_or(self.main, |on| on.connector);
+                let (left, top, wide, high) = self.work(on);
+                let (right, bottom) = (left + wide as i32 - w as i32, top + high as i32 - h as i32);
+                // Above the pointer where there is no room below it.
+                let y = if py > bottom { py - h as i32 } else { py };
+                (px.min(right).max(left), y.min(bottom).max(top))
+            } else {
+                let (left, bar, width, _) = self.desktop.bounds(TASKBAR_ID)?;
+                let end = left + (taskbar::start_x(width) + taskbar::START_W) as i32;
+                (end - w as i32, bar - h as i32)
+            };
+            Ok(self.desktop.move_to(LAUNCHER_ID, x, y)?)
+        }
+
         #[inline(never)]
         fn show_launcher(&mut self) -> Result<(), DeskError> {
+            self.fit_menu()?;
             let mut text = [0u8; launcher::TEXT];
             let n = self.helper.menu.text(&mut text).ok_or(Error::InvalidImage)?;
             self.helper.launcher_window.write(&mut self.desktop, &text[..n])?;
@@ -6736,11 +7038,17 @@ pub mod desk {
             let on = self.home(app)?;
             let (left, top, w, h) = self.work(on);
             let (window, least, most) = match app {
+                FILES_ID => (self.files_window.cell(), (FILES_COLS, FILES_ROWS), (116, 32)),
                 EDITOR_ID => (self.editor_window.cell(), (EDITOR_COLS, EDITOR_ROWS), (100, 40)),
                 _ => (self.term.cell(), (COLS, ROWS), (132, 50)),
             };
             let cols = ((w * 9 / 20 / window.0) as usize).clamp(least.0, most.0);
             let mut rows = ((h * 2 / 5 / window.1) as usize).clamp(least.1, most.1);
+            // The list with its places beside it, where there is room.
+            let cols = if app != FILES_ID { cols } else if self.even { ((w * 3 / 5 / window.0) as usize).clamp(least.0, most.0) } else { least.0 };
+            if app == FILES_ID && !self.even {
+                rows = least.1;
+            }
             if self.even {
                 // Larger letters: a little less than the room there is.
                 rows = ((h * 3 / 5 / window.1) as usize).clamp(MIN_ROWS, most.1);
@@ -6899,7 +7207,7 @@ pub mod desk {
             if self.input.target.is_some() && self.input.target != self.writes_to() {
                 self.end_input()?;
             }
-            if self.launcher_open() && self.focused() != Some(LAUNCHER_ID) {
+            if self.menu_open() && self.focused() != Some(LAUNCHER_ID) {
                 self.close_launcher(false)?;
             }
             if self.helper.panel_from.is_some() && self.focused() != Some(PANEL_ID) {
@@ -7107,13 +7415,18 @@ pub mod desk {
                     read_row(&self.monitor, row, 0, line);
                     ("list", Kind::List, (row + MONITOR_ROWS * usize::from(self.monitor_page), 0))
                 }
-                FILES_ID if !self.files.asking() => {
-                    let at = chosen(self.files_window, line);
+                FILES_ID if self.files.tiled() && !self.files.asking() => {
+                    self.files.chosen_name(&mut |bytes| line.put(bytes));
+                    ("list", Kind::List, self.files.chosen_at().map_or((0, 0), |at| (at.0, at.1)))
+                }
+                FILES_ID if let Some((row, from, _, wide)) = self.files.chosen_at().filter(|_| !self.files.asking()) => {
+                    (from..from + wide).for_each(|col| read_cell(self.files_window, row, col, line));
                     if line.as_str().starts_with(" >*") {
                         line.put(b"marked ");
                     }
-                    ("list", Kind::List, at)
+                    ("list", Kind::List, (row, from))
                 }
+                FILES_ID if !self.files.asking() => ("list", Kind::List, chosen(self.files_window, line)),
                 FILES_ID => ("text", Kind::Text, written(self.files_window, line, under)),
                 TERMINAL_ID => ("text", Kind::Text, written(&*self.term, line, under)),
                 EDITOR_ID => ("text", Kind::Text, written(&*self.editor_window, line, under)),
@@ -7327,7 +7640,10 @@ pub mod desk {
                 TERMINAL_ID => cursor(self.term.term.cursor(), self.term.cell()),
                 EDITOR_ID => cursor(self.editor_window.term.cursor(), self.editor_window.cell()),
                 FILES_ID if self.files.asking() => cursor(self.files_window.term.cursor(), self.files_window.cell()),
-                FILES_ID => row(chosen_row(self.files_window)?, self.files_window.cell(), 0),
+                FILES_ID => {
+                    let ((row, col, rows, cols), (cw, ch)) = (self.files.chosen_at()?, self.files_window.cell());
+                    rect(x + (col as u32 * cw) as i32, y + (row as u32 * ch) as i32, cols as u32 * cw, rows as u32 * ch)
+                }
                 SETTINGS_ID => row(self.settings.at(), self.settings_window.cell(), 0),
                 MONITOR_ID => row(chosen_row(&self.monitor)?, self.monitor.cell(), 0),
                 VIEW_ID => {
@@ -7416,7 +7732,7 @@ pub mod desk {
         #[inline(never)]
         fn help_key(&mut self, usage: u16) -> Result<bool, DeskError> {
             let ease = self.setup.ease;
-            let app = self.focused().and_then(app_of).filter(|_| !self.launcher_open());
+            let app = self.focused().and_then(app_of).filter(|_| !self.menu_open());
             match usage {
                 _ if PLUS.contains(&usage) || MINUS.contains(&usage) => {
                     let zoom = lens::next(ease.zoom, if PLUS.contains(&usage) { 1 } else { -1 });
@@ -8058,6 +8374,9 @@ pub mod desk {
                 if button == 0 && down && *held == 0 && self.desk_press()? {
                     continue;
                 }
+                if button == 1 && down && *held == 0 && self.about_at(self.router.pointer())? {
+                    continue;
+                }
                 if button == 0 && !down && let Some(app) = self.helper.view.as_mut().and_then(|view| view.held.take()) {
                     self.view_release(app)?;
                     continue;
@@ -8162,7 +8481,7 @@ pub mod desk {
                     view.over = over;
                 }
             }
-            if self.launcher_open() && self.desktop.hit(px, py) == Some(LAUNCHER_ID) {
+            if self.menu_open() && self.desktop.hit(px, py) == Some(LAUNCHER_ID) {
                 let (_, top, _, _) = self.desktop.bounds(LAUNCHER_ID)?;
                 if self.helper.menu.point(self.launcher_row(py - top)) {
                     self.show_launcher()?;
@@ -8219,8 +8538,11 @@ pub mod desk {
             }
             if id == LAUNCHER_ID {
                 let row = self.launcher_row(py - wy);
-                if let Choice::Chosen(entry) = self.helper.menu.click(row) {
-                    self.pending = self.choose(entry)?;
+                let col = (px - wx - INPUT_MARGIN).max(0) as usize / self.helper.launcher_window.cell().0 as usize;
+                match self.helper.menu.click(row, col) {
+                    Choice::Chosen(entry) => self.pending = self.choose(entry)?,
+                    Choice::Moved => self.show_launcher()?,
+                    _ => {}
                 }
                 return Ok(true);
             }
@@ -9435,6 +9757,7 @@ pub mod desk {
             let window = &mut *self.files_window;
             let (cols, rows) = window.grid();
             self.files.grid = (cols, rows);
+            self.files.peek_at();
             self.files.text_to(cols, rows, &mut |bytes| {
                 window.term.feed(bytes);
                 Some(())
@@ -13604,6 +13927,83 @@ pub mod desk {
         }
 
         #[test]
+        fn the_other_button_has_a_menu_about_what_it_is_pressed_on() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.setup.ease.plain = true;
+            desk.start(facts(), &mut b.screen).unwrap();
+            fn press(desk: &mut Desk<'_>, usage: u16, screen: &mut dyn Output) {
+                for down in [true, false] { desk.key(usage, down, facts, screen).unwrap(); }
+            }
+            let right = |desk: &mut Desk<'_>, x: i32, y: i32, screen: &mut dyn Output| {
+                let (px, py) = desk.router.pointer();
+                desk.pointer(x - px, y - py, 0, &mut 0, screen).unwrap();
+                let mut held = 0;
+                desk.pointer(0, 0, 2, &mut held, screen).unwrap();
+                desk.pointer(0, 0, 0, &mut held, screen).unwrap();
+            };
+            let labels = |desk: &Desk<'_>| {
+                let rows = desk.helper.menu.rows();
+                (0..rows).map(|row| launcher_row(desk, row).trim().trim_start_matches("> ").to_string()).collect::<Vec<_>>()
+            };
+            // On the background.
+            right(&mut desk, 795, 300, &mut b.screen);
+            assert_eq!(labels(&desk), ["WolfOS", "Files", "Terminal", "All windows", "Screen settings", "Look of the desktop", "Lock the screen"]);
+            assert!(desk.menu_open() && !desk.launcher_open());
+            let (x, y, w, h) = desk.desktop.bounds(LAUNCHER_ID).unwrap();
+            assert!(x + w as i32 <= 800 && y >= BELOW_STATUS as i32 && y + h as i32 <= 600 - taskbar::HEIGHT as i32);
+            // Its keys: down to the look of the desktop.
+            for _ in 0..4 { press(&mut desk, DOWN, &mut b.screen); }
+            press(&mut desk, ENTER, &mut b.screen);
+            assert_eq!((desk.menu_open(), desk.focused()), (false, Some(SETTINGS_ID)), "{:?}", labels(&desk));
+            // On a window's bar: away with it, by the pointer.
+            let (x, y, ..) = desk.desktop.bounds(MONITOR_ID + FRAME).unwrap();
+            desk.focus_app(MONITOR_ID).unwrap();
+            right(&mut desk, x + 60, y + 8, &mut b.screen);
+            assert_eq!(labels(&desk)[..2], ["WolfMonitor", "Minimise"]);
+            let (x, y, ..) = desk.desktop.bounds(LAUNCHER_ID).unwrap();
+            let row = desk.helper.launcher_window.cell().1 as i32;
+            let (px, py) = desk.router.pointer();
+            desk.pointer(x + 30 - px, y + INPUT_MARGIN + row + row / 2 - py, 0, &mut 0, &mut b.screen).unwrap();
+            let mut held = 0;
+            desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!(desk.state(MONITOR_ID), State::Minimized);
+            // On its button of the taskbar it can come back.
+            let (from, _) = taskbar::span(1, 5, 800);
+            right(&mut desk, from as i32 + 8, 600 - 10, &mut b.screen);
+            assert_eq!(labels(&desk), ["WolfMonitor", "Bring up", "Close", "All windows"]);
+            press(&mut desk, ENTER, &mut b.screen);
+            assert_eq!(desk.state(MONITOR_ID), State::Focused);
+            // With the menu key, about the file chosen; Escape leaves it.
+            desk.launch(FILES_ID).unwrap();
+            press(&mut desk, MENU_KEY, &mut b.screen);
+            assert!(desk.menu_open(), "a menu about a file or its folder");
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(!desk.menu_open() && desk.focused() == Some(FILES_ID));
+            // The editor's own.
+            desk.launch(EDITOR_ID).unwrap();
+            for byte in [0x04, 0x05] { press(&mut desk, byte, &mut b.screen); }
+            press(&mut desk, MENU_KEY, &mut b.screen);
+            assert_eq!(labels(&desk)[..2], ["WolfEditor", "Choose all"]);
+            press(&mut desk, ENTER, &mut b.screen);
+            assert!(desk.editor.has_chosen());
+            press(&mut desk, MENU_KEY, &mut b.screen);
+            press(&mut desk, DOWN, &mut b.screen);
+            press(&mut desk, ENTER, &mut b.screen);
+            assert_eq!(desk.editor.clipboard(), b"ab");
+            // And what was copied goes into the terminal.
+            desk.focus_app(TERMINAL_ID).unwrap();
+            press(&mut desk, MENU_KEY, &mut b.screen);
+            assert_eq!(labels(&desk)[..3], ["WolfTerminal", "Paste", "Find"]);
+            press(&mut desk, ENTER, &mut b.screen);
+            let row = desk.terminal().cursor().0;
+            let mut line = Line::<512>::new();
+            read_row(&desk.term, row, 0, &mut line);
+            assert!(core::str::from_utf8(line.as_bytes()).unwrap().trim_end().ends_with("ab"));
+        }
+
+        #[test]
         fn left_gui_used_as_a_modifier_does_not_open_the_launcher() {
             let mut b = bufs();
             let mut desk = open!(800, 600, b).unwrap();
@@ -13802,11 +14202,12 @@ pub mod desk {
             let mut desk = open!(1280, 800, b).unwrap();
             desk.start(facts(), &mut b.screen).unwrap();
             desk.launch(FILES_ID).unwrap();
-            // The secondary button on the taskbar opens it and closes it.
+            // The secondary button on the taskbar, where there is no window's
+            // button (ADR-0623), opens it and closes it.
             let right = |desk: &mut Desk<'_>, screen: &mut dyn Output| {
                 let (_, by, ..) = desk.window(TASKBAR_ID).unwrap();
                 let mut held = 0;
-                to(desk, 4, by + 8, &mut held, screen);
+                to(desk, 1276, by + 8, &mut held, screen);
                 desk.pointer(0, 0, 2, &mut held, screen).unwrap();
                 desk.pointer(0, 0, 0, &mut held, screen).unwrap();
             };
