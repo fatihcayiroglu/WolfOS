@@ -145,7 +145,7 @@ pub const CLASSES: &[Own] = &[
     Own { name: "NSData", parent: "NSObject", keeps: keeping::<Bytes>(), does: does! {
         "length" bytes_count; "bytes" bytes_at; "initWithBytes:length:" bytes_init; "initWithBytesNoCopy:length:" bytes_init_taken; "initWithBytesNoCopy:length:freeWhenDone:" bytes_init_maybe; "initWithBytesNoCopy:length:deallocator:" bytes_init_lent;
         "initWithData:" bytes_init_data; "initWithContentsOfFile:" bytes_init_file; "getBytes:" bytes_give_all; "getBytes:length:" bytes_give; "getBytes:range:" bytes_give_range; "subdataWithRange:" bytes_within;
-        "isEqual:" bytes_equal; "isEqualToData:" bytes_equal; "hash" bytes_count; "copyWithZone:" bytes_copy; "mutableCopyWithZone:" bytes_mutable_copy; "description" bytes_description;
+        "isEqual:" bytes_equal; "isEqualToData:" bytes_equal; "hash" bytes_hash; "copyWithZone:" bytes_copy; "mutableCopyWithZone:" bytes_mutable_copy; "description" bytes_description;
         "writeToFile:atomically:" bytes_write;
     }, class_does: does! { "data" new; "dataWithBytes:length:" bytes_new; "dataWithData:" bytes_new_data; "dataWithBytesNoCopy:length:" bytes_new_taken; "dataWithContentsOfFile:" bytes_new_file; "dataWithContentsOfURL:" super::reading::new_bytes; "dataWithContentsOfURL:options:error:" super::reading::new_bytes_as; "dataWithContentsOfFile:options:error:" super::reading::new_bytes_file; } },
     // What `dispatch` has as bytes is the same.
@@ -996,7 +996,7 @@ fn set_bytes(object: Id, bytes: Vec<u8>) {
     *kept::<Bytes>(object).0.borrow_mut() = bytes;
 }
 pub fn bytes_of(object: Id) -> Vec<u8> {
-    if objc::answers_itself(object, sel!("length"), bytes_count as *const ()) {
+    if bytes_are_own(object) {
         return raw::bytes(send!(object, "bytes"; *const u8), send!(object, "length"; usize)).to_vec();
     }
     if object.is_null() { Vec::new() } else { kept::<Bytes>(object).0.borrow().clone() }
@@ -1130,34 +1130,52 @@ extern "C" fn bytes_description(object: Id, _: Sel) -> Id {
 extern "C" fn bytes_write(object: Id, _: Sel, path: Id, _: bool) -> bool {
     write_file(&text::shown(path), &bytes_of(object))
 }
+/// Every change comes here: what is behind `at` and `count` long is `by` then. Data of the
+/// program's own kind say how long they are to be, and where they are to be written.
+fn bytes_change(object: Id, at: usize, count: usize, by: &[u8]) {
+    if !bytes_are_own(object) {
+        kept::<Bytes>(object).0.borrow_mut().splice(at..at + count, by.iter().copied());
+        return;
+    }
+    let mut all = bytes_of(object);
+    all.splice(at..at + count, by.iter().copied());
+    send!(object, "setLength:", all.len(); ());
+    raw::room(send!(object, "mutableBytes"; *mut u8), all.len()).copy_from_slice(&all);
+}
+fn bytes_are_own(object: Id) -> bool {
+    objc::answers_itself(object, sel!("length"), bytes_count as *const ())
+}
+extern "C" fn bytes_hash(object: Id, _: Sel) -> usize {
+    send!(object, "length"; usize)
+}
 extern "C" fn bytes_add(object: Id, _: Sel, at: *const u8, count: usize) {
     let more = raw::bytes(at, count).to_vec();
-    kept::<Bytes>(object).0.borrow_mut().extend(more);
+    bytes_change(object, bytes_hash(object, core::ptr::null()), 0, &more);
 }
 extern "C" fn bytes_add_data(object: Id, _: Sel, other: Id) {
     let more = bytes_of(other);
-    kept::<Bytes>(object).0.borrow_mut().extend(more);
+    bytes_change(object, bytes_hash(object, core::ptr::null()), 0, &more);
 }
 extern "C" fn bytes_set_count(object: Id, _: Sel, count: usize) {
     kept::<Bytes>(object).0.borrow_mut().resize(count, 0);
 }
-extern "C" fn bytes_more(object: Id, name: Sel, by: usize) {
-    bytes_set_count(object, name, bytes_count(object, name) + by);
+extern "C" fn bytes_more(object: Id, _: Sel, by: usize) {
+    send!(object, "setLength:", bytes_hash(object, core::ptr::null()) + by; ());
 }
 extern "C" fn bytes_set_data(object: Id, _: Sel, other: Id) {
-    set_bytes(object, bytes_of(other));
+    bytes_change(object, 0, bytes_hash(object, core::ptr::null()), &bytes_of(other));
 }
 extern "C" fn bytes_replace(object: Id, name: Sel, range: Range, from: *const u8) {
     bytes_replace_with(object, name, range, from, range.count);
 }
 extern "C" fn bytes_replace_with(object: Id, name: Sel, range: Range, from: *const u8, count: usize) {
     let new = if from.is_null() { Vec::new() } else { raw::bytes(from, count).to_vec() };
-    let there = bytes_count(object, name);
+    let there = bytes_hash(object, name);
     if range.at > there {
         out_of_bounds(object, name, range.at, there);
     }
     // It may go on behind what is there.
-    kept::<Bytes>(object).0.borrow_mut().splice(range.at..range.end().min(there), new);
+    bytes_change(object, range.at, range.end().min(there) - range.at, &new);
 }
 extern "C" fn bytes_clear(object: Id, name: Sel, range: Range) {
     let zeros = alloc::vec![0; range.count];
