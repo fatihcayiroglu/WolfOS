@@ -63,7 +63,8 @@ RUNS = [
 ]
 TYPED = {"linux typed": terminal_keys.type_in, "mac typed": terminal_keys.type_in, "linux sh": terminal_keys.type_shell,
          "linux window": linux_windows.use_window, "linux simple-shm": linux_windows.use_published,
-         "mac windows": mac_windows.use_window, "mac controlgallery": mac_windows.use_gallery, "mac histogram": mac_windows.use_histogram}
+         "mac windows": mac_windows.use_window, "mac controlgallery": mac_windows.use_gallery, "mac histogram": mac_windows.use_histogram,
+         "mac shared/controlgallery": mac_windows.use_gallery, "mac shared/histogram": mac_windows.use_histogram}
 EXIT = re.compile(r"^WOLFOS_APP_EXIT name=(?:linux|mac) pid=(\d+) exit=(-?\d+) .*\bframes_freed=[1-9]\d* pmm_no_leak=(\d)$", re.M)
 CHILD = re.compile(r"^WOLFOS_APP_CHILD pid=(\d+) parent=\d+$", re.M)
 SPAWN = re.compile(r"^WOLFOS_APP_SPAWN name=\S+ pid=(\d+) ", re.M)

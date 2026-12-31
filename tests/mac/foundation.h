@@ -81,6 +81,7 @@ __attribute__((objc_root_class)) @interface NSObject <NSObject> { Class isa; }
 - (NSString *)stringByAppendingString:(NSString *)other;
 - (NSString *)stringByAppendingPathComponent:(NSString *)other;
 - (NSString *)lastPathComponent;
++ (instancetype)stringWithContentsOfFile:(NSString *)path encoding:(NSUInteger)how error:(NSError **)error;
 - (NSString *)stringByReplacingOccurrencesOfString:(NSString *)a withString:(NSString *)b;
 - (NSArray *)componentsSeparatedByString:(NSString *)other;
 - (NSInteger)integerValue;
@@ -156,6 +157,14 @@ __attribute__((objc_root_class)) @interface NSObject <NSObject> { Class isa; }
 + (NSBundle *)mainBundle;
 + (NSBundle *)bundleWithPath:(NSString *)path;
 + (NSBundle *)bundleWithIdentifier:(NSString *)name;
++ (NSBundle *)bundleForClass:(Class)one;
++ (NSArray *)allBundles;
++ (NSArray *)allFrameworks;
+- (BOOL)load;
+- (BOOL)isLoaded;
+- (Class)principalClass;
+- (Class)classNamed:(NSString *)name;
+- (NSString *)builtInPlugInsPath;
 - (NSString *)bundlePath;
 - (NSString *)resourcePath;
 - (NSString *)executablePath;
@@ -188,6 +197,7 @@ __attribute__((objc_root_class)) @interface NSObject <NSObject> { Class isa; }
 @end
 extern NSString *const NSFileSize, *const NSFileType, *const NSFileTypeDirectory, *const NSFileSystemSize, *const NSFileSystemFreeSize;
 @interface NSException : NSObject
++ (NSException *)exceptionWithName:(NSString *)name reason:(NSString *)why userInfo:(NSDictionary *)more;
 + (void)raise:(NSString *)name format:(NSString *)form, ...;
 - (NSString *)name;
 - (NSString *)reason;
