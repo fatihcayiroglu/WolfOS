@@ -19,18 +19,21 @@ use wolfos_model::theme::Theme;
 use wolfos_model::typeset::Letters;
 
 /// Height of the bar: a finger finds its buttons (ADR-0620).
-pub const HEIGHT: u32 = 36;
+pub const HEIGHT: u32 = 40;
 /// Width of each application's button, and the space around buttons.
 pub const BUTTON_W: u32 = 110;
+/// The same on a bar with room for wider ones.
+pub const WIDE_BUTTON_W: u32 = 124;
+const WIDE_BAR: u32 = 1000;
 const GAP: u32 = 4;
 const BUTTON_Y: u32 = 4;
 const BUTTON_H: u32 = HEIGHT - 2 * BUTTON_Y;
 /// An application's sign, left of its name.
-const ICON: u32 = 16;
+const ICON: u32 = 18;
 const ICON_DX: u32 = 8;
-const TEXT_DX: u32 = ICON_DX + ICON + 5;
+const TEXT_DX: u32 = ICON_DX + ICON + 6;
 /// The size of names, in tenths of a unit.
-const EM: u32 = 118;
+const EM: u32 = 122;
 
 /// Where an application stands, as its button shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,18 +113,23 @@ pub fn button_colour(state: State) -> u32 {
     colours(state, Style::default()).button
 }
 
-/// The left edge of button `index`.
-const fn button_x(index: usize) -> u32 {
-    GAP + index as u32 * (BUTTON_W + GAP)
+/// How wide the buttons of a bar `width` wide are.
+pub const fn button_w(width: u32) -> u32 {
+    if width >= WIDE_BAR { WIDE_BUTTON_W } else { BUTTON_W }
+}
+
+/// The left edge of button `index` of a bar `width` wide.
+const fn button_x(index: usize, width: u32) -> u32 {
+    GAP + index as u32 * (button_w(width) + GAP)
 }
 
 /// How many buttons fit on a bar `width` wide, left of the Wolf button.
 pub const fn capacity(width: u32) -> usize {
-    (start_x(width).saturating_sub(GAP) / (BUTTON_W + GAP)) as usize
+    (start_x(width).saturating_sub(GAP) / (button_w(width) + GAP)) as usize
 }
 
 /// Width of the Wolf button.
-pub const START_W: u32 = 60;
+pub const START_W: u32 = 62;
 
 /// The Wolf button's left edge on a bar `width` wide.
 pub const fn start_x(width: u32) -> u32 {
@@ -134,21 +142,22 @@ pub fn on_start(x: i32, y: i32, width: u32) -> bool {
     (x0..x0 + START_W as i32).contains(&x) && (0..HEIGHT as i32).contains(&y)
 }
 
-/// The button under bar coordinates (`x`, `y`), among `count` buttons.
-pub fn button_at(x: i32, y: i32, count: usize) -> Option<usize> {
+/// The button under bar coordinates (`x`, `y`), among `count` buttons of a bar
+/// `width` wide.
+pub fn button_at(x: i32, y: i32, count: usize, width: u32) -> Option<usize> {
     if x < 0 || y < 0 || y as u32 >= HEIGHT {
         return None;
     }
     let x = x as u32;
-    let index = (x.checked_sub(GAP)? / (BUTTON_W + GAP)) as usize;
-    let inside = (button_x(index)..button_x(index) + BUTTON_W).contains(&x);
+    let index = (x.checked_sub(GAP)? / (button_w(width) + GAP)) as usize;
+    let inside = (button_x(index, width)..button_x(index, width) + button_w(width)).contains(&x);
     (index < count && inside).then_some(index)
 }
 
 /// Where button `index` of `count` is on a bar `width` wide, the Wolf button
 /// after the last: its left edge and its width.
 pub const fn span(index: usize, count: usize, width: u32) -> (u32, u32) {
-    if index < count { (button_x(index), BUTTON_W) } else { (start_x(width), START_W) }
+    if index < count { (button_x(index, width), button_w(width)) } else { (start_x(width), START_W) }
 }
 
 /// Draw the bar, `width` x `HEIGHT`, in the window the painter is at: one
@@ -162,17 +171,17 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[Button<'_>], 
     }
     let (_, line) = ground(style);
     let (y, radius) = (BUTTON_Y as i32, style.inner());
-    let accent = accent(style);
+    let (accent, wide) = (accent(style), button_w(width));
     painter.round(0, 0, width, HEIGHT, 0, style.glass());
     painter.fill(0, 0, width, 1, line);
     for (index, &(label, state, icon)) in buttons.iter().enumerate() {
         let c = colours(state, style);
-        let x = button_x(index) as i32;
+        let x = button_x(index, width) as i32;
         if state != State::Closed {
-            painter.round(x, y, BUTTON_W, BUTTON_H, radius, c.button);
+            painter.round(x, y, wide, BUTTON_H, radius, c.button);
         }
         if state == State::Open && style.strong() {
-            painter.outline(x, y, BUTTON_W, BUTTON_H, line);
+            painter.outline(x, y, wide, BUTTON_H, line);
         }
         let mark = match state {
             State::Focused => 28,
@@ -186,19 +195,19 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[Button<'_>], 
                 State::Focused => accent,
                 _ => between(c.button, accent, 170),
             };
-            painter.round(x + (BUTTON_W - mark) as i32 / 2, y + BUTTON_H as i32 - 4, mark, 3, 1, colour);
+            painter.round(x + (wide - mark) as i32 / 2, y + BUTTON_H as i32 - 4, mark, 3, 1, colour);
         }
         let bright = if style.strong() { c.text } else { accent };
         icon.draw(painter, (x + ICON_DX as i32, y + ((BUTTON_H - ICON) / 2) as i32 - 1), ICON, (c.text, bright));
         let letters = Letters { em: EM, colour: c.text, bold: state == State::Focused };
-        words(painter, (x + TEXT_DX as i32, y - 1), BUTTON_H, BUTTON_W - TEXT_DX - 4, label, letters);
+        words(painter, (x + TEXT_DX as i32, y - 1), BUTTON_H, wide - TEXT_DX - 4, label, letters);
     }
     let x = start_x(width) as i32;
     let c = if open { Colours { button: accent, text: style.on_accent() } } else { colours(State::Open, style) };
     painter.round(x, y, START_W, BUTTON_H, radius, c.button);
     let bright = if open || style.strong() { c.text } else { accent };
-    Icon::Wolf.draw(painter, (x + 7, y + ((BUTTON_H - ICON) / 2) as i32), ICON, (bright, c.text));
-    words(painter, (x + 27, y), BUTTON_H, START_W - 29, b"Wolf", Letters { em: EM, colour: c.text, bold: false });
+    Icon::Wolf.draw(painter, (x + 8, y + ((BUTTON_H - ICON) / 2) as i32), ICON, (bright, c.text));
+    words(painter, (x + 31, y), BUTTON_H, START_W - 33, b"Wolf", Letters { em: EM, colour: c.text, bold: false });
     if style.strong() {
         painter.outline(x, y, START_W, BUTTON_H, line);
     }
@@ -377,14 +386,14 @@ mod tests {
         for width in [640u32, 800] {
             let x0 = start_x(width);
             assert_eq!(x0 + START_W + GAP, width);
-            assert!(button_x(capacity(width) - 1) + BUTTON_W + GAP <= x0, "{width}");
+            assert!(button_x(capacity(width) - 1, width) + button_w(width) + GAP <= x0, "{width}");
             assert!(on_start(x0 as i32, 0, width));
             assert!(on_start((x0 + START_W) as i32 - 1, HEIGHT as i32 - 1, width));
             assert!(!on_start(x0 as i32 - 1, 5, width));
             assert!(!on_start((x0 + START_W) as i32, 5, width));
             assert!(!on_start(x0 as i32 + 5, HEIGHT as i32, width));
             assert!(!on_start(x0 as i32 + 5, -1, width));
-            assert_eq!(button_at(x0 as i32 + 5, 5, capacity(width)), None);
+            assert_eq!(button_at(x0 as i32 + 5, 5, capacity(width), width), None);
         }
         let mut p = vec![0u32; (W * HEIGHT) as usize];
         draw(&mut p, W, W, &[]).unwrap();
@@ -419,16 +428,19 @@ mod tests {
     fn presses_land_on_buttons_only() {
         assert_eq!(capacity(640), 5);
         assert_eq!(capacity(800), 6);
-        assert_eq!(button_at(GAP as i32, 5, 3), Some(0));
-        assert_eq!(button_at((GAP + BUTTON_W - 1) as i32, 5, 3), Some(0));
-        assert_eq!(button_at((GAP + BUTTON_W) as i32, 5, 3), None);
-        assert_eq!(button_at(button_x(2) as i32, 0, 3), Some(2));
-        assert_eq!(button_at(button_x(2) as i32, HEIGHT as i32 - 1, 3), Some(2));
-        assert_eq!(button_at(button_x(3) as i32, 5, 3), None);
-        assert_eq!(button_at(0, 5, 3), None);
-        assert_eq!(button_at(10, -1, 3), None);
-        assert_eq!(button_at(10, HEIGHT as i32, 3), None);
-        assert_eq!(button_at(-3, 5, 3), None);
+        // Wider ones where there is room, and as many programs' as before.
+        assert_eq!((button_w(999), button_w(1000)), (BUTTON_W, WIDE_BUTTON_W));
+        assert!(capacity(1000) >= 7);
+        assert_eq!(button_at(GAP as i32, 5, 3, W), Some(0));
+        assert_eq!(button_at((GAP + BUTTON_W - 1) as i32, 5, 3, W), Some(0));
+        assert_eq!(button_at((GAP + BUTTON_W) as i32, 5, 3, W), None);
+        assert_eq!(button_at(button_x(2, W) as i32, 0, 3, W), Some(2));
+        assert_eq!(button_at(button_x(2, W) as i32, HEIGHT as i32 - 1, 3, W), Some(2));
+        assert_eq!(button_at(button_x(3, W) as i32, 5, 3, W), None);
+        assert_eq!(button_at(0, 5, 3, W), None);
+        assert_eq!(button_at(10, -1, 3, W), None);
+        assert_eq!(button_at(10, HEIGHT as i32, 3, W), None);
+        assert_eq!(button_at(-3, 5, 3, W), None);
     }
 
     #[test]
@@ -446,12 +458,12 @@ mod tests {
         for (index, (_, state)) in buttons.iter().enumerate() {
             // Right of the label, inside the button.
             let ground = if *state == State::Closed { bar } else { button_colour(*state) };
-            assert_eq!(at(&p, button_x(index) + 106, 10), ground, "{state:?}");
+            assert_eq!(at(&p, button_x(index, W) + 106, 10), ground, "{state:?}");
         }
         let distinct: std::collections::HashSet<u32> = buttons.iter().map(|b| button_colour(b.1)).collect();
         assert_eq!(distinct.len(), 4);
         // A closed one is not drawn but for its sign and its name.
-        assert_eq!(at(&p, button_x(3), 10), bar);
+        assert_eq!(at(&p, button_x(3, W), 10), bar);
         assert!(p.iter().all(|&px| px >> 24 == 0xff));
     }
 
@@ -478,14 +490,14 @@ mod tests {
                 window_frame::picture(&mut p, W, HEIGHT, W, |p| paint(p, W, &[(b"", state, Icon::Terminal)], Look { style, ..Look::default() })).unwrap();
                 let y = BUTTON_Y + BUTTON_H - 3;
                 let own = if state == State::Closed { at(&p, 1, 10) } else { colours(state, style).button };
-                (button_x(0) + 30..button_x(0) + 90).filter(|&x| at(&p, x, y) != own).count()
+                (button_x(0, W) + 30..button_x(0, W) + 90).filter(|&x| at(&p, x, y) != own).count()
             });
             assert!(marks[0] == 0 && marks.is_sorted() && marks[1] >= 1 && marks[2] > marks[1] && marks[3] > marks[2], "{marks:?}");
         }
         // A long label stays inside its button.
         let long = bar(&[(&[b'W'; 40], State::Focused)]);
         for y in 0..HEIGHT {
-            for x in button_x(0) + BUTTON_W..button_x(1) {
+            for x in button_x(0, W) + BUTTON_W..button_x(1, W) {
                 assert_ne!(at(&long, x, y), colours(State::Focused, Style::default()).text, "{x},{y}");
             }
         }
@@ -497,7 +509,7 @@ mod tests {
         let look = |state| {
             let mut p = vec![0u32; (W * HEIGHT) as usize];
             window_frame::picture(&mut p, W, HEIGHT, W, |p| paint(p, W, &[(b"Term", state, Icon::Terminal)], Look { style: Style::of(Theme::Strong), ..Look::default() })).unwrap();
-            let (x, y) = (button_x(0), BUTTON_Y);
+            let (x, y) = (button_x(0, W), BUTTON_Y);
             (at(&p, x, y), at(&p, x + 3, y + 3))
         };
         assert_eq!(look(State::Closed), (0xff00_0000, 0xff00_0000));

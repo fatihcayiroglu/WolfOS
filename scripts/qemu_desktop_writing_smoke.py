@@ -110,7 +110,7 @@ def run(iso, work):
         time.sleep(0.5)
         width, height, pixels = guest.capture("one")
         # Below WolfTerminal, left of the middle: the desktop's ground.
-        at = 3 * (width * (height - 40) + 40)
+        at = 3 * (width * (height - look.TASKBAR_H - 4) + 40)
         if pixels[at:at + 3] != bytes(3):
             raise ValueError(f"the desktop is {pixels[at:at + 3].hex()} in high contrast")
         rows = arrow_rows(pixels, width, (width // 2, height // 2))
@@ -129,7 +129,7 @@ def run(iso, work):
             guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED", start)
             time.sleep(0.5)
             width, height, pixels = guest.capture("one")
-            at = 3 * (width * (height - 40) + 40)
+            at = 3 * (width * (height - look.TASKBAR_H - 4) + 40)
             bar = 3 * (width * (height - 4) + width // 2)
             # The land, and the taskbar over it, through which a little of it is seen.
             glass = look.between(tuple(pixels[at:at + 3]), want["bar"], look.GLASS)

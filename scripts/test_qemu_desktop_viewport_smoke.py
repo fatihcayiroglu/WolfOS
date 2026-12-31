@@ -20,8 +20,8 @@ def fixture(percent=150, screen=(1440, 1080), smooth=True, terminal=(40, 80), ch
         for row in rows[at(y0):at(y1)]:
             row[at(x0) * 3:at(x1) * 3] = colour * (at(x1) - at(x0))
 
-    fill(0, lh - 36, lw, lh, BAR)
-    for row in rows[at(lh - 36):max(at(lh - 35), at(lh - 36) + 1)]:
+    fill(0, lh - look.TASKBAR_H, lw, lh, BAR)
+    for row in rows[at(lh - look.TASKBAR_H):max(at(lh - look.TASKBAR_H + 1), at(lh - look.TASKBAR_H) + 1)]:
         row[:] = BAR_EDGE * width
     fill(0, 0, lw, 32, BAR)
     for row in rows[min(at(31), at(32) - 1):at(32)]:
@@ -32,10 +32,11 @@ def fixture(percent=150, screen=(1440, 1080), smooth=True, terminal=(40, 80), ch
     if signs:
         fill(lw - 40, 10, lw - 12, 18, GREY)
     tx, ty = terminal
-    gw, gh = grid[0] * cw, grid[1] * ch
-    fill(tx - 1, ty - 26, tx + gw + 1, ty + gh + 6, FRAME)
+    gw, gh = look.inside(grid, (cw, ch))
+    fill(tx - 1, ty - look.TITLE_H, tx + gw + 1, ty + gh + 6, FRAME)
     fill(tx, ty, tx + gw, ty + gh, INK)
     # Strokes; smooth ones have edges in many shades.
+    tx, ty = tx + look.PAPER[0], ty + look.PAPER[1]
     fill(tx + 2, ty + 1, tx + 4, ty + 1 + tall * ch // 16, GREY)
     if smooth:
         for n in range(10):
@@ -51,7 +52,7 @@ def fixture(percent=150, screen=(1440, 1080), smooth=True, terminal=(40, 80), ch
 class DesktopViewportTests(unittest.TestCase):
     def test_the_desktop_at_any_scale(self):
         validate_capture(*fixture())
-        validate_capture(*fixture(100, (640, 480), terminal=(20, 80), grid=(99, 20)))
+        validate_capture(*fixture(100, (640, 480), terminal=(20, 80), grid=(97, 20)))
         validate_capture(*fixture(75, (640, 480), terminal=(33, 80)))
         validate_capture(*fixture(400, (3600, 2400)))
 
@@ -66,21 +67,21 @@ class DesktopViewportTests(unittest.TestCase):
             validate_capture(*fixture(100, (1920, 1080), smooth=False))
 
     def test_the_grid_is_read_from_the_frame(self):
-        self.assertEqual(terminal_grid((8, 16), lambda cols, rows: cols == 85 or rows == 23), (680, 368))
+        self.assertEqual(terminal_grid((8, 16), lambda cols, rows: cols == 85 or rows == 23), (696, 380))
         for edge in (lambda cols, rows: False, lambda cols, rows: cols == 85, lambda cols, rows: cols in (80, 85) or rows == 9):
             with self.assertRaisesRegex(ValueError, "whole cells"):
                 terminal_grid((8, 16), edge)
 
     def test_every_part_is_checked(self):
-        # At 150%: the terminal from pixel 60, 120; its frame from 59, 81 to
-        # 1262, 609; its shadow from 26; the taskbar from 1026; the status bar
+        # At 150%: the terminal from pixel 60, 120; its frame from 59, 75 to
+        # 1286, 627; its shadow from 26; the taskbar from 1020; the status bar
         # to 48.
         for change, message in (
             ((0, 300, BAR), "background is incorrect in row 300"),
-            ((24, 1025, BAR), "background is incorrect in row 1025"),
-            ((1439, 1026, BG), "taskbar does not reach"), ((500, 1079, BG), "taskbar does not reach"),
-            ((400, 81, BG), "top edge"), ((400, 608, BG), "bottom edge"), ((59, 400, BG), "sides"), ((1261, 300, BG), "sides"),
-            ((1262, 300, FRAME), "too wide"), ((1220, 599, GREY), "not drawn"),
+            ((24, 1019, BAR), "background is incorrect in row 1019"),
+            ((1439, 1020, BG), "taskbar does not reach"), ((500, 1079, BG), "taskbar does not reach"),
+            ((400, 75, BG), "top edge"), ((400, 626, BG), "bottom edge"), ((59, 400, BG), "sides"), ((1285, 300, BG), "sides"),
+            ((1286, 300, FRAME), "too wide"), ((1220, 617, GREY), "not drawn"),
             ((2, 20, BG), "status bar does not reach"), ((1439, 20, BG), "status bar does not reach"),
             ((1430, 47, BAR), "status bar does not end"), ((0, 48, BAR), "status bar does not end"),
         ):
@@ -99,7 +100,7 @@ class DesktopViewportTests(unittest.TestCase):
         one = look.ground(800, 600, 100)
         self.assertEqual((len(one), one[-3:] != one[:3]), (800 * 600 * 3, True))
         bare = look.ground(800, 600, 100, bars=False)
-        between = slice(800 * 3 * 32, 800 * 3 * 564)
+        between = slice(800 * 3 * 32, 800 * 3 * (600 - look.TASKBAR_H))
         self.assertEqual(one[between], bare[between])
         self.assertNotEqual(one, bare)
 

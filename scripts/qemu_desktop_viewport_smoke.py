@@ -21,7 +21,7 @@ VIEW = re.compile(r"WOLFOS_DESKTOP_VIEWPORT logical=(\d+)x(\d+) framebuffer=(\d+
 SCALE = re.compile(rb"WOLFOS_DESKTOP_SCALE percent=(\d+) logical=(\d+)x(\d+) shown=(\d+) terminal=(\d+),(\d+)\r?\n")
 # WolfTerminal's edge while it is focused, its letters and what is behind them.
 FRAME = bytes(look.between(look.NIGHT["line"], look.AMBER, 90))
-GREY = bytes((0xaa, 0xaa, 0xaa))
+GREY = bytes(look.LETTERS)
 INK = bytes(look.TERMINAL)
 BAR_EDGE = bytes(look.NIGHT["line"])
 BAR_HEIGHT, STATUS_HEIGHT = look.TASKBAR_H, look.STATUS_H
@@ -62,14 +62,14 @@ def terminal_cell(canvas):
 
 
 def terminal_grid(cell, edge):
-    """How many columns and rows WolfTerminal has: it keeps what it had when
+    """How large the inside of WolfTerminal is, around whole cells: it keeps what it had when
     the screen changes. `edge(cols, rows)` tells whether the frame of the
     focused window ends where that many cells would, to the pixel."""
     cols = [n for n in range(20, 133) if edge(n, None)]
     rows = [n for n in range(5, 51) if edge(None, n)]
     if len(cols) != 1 or len(rows) != 1:
         raise ValueError(f"WolfTerminal's frame does not end around whole cells: {cols} by {rows}")
-    return cols[0] * cell[0], rows[0] * cell[1]
+    return look.inside((cols[0], rows[0]), cell)
 
 
 def validate_capture(shot, physical, percent, terminal, ground=None):
@@ -108,9 +108,9 @@ def validate_capture(shot, physical, percent, terminal, ground=None):
         # Looked at beside the corner: there only the edge has its colour.
         x, y = at(tx + 30), at(ty + 30)
         if cols:
-            x = at(tx + cols * cell[0] + RIGHT) - 1
+            x = at(tx + look.inside((cols, 0), cell)[0] + RIGHT) - 1
         else:
-            y = at(ty + rows * cell[1] + BOTTOM) - 1
+            y = at(ty + look.inside((0, rows), cell)[1] + BOTTOM) - 1
         return x < width and y < height and span(y, x, x + 1) == FRAME
 
     grid = terminal_grid(cell, edge)
@@ -157,8 +157,10 @@ def validate_capture(shot, physical, percent, terminal, ground=None):
 
     # The first line's text: letters whose edges are smooth at any size, and
     # as large as its cells.
-    rows = range(at(ty), at(ty + cell[1]))
-    lines = [span(y, left, at(tx + 38 * cell[0])) for y in rows]
+    paper = look.PAPER
+    left += at(tx + paper[0]) - at(tx)
+    rows = range(at(ty + paper[1]), at(ty + paper[1] + cell[1]))
+    lines = [span(y, left, at(tx + paper[0] + 38 * cell[0])) for y in rows]
     colours = {line[i:i + 3] for line in lines for i in range(0, len(line), 3)}
     if GREY not in colours:
         raise ValueError("WolfTerminal text is missing")

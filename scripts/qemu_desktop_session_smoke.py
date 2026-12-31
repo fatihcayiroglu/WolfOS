@@ -668,14 +668,14 @@ def grip_grid(r: "Ready") -> tuple[int, int]:
 def maximized_grid(r: "Ready") -> tuple[int, int]:
     """The grid a maximised terminal takes on this desktop."""
     work = r.height - BELOW_STATUS - TASKBAR_H
-    cols = min(MAX_GRID[0], (r.width - 2 * FRAME_OFFSET[0]) // CELL[0])
-    rows = min(MAX_GRID[1], (work - FRAME_OFFSET[1] - GRIP) // CELL[1])
+    cols = min(MAX_GRID[0], (r.width - 2 * FRAME_OFFSET[0] - 2 * look.PAPER[0]) // CELL[0])
+    rows = min(MAX_GRID[1], (work - FRAME_OFFSET[1] - GRIP - 2 * look.PAPER[1]) // CELL[1])
     return cols, rows
 
 
 def taskbar_point(r: "Ready", index: int) -> tuple[int, int]:
     """A point inside taskbar button `index`, in desktop coordinates."""
-    return look.taskbar_button(r.height, index)
+    return look.taskbar_button(r.width, r.height, index)
 
 
 def check_settings(image: bytes, r: "Ready") -> str:
@@ -985,7 +985,7 @@ def monitor_title(r: Ready) -> tuple[int, int]:
     """A point on WolfMonitor's title bar, right of the dragged terminal."""
     fx, fy = r.mx - FRAME_OFFSET[0], r.my - FRAME_OFFSET[1]
     x, y = fx + 150, fy + 8
-    terminal_right = r.tx + DRAG[0] + terminal_grid(r)[0] * CELL[0]
+    terminal_right = r.tx + DRAG[0] + look.inside(terminal_grid(r))[0]
     if x <= terminal_right or not (0 <= y < r.height):
         raise ValueError("WolfMonitor's title bar is not clear of the terminal")
     return x, y
@@ -1025,8 +1025,9 @@ def check_maximized(image: bytes, r: Ready) -> str:
     title = title_point(r.x0 + FRAME_OFFSET[0], r.y0 + BELOW_STATUS + FRAME_OFFSET[1])
     if at(*title) != COLOURS["ACTIVE"]:
         raise ValueError(f"no active title bar at the work area's corner: {at(*title)}")
-    cx = r.x0 + FRAME_OFFSET[0] + cols * CELL[0] - 1
-    cy = r.y0 + BELOW_STATUS + FRAME_OFFSET[1] + rows * CELL[1] - 1
+    wide, high = look.inside((cols, rows))
+    cx = r.x0 + FRAME_OFFSET[0] + wide - 1
+    cy = r.y0 + BELOW_STATUS + FRAME_OFFSET[1] + high - 1
     # Its last column above the frame's round corner, and its last row.
     for x, y in ((cx, cy - CELL[1]), (cx - 2 * CELL[0], cy)):
         if at(x, y) != look.TERMINAL:
@@ -1074,8 +1075,9 @@ UNICODE_SAMPLE = (
     (0, 0, 0, 0, 0, 0, 126, 36, 36, 36, 36, 36, 38, 0, 0, 0),
     (0, 0, 0, 14, 16, 48, 32, 124, 32, 124, 32, 16, 14, 0, 0, 0),
 )
-# Half of the way from the terminal's ground to its ink, all three together.
-INK = 270
+# A little less than half of the way from the terminal's ground to its ink, all
+# three together: no pixel of the sample is near it.
+INK = sum(look.TERMINAL) + (sum(look.LETTERS) - sum(look.TERMINAL)) * 46 // 100
 
 
 def check_screen(image: bytes, r: Ready) -> str:
@@ -1096,8 +1098,8 @@ def check_screen(image: bytes, r: Ready) -> str:
     if tip != ARROW_OUTLINE or fill != ARROW_FILL:
         raise ValueError(f"no arrow at the pointer: tip={tip} fill={fill}")
     # The terminal's old bottom-right corner is uncovered by the drag.
-    cols, rows = terminal_grid(r)
-    old = (r.x0 + r.tx + cols * CELL[0] - 1, r.y0 + r.ty + rows * CELL[1] - 1)
+    wide, high = look.inside(terminal_grid(r))
+    old = (r.x0 + r.tx + wide - 1, r.y0 + r.ty + high - 1)
     if not look.is_ground(at, old, (old[0] + 12, old[1])):
         raise ValueError(f"old terminal corner shows {at(*old)}")
     # The taskbar covers the bottom edge (ADR-0332); the ground starts right
@@ -1110,7 +1112,7 @@ def check_screen(image: bytes, r: Ready) -> str:
     # After clear, the prompt and font command are on row zero. The next
     # row begins with ΩЖяπ€; verify every pixel of each glyph, independently
     # of the guest's report and away from the mouse cursor.
-    x0, y0 = r.x0 + r.tx + DRAG[0], r.y0 + r.ty + DRAG[1] + CELL[1]
+    x0, y0 = r.x0 + r.tx + DRAG[0] + look.PAPER[0], r.y0 + r.ty + DRAG[1] + look.PAPER[1] + CELL[1]
     if not (0 <= x0 <= width - 5 * CELL[0] and 0 <= y0 <= height - CELL[1]):
         raise ValueError("Unicode sample outside the framebuffer")
     for col, lines in enumerate(UNICODE_SAMPLE):
@@ -1424,15 +1426,14 @@ def main() -> int:
             # Maximise WolfTerminal, look at it, put it back, then shrink
             # it by its grip strip.
             frame = (r.tx + DRAG[0] - FRAME_OFFSET[0], r.ty + DRAG[1] - FRAME_OFFSET[1])
-            grid = terminal_grid(r)
-            outer = (grid[0] * CELL[0] + 2 * FRAME_OFFSET[0],
-                     grid[1] * CELL[1] + FRAME_OFFSET[1] + GRIP)
+            wide, high = look.inside(terminal_grid(r))
+            outer = (wide + 2 * FRAME_OFFSET[0], high + FRAME_OFFSET[1] + GRIP)
             click((frame[0] + outer[0] - MAXIMIZE_FROM_RIGHT, frame[1] + CLOSE_Y),
                   f"WOLFOS_DESKTOP_MOVED window=2 x={FRAME_OFFSET[0]} y={BELOW_STATUS + FRAME_OFFSET[1]}\r\n".encode())
             print("PASS: the maximise button filled the work area with WolfTerminal")
             qmp.execute("screendump", filename=str(shot))
             print("PASS: " + check_maximized(shot.read_bytes(), r))
-            maximised_width = maximized_grid(r)[0] * CELL[0] + 2 * FRAME_OFFSET[0]
+            maximised_width = look.inside(maximized_grid(r))[0] + 2 * FRAME_OFFSET[0]
             click((maximised_width - MAXIMIZE_FROM_RIGHT, BELOW_STATUS + CLOSE_Y),
                   f"WOLFOS_DESKTOP_MOVED window=2 x={r.tx + DRAG[0]} y={r.ty + DRAG[1]}\r\n".encode())
             print("PASS: the maximise button put WolfTerminal back")

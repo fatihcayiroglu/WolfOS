@@ -129,7 +129,7 @@ def carried(proc, qmp, out, deadline, notes, hello):
     # The list is right of the places.
     r = ready(out.decode(errors="replace"))
     cell = look.sheet_cell(r.width, r.height)
-    x, y = FRAME_OFFSET[0] + (look.FILES_SIDE + 5) * cell[0], BELOW_STATUS + FRAME_OFFSET[1] + cell[1] // 2
+    x, y = FRAME_OFFSET[0] + (look.FILES_SIDE + 5) * cell[0], BELOW_STATUS + FRAME_OFFSET[1] + look.PAPER[1] + cell[1] // 2
     for name in ("backspace", "esc", "home", "meta_l-up"):
         qmp.keys(name)
         time.sleep(0.3)
@@ -221,7 +221,7 @@ def snapped(proc, qmp, out, deadline):
     for _ in range(4):
         qmp.send(*rel(-1000, -1000))
     qmp.send(*rel(r.tx + 100, r.ty - FRAME_OFFSET[1] // 2))
-    cols = (r.width // 2 - 2 * FRAME_OFFSET[0]) // CELL[0]
+    cols = (r.width // 2 - 2 * FRAME_OFFSET[0] - 2 * look.PAPER[0]) // CELL[0]
 
     def step(act, corner):
         start = len(out)

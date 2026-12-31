@@ -43,7 +43,7 @@ CLOSE = bytes(look.DANGER)
 #: `model/src/comfort.rs`: the yellow pointer.
 YELLOW = bytes((0xff, 0xe6, 0x00))
 #: WolfTerminal's text on a screen of 1280x800.
-TERMINAL_WIDTH = look.terminal_grid(1280, 800)[0] * look.EVEN[0]
+TERMINAL_WIDTH = look.inside(look.terminal_grid(1280, 800))[0]
 #: `user/sdk/rust/look.rs`: the light theme's keys and written ground.
 LIGHT_KEYS = bytes((0xd3, 0xda, 0xe4))
 LIGHT_GROUND = bytes((0xff, 0xff, 0xff))

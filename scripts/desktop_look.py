@@ -21,6 +21,7 @@ LAUNCHER = (ROOT / "kernel" / "src" / "launcher.rs").read_text()
 SETTINGS = (ROOT / "kernel" / "src" / "wolf_settings.rs").read_text()
 FILES = (ROOT / "kernel" / "src" / "wolf_files_look.rs").read_text()
 WINDOWS = (ROOT / "kernel" / "src" / "terminal_window.rs").read_text()
+RENDER = (ROOT / "kernel" / "src" / "terminal_render.rs").read_text()
 
 
 def rgb(value: int) -> tuple[int, int, int]:
@@ -84,6 +85,8 @@ ACTIVE, INACTIVE = NIGHT["raised"], NIGHT["surface"]
 FOCUSED = between(NIGHT["raised"], AMBER, 70)
 # Behind the letters of WolfTerminal.
 TERMINAL = NIGHT["sunk"]
+# The colour of its letters.
+LETTERS = rgb(int(re.search(r"pub const NIGHT: \[u32; 16\] = \[(?:\s*0x\w+,){7}\s*0x(\w+),", RENDER).group(1).replace("_", ""), 16))
 
 # Frames: the content is OFFSET from its frame's corner, a strip of GRIP
 # below it.
@@ -103,11 +106,15 @@ TITLE_PLAIN = (40, 3)
 # The bars at the top and the bottom.
 STATUS_H = 32
 TASKBAR_H = number(TASKBAR, "HEIGHT")
-TASK_W, TASK_GAP = number(TASKBAR, "BUTTON_W"), number(TASKBAR, "GAP")
+TASK_W, TASK_WIDE, TASK_GAP = number(TASKBAR, "BUTTON_W"), number(TASKBAR, "WIDE_BUTTON_W"), number(TASKBAR, "GAP")
+WIDE_BAR = number(TASKBAR, "WIDE_BAR")
 START_W = number(TASKBAR, "START_W")
 
 # The cells of WolfTerminal and WolfEditor, and of the other windows on a
 # canvas with room and on a small one.
+# From WolfTerminal's text to the edges of its window's inside; WolfFiles' rows
+# and the others' have as much above and below.
+PAPER = tuple(map(int, re.search(r"const PAPER: \(u32, u32\) = \((\d+), (\d+)\);", WINDOWS).groups()))
 EVEN, AIRY, TIGHT = cell_of(WINDOWS, "EVEN"), cell_of(WINDOWS, "AIRY"), (6, 10)
 ROOMY = (1000, 700)
 SETTINGS_COLS = number(SETTINGS, "COLS")
@@ -150,7 +157,12 @@ def terminal_grid(width: int, height: int) -> tuple[int, int]:
     work = height - STATUS_H - TASKBAR_H
     cols = min(max(width * 9 // 20 // EVEN[0], 100), 132)
     rows = min(max(work * 3 // 5 // EVEN[1], 5), 50)
-    return min(cols, (width - 2 * BORDER) // EVEN[0]), rows
+    return min(cols, (width - 2 * BORDER - 2 * PAPER[0]) // EVEN[0]), rows
+
+
+def inside(grid: tuple[int, int], cell: tuple[int, int] = EVEN) -> tuple[int, int]:
+    """How large the inside of WolfTerminal's window is around its cells."""
+    return tuple(count * size + 2 * room for count, size, room in zip(grid, cell, PAPER))
 
 
 def launcher_box(width: int, height: int) -> tuple[int, int, int, int]:
@@ -167,9 +179,9 @@ def launcher_row(width: int, height: int, row: int) -> tuple[int, int]:
     return left + w // 2, top + MENU_MARGIN + row * cell[1] + cell[1] // 2
 
 
-def taskbar_button(height: int, index: int) -> tuple[int, int]:
+def taskbar_button(width: int, height: int, index: int) -> tuple[int, int]:
     """A point inside a button of the taskbar."""
-    return TASK_GAP + index * (TASK_W + TASK_GAP) + 20, height - TASKBAR_H // 2
+    return TASK_GAP + index * ((TASK_WIDE if width >= WIDE_BAR else TASK_W) + TASK_GAP) + 20, height - TASKBAR_H // 2
 
 
 def start_button(width: int, height: int) -> tuple[int, int]:

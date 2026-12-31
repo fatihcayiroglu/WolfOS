@@ -43,7 +43,7 @@ def press_row(desktop, row: int) -> None:
     for _ in range(16):
         move(-100, -100)
     cell = look.AIRY
-    x, y = look.BORDER + (look.FILES_SIDE + 5) * cell[0], look.SCREEN_TOP + cell[1] // 2 + row * cell[1]
+    x, y = look.BORDER + (look.FILES_SIDE + 5) * cell[0], look.SCREEN_TOP + look.PAPER[1] + cell[1] // 2 + row * cell[1]
     while x or y:
         step = min(x, 100), min(y, 100)
         move(*step)

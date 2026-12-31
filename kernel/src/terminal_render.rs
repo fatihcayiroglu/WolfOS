@@ -44,6 +44,28 @@ pub const PALETTE: [u32; 16] = [
     0xffff_ffff,
 ];
 
+/// The same in the desktop's dark theme: as bright as each other, and none
+/// too dark to be read on it.
+#[cfg(any(test, wolfos_desktop))]
+pub const NIGHT: [u32; 16] = [
+    0xff00_0000,
+    0xffe5_736b,
+    0xff6c_c084,
+    0xffe0_a851,
+    0xff6f_a0f2,
+    0xffc0_90e6,
+    0xff5c_c2cd,
+    0xffd2_d9e5,
+    0xff8d_98ab,
+    0xffff_8f87,
+    0xff8b_e39e,
+    0xffff_ca72,
+    0xff93_bbff,
+    0xffdc_b3ff,
+    0xff86_e1ea,
+    0xfff7_f9fc,
+];
+
 /// The same on a light ground (ADR-0496): what is black there is the paper
 /// here, and what is white the ink.
 #[cfg(any(test, wolfos_desktop))]
@@ -70,7 +92,8 @@ pub const LIGHT: [u32; 16] = [
 pub const fn palette(theme: Theme) -> &'static [u32; 16] {
     match theme {
         Theme::Light => &LIGHT,
-        Theme::Dark | Theme::Strong => &PALETTE,
+        Theme::Dark => &NIGHT,
+        Theme::Strong => &PALETTE,
     }
 }
 
@@ -760,6 +783,10 @@ mod tests {
         for (n, &colour) in LIGHT.iter().enumerate().skip(1) {
             assert!(contrast(colour, LIGHT[0]) >= 45, "{n}: {}", contrast(colour, LIGHT[0]));
         }
+        for (n, &colour) in NIGHT.iter().enumerate().skip(1) {
+            let ground = Theme::Dark.tokens().sunk;
+            assert!(contrast(colour, ground) >= 45, "{n}: {}", contrast(colour, ground));
+        }
         assert!(contrast(LIGHT[15], LIGHT[0]) >= contrast(LIGHT[7], LIGHT[0]));
         assert_eq!((palette(Theme::Light)[0], palette(Theme::Strong)[0]), (LIGHT[0], PALETTE[0]));
     }
@@ -776,6 +803,10 @@ mod tests {
         let mut drawn = vec![0; (width * height) as usize];
         renderer.frame(&mut term, &mut Target { pixels: &mut drawn, width: width as usize, height: height as usize, pitch: width as usize }).unwrap();
         assert!(renderer.cursor().is_some());
+        // The desktop's dark theme has colours of its own.
+        for pixel in &mut drawn {
+            *pixel = NIGHT[PALETTE.iter().position(|colour| colour == pixel).unwrap()];
+        }
         let (mut slots, mut samples, mut pool) = (vec![None; paint::SLOTS], vec![0; paint::SAMPLES], vec![0; paint::POOL]);
         let mut glyphs = Glyphs::new(&mut slots, &mut samples, &mut pool);
         let map = Map::new(Viewport::scaled(640, 480, 100).unwrap(), 0, 0);

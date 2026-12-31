@@ -33,7 +33,7 @@ use wolfos_model::typeset::Letters;
 use wolfos_model::unicode_text;
 
 /// Height of the title bar, border included.
-pub const TITLE_H: u32 = 26;
+pub const TITLE_H: u32 = 30;
 /// Width of the border on the left, right and bottom.
 pub const BORDER: u32 = 1;
 /// The narrowest frame: room for the title's first letter and both buttons.
@@ -41,10 +41,10 @@ pub const MIN_WIDTH: u32 = BORDER + TEXT_X + CELL_W as u32 + 3 * BUTTON_GAP + 2 
 /// Left margin of the title text.
 const TEXT_X: u32 = 10;
 /// The application's sign, and what it takes of the title.
-const ICON: u32 = 14;
+const ICON: u32 = 16;
 const ICON_ROOM: u32 = ICON + 7;
 /// The size of the title's letters, in tenths of a unit.
-const TITLE_EM: u32 = 125;
+const TITLE_EM: u32 = 130;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Colours {
@@ -122,7 +122,7 @@ pub fn around(width: u32, height: u32) -> [(u32, u32, u32, u32); 4] {
 pub const OFFSET: (i32, i32) = (BORDER as i32, TITLE_H as i32);
 
 /// Side of the square title-bar buttons, and their gap.
-pub const BUTTON: u32 = 18;
+pub const BUTTON: u32 = 22;
 const BUTTON_GAP: u32 = 4;
 const BUTTON_Y: u32 = (TITLE_H - BUTTON) / 2;
 
@@ -163,6 +163,13 @@ const fn resizable_button_x(part: Part, width: u32) -> u32 {
 /// The narrowest resizable frame: one more button than a fixed one.
 pub const MIN_RESIZABLE_WIDTH: u32 = MIN_WIDTH + BUTTON_GAP + BUTTON;
 
+/// The columns a press on a button may land on, as high as the title bar:
+/// the button at the edge has all there is up to it, where a pointer stops
+/// at the end of the screen.
+fn aimed(part: Part, x: u32, width: u32) -> core::ops::Range<u32> {
+    x..if part == Part::Close { width } else { x + BUTTON }
+}
+
 /// The part of a frame `width` x `height` at frame coordinates (`x`, `y`).
 pub fn part(x: i32, y: i32, width: u32, height: u32) -> Option<Part> {
     if x < 0 || y < 0 || x as u32 >= width || y as u32 >= height {
@@ -174,7 +181,7 @@ pub fn part(x: i32, y: i32, width: u32, height: u32) -> Option<Part> {
     }
     for button in [Part::Close, Part::Minimize] {
         let bx = button_x(button, width);
-        if (bx..bx + BUTTON).contains(&x) && (BUTTON_Y..BUTTON_Y + BUTTON).contains(&y) {
+        if aimed(button, bx, width).contains(&x) {
             return Some(button);
         }
     }
@@ -196,7 +203,7 @@ pub fn part_resizable(x: i32, y: i32, width: u32, height: u32) -> Option<Part> {
     }
     for button in [Part::Close, Part::Maximize, Part::Minimize] {
         let bx = resizable_button_x(button, width);
-        if (bx..bx + BUTTON).contains(&x) && (BUTTON_Y..BUTTON_Y + BUTTON).contains(&y) {
+        if aimed(button, bx, width).contains(&x) {
             return Some(button);
         }
     }
@@ -327,8 +334,8 @@ pub fn shadow(painter: &mut Painter<'_, '_>, (x, y, width, height): (i32, i32, u
 
 /// Draw the ground of what opens over the windows: a panel or a menu.
 pub fn sheet(painter: &mut Painter<'_, '_>, width: u32, height: u32, style: Style) {
-    let ground = if style.rich() { clear(style.tokens().surface, 0xf0) } else { style.tokens().surface };
-    painter.round(0, 0, width, height, style.corner(), ground);
+    // Nothing of what is under it is seen, or all of that would be painted first.
+    painter.round(0, 0, width, height, style.corner(), style.tokens().surface);
     let edge = if style.strong() { style.tokens().line } else { between(style.tokens().line, style.accent(), 60) };
     painter.round_edge(0, 0, width, height, style.corner(), edge);
 }
@@ -405,7 +412,7 @@ mod tests {
 
     #[test]
     fn the_focus_changes_nothing_but_the_parts_around_the_content() {
-        for (width, height) in [(W, H), (200, 120), (90, 40)] {
+        for (width, height) in [(W, H), (200, 120), (100, 44)] {
             let look = |focused| {
                 let mut p = vec![0; (width * height) as usize];
                 picture(&mut p, width, height, width, |painter| {
@@ -430,10 +437,11 @@ mod tests {
 
     #[test]
     fn sizes_and_offsets() {
-        assert_eq!(outer(600, 400), (602, 432));
-        assert_eq!(OFFSET, (1, 26));
+        assert_eq!(outer(600, 400), (602, 436));
+        assert_eq!(OFFSET, (1, 30));
         assert!(on_title(0, 0, W));
-        assert!(on_title(W as i32 - 1, TITLE_H as i32 - 1, W));
+        assert!(on_title(W as i32 / 2, TITLE_H as i32 - 1, W));
+        assert!(!on_title(W as i32 - 1, 0, W));
         assert!(!on_title(W as i32 - 8, 8, W));
         assert!(!on_title(0, TITLE_H as i32, W));
         assert!(!on_title(-1, 3, W));
@@ -559,15 +567,15 @@ mod tests {
     fn presses_find_the_buttons_the_bar_and_the_border() {
         let close = button_x(Part::Close, W) as i32;
         let minimize = button_x(Part::Minimize, W) as i32;
-        assert_eq!(close, W as i32 - 1 - 4 - 18);
-        assert_eq!(minimize, close - 22);
+        assert_eq!(close, W as i32 - 1 - 4 - BUTTON as i32);
+        assert_eq!(minimize, close - 26);
         assert_eq!(part(close, BUTTON_Y as i32, W, H), Some(Part::Close));
-        assert_eq!(part(close + 17, BUTTON_Y as i32 + 17, W, H), Some(Part::Close));
+        assert_eq!(part(close + 21, BUTTON_Y as i32 + 21, W, H), Some(Part::Close));
         assert_eq!(part(minimize + 5, 6, W, H), Some(Part::Minimize));
-        // The gaps and the rows above and below the buttons are bar.
+        // The gaps are bar; above, below and right of the buttons are they.
         assert_eq!(part(close - 1, 6, W, H), Some(Part::Title));
-        assert_eq!(part(close, BUTTON_Y as i32 - 1, W, H), Some(Part::Title));
-        assert_eq!(part(close, (BUTTON_Y + BUTTON) as i32, W, H), Some(Part::Title));
+        assert_eq!(part(close, BUTTON_Y as i32 - 1, W, H), Some(Part::Close));
+        assert_eq!(part(close, (BUTTON_Y + BUTTON) as i32, W, H), Some(Part::Close));
         assert_eq!(part(3, 3, W, H), Some(Part::Title));
         assert_eq!(part(3, TITLE_H as i32, W, H), Some(Part::Border));
         assert_eq!(part(W as i32 - 1, H as i32 - 1, W, H), Some(Part::Border));
@@ -578,13 +586,13 @@ mod tests {
 
     #[test]
     fn resizable_frames_have_a_maximise_button_and_a_grip() {
-        assert_eq!(outer_resizable(600, 400), (602, 432));
-        assert_eq!(inner_resizable(602, 432), (600, 400));
+        assert_eq!(outer_resizable(600, 400), (602, 436));
+        assert_eq!(inner_resizable(602, 436), (600, 400));
         assert_eq!(inner_resizable(1, 3), (0, 0));
         let close = resizable_button_x(Part::Close, W) as i32;
         let maximize = resizable_button_x(Part::Maximize, W) as i32;
         let minimize = resizable_button_x(Part::Minimize, W) as i32;
-        assert_eq!((close - maximize, maximize - minimize), (22, 22));
+        assert_eq!((close - maximize, maximize - minimize), (26, 26));
         let y = BUTTON_Y as i32 + 2;
         assert_eq!(part_resizable(close + 1, y, W, H), Some(Part::Close));
         assert_eq!(part_resizable(maximize + 1, y, W, H), Some(Part::Maximize));
@@ -596,7 +604,7 @@ mod tests {
         assert_eq!(part_resizable(3, (H - GRIP) as i32 - 1, W, H), Some(Part::Border));
         assert_eq!(part_resizable(W as i32 - 1, TITLE_H as i32 + 2, W, H), Some(Part::Resize));
         assert_eq!(part_resizable(0, TITLE_H as i32 + 2, W, H), Some(Part::Border));
-        assert_eq!(part_resizable(W as i32 - 1, 3, W, H), Some(Part::Title));
+        assert_eq!(part_resizable(W as i32 - 1, 3, W, H), Some(Part::Close));
         assert_eq!(part_resizable(W as i32, 3, W, H), None);
         assert_eq!(part_resizable(3, H as i32, W, H), None);
         // A fixed frame has neither.
@@ -606,8 +614,8 @@ mod tests {
         let mut p = vec![0u32; (W * H) as usize];
         draw_resizable(&mut p, W, H, W, &[b'W'; 64], true).unwrap();
         let (mx, by) = (maximize as u32, BUTTON_Y);
-        assert_eq!((at(&p, mx, by), at(&p, mx + 9, by + 9)), (ACTIVE().title, ACTIVE().title));
-        assert!((mx + 3..mx + 7).any(|x| at(&p, x, by + 9) != ACTIVE().title));
+        assert_eq!((at(&p, mx, by), at(&p, mx + 11, by + 11)), (ACTIVE().title, ACTIVE().title));
+        assert!((mx + 4..mx + 9).any(|x| at(&p, x, by + 11) != ACTIVE().title));
         assert_eq!(at(&p, W / 2, H - GRIP + 2), ACTIVE().edge);
         assert_eq!(at(&frame(b"", true), W / 2, H - GRIP + 2), ACTIVE().title);
         for y in 1..TITLE_H - 2 {
@@ -634,10 +642,10 @@ mod tests {
             assert_eq!(at(&strong, button, BUTTON_Y), 0xff00_0000);
         }
         // A cross, and a line in the lower half.
-        assert_ne!(at(&p, close + 8, BUTTON_Y + 8), ACTIVE().title);
-        assert_eq!(at(&p, close + 9, BUTTON_Y + 5), ACTIVE().title);
-        assert_ne!(at(&p, minimize + 8, BUTTON_Y + 10), ACTIVE().title);
-        assert_eq!(at(&p, minimize + 8, BUTTON_Y + 5), ACTIVE().title);
+        assert_ne!(at(&p, close + 10, BUTTON_Y + 10), ACTIVE().title);
+        assert_eq!(at(&p, close + 11, BUTTON_Y + 7), ACTIVE().title);
+        assert_ne!(at(&p, minimize + 10, BUTTON_Y + 13), ACTIVE().title);
+        assert_eq!(at(&p, minimize + 10, BUTTON_Y + 7), ACTIVE().title);
         // No title pixel lands on or after the minimise button's gap.
         for y in 1..TITLE_H - 2 {
             for x in minimize - BUTTON_GAP..minimize {

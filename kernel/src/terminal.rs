@@ -1021,6 +1021,26 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
         text
     }
 
+    /// What tells a row's content from another's: whether anything is in it,
+    /// and a number. None where it has characters kept elsewhere.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn mark_of(&self, row: usize) -> Option<(bool, u64)> {
+        let cells = &self.cells[row][..self.cols];
+        if cells.iter().any(|cell| cell.cluster().is_some()) {
+            return None;
+        }
+        // No two of the same length have the same one but by rare chance: it is
+        // multiplied by an odd number and turned, both of which can be undone.
+        let print = cells.iter().fold(0u64, |print, cell| (print ^ u64::from(cell.0)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29));
+        Some((cells.iter().any(|cell| cell.0 != 0), print))
+    }
+
+    /// Say whether a row has to be drawn again.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn set_dirty(&mut self, row: usize, dirty: bool) {
+        self.dirty.set(row, dirty);
+    }
+
     /// Row and column of the cursor.
     pub fn cursor(&self) -> (usize, usize) {
         (self.cursor.row, self.cursor.col)
@@ -1676,6 +1696,20 @@ mod tests {
             }).collect();
             line.trim_end().into()
         }).collect()
+    }
+
+    #[test]
+    fn a_row_is_told_from_another_by_its_mark() {
+        let mut t = Terminal::<8, 3, 4>::new();
+        assert!((0..3).all(|row| t.mark_of(row).is_some_and(|(any, _)| !any)));
+        t.feed(b"ab\r\nba\r\n\x1b[1mab");
+        let marks = [0, 1, 2].map(|row| t.mark_of(row).unwrap());
+        assert!(marks[0] != marks[1] && marks[1] != marks[2] && marks[0] != marks[2]);
+        t.feed(b"\x1b[0m\x1b[H\x1b[2Jab");
+        assert_eq!((t.mark_of(0), t.mark_of(1)), (Some(marks[0]), t.mark_of(2)));
+        t.take_dirty();
+        t.set_dirty(1, true);
+        assert_eq!(bits(t.take_dirty()), 0b0010);
     }
 
     #[test]
