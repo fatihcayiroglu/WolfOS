@@ -3575,7 +3575,10 @@ pub mod desk {
                         painter.enter(x, y, width, height);
                         painter.start_at(left + aside, top);
                         let (width, height) = (wide, high);
-                        window_frame::edge(painter, width, height, (self.active == Some(app), style));
+                        // What a program drew stays its own to the last pixel.
+                        if program(app).is_none() || painter.percent() < 100 {
+                            window_frame::edge(painter, width, height, (self.active == Some(app), style));
+                        }
                     }
                 }
             }
@@ -9612,8 +9615,12 @@ pub mod desk {
                 text.put(if row == self.selected { b" >" } else { b"  " });
                 text.number(info.pid);
                 text.put(b" ");
-                text.put(info.name.as_str().as_bytes());
-                for _ in info.name.as_str().len()..7 {
+                let name = info.name.as_str().as_bytes();
+                // All of a row's 34 columns are taken by a number of two digits.
+                let field = 8usize.saturating_sub(info.pid.max(10).ilog10() as usize).max(2);
+                let name = &name[..name.len().min(field - 1)];
+                text.put(name);
+                for _ in name.len()..field {
                     text.put(b" ");
                 }
                 text.say(match info.state {
@@ -9626,8 +9633,11 @@ pub mod desk {
                 text.put(&b"  "[..usize::from(percent < 10) + usize::from(percent < 100)]);
                 text.number(u64::from(percent));
                 text.put(b"%  ");
-                text.number(info.frames as u64 * 4);
-                text.say(b" KiB", own);
+                // A longer row would go on in the next one and push all up.
+                let kib = info.frames as u64 * 4;
+                let (many, unit) = if kib < 1000 { (kib, b" KiB") } else { (kib.div_ceil(1024), b" MiB") };
+                text.number(many);
+                text.say(unit, own);
             }
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
@@ -17044,6 +17054,30 @@ pub mod desk {
             assert!(matches!(desk.device_view, DeviceView::One(_)));
             press_row(&mut desk, 6, 2);
             assert_eq!(desk.device_view, DeviceView::List);
+        }
+
+        #[test]
+        fn a_long_list_of_programs_pushes_nothing_out_of_wolfmonitor() {
+            use wolfos_model::speech::Language;
+            let list = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            for (pid, name, frames) in [(9, "sh", 249), (54, "wolfbrowser", 250), (4321, "linux", 200_000)] {
+                list.borrow_mut().push(ProcInfo {
+                    pid, name: super::super::desktop_shell::ProcName::new(name), state: ProcState::Sleeping, ticks: 0, syscalls: 0, frames,
+                    priority: super::super::desktop_shell::Priority::Normal, cpu: 0, affinity: 1, migrations: 0,
+                });
+            }
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let mut procs = Shared(list);
+            desk.set_programs(PROGS, &mut procs);
+            for language in [Language::English, Language::Turkish] {
+                desk.setup.words = language;
+                desk.show_monitor().unwrap();
+                assert!(mon_row(&desk, 0).trim_start().starts_with(if language == Language::English { "CPUs" } else { "\u{130}\u{15f}lemciler" }), "{}", mon_row(&desk, 0));
+                let rows = [13, 14, 15].map(|row| mon_row(&desk, row));
+                assert!(rows[0].ends_with(" 996 KiB") && rows[1].contains(" 54 wolfbr ") && rows[1].ends_with(" 1 MiB") && rows[2].contains("4321 linu ") && rows[2].ends_with(" 782 MiB"), "{rows:?}");
+            }
         }
 
         #[test]

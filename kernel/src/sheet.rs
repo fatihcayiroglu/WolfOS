@@ -23,7 +23,7 @@ use wolfos_model::typeset::Letters;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Plan<'a> {
     /// Columns where another part begins, whatever is before it: in the rows
-    /// of a card, or in all where `values` is set.
+    /// of a card, or in all others where `values` is set.
     pub columns: &'a [usize],
     /// From this column on, parts end where their cells end: numbers.
     pub ends: usize,
@@ -181,7 +181,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Line<'_, COLS, RO
 
     /// Whether a column begins here, in this row.
     fn begins(&self, col: usize) -> bool {
-        (col != 0 && (col == self.left() || col == self.plan.split)) || (self.plan.values || (self.plan.card.0..self.plan.card.1).contains(&self.n)) && self.plan.columns.contains(&col)
+        (col != 0 && (col == self.left() || col == self.plan.split)) || (self.plan.values != (self.plan.card.0..self.plan.card.1).contains(&self.n)) && self.plan.columns.contains(&col)
     }
 
     fn attrs(&self, col: usize) -> (u8, u8) {
@@ -410,7 +410,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Line<'_, COLS, RO
                 x
             }
             Mark::Meter(part) => {
-                let wide = (self.width - self.left() as u32 * self.cw) / 5;
+                let wide = (self.width - self.left() as u32 * self.cw) / 7;
                 let x = end - wide as i32;
                 let high = (ch / 3).min(6);
                 let y = y + ((ch - high) / 2) as i32;

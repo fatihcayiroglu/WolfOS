@@ -562,6 +562,11 @@ impl<'a, 'g> Painter<'a, 'g> {
         cover(self.pixels, tile_width, self.tile, (left, top, w), part, (mask, edges), (colour, self.strength));
     }
 
+    /// How large the screen shows the canvas, in percent.
+    pub fn percent(&self) -> u16 {
+        self.map.percent()
+    }
+
     /// The typesetter, to draw with here, if there is one. It goes back with
     /// [`Self::put_typesetter`].
     pub fn take_typesetter(&mut self) -> Option<&'g mut Typesetter> {
