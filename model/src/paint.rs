@@ -348,6 +348,16 @@ pub enum Covers {
 /// A window's units as large as the canvas's.
 const FULL: u32 = 10_000;
 
+/// Where a `Painter` draws, and how.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    origin: (i32, i32),
+    clip: Span,
+    small: u16,
+    strength: u8,
+    zoom: u32,
+}
+
 /// Draws into one tile of a screen: `area`'s pixels, row after row without
 /// gaps. Nothing is drawn outside it, nor outside the window it is at.
 pub struct Painter<'a, 'g> {
@@ -459,6 +469,15 @@ impl<'a, 'g> Painter<'a, 'g> {
         self.clip = self.clip.within(window);
         self.shrink(small);
         self.strength(strength);
+    }
+
+    /// Where it draws now, to go back to after drawing in a part of it.
+    pub fn place(&self) -> Place {
+        Place { origin: self.origin, clip: self.clip, small: self.small, strength: self.strength, zoom: self.zoom }
+    }
+
+    pub fn back_to(&mut self, place: Place) {
+        (self.origin, self.clip, self.small, self.strength, self.zoom) = (place.origin, place.clip, place.small, place.strength, place.zoom);
     }
 
     /// Let what is under text and shapes drawn next show through them.

@@ -163,6 +163,13 @@ const fn resizable_button_x(part: Part, width: u32) -> u32 {
 /// The narrowest resizable frame: one more button than a fixed one.
 pub const MIN_RESIZABLE_WIDTH: u32 = MIN_WIDTH + BUTTON_GAP + BUTTON;
 
+/// Where a resizable frame `width` wide has room for its title: after its
+/// sign and before its buttons.
+pub fn title_room(width: u32) -> (u32, u32) {
+    let to = resizable_button_x(Part::Minimize, width) - BUTTON_GAP;
+    ((TEXT_X + ICON_ROOM).min(to), to)
+}
+
 /// The columns a press on a button may land on, as high as the title bar:
 /// the button at the edge has all there is up to it, where a pointer stops
 /// at the end of the screen.

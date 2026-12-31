@@ -44,6 +44,10 @@ class StackFrameTests(unittest.TestCase):
         self.assertEqual(over(sizes, 0x11378), [])
         self.assertEqual([name for _, name in over(sizes, 0x100)], ["probed", "unrolled"])
 
+    def test_a_negative_number_taken_away_is_no_probe(self):
+        text = "ffffffff80005000 <sums>:\nffffffff80005000:\tsub    $0xffffffffffff0000,%r11\nffffffff80005007:\tret\n"
+        self.assertEqual(frames(text)["sums"], 0)
+
     def test_a_sub_far_into_the_body_is_not_the_prologue(self):
         body = "\n".join(f"ffffffff800050{i:02x}:\tnop" for i in range(60))
         text = "ffffffff80005000 <late>:\n" + body + "\nffffffff80005100:\tsub    $0x9000,%rsp\n"

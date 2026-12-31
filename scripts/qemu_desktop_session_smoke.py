@@ -1012,6 +1012,24 @@ def check_frames(image: bytes, r: Ready) -> str:
     return "screendump: WolfMonitor moved by its title bar and focused, WolfTerminal's frame inactive"
 
 
+def capture(qmp, shot: Path) -> bytes:
+    qmp.execute("screendump", filename=str(shot))
+    return shot.read_bytes()
+
+
+def arrived(picture, check, r: Ready, seconds: float = 5) -> str:
+    """What `check` says of the screen once a window that opens or fills the
+    screen is there: a card shows the way for a moment (ADR-0625)."""
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            return check(picture(), r)
+        except ValueError:
+            if time.monotonic() > end:
+                raise
+        time.sleep(0.1)
+
+
 def check_maximized(image: bytes, r: Ready) -> str:
     """WolfTerminal maximised: its active frame at the work area's corner,
     its content out to the far corner, the taskbar still below it."""
@@ -1401,8 +1419,7 @@ def main() -> int:
 
             click(taskbar_point(r, 2), b"WOLFOS_DESKTOP_WINDOW app=4 state=open\r\n")
             print("PASS: the taskbar launched WolfSettings")
-            qmp.execute("screendump", filename=str(shot))
-            print("PASS: " + check_settings(shot.read_bytes(), r))
+            print("PASS: " + arrived(lambda: capture(qmp, shot), check_settings, r))
             for keys, marker, speed in [(("right",), b"WOLFOS_DESKTOP_LAYOUT name=us\r\n", 1),
                                         (("down", "right"), b"WOLFOS_DESKTOP_POINTER_SPEED value=2\r\n", 2),
                                         (("left",), b"WOLFOS_DESKTOP_POINTER_SPEED value=1\r\n", 1)]:
@@ -1431,8 +1448,7 @@ def main() -> int:
             click((frame[0] + outer[0] - MAXIMIZE_FROM_RIGHT, frame[1] + CLOSE_Y),
                   f"WOLFOS_DESKTOP_MOVED window=2 x={FRAME_OFFSET[0]} y={BELOW_STATUS + FRAME_OFFSET[1]}\r\n".encode())
             print("PASS: the maximise button filled the work area with WolfTerminal")
-            qmp.execute("screendump", filename=str(shot))
-            print("PASS: " + check_maximized(shot.read_bytes(), r))
+            print("PASS: " + arrived(lambda: capture(qmp, shot), check_maximized, r))
             maximised_width = look.inside(maximized_grid(r))[0] + 2 * FRAME_OFFSET[0]
             click((maximised_width - MAXIMIZE_FROM_RIGHT, BELOW_STATUS + CLOSE_Y),
                   f"WOLFOS_DESKTOP_MOVED window=2 x={r.tx + DRAG[0]} y={r.ty + DRAG[1]}\r\n".encode())
@@ -1458,8 +1474,7 @@ def main() -> int:
             wait_for(proc, output, b"WOLFOS_DESKTOP_WINDOW app=4 state=open\r\n", deadline, start=begin)
             print("PASS: the launcher launched WolfSettings")
             click(start_point(r), b"WOLFOS_DESKTOP_LAUNCHER state=open\r\n")
-            qmp.execute("screendump", filename=str(shot))
-            print("PASS: " + check_launcher(shot.read_bytes(), r))
+            print("PASS: " + arrived(lambda: capture(qmp, shot), check_launcher, r))
             begin = len(output)
             qmp.keys("esc")
             wait_for(proc, output, b"WOLFOS_DESKTOP_LAUNCHER state=closed\r\n", deadline, start=begin)

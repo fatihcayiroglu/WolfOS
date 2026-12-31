@@ -141,9 +141,38 @@ pub struct TerminalWindow<const COLS: usize, const ROWS: usize, const NAMES: usi
     /// How far its text is from its edges, across and down.
     #[cfg(any(test, wolfos_desktop))]
     inset: (u32, u32),
+    /// Which part of the window it has, and how many columns there are in all
+    /// if it has not all of them (ADR-0628).
+    #[cfg(any(test, wolfos_desktop))]
+    side: Side,
+    #[cfg(any(test, wolfos_desktop))]
+    all: usize,
     /// It has no pixels of its own, as in the desktop; the flavors' have.
     #[cfg(test)]
     painted: bool,
+}
+
+/// Which part of its window a terminal has.
+#[cfg(any(test, wolfos_desktop))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Whole,
+    Left,
+    Right,
+}
+
+#[cfg(any(test, wolfos_desktop))]
+impl Side {
+    /// How many of `cols` columns it has; one is between the two.
+    fn own(self, cols: usize) -> usize {
+        let left = cols.saturating_sub(1) / 2;
+        match self {
+            Self::Whole => cols,
+            Self::Left => left,
+            Self::Right => cols.saturating_sub(1) - left,
+        }
+        .max(1)
+    }
 }
 
 /// The part of a window `width` wide that holds `rows`, each `cell` high, if
@@ -189,6 +218,10 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
             #[cfg(test)]
             inset: (0, 0),
             #[cfg(test)]
+            side: Side::Whole,
+            #[cfg(test)]
+            all: 0,
+            #[cfg(test)]
             painted: false,
         };
         window.redraw(desktop)?;
@@ -212,6 +245,8 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
             (&raw mut (*p).zoom).write(100);
             (&raw mut (*p).pitch).write(TIGHT);
             (&raw mut (*p).inset).write((0, 0));
+            (&raw mut (*p).side).write(Side::Whole);
+            (&raw mut (*p).all).write(0);
             #[cfg(test)]
             (&raw mut (*p).painted).write(true);
             slot.assume_init_mut()
@@ -229,6 +264,8 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
             zoom: 100,
             pitch: TIGHT,
             inset: (0, 0),
+            side: Side::Whole,
+            all: 0,
             #[cfg(test)]
             painted: true,
         }
@@ -293,7 +330,13 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
             for (left, top, wide, high) in [(0, 0, w, y), (0, h - y, w, y), (0, y, x, h - 2 * y), (w - x, y, x, h - 2 * y)] {
                 painter.fill(left as i32, top as i32, wide, high, ground.0);
             }
-            painter.enter_part(x as i32, y as i32, w - 2 * x, h - 2 * y);
+            if self.side == Side::Whole {
+                painter.enter_part(x as i32, y as i32, w - 2 * x, h - 2 * y);
+            }
+        }
+        if self.side != Side::Whole {
+            let ((cols, _), cell, (_, h)) = (self.term.size(), self.cell().0, self.pixel_size());
+            painter.enter_part((x + self.before() as u32 * cell) as i32, y as i32, cols as u32 * cell, h - 2 * y);
         }
         painter.zoom(self.zoom);
         terminal_render::paint(&self.term, self.renderer.cursor(), ground, self.pitch, painter);
@@ -429,6 +472,8 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
     pub fn pixel_size(&self) -> (u32, u32) {
         let ((cols, rows), (w, h)) = (self.term.size(), self.cell());
         #[cfg(any(test, wolfos_desktop))]
+        let cols = if self.side == Side::Whole { cols } else { self.all };
+        #[cfg(any(test, wolfos_desktop))]
         return (cols as u32 * w + 2 * self.inset.0, rows as u32 * h + 2 * self.inset.1);
         #[cfg(not(any(test, wolfos_desktop)))]
         (cols as u32 * w, rows as u32 * h)
@@ -439,14 +484,38 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
     #[cfg(any(test, wolfos_desktop))]
     fn at(&self, x: i32, y: i32) -> (i32, i32) {
         let (w, h) = self.cell();
-        ((y - self.inset.1 as i32).div_euclid(h.max(1) as i32), (x - self.inset.0 as i32).div_euclid(w.max(1) as i32))
+        ((y - self.inset.1 as i32).div_euclid(h.max(1) as i32), (x - self.inset.0 as i32).div_euclid(w.max(1) as i32) - self.before() as i32)
+    }
+
+    /// Columns of the window before its first.
+    #[cfg(any(test, wolfos_desktop))]
+    fn before(&self) -> usize {
+        if self.side == Side::Right { self.all - self.term.size().0 } else { 0 }
+    }
+
+    /// Have one part of the window, or all of it, whose size stays.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn set_side(&mut self, side: Side) {
+        let (cols, rows) = self.whole();
+        if self.side != side {
+            (self.side, self.all) = (side, cols);
+            self.term.resize(side.own(cols), rows);
+            self.renderer = Renderer::default();
+        }
+    }
+
+    /// Columns and rows of all the window.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn whole(&self) -> (usize, usize) {
+        let (cols, rows) = self.term.size();
+        (if self.side == Side::Whole { cols } else { self.all }, rows)
     }
 
     /// Where the cursor's cell is in the window, and how large it is.
     #[cfg(any(test, wolfos_desktop))]
     fn cursor_at(&self) -> gfx_raster::Rect {
         let ((row, col), (width, height)) = (self.term.cursor(), self.cell());
-        gfx_raster::Rect { x: self.inset.0 + col as u32 * width, y: self.inset.1 + row as u32 * height, width, height }
+        gfx_raster::Rect { x: self.inset.0 + (self.before() + col) as u32 * width, y: self.inset.1 + row as u32 * height, width, height }
     }
 
     /// The size of one of its characters.
@@ -487,6 +556,26 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
         self.redraw(desktop)
     }
 
+    /// Take the place of `other`, which had this window until now: its size,
+    /// its letters, and the keys that are held.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn stand_for(&mut self, other: &Self) {
+        (self.id, self.pitch, self.zoom, self.inset) = (other.id, other.pitch, other.zoom, other.inset);
+        self.keys = other.keys.clone();
+        let (cols, rows) = other.whole();
+        self.all = cols;
+        if self.term.size() != (self.side.own(cols), rows) {
+            self.term.resize(self.side.own(cols), rows);
+        }
+        self.renderer = Renderer::default();
+    }
+
+    /// Empty, with nothing kept of what left the top.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn clean(&mut self) {
+        self.term.reset();
+    }
+
     /// Columns and rows in use.
     #[cfg(any(test, wolfos_desktop))]
     pub fn grid(&self) -> (usize, usize) {
@@ -503,16 +592,18 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
         cols: usize,
         rows: usize,
     ) -> Result<bool, Error> {
-        if self.term.size() == (cols, rows) {
+        if self.whole() == (cols, rows) {
             return Ok(true);
         }
-        let before = self.term.size();
-        if !self.term.resize(cols, rows) {
+        let before = (self.term.size(), self.all);
+        if !self.term.resize(self.side.own(cols), rows) {
             return Ok(false);
         }
+        self.all = cols;
         let (w, h) = self.pixel_size();
         if let Err(error) = desktop.resize_painted(self.id, w, h) {
-            self.term.resize(before.0, before.1);
+            self.term.resize(before.0.0, before.0.1);
+            self.all = before.1;
             return Err(error);
         }
         self.renderer = Renderer::default();
@@ -940,7 +1031,7 @@ pub mod desk {
     use wolfos_model::power_sensors::Flow;
     use super::app_windows::{self, AppWindows};
     use super::wolfgfx;
-    use super::{Keymap, encode};
+    use super::{Keymap, Side, encode};
     use wolfos_model::civil_time::{local, Civil};
     use wolfos_model::console_input::{self, Console};
     use wolfos_model::input_method::{self, InputMethod, Lists, Stroke, Taken};
@@ -1375,6 +1466,9 @@ pub mod desk {
         pub speaker: &'a RefCell<Speaker>,
         /// What is typed for the program in WolfTerminal.
         pub console: &'a mut Console,
+        /// Room for one more tab of WolfTerminal, if there is any: each is
+        /// asked for once.
+        pub more: fn() -> Option<Tab<'a>>,
         /// The word lists the input methods choose from; may be none.
         pub words: Words<'static>,
     }
@@ -1478,6 +1572,8 @@ pub mod desk {
         sliding: Option<(u8, Slip)>,
         stood: [Option<(Area, bool)>; APPS.len()],
         flash: Option<u64>,
+        /// The tab of WolfTerminal that something is done in does not show.
+        unseen: bool,
         /// The window whose button the pointer is on, and when its picture is
         /// to be shown; 0 once it is.
         rests: Option<(u32, u64)>,
@@ -1607,6 +1703,7 @@ pub mod desk {
                 sliding: None,
                 stood: [None; APPS.len()],
                 flash: None,
+                unseen: false,
                 rests: None,
                 panel: PanelWindow::small(Layout::Us),
                 panel_from: None,
@@ -1663,6 +1760,7 @@ pub mod desk {
         /// About a program in WolfMonitor's list.
         End(u64),
         Share(u64, Priority),
+        Tab(TabDo),
         /// What else opens the file that is chosen in WolfFiles.
         With,
         Open(Opener),
@@ -1683,6 +1781,30 @@ pub mod desk {
             Priority::High => 1,
         }
     }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum TabDo {
+        Split,
+        New,
+        Next,
+        Close,
+    }
+
+    /// One tab of WolfTerminal: what it shows, its shell, and the keys of the
+    /// program that it waits for.
+    pub struct Tab<'a> {
+        pub term: &'a mut Term,
+        pub shell: &'a mut Shell,
+        pub console: &'a mut Console,
+    }
+
+    /// The most there are.
+    pub const TABS: usize = 4;
+    /// The least columns of a window with two beside each other.
+    const SPLIT_LEAST: usize = 60;
+    /// How wide one is in the title bar at most, and the sign for another.
+    const TAB_W: u32 = 150;
+    const TAB_MORE: u32 = 26;
 
     /// How long the pointer rests on a button until its window is shown, how
     /// large that is at most, the row of its name and the margin.
@@ -1948,6 +2070,15 @@ pub mod desk {
         helper: &'a mut Helper,
         speaker: &'a RefCell<Speaker>,
         console: &'a mut Console,
+        /// WolfTerminal's other tabs (ADR-0628), of which `term`, `shell` and
+        /// `console` are number `tab`: its place is empty, and what stands
+        /// after the last of the `tab_count` waits to be used again.
+        tabs: [Option<Tab<'a>>; TABS],
+        tab: usize,
+        tab_count: usize,
+        /// The two that stand side by side, if any do.
+        pair: Option<(usize, usize)>,
+        more: fn() -> Option<Tab<'a>>,
         alt: bool,
         altgr: bool,
         shift: bool,
@@ -2452,6 +2583,7 @@ pub mod desk {
                 speaker,
                 console,
                 words,
+                more,
             } = buffers;
             let room = program_depth.len();
             if program_images.len() < IMAGE_POOL {
@@ -2606,6 +2738,11 @@ pub mod desk {
                 irqs: (0, 0),
                 router: Router::new(MOVE_KEY).framed(FRAME),
                 shell: Shell::new(),
+                tabs: [const { None }; TABS],
+                tab: 0,
+                tab_count: 1,
+                pair: None,
+                more,
                 width,
                 height,
                 layout: KeyLayout::TurkishQ,
@@ -2785,6 +2922,230 @@ pub mod desk {
             self.files.on_disk()
         }
 
+        /// The tab of WolfTerminal that waits for a program for which `runs`
+        /// is true.
+        pub fn tab_of(&self, runs: &dyn Fn(u64) -> bool) -> Option<usize> {
+            (0..self.tab_count).find(|&n| self.shell_of(n).and_then(Shell::foreground).is_some_and(runs))
+        }
+
+        fn shell_of(&self, n: usize) -> Option<&Shell> {
+            if n == self.tab { Some(&self.shell) } else { self.tabs.get(n)?.as_ref().map(|tab| &*tab.shell) }
+        }
+
+        /// Do something in tab `n`, whether it shows or not.
+        pub fn in_tab<T>(&mut self, n: usize, does: impl FnOnce(&mut Self) -> T) -> T {
+            let now = self.tab;
+            if n == now || !self.exchange(n) {
+                return does(self);
+            }
+            self.helper.unseen = true;
+            let done = does(self);
+            self.helper.unseen = false;
+            self.exchange(now);
+            done
+        }
+
+        /// Have tab `n` be the one that is in the window. Whether there is one.
+        fn exchange(&mut self, n: usize) -> bool {
+            let Some(mut other) = self.tabs.get_mut(n).filter(|_| n < self.tab_count).and_then(Option::take) else { return false };
+            core::mem::swap(&mut self.term, &mut other.term);
+            core::mem::swap(&mut self.console, &mut other.console);
+            core::mem::swap(&mut self.shell, other.shell);
+            self.term.stand_for(other.term);
+            self.tabs[self.tab] = Some(other);
+            self.tab = n;
+            true
+        }
+
+        /// Which part of the window tab `n` has when it shows.
+        fn side(&self, n: usize) -> Side {
+            match self.pair {
+                Some((left, _)) if left == n => Side::Left,
+                Some((_, right)) if right == n => Side::Right,
+                _ => Side::Whole,
+            }
+        }
+
+        /// The tab that stands beside the one that has the keyboard.
+        fn beside(&self) -> Option<usize> {
+            let (left, right) = self.pair?;
+            [(left, right), (right, left)].into_iter().find(|&(own, _)| own == self.tab).map(|(_, other)| other)
+        }
+
+        /// Give the tabs the parts of the window they have, at its size.
+        fn set_sides(&mut self) {
+            self.term.set_side(self.side(self.tab));
+            for n in 0..self.tab_count {
+                let side = self.side(n);
+                if let Some(tab) = &mut self.tabs[n] {
+                    tab.term.side = side;
+                    tab.term.stand_for(self.term);
+                }
+            }
+        }
+
+        /// The tab that is at a place of the window across.
+        fn pane_at(&self, x: i32) -> usize {
+            let Some(other) = self.beside() else { return self.tab };
+            let col = self.term.at(x, 0).1;
+            if (0..self.term.grid().0 as i32).contains(&col) || self.tabs[other].as_ref().is_none_or(|tab| !(0..tab.term.grid().0 as i32).contains(&tab.term.at(x, 0).1)) { self.tab } else { other }
+        }
+
+        /// Have another tab stand beside the one that shows, or no longer.
+        #[inline(never)]
+        fn split(&mut self) -> Result<(), DeskError> {
+            if self.beside().is_some() {
+                self.pair = None;
+            } else {
+                if self.term.whole().0 < SPLIT_LEAST {
+                    return self.hint(b"The window is too narrow for two beside each other");
+                }
+                let left = self.tab;
+                if self.tab_count == 1 {
+                    self.new_tab()?;
+                }
+                let right = if left + 1 < self.tab_count { left + 1 } else { 0 };
+                self.pair = Some((left, right));
+            }
+            self.set_sides();
+            self.tabs_changed()
+        }
+
+        /// Show tab `n`.
+        fn show_tab(&mut self, n: usize) -> Result<(), DeskError> {
+            // What was looked for was in the other one.
+            self.finding = None;
+            if n != self.tab {
+                self.exchange(n);
+            }
+            self.tabs_changed()
+        }
+
+        fn tabs_changed(&mut self) -> Result<(), DeskError> {
+            for id in [TERMINAL_ID, TERMINAL_ID + FRAME] {
+                let (_, _, width, height) = self.desktop.bounds(id)?;
+                self.desktop.changed(id, Rect { x: 0, y: 0, width, height })?;
+            }
+            if self.setup.ease.reader {
+                let mut line = Line::<40>::new();
+                line.say(b"Tab ", self.setup.words);
+                line.number(self.tab as u64 + 1);
+                line.put(b"/");
+                line.number(self.tab_count as u64);
+                self.hear(line.as_bytes());
+            }
+            Ok(())
+        }
+
+        /// One more, in the same folder, beside the one that shows.
+        #[inline(never)]
+        fn new_tab(&mut self) -> Result<(), DeskError> {
+            let last = self.tab_count;
+            if last == TABS {
+                return self.hint(b"There is no room for more tabs");
+            }
+            if self.tabs[last].is_none() {
+                self.tabs[last] = (self.more)();
+            }
+            let Some(new) = &mut self.tabs[last] else { return self.hint(b"There is no room for more tabs") };
+            new.shell.begin_beside(&self.shell);
+            *new.console = Console::new();
+            new.term.clean();
+            self.tab_count += 1;
+            self.set_sides();
+            self.show_tab(last)?;
+            self.term.look_back(&mut self.desktop, isize::MIN)?;
+            self.term.write(&mut self.desktop, b"\x1b[2J\x1b[H")?;
+            let reply = self.shell.start();
+            Ok(self.term.write(&mut self.desktop, reply.as_bytes())?)
+        }
+
+        /// Close tab `n`, or the window with its last. Nothing is ended that
+        /// still runs in it.
+        #[inline(never)]
+        fn close_tab(&mut self, n: usize) -> Result<(), DeskError> {
+            if self.shell_of(n).is_none_or(|shell| shell.foreground().is_some()) {
+                return self.hint(b"A program runs in this tab: end it first");
+            }
+            if self.tab_count == 1 {
+                return self.close(TERMINAL_ID);
+            }
+            if n == self.tab {
+                self.show_tab(if n + 1 < self.tab_count { n + 1 } else { n - 1 })?;
+            }
+            // It waits after the last one, to be used again.
+            self.tabs[n..self.tab_count].rotate_left(1);
+            self.tab_count -= 1;
+            if self.tab > n {
+                self.tab -= 1;
+            }
+            self.pair = self.pair.filter(|pair| pair.0 != n && pair.1 != n).map(|(left, right)| (left - usize::from(left > n), right - usize::from(right > n)));
+            self.set_sides();
+            self.tabs_changed()
+        }
+
+        /// Where the tabs are in a title bar `width` wide: the first one's left
+        /// edge, how wide each is, and the left edge of the sign for another.
+        fn tab_places(&self, width: u32) -> (u32, u32, u32) {
+            let (from, to) = window_frame::title_room(width);
+            let more = to.saturating_sub(TAB_MORE);
+            (from, (more.saturating_sub(from) / self.tab_count as u32).min(TAB_W), more)
+        }
+
+        /// A press on WolfTerminal's title bar: whether it was on a tab.
+        fn tab_press(&mut self, x: i32, width: u32) -> Result<bool, DeskError> {
+            let (from, each, more) = self.tab_places(width);
+            let x = x.max(0) as u32;
+            if (more..more + TAB_MORE).contains(&x) {
+                self.focus_app(TERMINAL_ID)?;
+                self.new_tab()?;
+                return Ok(true);
+            }
+            let Some(n) = x.checked_sub(from).map(|x| (x / each.max(1)) as usize).filter(|&n| self.tab_count > 1 && n < self.tab_count) else { return Ok(false) };
+            self.focus_app(TERMINAL_ID)?;
+            // The one that shows has a cross at its end.
+            if n == self.tab && x + TAB_MORE - 4 >= from + (n as u32 + 1) * each && each > 3 * TAB_MORE {
+                self.close_tab(n)?;
+            } else {
+                self.show_tab(n)?;
+            }
+            Ok(true)
+        }
+
+        /// The tabs by their folders in WolfTerminal's title bar, and the sign
+        /// for another.
+        #[inline(never)]
+        fn paint_tabs(&self, width: u32, focused: bool, painter: &mut Painter<'_, '_>) {
+            let (style, (from, each, more)) = (self.style(), self.tab_places(width));
+            let (t, high) = (style.tokens(), window_frame::TITLE_H);
+            let ink = if focused && !style.strong() { t.ink } else { t.soft };
+            let letters = Letters { em: STATUS_EM, colour: ink, bold: true };
+            let ink = if style.strong() && focused { t.surface } else { ink };
+            let wide = window_frame::words_width(painter, b"+", STATUS_EM + 40);
+            window_frame::words(painter, ((more + TAB_MORE.saturating_sub(wide) / 2) as i32, 0), high, wide + 2, b"+", Letters { em: STATUS_EM + 40, colour: ink, ..letters });
+            if self.tab_count == 1 {
+                return;
+            }
+            for n in 0..self.tab_count {
+                let (x, now) = ((from + n as u32 * each) as i32, n == self.tab);
+                let (ground, ink) = if now { (t.surface, t.ink) } else { (if style.strong() { t.surface } else { t.raised }, t.soft) };
+                painter.round(x, 4, each - 4, high - 6, style.inner(), ground);
+                if now {
+                    painter.fill(x + 6, high as i32 - 4, each - 16, 2, style.accent());
+                }
+                let Some(shell) = self.shell_of(n) else { continue };
+                let mut line = Line::<64>::new();
+                line.number(n as u64 + 1);
+                line.put(if shell.foreground().is_some() { b" \xe2\x80\xa2 " } else { b" " });
+                line.put(shell.folder().as_bytes());
+                let close = if now && each > 3 * TAB_MORE { TAB_MORE - 6 } else { 0 };
+                window_frame::words(painter, (x + 8, 2), high - 4, each.saturating_sub(16 + close), line.as_bytes(), Letters { colour: ink, bold: now, ..letters });
+                if close != 0 {
+                    cross(painter, (x + each as i32 - 4 - close as i32, 4, close, high - 6), t.soft);
+                }
+            }
+        }
+
         /// The program WolfTerminal waits for, if any.
         pub fn foreground(&self) -> Option<u64> {
             self.shell.foreground()
@@ -2854,6 +3215,13 @@ pub mod desk {
         /// if it was the foreground. The program that started it (`heard`)
         /// says itself what came of one it uses, unless it broke.
         pub fn process_ended(&mut self, info: &ProcInfo, heard: bool) -> Result<(), DeskError> {
+            let tab = self.tab_of(&|pid| pid == info.pid).unwrap_or(self.tab);
+            self.in_tab(tab, |desk| desk.ended_here(info, heard))?;
+            // Whether something runs in it is seen in its tab.
+            if self.tab_count > 1 { self.tabs_changed() } else { Ok(()) }
+        }
+
+        fn ended_here(&mut self, info: &ProcInfo, heard: bool) -> Result<(), DeskError> {
             if heard && info.exited() {
                 self.ended += 1;
                 return Ok(());
@@ -2868,7 +3236,7 @@ pub mod desk {
             self.ended += 1;
             // A background process's end is also a notice: its first
             // line, "[pid] name ...".
-            if background {
+            if background || self.helper.unseen {
                 let text = reply.as_bytes();
                 self.notify(text.strip_prefix(b"\r\n").unwrap_or(text))?;
             }
@@ -3612,6 +3980,12 @@ pub mod desk {
 
         /// Have what changed shown on `screen`, and say where it was.
         pub fn compose(&mut self, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
+            // The window may have another size or other letters by now.
+            if let Some(other) = self.beside().and_then(|n| self.tabs[n].as_mut())
+                && (other.term.whole(), other.term.pitch, other.term.zoom, other.term.inset) != (self.term.whole(), self.term.pitch, self.term.zoom, self.term.inset)
+            {
+                other.term.stand_for(self.term);
+            }
             self.view_changes()?;
             if let Some((app, 0)) = self.helper.rests
                 && (self.desktop.touched(app)? || self.desktop.touched(app + FRAME)?)
@@ -3873,9 +4247,14 @@ pub mod desk {
                         let lit = BUTTONS.into_iter().enumerate().find(|&(n, _)| self.helper.lit == (id, n)).map(|(_, part)| part);
                         let whole = resizable(app) && self.is_maximized(app);
                         let dress = window_frame::Dress { icon: Some(icon(app)), lit, whole };
+                        // Its tabs stand where its name would.
+                        let name = if app == TERMINAL_ID && self.tab_count > 1 { b"" } else { label(self.windows, app) };
                         let _ = window_frame::paint(
-                            painter, width, height, label(self.windows, app), (self.active == Some(app), style), (resizable(app), dress),
+                            painter, width, height, name, (self.active == Some(app), style), (resizable(app), dress),
                         );
+                        if app == TERMINAL_ID {
+                            self.paint_tabs(width, self.active == Some(app), painter);
+                        }
                     }
                 }
             }
@@ -4102,7 +4481,23 @@ pub mod desk {
             let ground = style.tokens().sunk;
             match app {
                 TERMINAL_ID => {
-                    self.term.paint_on((ground, theme), painter);
+                    if let Some(other) = self.beside().and_then(|n| self.tabs[n].as_ref()) {
+                        let place = painter.place();
+                        // The bigger part first: what is between them too.
+                        let ((x, y), (w, _)) = (self.term.inset, self.term.cell());
+                        painter.fill(x as i32, y as i32, width - 2 * x, height - 2 * y, ground);
+                        let at = (x + other.term.grid().0.min(self.term.grid().0) as u32 * w + w / 2) as i32;
+                        painter.fill(at, 0, 1, height, style.tokens().line);
+                        other.term.paint_on((ground, theme), painter);
+                        painter.back_to(place);
+                        self.term.paint_on((ground, theme), painter);
+                        painter.back_to(place);
+                        // Which of them has the keyboard.
+                        let (from, to) = if self.side(self.tab) == Side::Left { (0, at) } else { (at, width as i32) };
+                        painter.fill(from, 0, (to - from) as u32, 2, style.accent());
+                    } else {
+                        self.term.paint_on((ground, theme), painter);
+                    }
                     self.paint_place(width, height, painter);
                     self.paint_finding(width, painter);
                 }
@@ -5039,12 +5434,22 @@ pub mod desk {
                 Some(Delivery::Key { id, code, down }) if program(id).is_some() => {
                     self.program_key(id, code, down);
                 }
+                Some(Delivery::Key { id: TERMINAL_ID, code, down: true }) if self.ctrl && self.tab_count > 1 && code as u16 == TAB => {
+                    let step = if self.shift { self.tab_count - 1 } else { 1 };
+                    self.show_tab((self.tab + step) % self.tab_count)?;
+                }
                 Some(Delivery::Key { id: TERMINAL_ID, code, down: true }) if self.shift && !self.ctrl && self.look_back(code as u16)? => {}
                 _ => {
                     if let Some(bytes) = delivery.and_then(|d| self.term.deliver(d)) {
                         if self.finding.is_none() {
-                            if self.ctrl && self.shift && bytes.as_bytes() == b"\x06" {
-                                self.find_in_terminal(Seek::Here)?;
+                            if self.ctrl && self.shift && matches!(bytes.as_bytes(), b"\x04" | b"\x06" | b"\x14" | b"\x17") {
+                                match bytes.as_bytes() {
+                                    b"\x06" => self.find_in_terminal(Seek::Here)?,
+                                    b"\x04" => self.split()?,
+                                    b"\x14" => self.new_tab()?,
+                                    _ => self.close_tab(self.tab)?,
+                                }
+                                self.after()?;
                                 return Ok(Outcome { repaint: self.compose(screen)?, ran, action });
                             }
                             // What is typed is seen.
@@ -5264,6 +5669,11 @@ pub mod desk {
                     self.show_editor()?;
                 }
                 TERMINAL_ID if button == 0 && down => {
+                    let pane = self.pane_at(x);
+                    if pane != self.tab {
+                        self.show_tab(pane)?;
+                    }
+                    let at = self.cell_at(TERMINAL_ID, x, y);
                     let reach = if twice { super::Choose::Word } else if self.shift { super::Choose::To } else { super::Choose::At };
                     self.term.choose(&mut self.desktop, at, reach)?;
                 }
@@ -5533,6 +5943,13 @@ pub mod desk {
                 self.files_event(event)?;
             }
             let entered = self.shell.may_go_on(&mut ShellVolume(&mut *self.files, &mut self.spare));
+            // Also what was entered in a tab that does not show now.
+            let other = (0..self.tab_count).find(|&n| self.tabs[n].as_ref().is_some_and(|tab| tab.shell.may_go_on(&mut ShellVolume(&mut *self.files, &mut self.spare))));
+            if let Some(n) = other.filter(|_| !entered && !progress && event.is_none()) {
+                let (ran, action) = self.in_tab(n, |desk| desk.terminal_input(None, facts))?;
+                self.after()?;
+                return Ok(Some(Outcome { repaint: self.compose(screen)?, ran, action }));
+            }
             #[cfg(any(test, wolfos_desktop))]
             {
                 self.checking |= self.files.copy_went();
@@ -6592,6 +7009,12 @@ pub mod desk {
                 TERMINAL_ID => {
                     // The programs there are stay the same.
                     let programs = self.shell.programs();
+                    // One tab is there when it is opened again.
+                    if self.tab != 0 {
+                        self.exchange(0);
+                    }
+                    (self.tab_count, self.pair) = (1, None);
+                    self.set_sides();
                     self.shell = Shell::new();
                     self.shell.set_programs(programs);
                     // Launched again, it comes back at its first size.
@@ -7216,10 +7639,18 @@ pub mod desk {
                 }
                 Some(TERMINAL_ID) => {
                     self.focus_app(TERMINAL_ID)?;
+                    let pane = self.pane_at(px - wx);
+                    if pane != self.tab {
+                        self.show_tab(pane)?;
+                    }
                     title.put(b"WolfTerminal");
                     add(self.term.terminal().has_chosen(), "Copy", Do::Type(b"\x03"));
                     add(!self.editor.clipboard().is_empty(), "Paste", Do::Type(b"\x16"));
                     add(true, "Find", Do::Find);
+                    add(self.tab_count < TABS, "New tab", Do::Tab(TabDo::New));
+                    add(true, if self.beside().is_some() { "One beside no other" } else { "Two beside each other" }, Do::Tab(TabDo::Split));
+                    add(self.tab_count > 1, "The next tab", Do::Tab(TabDo::Next));
+                    add(self.tab_count > 1, "Close this tab", Do::Tab(TabDo::Close));
                     add(self.even, "Larger letters", Do::Letters(PLUS[0]));
                     add(self.even, "Smaller letters", Do::Letters(MINUS[0]));
                 }
@@ -7419,6 +7850,10 @@ pub mod desk {
                 Do::Forget => self.editor.clip().forget(),
                 Do::Clips => self.show_clips()?,
                 Do::With => self.show_openers()?,
+                Do::Tab(TabDo::New) => self.new_tab()?,
+                Do::Tab(TabDo::Split) => self.split()?,
+                Do::Tab(TabDo::Next) => self.show_tab((self.tab + 1) % self.tab_count)?,
+                Do::Tab(TabDo::Close) => self.close_tab(self.tab)?,
                 Do::Open(opener) => {
                     let event = self.files.open_with(opener);
                     self.files_event(event)?;
@@ -7538,7 +7973,7 @@ pub mod desk {
             match app {
                 EDITOR_ID => self.editor_window.grid(),
                 FILES_ID => self.files_window.grid(),
-                _ => self.term.grid(),
+                _ => self.term.whole(),
             }
         }
 
@@ -7696,7 +8131,7 @@ pub mod desk {
 
         /// WolfTerminal's grid now.
         pub fn grid(&self) -> (usize, usize) {
-            self.term.grid()
+            self.term.whole()
         }
 
         /// Whether WolfTerminal is maximised.
@@ -7841,7 +8276,7 @@ pub mod desk {
 
         /// The screen reader is to say this too.
         fn hear(&mut self, text: &[u8]) {
-            if self.setup.ease.reader && !text.is_empty() {
+            if self.setup.ease.reader && !text.is_empty() && !self.helper.unseen {
                 self.helper.narrator.hear(text);
             }
         }
@@ -9111,7 +9546,11 @@ pub mod desk {
             let usage = if dy < 0 { UP } else { DOWN };
             let steps = dy.unsigned_abs().min(WHEEL_MOST);
             match id {
-                TERMINAL_ID => self.term.look_back(&mut self.desktop, -((steps * WHEEL_LINES) as isize * dy.signum() as isize))?,
+                TERMINAL_ID => {
+                    let (x, ..) = self.desktop.bounds(TERMINAL_ID)?;
+                    let pane = self.pane_at(self.router.pointer().0 - x);
+                    self.in_tab(pane, |desk| desk.term.look_back(&mut desk.desktop, -((steps * WHEEL_LINES) as isize * dy.signum() as isize)))?
+                }
                 FILES_ID => {
                     self.files.scroll((steps * WHEEL_LINES) as i32 * dy.signum());
                     self.show_files()?;
@@ -9329,6 +9768,7 @@ pub mod desk {
                 Some(Part::Minimize) => self.hide(app)?,
                 Some(Part::Maximize) => self.toggle_maximize(app)?,
                 Some(Part::Close) => self.close_button(app)?,
+                Some(Part::Title) if app == TERMINAL_ID && self.tab_press(px - wx, ww)? => {}
                 Some(Part::Title) => {
                     self.drag = Some(Drag { app, grab: (px - wx, py - wy), from: (wx, wy), resize: false });
                     self.focus_app(app)?;
@@ -11294,6 +11734,10 @@ pub mod desk {
             }
         }
 
+        fn another_tab<'a>() -> Option<Tab<'a>> {
+            Some(Tab { term: Box::leak(closed(Layout::TurkishQ)), shell: Box::leak(Box::new(Shell::new())), console: Box::leak(Box::new(Console::new())) })
+        }
+
         /// Open a desk on every buffer but the screen.
         macro_rules! open {
             ($w:expr, $h:expr, $b:ident) => {
@@ -11319,6 +11763,7 @@ pub mod desk {
                         helper: &mut $b.helper,
                         speaker: &$b.speaker,
                         console: &mut $b.console,
+                        more: another_tab,
                         words: Words::NONE,
                     },
                 )
@@ -15227,6 +15672,133 @@ pub mod desk {
             to(&mut desk, x, y, &mut held, &mut b.screen);
             to(&mut desk, x, y - 200, &mut held, &mut b.screen);
             assert_eq!((shown(&desk), desk.helper.rests), (None, None));
+        }
+
+        #[test]
+        fn terminal_tabs_have_a_shell_each_and_what_runs_in_one_stays_there() {
+            let mut b = bufs();
+            let list = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut procs = Shared(list.clone());
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.set_programs(PROGS, &mut procs);
+            desk.start(facts(), &mut b.screen).unwrap();
+            let shown = |desk: &Desk<'_>| (0..desk.term.grid().1).map(|row| latin5(&desk.term.terminal().row_text(row)).trim_end().to_string() + "\n").collect::<String>();
+            let line = |desk: &mut Desk<'_>, text: &[u8], screen: &mut Vec<u32>| text.iter().chain(b"\r").for_each(|&ch| {
+                press(desk, usage(ch), screen);
+            });
+            line(&mut desk, b"cd docs", &mut b.screen);
+            line(&mut desk, b"run hello", &mut b.screen);
+            let pid = desk.shell.foreground().unwrap();
+            // Another, in the same folder, while a program runs in the first.
+            chord(&mut desk, &[LEFT_CTRL, LEFT_SHIFT], 0x17, &mut b.screen);
+            assert_eq!((desk.tab, desk.tab_count, desk.shell.cwd(), desk.shell.foreground()), (1, 2, desk.shell_of(0).unwrap().cwd(), None));
+            assert!(desk.shell.cwd().ends_with("docs") && !shown(&desk).contains("run hello"));
+            line(&mut desk, b"echo two", &mut b.screen);
+            assert!(shown(&desk).contains("two"));
+            // What the program writes and how it ends is in its own tab.
+            let tab = desk.tab_of(&|own| own == pid).unwrap();
+            assert_eq!(tab, 0);
+            desk.in_tab(tab, |desk| desk.console_output(b"from one\n")).unwrap();
+            assert!(!shown(&desk).contains("from one") && desk.terminal().row_text(0) != desk.tabs[0].as_ref().unwrap().term.terminal().row_text(9));
+            desk.close_tab(0).unwrap();
+            assert_eq!(desk.tab_count, 2, "it still runs there");
+            list.borrow_mut()[0].state = ProcState::Ended(super::super::desktop_shell::RunEnd::Killed);
+            let info = list.borrow()[0];
+            desk.process_ended(&info, false).unwrap();
+            assert_eq!((desk.tab, desk.tab_of(&|_| true)), (1, None));
+            // Ctrl-Tab goes round, at the size the window has by now.
+            desk.toggle_maximize(TERMINAL_ID).unwrap();
+            let grid = desk.term.grid();
+            chord(&mut desk, &[LEFT_CTRL], TAB, &mut b.screen);
+            assert_eq!((desk.tab, desk.term.grid()), (0, grid));
+            assert!(shown(&desk).contains("from one") && !shown(&desk).contains("two"));
+            // The pointer: another by the sign, one by its tab, none by the cross.
+            let ((x, y, w, _), mut held) = (desk.window(TERMINAL_ID + FRAME).unwrap(), 0);
+            let mut click = |desk: &mut Desk<'_>, at: u32| {
+                to(desk, x + at as i32, y + 12, &mut held, &mut b.screen);
+                desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+                desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            };
+            let more = desk.tab_places(w).2 + 5;
+            click(&mut desk, more);
+            assert_eq!((desk.tab, desk.tab_count), (2, 3));
+            let (from, each, _) = desk.tab_places(w);
+            click(&mut desk, from + each + 10);
+            assert_eq!((desk.tab, desk.tab_count), (1, 3));
+            assert!(shown(&desk).contains("two"));
+            click(&mut desk, from + 2 * each - 12);
+            assert_eq!((desk.tab, desk.tab_count), (1, 2));
+            assert!(!shown(&desk).contains("two"), "the one after it");
+            // The room of the closed one is used again, with nothing in it.
+            for _ in 0..3 {
+                desk.new_tab().unwrap();
+            }
+            assert_eq!(desk.tab_count, TABS);
+            for n in 1..TABS {
+                desk.show_tab(n).unwrap();
+                desk.term.look_back(&mut desk.desktop, 1000).unwrap();
+                assert!(!shown(&desk).contains("two"), "{n}");
+            }
+            // The window opens with one again.
+            desk.close(TERMINAL_ID).unwrap();
+            desk.launch(TERMINAL_ID).unwrap();
+            assert_eq!((desk.tab, desk.tab_count, desk.shell.cwd()), (0, 1, ""));
+        }
+
+        #[test]
+        fn two_terminals_stand_beside_each_other() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let line = |desk: &mut Desk<'_>, text: &[u8], screen: &mut Vec<u32>| text.iter().chain(b"\r").for_each(|&ch| {
+                press(desk, usage(ch), screen);
+            });
+            let whole = desk.grid();
+            let outer = desk.window(TERMINAL_ID).unwrap();
+            line(&mut desk, b"echo left", &mut b.screen);
+            chord(&mut desk, &[LEFT_CTRL, LEFT_SHIFT], 0x07, &mut b.screen);
+            line(&mut desk, b"echo other", &mut b.screen);
+            // Another beside the first, with the keyboard; the window stays.
+            assert_eq!((desk.pair, desk.tab, desk.grid(), desk.window(TERMINAL_ID).unwrap()), (Some((0, 1)), 1, whole, outer));
+            let sizes = |desk: &Desk<'_>| [desk.tabs[1 - desk.tab].as_ref().unwrap().term.grid(), desk.term.grid()];
+            assert_eq!(sizes(&desk).map(|size| size.1), [whole.1; 2]);
+            assert_eq!(sizes(&desk)[0].0 + sizes(&desk)[1].0 + 1, whole.0);
+            let said = |term: &Term, text: &str| (0..term.grid().1).any(|row| latin5(&term.terminal().row_text(row)).contains(text));
+            assert!(said(desk.term, "other") && said(desk.tabs[0].as_ref().unwrap().term, "left"));
+            // Both are painted: letters on either side.
+            let ink = |screen: &[u32], from: i32, to: i32| {
+                let ground = screen[(outer.1 + 60) as usize * 1280 + outer.0 as usize + 1];
+                (outer.1 + 8..outer.1 + 80).any(|y| (from..to).any(|x| screen[y as usize * 1280 + x as usize] != ground))
+            };
+            let middle = outer.0 + outer.2 as i32 / 2;
+            assert!(ink(&b.screen, outer.0 + 10, middle - 60) && ink(&b.screen, middle + 20, middle + 100));
+            // The cursor is told where it is in the window.
+            assert!(desk.term.cursor_at().x > outer.2 / 2);
+            // A press in the other gives it the keyboard.
+            let mut held = 0;
+            to(&mut desk, outer.0 + 30, outer.1 + 100, &mut held, &mut b.screen);
+            desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!((desk.tab, desk.term.side), (0, Side::Left));
+            // Both go with the window's size, and with the letters'.
+            desk.toggle_maximize(TERMINAL_ID).unwrap();
+            desk.compose(&mut b.screen).unwrap();
+            let large = desk.grid();
+            assert_eq!(sizes(&desk).iter().map(|size| size.0).sum::<usize>() + 1, large.0);
+            assert!(large.0 > whole.0 && sizes(&desk)[0].1 == large.1);
+            desk.toggle_maximize(TERMINAL_ID).unwrap();
+            // A third one has all of the window, and those two still stand so.
+            desk.new_tab().unwrap();
+            assert_eq!((desk.tab, desk.term.grid(), desk.term.side), (2, whole, Side::Whole));
+            desk.show_tab(1).unwrap();
+            assert_eq!((desk.term.side, desk.beside()), (Side::Right, Some(0)));
+            // Closing one of them leaves the other the window.
+            desk.close_tab(0).unwrap();
+            assert_eq!((desk.tab, desk.tab_count, desk.pair, desk.term.grid()), (0, 2, None, whole));
+            assert!(said(desk.term, "other"));
+            desk.split().unwrap();
+            desk.split().unwrap();
+            assert_eq!((desk.pair, desk.term.grid()), (None, whole));
         }
 
         #[test]

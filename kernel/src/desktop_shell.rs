@@ -2136,6 +2136,17 @@ impl Shell {
         }
     }
 
+    /// Begin anew beside `other`: with the same programs, in its folder.
+    pub fn begin_beside(&mut self, other: &Self) {
+        *self = Self::new();
+        (self.programs, self.cwd) = (other.programs, other.cwd);
+    }
+
+    /// The last name of the working folder, `/` for the root.
+    pub fn folder(&self) -> &str {
+        self.cwd.as_str().rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or("/")
+    }
+
     /// The working folder, `/` for the root.
     #[cfg(test)]
     pub fn cwd(&self) -> &str {

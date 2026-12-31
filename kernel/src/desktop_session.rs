@@ -1303,18 +1303,20 @@ mod sounding {
 #[cfg(desktop_device)]
 pub(crate) use sounding::keep as keep_sounding;
 
-/// Whether `pid` runs in WolfTerminal: the program it waits for, or one that
-/// started.
-fn in_terminal(desk: &Desk<'_>, pid: u64) -> bool {
+/// The tab of WolfTerminal `pid` runs in, if any: it is the program that one
+/// waits for, or one that started.
+fn tab_of(desk: &Desk<'_>, pid: u64) -> Option<usize> {
     // SAFETY: boot CPU only; nothing changes them meanwhile.
     let children = unsafe { &*(&raw const CHILDREN) };
-    desk.foreground().is_some_and(|root| children.descends(pid, root))
+    desk.tab_of(&|root| children.descends(pid, root))
 }
 
 fn show_output(desk: &mut Desk<'_>, pid: u64, bytes: &[u8], dropped: bool) -> Result<(), desk::DeskError> {
-    if in_terminal(desk, pid) {
-        desk.console_output(bytes)?;
-        return if dropped { desk.process_output(b"", true) } else { Ok(()) };
+    if let Some(tab) = tab_of(desk, pid) {
+        return desk.in_tab(tab, |desk| {
+            desk.console_output(bytes)?;
+            if dropped { desk.process_output(b"", true) } else { Ok(()) }
+        });
     }
     desk.process_output(bytes, dropped)
 }
@@ -1337,8 +1339,8 @@ fn console_call(desk: &mut Desk<'_>, request: &user_app::Request, now: u64) -> b
                     if let Err(error) = done.and_then(|()| bytes.chunks(256).try_for_each(|part| show_output(desk, pid, part, false))) {
                         serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=terminal reason={error}\n"));
                     }
-                    if in_terminal(desk, pid) {
-                        let (row, column) = desk.terminal().cursor();
+                    if let Some(tab) = tab_of(desk, pid) {
+                        let (row, column) = desk.in_tab(tab, |desk| desk.terminal().cursor());
                         column as u64 | (row as u64) << 16
                     } else {
                         0
@@ -1351,9 +1353,13 @@ fn console_call(desk: &mut Desk<'_>, request: &user_app::Request, now: u64) -> b
         };
         answer = console_input::Answer::Now(value);
     } else {
-        let may = in_terminal(desk, pid);
+        let tab = tab_of(desk, pid);
         user_app::user_memory(pid, |memory| {
-            answer = desk.console_call(may, request.number, args, (request.since, now), memory);
+            let mut call = |desk: &mut Desk<'_>| desk.console_call(tab.is_some(), request.number, args, (request.since, now), memory);
+            answer = match tab {
+                Some(tab) => desk.in_tab(tab, call),
+                None => call(desk),
+            };
             0
         });
     }
@@ -1478,8 +1484,11 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
             continue;
         }
         if request.number == rest::SYS_REST {
-            let may = in_terminal(desk, request.pid);
-            let [windows, keys] = desk.news(request.pid, may);
+            let news = |desk: &mut Desk<'_>, may| desk.news(request.pid, may);
+            let [windows, keys] = match tab_of(desk, request.pid) {
+                Some(tab) => desk.in_tab(tab, |desk| news(desk, true)),
+                None => news(desk, false),
+            };
             let services = services.borrow();
             // SAFETY: boot CPU only; the desktop alone serves calls.
             let (ports, children) = unsafe { ((*(&raw const PORTS)).news(request.pid), (*(&raw const CHILDREN)).news(request.pid)) };
@@ -3152,6 +3161,41 @@ unsafe fn anew<T>(place: *mut T, first: &'static T) -> &'static mut T {
     }
 }
 
+/// What one more tab of WolfTerminal takes: some megabytes, so memory is only
+/// given to it once somebody opens one (ADR-0628).
+struct TabRoom {
+    term: core::mem::MaybeUninit<desk::Term>,
+    past: crate::terminal::Past,
+    shell: core::mem::MaybeUninit<crate::desktop_shell::Shell>,
+    console: core::mem::MaybeUninit<console_input::Console>,
+}
+
+/// Where the rooms are, and how many of them this session has: it is asked for
+/// one after the other, and those of the session before are used again.
+static mut TAB_ROOMS: ([u64; desk::TABS - 1], usize) = ([0; desk::TABS - 1], 0);
+
+fn another_tab<'a>() -> Option<desk::Tab<'a>> {
+    const FRAMES: usize = size_of::<TabRoom>().div_ceil(4096);
+    // SAFETY: boot CPU only; nobody keeps a reference to it.
+    let (places, used) = unsafe { &mut *(&raw mut TAB_ROOMS) };
+    let place = places.get_mut(*used)?;
+    if *place == 0 {
+        *place = crate::pmm::allocate_run(FRAMES)?;
+    }
+    *used += 1;
+    let room = (HHDM.load(Ordering::Acquire) + *place) as *mut TabRoom;
+    // SAFETY: these frames are this module's for good, and each session has a
+    // room once: the desk before it is gone. All of it zero is an empty past,
+    // and the rest is written before it is used.
+    unsafe {
+        core::ptr::write_bytes(room, 0, 1);
+        let room = &mut *room;
+        let term = desk::Term::closed(&mut room.term, Layout::TurkishQ);
+        term.keep_in(&mut room.past);
+        Some(desk::Tab { term, shell: room.shell.write(crate::desktop_shell::Shell::new()), console: room.console.write(console_input::Console::new()) })
+    }
+}
+
 /// The desktop for one person, until the machine stops or somebody else comes:
 /// then who that is.
 #[inline(never)]
@@ -3170,6 +3214,8 @@ fn session(
     let (width, height) = view.logical_size();
     // SAFETY: boot CPU only; it is only ever shared.
     let speaker: &RefCell<Speaker> = unsafe { &*(&raw const SPEAKER) };
+    // SAFETY: boot CPU only; the session before is gone, and its tabs with it.
+    unsafe { (*(&raw mut TAB_ROOMS)).1 = 0 };
     // SAFETY: `desktop` got it, and has one session at a time.
     let memory = unsafe { program_windows(boot.hhdm) };
     let windows = desk::Buffers {
@@ -3203,6 +3249,7 @@ fn session(
         speaker,
         // SAFETY: as for the windows above.
         console: unsafe { anew(&raw mut CONSOLE, const { &console_input::Console::new() }) },
+        more: another_tab,
         words,
     };
     let mut kernel = KernelProcs { services: services };
