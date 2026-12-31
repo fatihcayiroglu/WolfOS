@@ -19,7 +19,7 @@ use crate::message::{self, post, send};
 use crate::raw::{get, maybe, put};
 use crate::text::{self, wide};
 use crate::thread::{self, set_error};
-use crate::{control, load, menu, scroll, user};
+use crate::{control, load, mdi, menu, scroll, user};
 use wolfos::Gfx;
 use wolfos_winpe::draw::{Place, Point, Region};
 
@@ -265,6 +265,7 @@ pub fn all() -> core::cell::RefMut<'static, Windows> {
     let mut windows = WINDOWS.get();
     if windows.classes.is_empty() {
         control::classes(&mut windows);
+        mdi::classes(&mut windows);
         crate::common::classes(&mut windows);
     }
     windows
@@ -294,9 +295,12 @@ pub fn style(window: Word) -> u32 {
 // Classes and atoms.
 
 impl Windows {
+    pub fn known_atom(&self, name: &str) -> Option<u16> {
+        self.atoms.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, atom)| *atom)
+    }
     pub fn atom(&mut self, name: &str) -> u16 {
-        if let Some((_, atom)) = self.atoms.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)) {
-            return *atom;
+        if let Some(atom) = self.known_atom(name) {
+            return atom;
         }
         self.last_atom += 1;
         self.atoms.push((name.into(), self.last_atom));
@@ -560,7 +564,7 @@ impl Window {
     pub fn seen(&self) -> bool {
         self.style & ws::VISIBLE != 0
     }
-    fn whole(&self) -> Place {
+    pub fn whole(&self) -> Place {
         Place::new(0, 0, self.place.width(), self.place.height())
     }
     /// The part of it that is in a picture.
@@ -586,7 +590,7 @@ impl Window {
         !self.child() && self.menu != 0
     }
     /// The client area a window of this size has by its styles.
-    fn usual_client(&self, place: Place) -> Place {
+    pub fn usual_client(&self, place: Place) -> Place {
         let (desktop, drawn) = frames(self.style, self.ex, self.own());
         let mut client = less(less(place, desktop), drawn);
         if self.has_menu() {
@@ -1188,12 +1192,6 @@ fn make_with(class: usize, new: New<'_>, name: Word, class_at: Word) -> Word {
             sized: child,
             going: false,
         });
-        let list = match windows.all.get_mut(&parent) {
-            Some(parent) => &mut parent.children,
-            None => &mut windows.top,
-        };
-        // New children are over the others, and so are new windows.
-        if child { list.push(window) } else { list.insert(0, window) }
         window
     };
     if !child {
@@ -1228,6 +1226,24 @@ fn make_with(class: usize, new: New<'_>, name: Word, class_at: Word) -> Word {
         return 0;
     }
     renew_client(window);
+    // Only now others find it: a parent may put its children in their places meanwhile,
+    // and this one could not take that yet.
+    {
+        let mut windows = all();
+        match windows.get(window).map(|w| w.parent) {
+            None => return 0,
+            Some(0) => windows.top.insert(0, window),
+            Some(parent) => match windows.all.get_mut(&parent) {
+                // New children are under the others.
+                Some(parent) => parent.children.push(window),
+                None => {
+                    drop(windows);
+                    forget(window);
+                    return 0;
+                }
+            },
+        }
+    }
     if send(window, wm::CREATE, 0, at) == -1 {
         destroy(window);
         return 0;
@@ -1302,7 +1318,16 @@ fn create(ex: u32, class: Word, name: Word, style: u32, place: (i32, i32, i32, i
             class_at = class_own.as_ptr() as Word;
         }
     }
-    make_with(n, New { ex, class: &known, text: &text, style, place, parent, menu, instance, with }, name_at, class_at)
+    if ex & mdi::EX_CHILD == 0 || !mdi::is_client(parent) {
+        return make_with(n, New { ex, class: &known, text: &text, style, place, parent, menu, instance, with }, name_at, class_at);
+    }
+    let (mut style, mut place, mut menu) = (style, place, menu);
+    let document = mdi::prepare(parent, [class_at, name_at, instance, with], &mut style, &mut place, &mut menu);
+    let window = make_with(n, New { ex, class: &known, text: &text, style, place, parent, menu, instance, with: &raw const document as Word }, name_at, class_at);
+    if window != 0 {
+        mdi::made(parent, window);
+    }
+    window
 }
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn create_a(
@@ -1636,8 +1661,15 @@ pub fn show_window_as(window: Word, how: i32) -> bool {
             tell_size(window);
         }
     }
+    let document = child && mdi::client_of(window).is_some();
     // SW_MAXIMIZE: as large as the desktop lets it be; back with SW_RESTORE.
-    if how == 3 && !child {
+    if how == 3 && document {
+        with(window, |w| {
+            w.style |= ws::MAXIMIZE;
+            w.before.get_or_insert(w.place);
+        });
+        mdi::fill(window);
+    } else if how == 3 && !child {
         let place = with(window, |w| {
             w.style |= ws::MAXIMIZE;
             let place = w.place;
@@ -1653,6 +1685,9 @@ pub fn show_window_as(window: Word, how: i32) -> bool {
         if let Some(p) = before {
             set_place(window, 0, p.left, p.top, p.width(), p.height(), NOZORDER | NOACTIVATE | FRAMECHANGED);
         }
+    }
+    if document {
+        mdi::changed(window);
     }
     was
 }
@@ -2540,6 +2575,14 @@ fn hit(window: Word, at: Point) -> Long {
         7
     } else if on(edges.caption) {
         if edges.caption.is_some_and(|c| inside.0 >= c.right - CAPTION) { 20 } else { 2 }
+    } else if with(window, |w| w.child() && w.style & (ws::THICKFRAME | ws::MAXIMIZE) == ws::THICKFRAME).unwrap_or(false) {
+        // The corners are larger than the edge.
+        const NEAR: i32 = 12;
+        let side = |at: i32, end: i32| if at < NEAR { 1 } else if at >= end - NEAR { 2 } else { 0 };
+        let straight = |at: i32, end: i32| if at < 8 { 1 } else if at >= end - 8 { 2 } else { 0 };
+        let (x, y) = (straight(inside.0, whole.right), straight(inside.1, whole.bottom));
+        let (x, y) = (if y != 0 { side(inside.0, whole.right) } else { x }, if x != 0 { side(inside.1, whole.bottom) } else { y });
+        9 + x + 3 * y
     } else {
         18
     }
@@ -2576,7 +2619,7 @@ fn paint_edges(window: Word, dc: Word) {
         ring(place.grown(-1, -1), shade(5), shade(5));
     }
     if let Some(caption) = edges.caption {
-        gdi::fill(dc, caption, gdi::system_brush(if message::active() == all().outermost(window) { 2 } else { 3 }));
+        gdi::fill(dc, caption, gdi::system_brush(if message::active() == all().outermost(window) && mdi::is_front(window) { 2 } else { 3 }));
         let text = with(window, |w| w.text.clone()).unwrap_or_default();
         gdi::select_object(dc, gdi::GUI_FONT);
         gdi::set_back_mode(dc, 1);
@@ -2710,6 +2753,7 @@ pub extern "win64" fn default_w(window: Word, what: u32, w: Word, l: Long) -> Lo
                     send(window, wm::SYSCOMMAND, 0xf060, l);
                 }
                 2 => message::drag(window, unpair(l)),
+                10..=17 => message::stretch(window, unpair(l), w),
                 _ => {}
             }
             0
