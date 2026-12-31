@@ -2,7 +2,7 @@
 
 ## Context
 
-Programs for Linux and Windows could drag within their own windows (ADR-0572, ADR-0575). Nothing went from one
+Programs for Linux and Windows could drag within their own windows (ADR-0579, ADR-0576). Nothing went from one
 program to another, nothing came from WolfFiles, and macOS programs could not drag at all.
 
 ## Decision
