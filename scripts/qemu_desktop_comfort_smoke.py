@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 
+import desktop_look as look
 from qemu_desktop_access_smoke import BAR, MONITOR, SETTINGS, corner, go, run_line
 from qemu_desktop_pictures_smoke import EXIT, STATUS, WINDOW, command, crop, ended
 from qemu_desktop_screens_smoke import READY, Guest
@@ -37,11 +38,12 @@ from qemu_desktop_viewport_smoke import SCALE
 from wolffs_image import Volume
 
 DISK_BYTES = 16 * 1024 * 1024
-#: `kernel/src/window_frame.rs`: the lit close button.
-CLOSE = bytes((0xb8, 0x32, 0x32))
+#: The lit close button.
+CLOSE = bytes(look.DANGER)
 #: `model/src/comfort.rs`: the yellow pointer.
 YELLOW = bytes((0xff, 0xe6, 0x00))
-TERMINAL_WIDTH = 602
+#: WolfTerminal's text on a screen of 1280x800.
+TERMINAL_WIDTH = look.terminal_grid(1280, 800)[0] * look.EVEN[0]
 #: `user/sdk/rust/look.rs`: the light theme's keys and written ground.
 LIGHT_KEYS = bytes((0xd3, 0xda, 0xe4))
 LIGHT_GROUND = bytes((0xff, 0xff, 0xff))
@@ -109,9 +111,9 @@ def buttons(guest):
     x, y = SCALE.findall(guest.text.encode())[-1][4:6]
     corner(guest)
     before = below(guest.capture("one"))
-    go(guest, int(x) - 1 + TERMINAL_WIDTH - 9, int(y) - 8)
+    go(guest, int(x) + TERMINAL_WIDTH + look.BORDER - look.CLOSE_FROM_RIGHT, int(y) - look.TITLE_H + look.BUTTON_MIDDLE)
     lit = pixels(below(guest.capture("one")), CLOSE)
-    if not 60 <= lit <= 144:
+    if not look.BUTTON ** 2 // 2 <= lit <= look.BUTTON ** 2:
         raise ValueError(f"{lit} pixels of the close button are lit")
     corner(guest)
     same(guest, before, "once the pointer left the button")
@@ -145,7 +147,7 @@ def older(guest):
     run_line(guest, "clear", "clear")
     run_line(guest, "font", "font")
     # The command and what it wrote, without the mark at the right edge.
-    first = lambda picture: crop(picture, x, y, TERMINAL_WIDTH - 8, 11 * 10)
+    first = lambda picture: crop(picture, x, y, TERMINAL_WIDTH - 10, 11 * look.EVEN[1])
     corner(guest)
     wanted = first(guest.capture("one"))
     for _ in range(4):
@@ -211,7 +213,7 @@ def looks(guest):
             guest.press(letter)
         corner(guest)
         shot = guest.capture("one")
-        edges[kind] = coloured(crop(shot, 0, STATUS, shot[0], shot[1] - STATUS - 40))
+        edges[kind] = coloured(crop(shot, 0, STATUS, shot[0], shot[1] - STATUS - 2 * BAR))
         for _ in "wolf":
             guest.press("backspace")
     if min(edges["rgb"], edges["bgr"]) < edges["grey"] + 20:
@@ -395,6 +397,7 @@ def run(iso, work):
         for line in ("motion off", "alerts both", "edges bgr", "filter red", "bounce 600"):
             run_line(guest, f"access {line}", "access")
         run_line(guest, "language tr", "language")
+        run_line(guest, "clear", "clear")
         settle(guest, "access slow 300")
         # The windows' places are written once they stood still.
         time.sleep(5)
@@ -413,7 +416,7 @@ def run(iso, work):
         # What the windows say differs: the terminal starts empty. Their
         # edges, the desktop beside them and the taskbar don't.
         width, height = left[:2]
-        for name, area in (("WolfSettings' left edge", (0, 0, 562, height)), ("WolfTerminal's lower end", (width // 2, height * 3 // 4, width // 2, height - height * 3 // 4)),
+        for name, area in (("WolfSettings' left edge", (0, 0, 562, height)), ("WolfTerminal's lower end", (width // 2 + 8, height * 3 // 4, width // 2 - 8, height - height * 3 // 4)),
                            ("the taskbar", (0, height - BAR, width, BAR))):
             if differ := apart(crop(again, *area), crop(left, *area)):
                 raise ValueError(f"{name} is not as it was left: {differ} of {area}")

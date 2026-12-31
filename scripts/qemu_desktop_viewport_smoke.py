@@ -13,21 +13,22 @@ import subprocess
 import tempfile
 import time
 
+import desktop_look as look
 from qemu_wolfdisplay_dual_head_smoke import Qmp, connected_loopback, ppm
 
 READY = re.compile(r"WOLFOS_DESKTOP_READY width=(\d+) height=(\d+) at=(\d+),(\d+) terminal=(\d+),(\d+)")
 VIEW = re.compile(r"WOLFOS_DESKTOP_VIEWPORT logical=(\d+)x(\d+) framebuffer=(\d+)x(\d+) physical=(\d+),(\d+):(\d+)x(\d+) pitch=(\d+)")
 SCALE = re.compile(rb"WOLFOS_DESKTOP_SCALE percent=(\d+) logical=(\d+)x(\d+) shown=(\d+) terminal=(\d+),(\d+)\r?\n")
-BG = bytes((0x1b, 0x24, 0x33))
-BAR = bytes((0x10, 0x14, 0x1c))
-BAR_EDGE = bytes((0x3a, 0x3f, 0x4a))
-FRAME = bytes((0x5b, 0x8f, 0xd6))
+# WolfTerminal's edge while it is focused, its letters and what is behind them.
+FRAME = bytes(look.between(look.NIGHT["line"], look.AMBER, 90))
 GREY = bytes((0xaa, 0xaa, 0xaa))
-BAR_HEIGHT = 20
-STATUS_HEIGHT = 32
-# WolfTerminal's grid, and what its frame adds on each side.
-GRID = (600, 400)
-LEFT, TOP, RIGHT, BOTTOM = 1, 16, 1, 5
+INK = bytes(look.TERMINAL)
+BAR_EDGE = bytes(look.NIGHT["line"])
+BAR_HEIGHT, STATUS_HEIGHT = look.TASKBAR_H, look.STATUS_H
+# What WolfTerminal's frame adds on each side, how round its corners are and
+# how far its shadow reaches.
+LEFT, TOP, RIGHT, BOTTOM = look.BORDER, look.TITLE_H, look.BORDER, look.GRIP
+CORNER, SHADOW = 9, 22
 KEYS = {" ": "spc"}
 # What each size is shown at when the screen doesn't say how large it is.
 PERCENT = {(640, 480): 100, (800, 600): 100, (1024, 768): 100, (1280, 720): 100, (1280, 800): 100,
@@ -47,42 +48,72 @@ def letters_on(canvas):
 
 
 # The signs at the status bar's right end: where they stop, and the most they
-# take of a machine with a network and sound and no battery.
+# take of a machine with a network and sound and no battery, with the clock
+# and the keyboard's layout; and the most its text takes: what a command just did.
 SIGNS_END = 10
-SIGNS_WIDTH = SIGNS_END + 4 * 14
+SIGNS_WIDTH = 200
+TEXT_WIDTH = 560
 
 
-def right_of_text(width, at):
-    """The first pixel right of the status bar's text, 100 cells wide."""
-    return at(min(6 + GRID[0], width))
+def terminal_cell(canvas):
+    """The cells of WolfTerminal's text on a canvas, in units."""
+    percent = letters_on(canvas) if canvas[0] >= 800 else 75
+    return tuple(side * percent // 100 for side in look.EVEN)
 
 
-def validate_capture(shot, physical, percent, terminal):
+def terminal_grid(cell, edge):
+    """How many columns and rows WolfTerminal has: it keeps what it had when
+    the screen changes. `edge(cols, rows)` tells whether the frame of the
+    focused window ends where that many cells would, to the pixel."""
+    cols = [n for n in range(20, 133) if edge(n, None)]
+    rows = [n for n in range(5, 51) if edge(None, n)]
+    if len(cols) != 1 or len(rows) != 1:
+        raise ValueError(f"WolfTerminal's frame does not end around whole cells: {cols} by {rows}")
+    return cols[0] * cell[0], rows[0] * cell[1]
+
+
+def validate_capture(shot, physical, percent, terminal, ground=None):
     """The desktop fills the screen at `percent`, every edge on the pixel it
-    belongs on, and the text has the screen's own detail."""
+    belongs on, what is behind the windows as this machine works it out from
+    the same source, and the text in the screen's own detail."""
     width, height, data = shot
     if (width, height) != physical or len(data) != width * height * 3:
         raise ValueError("framebuffer capture is not the requested mode")
     lw, lh = canvas_of(physical, percent)
+    ground = ground or look.ground(width, height, percent)
     stride = width * 3
 
     def at(unit):
         """The first pixel of a unit: a shape ends where the next starts."""
         return -(-unit * percent // 100)
 
-    def span(y, x0, x1):
-        return data[y * stride + x0 * 3:y * stride + x1 * 3]
+    def span(y, x0, x1, of=data):
+        return of[y * stride + x0 * 3:y * stride + x1 * 3]
 
-    # The taskbar: its top edge and its last row, whole.
+    def bare(y, x0, x1):
+        """Whether nothing is drawn there: only the ground and the bars."""
+        return span(y, x0, x1) == span(y, x0, x1, ground)
+
+    # The taskbar: its top edge and what is below its buttons, whole.
     bar = at(lh - BAR_HEIGHT)
-    if span(bar, 0, width) != BAR_EDGE * width or span(height - 1, 0, width) != BAR * width:
+    if span(bar, 0, width) != BAR_EDGE * width or not bare(height - 1, 0, width):
         raise ValueError("taskbar does not reach both physical screen edges")
-    if span(bar - 1, 0, 1) == BAR_EDGE or span(max(at(lh - BAR_HEIGHT + 1), bar + 1), 0, 1) != BAR:
+    if span(bar - 1, 0, 1) == BAR_EDGE or not bare(max(at(lh - BAR_HEIGHT + 1), bar + 1), 0, 1):
         raise ValueError("taskbar does not start on its pixel")
 
     tx, ty = terminal
-    letters = letters_on((lw, lh))
-    grid = tuple(side * letters // 100 for side in GRID)
+    cell = terminal_cell((lw, lh))
+
+    def edge(cols, rows):
+        # Looked at beside the corner: there only the edge has its colour.
+        x, y = at(tx + 30), at(ty + 30)
+        if cols:
+            x = at(tx + cols * cell[0] + RIGHT) - 1
+        else:
+            y = at(ty + rows * cell[1] + BOTTOM) - 1
+        return x < width and y < height and span(y, x, x + 1) == FRAME
+
+    grid = terminal_grid(cell, edge)
     if not (LEFT <= tx <= lw - grid[0] - RIGHT and TOP <= ty <= lh - grid[1] - BOTTOM):
         raise ValueError("terminal is outside the logical desktop")
     # The status bar fills the top edge from one side to the other, with a
@@ -90,50 +121,55 @@ def validate_capture(shot, physical, percent, terminal):
     top = at(STATUS_HEIGHT)
     line = min(at(STATUS_HEIGHT - 1), top - 1)
     for y in range(line):
-        clear = at(lw - SIGNS_END)
-        if span(y, 0, at(6)) != BAR * at(6) or span(y, clear, width) != BAR * (width - clear):
+        if not bare(y, 0, at(8)) or not bare(y, at(lw - SIGNS_END + 2), width):
             raise ValueError(f"the status bar does not reach both screen edges in row {y}")
         # Between the text and the signs at its end (ADR-0499) it is empty.
-        if (gap := span(y, right_of_text(lw, at), at(lw - SIGNS_WIDTH))) != BAR * (len(gap) // 3):
+        if not bare(y, at(TEXT_WIDTH), at(lw - SIGNS_WIDTH)):
             raise ValueError(f"the status bar is not empty beside its text in row {y}")
-    signs = [span(y, at(lw - SIGNS_WIDTH), at(lw - SIGNS_END)) for y in range(line)]
-    if all(row == BAR * (len(row) // 3) for row in signs):
+    if all(bare(y, at(lw - SIGNS_WIDTH), at(lw - SIGNS_END)) for y in range(line)):
         raise ValueError("the status bar has no signs")
-    if span(line, 0, width) != BAR_EDGE * width or span(top, 0, 1) != BG:
+    if span(line, 0, width) != BAR_EDGE * width or not bare(top, 0, 1):
         raise ValueError("the status bar does not end on its pixel")
-    # Nothing is left of the terminal but the desktop, in every row between
-    # the bars.
-    clear = at(tx - LEFT)
+    # Nothing is left of the terminal and its shadow but the desktop, in
+    # every row between the bars.
+    clear = at(max(tx - LEFT - SHADOW, 0))
     for y in range(top, bar):
-        if span(y, 0, clear) != BG * clear:
+        if not bare(y, 0, clear):
             raise ValueError(f"desktop background is incorrect in row {y}")
-    # The frame of the focused terminal, on all sides.
+    # The frame of the focused terminal, on all sides between its corners.
     x0, x1 = at(tx - LEFT), at(tx + grid[0] + RIGHT)
     y0, y1 = at(ty - TOP), at(ty + grid[1] + BOTTOM)
-    if span(y0, x0, x1) != FRAME * (x1 - x0) or span(y0 - 1, x0, x1) == FRAME * (x1 - x0):
+    round_ = at(CORNER) + 1
+    middle = x1 - x0 - 2 * round_
+    if span(y0, x0 + round_, x1 - round_) != FRAME * middle or span(y0 - 1, x0 + round_, x1 - round_) == FRAME * middle:
         raise ValueError("WolfTerminal's top edge is not on its pixels")
-    for y in range(y0, y1):
+    if span(y1 - 1, x0 + round_, x1 - round_) != FRAME * middle:
+        raise ValueError("WolfTerminal's bottom edge is not on its pixels")
+    for y in range(y0 + round_, y1 - round_):
         if span(y, x0, x0 + 1) != FRAME or span(y, x1 - 1, x1) != FRAME:
             raise ValueError(f"WolfTerminal's sides are not on their pixels in row {y}")
         if x1 < width and span(y, x1, x1 + 1) == FRAME:
             raise ValueError(f"WolfTerminal is too wide in row {y}")
     left, right = at(tx), at(tx + grid[0])
     for y in (at(ty + grid[1]) - 2, at(ty + grid[1]) - 1):
-        if span(y, right - 60, right) != bytes(60 * 3):
+        if span(y, right - 80, right - 20) != INK * 60:
             raise ValueError("WolfTerminal is not drawn")
 
-    # The first line's text: exact points at its own size, and smooth edges,
-    # which a picture merely enlarged would not have, at any other.
-    lines = [span(y, left, at(tx + 300)) for y in range(at(ty), at(ty + 10))]
+    # The first line's text: letters whose edges are smooth at any size, and
+    # as large as its cells.
+    rows = range(at(ty), at(ty + cell[1]))
+    lines = [span(y, left, at(tx + 38 * cell[0])) for y in rows]
     colours = {line[i:i + 3] for line in lines for i in range(0, len(line), 3)}
     if GREY not in colours:
         raise ValueError("WolfTerminal text is missing")
-    between = [c for c in colours if c[0] == c[1] == c[2] and c not in (bytes(3), GREY, b"\xff\xff\xff")]
-    drawn = percent * letters // 100
-    if drawn == 100 and between:
-        raise ValueError("text at its own size is not drawn point by point")
-    if drawn != 100 and not between:
+    if len([c for c in colours if INK < c < GREY]) < 8:
         raise ValueError("text is not drawn at the screen's resolution")
+    # An enlarged picture has every pixel next to one like it.
+    if percent >= 200 and all(line[i:i + 3] == line[i + 3:i + 6] for line in lines for i in range(0, len(line) - 3, 6)):
+        raise ValueError("text is not drawn at the screen's resolution")
+    inked = [n for n, line in enumerate(lines) if line != INK * (len(line) // 3)]
+    if not inked or not len(lines) // 2 <= inked[-1] - inked[0] + 1 <= len(lines):
+        raise ValueError("text is not as large as its cells")
 
 
 def check_scale(row, asked, screen):

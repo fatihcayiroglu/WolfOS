@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 
+import desktop_look as look
 from qemu_desktop_session_smoke import (
     APP_EXIT, APP_SPAWN, BELOW_STATUS, CELL, FRAME_OFFSET, HELLO_TEXT, Qmp, button, reader_run, rel,
     ready, seeded_size, wait_for,
@@ -125,18 +126,21 @@ def carried(proc, qmp, out, deadline, notes, hello):
     # ADR-0491: hello.txt carried onto notes with the mouse, then that folder
     # and the file in it opened by double clicks. Maximised, WolfFiles' rows
     # are where the corner of the screen says; `notes` and `hello` are the two's.
-    x, y = FRAME_OFFSET[0] + 5 * CELL[0], BELOW_STATUS + FRAME_OFFSET[1] + CELL[1] // 2
+    # The list is right of the places.
+    r = ready(out.decode(errors="replace"))
+    cell = look.sheet_cell(r.width, r.height)
+    x, y = FRAME_OFFSET[0] + (look.FILES_SIDE + 5) * cell[0], BELOW_STATUS + FRAME_OFFSET[1] + cell[1] // 2
     for name in ("backspace", "esc", "home", "meta_l-up"):
         qmp.keys(name)
         time.sleep(0.3)
     # Against the corner the pointer stops, wherever it was.
     for _ in range(4):
         qmp.send(*rel(-1000, -1000))
-    qmp.send(*rel(x, y + hello * CELL[1]))
+    qmp.send(*rel(x, y + hello * cell[1]))
     start = len(out)
     qmp.send(button(True))
     for _ in range(hello - notes):
-        qmp.send(*rel(0, -CELL[1]))
+        qmp.send(*rel(0, -cell[1]))
     qmp.send(button(False))
     wait_for(proc, out, b"WOLFOS_DESKTOP_FILES_CHANGED files=", deadline, start)
     wait_for(proc, out, b"generation_advanced=1\r\n", deadline, start)
@@ -150,7 +154,7 @@ def carried(proc, qmp, out, deadline, notes, hello):
     twice()
     time.sleep(1)
     # There hello.txt comes first, before today.txt, in the third row.
-    qmp.send(*rel(0, (2 - notes) * CELL[1]))
+    qmp.send(*rel(0, (2 - notes) * cell[1]))
     twice()
     wait_for(proc, out, f"WOLFOS_DESKTOP_FILE_OPENED path=notes/hello.txt bytes={size} crc=ok\r\n".encode(), deadline, start)
     print("PASS: the mouse carried a file into a folder and opened both", flush=True)

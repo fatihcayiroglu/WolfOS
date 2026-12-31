@@ -4,8 +4,9 @@ import os
 import struct
 import unittest
 
+import desktop_look as look
 import pairing_functions as pairing
-from qemu_desktop_bluetooth_smoke import CELL, DIGITS, Reader, find
+from qemu_desktop_bluetooth_smoke import Reader
 from test_qemu_desktop_touchpad_smoke import items
 from usbredir_bluetooth_input_device import KEYBOARD_MAP, KEYBOARD_ONLY, MOUSE_MAP, NO_INPUT, Input
 
@@ -85,21 +86,21 @@ class Devices(unittest.TestCase):
 
 
 class Screen(unittest.TestCase):
-    def test_only_six_digits_are_a_passkey(self):
-        w, h = CELL
+    def test_a_passkey_is_read_off_the_status_bar(self):
         reader = Reader.__new__(Reader)
-        # Each digit a row of its own that is light.
-        reader.shapes = [[bytes([0] + [y == n] * (w - 2) + [0]) for y in range(h)] for n in range(10)]
-        blank = [bytes(w)] * h
+        reader.name = "Wolf Keys"
 
-        def screen(text):
-            cells = [reader.shapes[DIGITS.index(c)] if c in DIGITS else blank for c in text]
-            return [b"".join(cell[y] for cell in cells) for y in range(h)]
+        def read(text):
+            reader.picture = lambda: (1280, 800, look.notices(1280, 800, 100, [text])[0])
+            return reader.passkey()
 
-        for text, want in ((" 012345 ", {"012345"}), (" 1234567 ", set()), (" 12345 ", set()), (" 111111 999999 ", {"111111", "999999"})):
-            reader.picture = lambda text=text: screen(text)
-            self.assertEqual(reader.passkeys(), want, text)
-        self.assertEqual(find(screen(" 7 7"), reader.shapes[7]), [(w, 0), (3 * w, 0)])
+        for number in (12345, 987654, 111111, 0):
+            self.assertEqual(read(f"Type {number:06} and Enter on Wolf Keys"), number)
+        for text in ("", "Wolf Keys is ready", "Wolf Keys: the passkey was not right"):
+            self.assertIsNone(read(text), text)
+        for text in ("Type 12345 and Enter on Wolf Keys", "Type 1234567 and Enter on Wolf Keys", "Type 123456 and Enter on Wolf Mouse"):
+            with self.assertRaises(ValueError, msg=text):
+                read(text)
 
 
 if __name__ == "__main__":

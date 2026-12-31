@@ -1,7 +1,9 @@
 import unittest
 
-from qemu_desktop_screens_smoke import ADAPTER, FIRST, SECOND, SIZES, blank, inside, part, upright, whole
-from qemu_desktop_viewport_smoke import BG
+import desktop_look as look
+from qemu_desktop_screens_smoke import ADAPTER, FIRST, SECOND, SIZES, bare, blank, inside, part, shape, upright, whole
+
+BG = bytes(look.NIGHT["ground"])
 
 
 class DesktopScreensTests(unittest.TestCase):
@@ -39,16 +41,26 @@ class DesktopScreensTests(unittest.TestCase):
         self.assertEqual(upright((2, 3, c + f + b + e + a + d), 270), picture)
         self.assertEqual(part(picture, 1, 0, 2, 2), [b + c, e + f])
 
-    def test_a_terminal_begins_at_its_first_black_pixels(self):
-        row = BG * 2 + bytes(9) + BG
-        self.assertEqual(inside((6, 3, BG * 6 + BG[:1] * 3 + bytes(3) + BG * 4 + row), 3), (2, 2))
+    def test_a_terminal_begins_at_its_first_ground(self):
+        ink = bytes(look.TERMINAL)
+        row = BG * 2 + ink * 3 + BG
+        self.assertEqual(inside((6, 3, BG * 6 + BG[:1] * 3 + ink + BG * 4 + row), 3), (2, 2))
         with self.assertRaises(ValueError):
             inside((6, 1, BG * 6), 3)
 
     def test_blank_means_every_pixel(self):
-        self.assertTrue(blank((3, 2, BG * 6)))
-        self.assertFalse(blank((3, 2, BG * 5 + b"\0\0\0")))
-        self.assertFalse(blank((3, 2, BG * 5)))
+        empty = bare((640, 480, b""))
+        self.assertTrue(blank(empty))
+        self.assertFalse(blank((640, 480, empty[2][:-3] + b"\0\0\0")))
+        self.assertFalse(blank((640, 480, empty[2][:-3])))
+        self.assertFalse(blank(bare(empty, bars=True)))
+
+    def test_a_shape_is_what_differs_from_the_ground(self):
+        width, height, data = bare((640, 480, b""), bars=True)
+        self.assertFalse(any(map(any, shape((width, height, data), 0, 0, 20, 10))))
+        at = (5 * width + 7) * 3
+        marked = shape((width, height, data[:at] + b"\xff\xa0\x40" + data[at + 3:]), 0, 0, 20, 10)
+        self.assertEqual([(x, y) for y, row in enumerate(marked) for x, on in enumerate(row) if on], [(7, 5)])
 
 
 if __name__ == "__main__":

@@ -17,16 +17,18 @@ import tempfile
 import time
 
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
+import desktop_look as look
 from wolffs_image import Volume
 import wolfos_sign
 import wolfpkg
 
 DISK_BYTES = 8 << 20
 SCREEN = (1280, 800)
-# The question's window: 58 by 9 cells of 6 by 10 pixels with a margin of 4,
-# in the middle, 40 pixels down. Its buttons are in the eighth row.
-QUESTION = ((SCREEN[0] - 58 * 6 - 8) // 2 + 4, 44)
-YES = (QUESTION[0] + 5 * 6, QUESTION[1] + 7 * 10 + 5)
+# The question's window: 58 by 9 cells with a margin around them, in the
+# middle, 8 pixels below the status bar. Its buttons are in the eighth row.
+CELL = look.sheet_cell(*SCREEN)
+QUESTION = ((SCREEN[0] - 58 * CELL[0]) // 2, look.STATUS_H + 8 + look.MENU_MARGIN)
+YES = (QUESTION[0] + 5 * CELL[0], QUESTION[1] + 7 * CELL[1] + CELL[1] // 2)
 
 
 def key(desktop, *codes: str) -> None:

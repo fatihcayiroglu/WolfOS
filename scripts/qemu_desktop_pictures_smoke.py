@@ -19,6 +19,7 @@ import tempfile
 import time
 
 from pictures import read_png, write_png
+import desktop_look as look
 from qemu_desktop_screens_smoke import FIRST, READY, Guest, whole
 from wolffs_image import ROOT, Volume
 
@@ -92,7 +93,20 @@ def windows(guest):
     return data[STATUS * width * 3:]
 
 
-def changed(guest, before):
+def viewer(guest):
+    """What view shows of its picture, away from its edges: WolfTerminal goes
+    on writing beside it. Its window is the focused one, whose title bar ends
+    at its right in its own colour."""
+    width, height, data = guest.capture("one")
+    title = bytes(look.ACTIVE) * 40
+    for y in range(32, height):
+        at = data[y * width * 3:(y + 1) * width * 3].find(title)
+        if at >= 0:
+            return crop((width, height, data), at // 3 + 60, y + 60, ROOM[0] - 120, ROOM[1] - 120)
+    raise ValueError("no focused window")
+
+
+def changed(guest, before, windows=windows):
     """What the screen shows once it is no longer `before`, all of it: a
     large picture appears strip by strip, and is there when three captures
     in a row are the same."""
@@ -228,16 +242,16 @@ def run(iso, work):
         # is in the pictures compared, waits over it.
         for _ in range(8):
             guest.move(100, 50)
-        fits = windows(guest)
+        fits = viewer(guest)
         guest.press("equal")
-        larger = changed(guest, fits)
+        larger = changed(guest, fits, viewer)
         guest.press("0")
-        changed(guest, larger)
+        changed(guest, larger, viewer)
         guest.wheel(-1)
-        if changed(guest, fits) != larger:
+        if changed(guest, fits, viewer) != larger:
             raise ValueError("the wheel should show the picture as large as the key does")
         guest.wheel(1)
-        if changed(guest, larger) != fits:
+        if changed(guest, larger, viewer) != fits:
             raise ValueError("the wheel should show the picture whole again")
         print("PASS: the wheel makes the picture under the pointer larger, and smaller again")
         start = guest.mark()

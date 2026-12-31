@@ -36,6 +36,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import desktop_look as look
 from e1000e_desktop_smoke import ONLINE, PAGE, Host, command, page
 from protected_desktop_smoke import AMD_UNIT_DEVICE, ATTACHED, FORBIDDEN, NETWORK, TONE, UNIT_DEVICE, USB, sound
 from qemu_desktop_sleep_smoke import AWAKE, DESKTOP, WOKEN, Sleeper, check_cores
@@ -463,72 +464,76 @@ def say(desktop, phrase, purpose, result, tpm=False):
     desktop.wait(f"WOLFOS_VAULT purpose={purpose} result={result} tpm={int(tpm)}\r\n", start)
 
 
-def digits(groups):
-    """The digits of groups of six shapes each, for every way in which all
-    groups are multiples of eleven as the recovery key's are (ADR-0528)."""
-    found = []
-
-    def go(at, known, used):
-        if at == len(groups):
-            found.append("".join(known[shape] for group in groups for shape in group))
-            return
-
-        def fill(place, known, used):
-            if place == 6:
-                value = int("".join(known[shape] for shape in groups[at]))
-                if value % 11 == 0 and value <= 0xFFFF * 11:
-                    go(at + 1, known, used)
-                return
-            shape = groups[at][place]
-            if shape in known:
-                return fill(place + 1, known, used)
-            for digit in "0123456789":
-                if digit not in used:
-                    fill(place + 1, known | {shape: digit}, used | {digit})
-
-        fill(0, known, used)
-
-    go(0, {}, frozenset())
-    return found
+# `kernel/src/lock_screen.rs`: the room in the card for a line of the recovery
+# key, its letters, and how much further down the next line is.
+CARD, EM, NEXT = 416, 250, 37
 
 
-def shapes(picture):
-    """The recovery key's line, 48 characters of 12x20 pixels in groups of
-    six: what each looks like."""
+def read_key(picture: bytes) -> str:
+    """The recovery key on a screen: eight groups of six digits, four to a
+    line, each a multiple of eleven (ADR-0528). Its letters are drawn here once
+    more, from the kernel's own source, and all are to be on the screen."""
     _, size, _, pixels = picture.split(b"\n", 3)
     width, height = map(int, size.split())
-    bright = lambda x, y: pixels[3 * (y * width + x)] > 0x80
-    cell, line = 12, 660
-    left = (width - line) // 2
-    top = next(y for y in range(height // 4, height - 20)
-               if all(any(bright(left + n * cell + x, y + dy) for x in range(cell) for dy in range(16)) == (n % 7 != 6) for n in range(55))
-               and any(bright(x, y) for x in range(left, left + line)))
-    cells = [bytes(bright(left + n * cell + x, top + y) for y in range(16) for x in range(cell)) for n in range(55)]
-    return [cells[at:at + 6] for at in range(0, 55, 7)]
+    left = (width - CARD) // 2
+
+    def dots(texts):
+        """Of each text the pixels that its letters have a part in."""
+        empty, *drawn = look.lines(CARD, EM, ["", *texts])
+        return [[(at // 3 % CARD, at // 3 // CARD, one[at:at + 3]) for at in range(0, len(empty), 3) if one[at:at + 3] != empty[at:at + 3]]
+                for one in drawn]
+
+    def apart(some, y):
+        """How many of them are others there. A little of what is behind the
+        card is seen through it."""
+        count = 0
+        for x, down, colour in some:
+            at = 3 * ((y + down) * width + left + x)
+            count += any(abs(one - other) > 28 for one, other in zip(pixels[at:at + 3], colour))
+        return count
+
+    # A line of each digit alone, and the columns of each place in it.
+    alone = dots([" ".join([digit * 6] * 4) for digit in "0123456789"])
+    ones = sorted({x for x, *_ in alone[1]})
+    begins = [x for x in ones if x - 1 not in ones]
+    if len(begins) != 24:
+        raise ValueError("the ones of a line touch each other")
+    ends = [x for x in ones if x + 1 not in ones]
+    middles = [(first + last) / 2 for first, last in zip(begins, ends)]
+    half = (middles[1] - middles[0]) / 2
+    places = [[[dot for dot in line if abs(dot[0] - middle) < half] for line in alone] for middle in middles]
+    best = lambda place, y: min((apart(line, y), digit) for digit, line in enumerate(place))
+    # Both lines are there: the one with another below it is the first.
+    fit = lambda y: best(places[0], y)[0] + best(places[1], y)[0]
+    top = min(range(height // 4, height - NEXT - 40), key=lambda y: fit(y) + fit(y + NEXT))
+    found = []
+    for y in (top, top + NEXT):
+        line = "".join(str(best(place, y)[1]) for place in places)
+        found += [line[at:at + 6] for at in range(0, 24, 6)]
+        whole, = dots([" ".join(found[-4:])])
+        if apart(whole, y):
+            raise ValueError(f"{apart(whole, y)} pixels of the recovery key's line are others")
+    if any(int(group) % 11 or int(group) > 0xFFFF * 11 for group in found):
+        raise ValueError("the groups are not the recovery key's")
+    return " ".join(found)
 
 
 def recovery_key(desktop, root, phrase, tpm=False):
     """Have a recovery key made and read it from the screen, the only place
     where it is ever."""
-    path, seen = root / "key.ppm", []
+    path = root / "key.ppm"
     for _ in range(8):
         desktop.qmp.execute("input-send-event", events=[{"type": "rel", "data": {"axis": "y", "value": 100}}])
         time.sleep(.05)
-    for _ in range(4):
-        desktop.enter("vault recovery", "WOLFOS_DESKTOP_COMMAND name=vault")
-        say(desktop, phrase, "recovery", "right", tpm)
-        time.sleep(1)
-        desktop.qmp.execute("screendump", filename=str(path))
-        time.sleep(1)
-        seen += shapes(path.read_bytes())
-        found = digits(seen)
-        desktop.qmp.execute("send-key", keys=[{"type": "qcode", "data": "ret"}])
-        time.sleep(1)
-        # Often the rule of eleven fits several ways to read one key, and
-        # another key, with the same shapes, says which it is.
-        if len(found) == 1:
-            return " ".join(found[0][-48:][at:at + 6] for at in range(0, 48, 6))
-    raise ValueError("the recovery key could not be read from the screen")
+    desktop.enter("vault recovery", "WOLFOS_DESKTOP_COMMAND name=vault")
+    say(desktop, phrase, "recovery", "right", tpm)
+    time.sleep(1)
+    desktop.qmp.execute("screendump", filename=str(path))
+    time.sleep(1)
+    key = read_key(path.read_bytes())
+    desktop.qmp.execute("send-key", keys=[{"type": "qcode", "data": "ret"}])
+    time.sleep(1)
+    return key
 
 
 def passphrase(installed):
