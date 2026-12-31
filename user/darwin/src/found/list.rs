@@ -1,7 +1,7 @@
 //! `NSArray`, `NSSet`, `NSData`, what goes through them one by one, and files as
 //! bytes; and `CFArray` and `CFData`.
 
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use alloc::{collections::{BTreeMap, BTreeSet}, format, string::String, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
     ptr::null_mut,
@@ -81,11 +81,19 @@ keeps!(Places);
 struct Counts(RefCell<Vec<(usize, usize)>>);
 keeps!(Counts);
 
+/// From here on a stand-in is meant, if one is needed.
+macro_rules! through {
+    ($object:ident) => {
+        let stand_in = StandIn::new($object);
+        let $object = stand_in.object;
+    };
+}
+
 pub const CLASSES: &[Own] = &[
     Own { name: "NSArray", parent: "NSObject", keeps: keeping::<List>(), does: does! {
         "count" count; "objectAtIndex:" at; "objectAtIndexedSubscript:" at; "firstObject" first; "lastObject" last; "containsObject:" contains; "indexOfObject:" index_of;
         "indexOfObjectIdenticalTo:" index_of_same; "initWithObjects:count:" init_items; "initWithObjects:" init_these; "initWithArray:" init_list; "arrayByAddingObject:" with;
-        "arrayByAddingObjectsFromArray:" with_all; "isEqual:" is_equal; "isEqualToArray:" is_equal; "hash" count; "copyWithZone:" copy; "mutableCopyWithZone:" mutable_copy;
+        "arrayByAddingObjectsFromArray:" with_all; "isEqual:" is_equal; "isEqualToArray:" is_equal; "hash" how_many; "copyWithZone:" copy; "mutableCopyWithZone:" mutable_copy;
         "description" description; "countByEnumeratingWithState:objects:count:" go_through; "objectEnumerator" walk; "reverseObjectEnumerator" walk_back;
         "enumerateObjectsUsingBlock:" each; "enumerateObjectsWithOptions:usingBlock:" each_as; "makeObjectsPerformSelector:" tell; "makeObjectsPerformSelector:withObject:" tell;
         "componentsJoinedByString:" joined; "sortedArrayUsingSelector:" sorted; "sortedArrayUsingComparator:" sorted_by; "sortedArrayUsingDescriptors:" sorted_so; "sortedArrayUsingFunction:context:" sorted_with;
@@ -102,7 +110,7 @@ pub const CLASSES: &[Own] = &[
     }, class_does: does! { "arrayWithCapacity:" new; } },
     Own { name: "NSSet", parent: "NSObject", keeps: keeping::<List>(), does: does! {
         "count" count; "containsObject:" contains; "member:" member; "anyObject" first; "allObjects" all; "initWithObjects:count:" set_init_items; "initWithArray:" set_init_list;
-        "initWithSet:" set_init_list; "initWithObjects:" set_init_these; "isEqual:" set_equal; "isEqualToSet:" set_equal; "hash" count; "copyWithZone:" copy; "mutableCopyWithZone:" set_mutable_copy;
+        "initWithSet:" set_init_list; "initWithObjects:" set_init_these; "isEqual:" set_equal; "isEqualToSet:" set_equal; "hash" how_many; "copyWithZone:" copy; "mutableCopyWithZone:" set_mutable_copy;
         "description" set_description; "countByEnumeratingWithState:objects:count:" go_through; "objectEnumerator" walk; "enumerateObjectsUsingBlock:" set_each;
         "makeObjectsPerformSelector:" tell; "makeObjectsPerformSelector:withObject:" tell; "isSubsetOfSet:" is_part; "setByAddingObject:" set_with; "setByAddingObjectsFromSet:" set_with_all; "setByAddingObjectsFromArray:" set_with_all; "objectsPassingTest:" set_passing; "intersectsSet:" meets;
     }, class_does: does! {
@@ -115,7 +123,7 @@ pub const CLASSES: &[Own] = &[
     Own { name: "NSOrderedSet", parent: "NSObject", keeps: keeping::<List>(), does: does! {
         "count" count; "objectAtIndex:" at; "objectAtIndexedSubscript:" at; "firstObject" first; "lastObject" last; "containsObject:" contains; "indexOfObject:" index_of; "initWithObjects:count:" set_init_items;
         "initWithObjects:" set_init_these; "initWithObject:" ordered_init; "initWithArray:" set_init_list; "initWithSet:" set_init_list; "initWithOrderedSet:" set_init_list; "initWithArray:copyItems:" ordered_init_copies;
-        "array" all; "set" ordered_set; "isEqual:" ordered_equal; "isEqualToOrderedSet:" ordered_equal; "hash" count; "copyWithZone:" ordered_copy; "mutableCopyWithZone:" ordered_mutable_copy; "description" set_description;
+        "array" all; "set" ordered_set; "isEqual:" ordered_equal; "isEqualToOrderedSet:" ordered_equal; "hash" how_many; "copyWithZone:" ordered_copy; "mutableCopyWithZone:" ordered_mutable_copy; "description" set_description;
         "countByEnumeratingWithState:objects:count:" go_through; "objectEnumerator" walk; "reverseObjectEnumerator" walk_back; "enumerateObjectsUsingBlock:" each; "enumerateObjectsWithOptions:usingBlock:" each_as;
         "indexOfObjectPassingTest:" index_passing; "objectsAtIndexes:" at_places; "getObjects:range:" give; "sortedArrayUsingComparator:" sorted_by; "sortedArrayUsingDescriptors:" sorted_so; "valueForKey:" values;
         "isSubsetOfSet:" is_part; "isSubsetOfOrderedSet:" is_part; "intersectsSet:" meets; "intersectsOrderedSet:" meets; "reversedOrderedSet" ordered_back;
@@ -167,7 +175,7 @@ pub fn items(object: Id) -> Vec<Id> {
         return Vec::new();
     }
     let (is_list, is_set) = (is(object, "NSArray") || is(object, "NSOrderedSet"), is(object, "NSSet"));
-    if (is_list || is_set) && objc::answers_itself(object, sel!("count"), count as *const ()) {
+    if (is_list || is_set) && is_own(object) {
         // The program's own kind of list, or of set.
         let count = send!(object, "count"; usize);
         if is_list {
@@ -267,14 +275,29 @@ extern "C" fn init_these_words(object: Id, _: Sel, first: Id, words: *mut crate:
 extern "C" fn count(object: Id, _: Sel) -> usize {
     kept::<List>(object).items.borrow().len()
 }
+/// As many as it says it has, whoever keeps them.
+extern "C" fn how_many(object: Id, _: Sel) -> usize {
+    send!(object, "count"; usize)
+}
 extern "C" fn at(object: Id, name: Sel, at: usize) -> Id {
+    if name == sel!("objectAtIndexedSubscript:") && is_own(object) {
+        return send!(object, "objectAtIndex:", at);
+    }
     let found = kept::<List>(object).items.borrow().get(at).copied();
     found.unwrap_or_else(|| out_of_bounds(object, name, at, count(object, name)))
 }
 extern "C" fn first(object: Id, _: Sel) -> Id {
+    if is_own(object) && !is(object, "NSSet") {
+        let count = how_many(object, core::ptr::null());
+        return if count == 0 { null_mut() } else { send!(object, "objectAtIndex:", 0usize) };
+    }
     items(object).first().copied().unwrap_or(null_mut())
 }
 extern "C" fn last(object: Id, _: Sel) -> Id {
+    if is_own(object) && !is(object, "NSSet") {
+        let count = how_many(object, core::ptr::null());
+        return if count == 0 { null_mut() } else { send!(object, "objectAtIndex:", count - 1) };
+    }
     items(object).last().copied().unwrap_or(null_mut())
 }
 /// How many a set has before it is worth to note them by what their `hash` says.
@@ -285,7 +308,11 @@ fn known(object: Id, item: Id) -> Option<Id> {
     if item.is_null() {
         return None;
     }
-    let is_own = objc::answers_itself(object, sel!("count"), count as *const ());
+    let is_own = is_own(object);
+    if is_own && objc::answers_itself(object, sel!("member:"), member as *const ()) {
+        let found = send!(object, "member:", item);
+        return (!found.is_null()).then_some(found);
+    }
     if is_own || list.plain.get() || list.items.borrow().len() <= FEW || !(is(object, "NSSet") || is(object, "NSOrderedSet")) {
         let same = |one: &Id| *one == item || !list.plain.get() && alike(*one, item);
         return items(object).into_iter().find(same);
@@ -301,10 +328,11 @@ fn known(object: Id, item: Id) -> Option<Id> {
     near.into_iter().find(|&one| alike(one, item))
 }
 fn place(object: Id, item: Id) -> Option<usize> {
-    let found = known(object, item)?;
-    if objc::answers_itself(object, sel!("count"), count as *const ()) {
-        return items(object).into_iter().position(|one| one == found);
+    if is_own(object) {
+        // It may make each anew when it is asked.
+        return items(object).into_iter().position(|one| !item.is_null() && (one == item || alike(one, item)));
     }
+    let found = known(object, item)?;
     kept::<List>(object).items.borrow().iter().position(|&one| one == found)
 }
 pub extern "C" fn contains(object: Id, _: Sel, item: Id) -> bool {
@@ -406,8 +434,18 @@ pub fn go_on(state: *mut u8, room: *mut Id, most: usize, all: &[Id], changed: *c
 }
 pub static UNCHANGED: usize = 0;
 extern "C" fn go_through(object: Id, _: Sel, state: *mut u8, room: *mut Id, most: usize) -> usize {
-    if objc::answers_itself(object, sel!("count"), count as *const ()) {
-        return go_on(state, room, most, &items(object), &raw const UNCHANGED);
+    if is_own(object) {
+        if is(object, "NSSet") {
+            return go_on(state, room, most, &items(object), &raw const UNCHANGED);
+        }
+        // Only those that are given out now are asked for.
+        let from = get(state.cast::<State>()).at;
+        let count = how_many(object, core::ptr::null()).saturating_sub(from).min(most);
+        for n in 0..count {
+            put(room.wrapping_add(n), send!(object, "objectAtIndex:", from + n));
+        }
+        put(state.cast(), State { at: from + count, items: room, changed: &raw const UNCHANGED, ..get(state.cast()) });
+        return count;
     }
     let kept = kept::<List>(object);
     go_on(state, room, most, &kept.items.borrow(), kept.changed.as_ptr())
@@ -487,7 +525,7 @@ extern "C" fn joined(object: Id, _: Sel, by: Id) -> Id {
 }
 extern "C" fn values(object: Id, _: Sel, key: Id) -> Id {
     if text::shown(key) == "@count" {
-        return super::number::unsigned(count(object, core::ptr::null()) as u64);
+        return super::number::unsigned(how_many(object, core::ptr::null()) as u64);
     }
     let nothing = super::number::nothing();
     let all: Vec<Id> = items(object).into_iter().map(|item| send!(item, "valueForKey:", key)).map(|value| if value.is_null() { nothing } else { value }).collect();
@@ -526,21 +564,75 @@ extern "C" fn sorted_so(object: Id, _: Sel, by: Id) -> Id {
     make(&all)
 }
 extern "C" fn sort_so(object: Id, _: Sel, by: Id) {
+    through!(object);
     let mut all = items(object);
     super::files::sort(&mut all, by);
     reorder(object, all);
 }
 extern "C" fn sort(object: Id, _: Sel, name: Sel) {
+    through!(object);
     reorder(object, in_order(items(object), by_name(name)));
 }
 extern "C" fn sort_by(object: Id, _: Sel, what: Id) {
+    through!(object);
     reorder(object, in_order(items(object), by_block(what)));
 }
 extern "C" fn sort_with(object: Id, _: Sel, what: Compare, with: *mut u8) {
+    through!(object);
     reorder(object, in_order(items(object), |a, b| what(a, b, with)));
 }
 
 // Changing.
+
+/// Whether this is of the program's own kind of list or set, which keeps what is in it itself.
+fn is_own(object: Id) -> bool {
+    objc::answers_itself(object, sel!("count"), count as *const ())
+}
+/// What stands in for a list or a set of the program's own kind while it is changed: a
+/// plain one with the same in it. What came of it is told to the program's own by the
+/// few messages that every such class has.
+struct StandIn {
+    object: Id,
+    /// The program's own, and what was in it.
+    own: Option<(Id, Vec<Id>)>,
+}
+impl StandIn {
+    fn new(object: Id) -> Self {
+        if !is_own(object) {
+            return Self { object, own: None };
+        }
+        let before = items(object);
+        let class = if is(object, "NSSet") { "NSMutableSet" } else if is(object, "NSOrderedSet") { "NSMutableOrderedSet" } else { "NSMutableArray" };
+        Self { object: filled(class, &before), own: Some((object, before)) }
+    }
+}
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        let Some((own, before)) = self.own.take() else { return };
+        let after = items(self.object);
+        if is(own, "NSSet") {
+            let (old, new): (BTreeSet<Id>, BTreeSet<Id>) = (before.into_iter().collect(), after.into_iter().collect());
+            old.difference(&new).for_each(|&one| send!(own, "removeObject:", one; ()));
+            new.difference(&old).for_each(|&one| send!(own, "addObject:", one; ()));
+        } else {
+            let same = before.iter().zip(&after).take_while(|(a, b)| a == b).count();
+            let (old, new) = (&before[same..], &after[same..]);
+            let end = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
+            let (old, new) = (&old[..old.len() - end], &new[..new.len() - end]);
+            for n in (new.len()..old.len()).rev() {
+                send!(own, "removeObjectAtIndex:", same + n; ());
+            }
+            for (n, &one) in new.iter().enumerate() {
+                if n >= old.len() {
+                    send!(own, "insertObject:atIndex:", one, same + n; ());
+                } else if old[n] != one {
+                    send!(own, "replaceObjectAtIndex:withObject:", same + n, one; ());
+                }
+            }
+        }
+        objc::release(self.object);
+    }
+}
 
 /// One more, or one fewer, where they are noted by their `hash`.
 fn note(list: &List, item: Id) {
@@ -564,6 +656,7 @@ fn touch(list: &List) {
     list.changed.set(list.changed.get() + 1);
 }
 extern "C" fn add(object: Id, name: Sel, item: Id) {
+    through!(object);
     insert(object, name, item, count(object, name));
 }
 extern "C" fn insert(object: Id, name: Sel, item: Id, at: usize) {
@@ -598,36 +691,46 @@ extern "C" fn remove_at(object: Id, name: Sel, at: usize) {
     }
     take(object, at);
 }
-extern "C" fn remove(object: Id, _: Sel, item: Id) {
+extern "C" fn remove(object: Id, name: Sel, item: Id) {
+    if is_own(object) && !is(object, "NSSet") {
+        through!(object);
+        return remove(object, name, item);
+    }
     while let Some(at) = place(object, item) {
         take(object, at);
     }
 }
 extern "C" fn remove_same(object: Id, name: Sel, item: Id) {
+    through!(object);
     while let at @ 0..NOT_FOUND = index_of_same(object, name, item) {
         take(object, at);
     }
 }
 extern "C" fn remove_last(object: Id, name: Sel) {
+    through!(object);
     remove_at(object, name, count(object, name).wrapping_sub(1));
 }
 extern "C" fn remove_all(object: Id, name: Sel) {
+    through!(object);
     while let more @ 1.. = count(object, name) {
         take(object, more - 1);
     }
 }
 extern "C" fn remove_range(object: Id, name: Sel, range: Range) {
+    through!(object);
     part(object, name, range);
     for at in range.all().rev() {
         take(object, at);
     }
 }
 extern "C" fn remove_these(object: Id, name: Sel, other: Id) {
+    through!(object);
     for item in items(other) {
         remove(object, name, item);
     }
 }
 extern "C" fn remove_places(object: Id, name: Sel, places: Id) {
+    through!(object);
     for at in places_of(places).iter().rev() {
         remove_at(object, name, at);
     }
@@ -645,14 +748,17 @@ extern "C" fn replace(object: Id, name: Sel, at: usize, item: Id) {
     take(object, at + 1);
 }
 extern "C" fn set_at(object: Id, name: Sel, item: Id, at: usize) {
+    through!(object);
     if at == count(object, name) { insert(object, name, item, at) } else { replace(object, name, at, item) }
 }
 extern "C" fn add_all(object: Id, name: Sel, other: Id) {
+    through!(object);
     for item in items(other) {
         add(object, name, item);
     }
 }
 extern "C" fn set_list(object: Id, name: Sel, other: Id) {
+    through!(object);
     let all = items(other);
     for &item in &all {
         objc::retain(item);
@@ -661,6 +767,7 @@ extern "C" fn set_list(object: Id, name: Sel, other: Id) {
     reorder(object, all);
 }
 extern "C" fn exchange(object: Id, name: Sel, a: usize, b: usize) {
+    through!(object);
     let count = count(object, name);
     if a.max(b) >= count {
         out_of_bounds(object, name, a.max(b), count);
@@ -718,7 +825,7 @@ extern "C" fn meets(object: Id, name: Sel, other: Id) -> bool {
     items(object).into_iter().any(|item| contains(other, name, item))
 }
 extern "C" fn set_equal(object: Id, name: Sel, other: Id) -> bool {
-    is(other, "NSSet") && count(object, name) == count(other, name) && is_part(object, name, other)
+    is(other, "NSSet") && how_many(object, name) == how_many(other, name) && is_part(object, name, other)
 }
 extern "C" fn set_add(object: Id, name: Sel, item: Id) {
     if known(object, item).is_none() {
@@ -726,11 +833,13 @@ extern "C" fn set_add(object: Id, name: Sel, item: Id) {
     }
 }
 extern "C" fn set_add_all(object: Id, name: Sel, other: Id) {
+    through!(object);
     for item in items(other) {
         set_add(object, name, item);
     }
 }
 extern "C" fn set_keep(object: Id, name: Sel, other: Id) {
+    through!(object);
     for item in items(object) {
         if !contains(other, name, item) {
             remove(object, name, item);
@@ -784,9 +893,11 @@ extern "C" fn ordered_replace(object: Id, name: Sel, at: usize, item: Id) {
     }
 }
 extern "C" fn ordered_set_at(object: Id, name: Sel, item: Id, at: usize) {
+    through!(object);
     if at == count(object, name) { set_add(object, name, item) } else { ordered_replace(object, name, at, item) }
 }
 extern "C" fn ordered_move(object: Id, name: Sel, places: Id, to: usize) {
+    through!(object);
     let mut all = items(object);
     let from: Vec<usize> = places_of(places).iter().collect();
     if let Some(&far) = from.last().filter(|&&far| far >= all.len()) {
@@ -1262,6 +1373,7 @@ extern "C" fn cf_at(object: Id, at: isize) -> Id {
     send!(object, "objectAtIndex:", at as usize)
 }
 extern "C" fn cf_add(object: Id, item: Id) {
+    through!(object);
     let kept = kept::<List>(object);
     if !kept.plain.get() {
         objc::retain(item);
@@ -1276,6 +1388,7 @@ extern "C" fn cf_add_all(object: Id, other: Id, range: Range) {
     }
 }
 extern "C" fn cf_replace(object: Id, range: Range, at: *const Id, count: isize) {
+    through!(object);
     let kept = kept::<List>(object);
     let there = kept.items.borrow().len();
     if range.end() > there {
@@ -1301,6 +1414,7 @@ extern "C" fn cf_insert(object: Id, at: isize, item: Id) {
     cf_replace(object, Range { at: at as usize, count: 0 }, &raw const item, 1);
 }
 extern "C" fn cf_set(object: Id, at: isize, item: Id) {
+    through!(object);
     let at = at as usize;
     let is_new = at == kept::<List>(object).items.borrow().len();
     cf_replace(object, Range { at, count: usize::from(!is_new) }, &raw const item, 1);
@@ -1317,6 +1431,7 @@ extern "C" fn cf_search(object: Id, range: Range, item: Id, order: Order, with: 
     (range.at + all.partition_point(|&one| order(one, item, with) < 0)) as isize
 }
 extern "C" fn cf_sort(object: Id, range: Range, order: Order, with: *mut u8) {
+    through!(object);
     let mut all = part(object, core::ptr::null(), range);
     all.sort_by(|&a, &b| order(a, b, with).cmp(&0));
     let kept = kept::<List>(object);

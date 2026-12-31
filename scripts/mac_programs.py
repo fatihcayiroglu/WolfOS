@@ -190,6 +190,7 @@ def main() -> int:
         build(out, "tasks", "tasks.m", "10.15")
         build(out, "queues", "queues.m", "10.15")
         build(out, "reads", "reads.m", "10.15")
+        build(out, "own", "own.m", "10.15")
         build(out, "windows", "windows.m", "10.15")
         build_old(out)
         build_brought(out)
