@@ -373,6 +373,15 @@ pub fn prepare_bsp(hhdm: u64, bsp_id: u32, entries: &[&Entry], cpus: &[&MpInfo])
     true
 }
 
+/// The boot CPU's local interrupt entries LINT0 and LINT1 as the firmware
+/// left them (Intel SDM, the local vector table at 0x350 and 0x360), once
+/// the local APIC is reachable here. Only read.
+pub fn local_interrupts() -> Option<(u32, u32)> {
+    const LINT0: usize = 0x350;
+    const LINT1: usize = 0x360;
+    (PREPARED.load(Ordering::Acquire) && BASE.load(Ordering::Acquire) != 0).then(|| (read(LINT0), read(LINT1)))
+}
+
 /// How many CPUs the bootloader reported, the BSP included: 1 until
 /// `prepare_bsp` succeeds.
 pub fn present() -> usize {

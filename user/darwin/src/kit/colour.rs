@@ -107,7 +107,7 @@ pub const CLASSES: &[Own] = &[
         "genericGamma22GrayColorSpace" space;
     } },
     Own { name: "NSImage", parent: "NSObject", keeps: keeping::<Picture>(), does: does! {
-        "initWithSize:" image_sized; "initWithData:" image_data; "initWithContentsOfFile:" image_file; "initByReferencingFile:" image_file; "initWithCGImage:size:" image_cg; "size" image_size; "setSize:" image_set_size;
+        "setCacheMode:" image_no_cache; "initWithSize:" image_sized; "initWithData:" image_data; "initWithContentsOfFile:" image_file; "initByReferencingFile:" image_file; "initWithCGImage:size:" image_cg; "size" image_size; "setSize:" image_set_size;
         "addRepresentation:" image_add; "representations" image_parts; "lockFocus" image_lock; "lockFocusFlipped:" image_lock_flipped; "unlockFocus" image_unlock; "isValid" image_is_valid; "setTemplate:" image_set_mask; "isTemplate" image_is_mask;
         "drawInRect:" image_draw; "drawInRect:fromRect:operation:fraction:" image_draw_part; "drawInRect:fromRect:operation:fraction:respectFlipped:hints:" image_draw_part_too;
         "drawAtPoint:fromRect:operation:fraction:" image_draw_at; "setName:" image_set_name; "name" image_name; "CGImageForProposedRect:context:hints:" image_as_cg; "copyWithZone:" image_copy;
@@ -482,6 +482,8 @@ fn pixels(object: Id) -> Option<Rc<Canvas>> {
     let own = it.canvas.borrow().clone();
     own.or_else(|| it.parts.borrow().iter().filter_map(|&one| pixels(one)).max_by_key(|one| one.width))
 }
+/// None is drawn ahead.
+extern "C" fn image_no_cache(_: Id, _: Sel, _: usize) {}
 extern "C" fn image_sized(object: Id, _: Sel, size: Size) -> Id {
     picture(object).size.set(size);
     object

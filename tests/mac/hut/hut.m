@@ -132,6 +132,8 @@ static void archives(void)
 }
 @end
 @implementation Room
+/* That goes back to no `init`. */
+- (id)init { return [super initWithWindowNibName:@"Room"]; }
 - (void)windowDidLoad { loaded++; MUST(text && shut); }
 - (void)windowWillClose:(id)about { (void)about; closed++; }
 @end
@@ -142,6 +144,7 @@ static void archives(void)
 @property(assign) NSTextField *jars;
 @end
 @implementation Shelf
+- (id)init { return [super initWithNibName:nil bundle:nil]; }
 @synthesize jars;
 - (void)viewDidLoad { loaded++; }
 @end
@@ -212,7 +215,7 @@ static void archives(void)
     [press performSelector:@selector(performClick:) withObject:nil];
     MUST(lit == 1 && SAME([said stringValue], @"the fire is lit"));
     /* A window and a view that are made when they are asked for. */
-    room = [[Room alloc] initWithWindowNibName:@"Room"];
+    room = [[Room alloc] init];
     MUST(![room isWindowLoaded] && SAME([[room window] title], @"Room") && room->loaded == 1 && [room isWindowLoaded]);
     [[[room window] contentView] layoutSubtreeIfNeeded];
     NSRect r = [room->shut frame];
@@ -221,7 +224,7 @@ static void archives(void)
     MUST([[room window] isVisible] || ALONE);
     [room->shut performSelector:@selector(performClick:) withObject:nil];
     MUST(![[room window] isVisible] && room->closed == 1);
-    shelf = [[Shelf alloc] initWithNibName:nil bundle:nil];
+    shelf = [[Shelf alloc] init];
     MUST([[shelf view] frame].size.width == 180 && shelf->loaded == 1 && SAME([shelf.jars stringValue], @"three jars"));
     NSArray *all = nil;
     NSNib *again = [[[NSNib alloc] initWithNibNamed:@"Shelf" bundle:nil] autorelease];

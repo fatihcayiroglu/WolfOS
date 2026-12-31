@@ -329,6 +329,94 @@ static void painting(void)
     [NSGraphicsContext setCurrentContext:nil];
     CFRelease(to);
 }
+/* What a published program was found to rely on. */
+@interface Cave : NSObject
+- (int)holes;
+@end
+@interface Burrow : Cave
+@end
+@implementation Cave
+/* One that is only spoken of: its objects are another class'. */
++ (id)allocWithZone:(void *)zone { return self == [Cave class] ? [Burrow allocWithZone:zone] : [super allocWithZone:zone]; }
+- (int)holes { return 0; }
+@end
+@implementation Burrow
+- (int)holes { return 2; }
+@end
+@interface Pack : NSObject
+@end
+@implementation Pack
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)view { (void)view; return 4; }
+- (id)tableView:(NSTableView *)view objectValueForTableColumn:(NSTableColumn *)column row:(NSInteger)row
+{
+    (void)view, (void)column;
+    return @[@"Akela", @"Bagheera", @"Baloo", @"Kaa"][(NSUInteger)row];
+}
+@end
+static void press(NSView *view, NSString *key)
+{
+    [view keyDown:[NSEvent keyEventWithType:10 location:(NSPoint){0, 0} modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:key charactersIgnoringModifiers:key isARepeat:NO keyCode:0]];
+}
+static void habits(void)
+{
+    MUST([[[Cave alloc] init] holes] == 2 && [[Cave new] holes] == 2 && [[[Cave allocWithZone:NULL] init] holes] == 2);
+    /* These have no order, but are alike or not. */
+    id a = [NSObject new], b = [NSObject new];
+    MUST([a isEqualTo:a] && ![a isEqualTo:b] && [a isNotEqualTo:b]);
+    /* There is nothing that collects: it stays the program's. */
+    NSObject *pool = [objc_getClass("NSAutoreleasePool") new];
+    CFTypeRef table = CFMakeCollectable(CFDictionaryCreateMutable(NULL, 0, NULL, NULL));
+    [pool release];
+    MUST(CFGetRetainCount(table) == 1);
+    CFRelease(table);
+    NSMutableCharacterSet *set = [NSMutableCharacterSet characterSetWithRange:NSMakeRange('a', 3)];
+    [set addCharactersInRange:NSMakeRange('x', 2)];
+    MUST([set characterIsMember:'b'] && [set characterIsMember:'y'] && ![set characterIsMember:'z']);
+    set = [NSMutableCharacterSet alphanumericCharacterSet];
+    [set addCharactersInString:@"_"];
+    MUST([set characterIsMember:'_'] && ![[NSCharacterSet alphanumericCharacterSet] characterIsMember:'_']);
+
+    NSFont *font = [NSFont systemFontOfSize:12];
+    MUST([font coveredCharacterSet] == [font coveredCharacterSet]);
+    if (!ALONE)
+        MUST([[font coveredCharacterSet] characterIsMember:'W'] && ![[font coveredCharacterSet] characterIsMember:0xe123]);
+    MUST([font advancementForGlyph:40].width > 0);
+    CGContextRef to = CGBitmapContextCreate(pixels, 32, 32, 8, 128, NULL, 0x2002);
+    for (int flipped = 0; flipped < 2; flipped++) {
+        [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithGraphicsPort:to flipped:flipped]];
+        [font set];
+        MUST(CGContextGetTextMatrix(to).d == (flipped ? -1 : 1));
+    }
+    [NSGraphicsContext setCurrentContext:nil];
+    CFRelease(to);
+
+    /* One of the two is made longer: it stays so, and the other has the rest. */
+    NSSplitView *split = [[NSSplitView alloc] initWithFrame:NSMakeRect(0, 0, 100, 206)];
+    NSView *flat = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 100, 0)], *rest = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 100, 206)];
+    [split addSubview:rest];
+    [split addSubview:flat];
+    MUST([rest frame].size.height > 190);
+    [flat setFrame:NSMakeRect(0, 0, 100, 73)];
+    [split viewWillDraw];
+    MUST([flat frame].size.height == 73 && [rest frame].size.height == 127 && [flat frame].origin.y == 133);
+
+    NSButtonCell *cell = [[NSButtonCell alloc] initTextCell:@"Howl"];
+    [cell setBackgroundStyle:1];
+    MUST([cell backgroundStyle] == 1 && [cell titleRectForBounds:NSMakeRect(1, 2, 3, 4)].size.width == 3);
+
+    NSTableView *list = [[NSTableView alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];
+    [list addTableColumn:[[NSTableColumn alloc] initWithIdentifier:@"name"]];
+    [list setDataSource:[Pack new]];
+    [list reloadData];
+    press(list, @"k");
+    MUST([list selectedRow] == 3);
+    usleep(1100000);
+    press(list, @"b");
+    MUST([list selectedRow] == 1);
+    press(list, @"a");
+    press(list, @"l");
+    MUST([list selectedRow] == 2);
+}
 /* Who puts something on a clipboard only when it is wanted. */
 @interface Giver : NSObject { @public int asked; }
 @end
@@ -563,6 +651,7 @@ int main(int count, const char *const *words)
     taking_back();
     working();
     painting();
+    habits();
     clipboards();
     [pool release];
     return NSApplicationMain(count, words);

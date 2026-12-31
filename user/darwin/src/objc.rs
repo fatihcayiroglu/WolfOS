@@ -448,6 +448,9 @@ fn told(words: *const usize) -> (usize, Id, Sel) {
 /// memory, 3 and 4 it was taken (`found::invoke`).
 extern "C" fn other_target(words: *mut usize) -> i32 {
     let (at, object, name) = told(words);
+    if let Some(class) = class_name(class_of(object)).strip_prefix(GONE).filter(|_| stays()) {
+        crate::found::raise("NSInternalInconsistencyException", &format!("*** -[{class} {}]: message sent to deallocated instance {object:p}", shown(name)));
+    }
     if name == sel!("forwardingTargetForSelector:") {
         return 0;
     }
@@ -948,9 +951,34 @@ pub extern "C" fn plain_autorelease(object: Id, _: Sel) -> Id {
 }
 /// `[NSObject dealloc]`
 pub extern "C" fn plain_dealloc(object: Id, _: Sel) {
+    let class = class_of(object);
     destruct(object);
-    memory::free(object.wrapping_sub(BEFORE));
+    if !stays() {
+        return memory::free(object.wrapping_sub(BEFORE));
+    }
+    let name = format!("{GONE}{}", class_name(class));
+    let gone = ABSENT.take().get(&name).copied();
+    let gone = gone.unwrap_or_else(|| {
+        let new = make(null_mut(), name.as_bytes(), None) as usize;
+        ABSENT.take().insert(name, new);
+        new
+    });
+    put(object.cast(), gone);
 }
+/// `NSZombieEnabled`: who looks for an error in a program has what is let go of stay, so
+/// that a message to it says what it was.
+fn stays() -> bool {
+    static ASKED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    match ASKED.load(Relaxed) {
+        0 => {
+            let is = matches!(crate::process::variable(b"NSZombieEnabled").map(|it| it.first()), Some(Some(b'Y' | b'y' | b'1')));
+            ASKED.store(1 + u8::from(is), Relaxed);
+            is
+        }
+        known => known == 2,
+    }
+}
+const GONE: &str = "_NSZombie_";
 extern "C" fn destruct(object: Id) -> Id {
     let mut class = class_of(object);
     while !class.is_null() {
@@ -1030,6 +1058,9 @@ extern "C" fn retain_block(block: Id) -> Id {
 }
 extern "C" fn alloc(class: Id) -> Id {
     if class.is_null() { class } else { send!(class, "alloc") }
+}
+extern "C" fn alloc_in(class: Id) -> Id {
+    if class.is_null() { class } else { send!(class, "allocWithZone:", null_mut::<u8>()) }
 }
 extern "C" fn alloc_init(class: Id) -> Id {
     send!(alloc(class), "init")
@@ -1298,6 +1329,7 @@ pub fn nobody_takes(object: Id) {
         what(object);
     }
     say(&format!("nobody took what the program threw: {}", crate::found::described(object)));
+    crate::unwind::who_threw().into_iter().for_each(crate::signal::say_from);
 }
 
 // What a program asks the runtime.
@@ -1674,6 +1706,29 @@ pub fn new_class(parent: *mut Class, name: &str) -> *mut Class {
     register_pair(class);
     class
 }
+/// Classes that programs name but which are not here, each with its name.
+static ABSENT: Shared<BTreeMap<String, usize>> = Shared::new(BTreeMap::new());
+/// Something in the place of such a class, so that a program that names it runs until it
+/// needs it: none can be made. Nobody finds it by its name.
+pub fn absent(name: &str) -> *mut Class {
+    if let Some(&there) = ABSENT.take().get(name) {
+        return there as *mut Class;
+    }
+    extern "C" fn none(class: *mut Class, _: Sel) -> Id {
+        let mut at = class;
+        while !at.is_null() && !ABSENT.take().values().any(|&there| there == at as usize) {
+            at = get(at).parent;
+        }
+        let name = if at.is_null() { class } else { at };
+        crate::found::raise("NSObjectInaccessibleException", &format!("the class {} is not there", class_name(name)))
+    }
+    let new = make(class("NSObject"), name.as_bytes(), None);
+    for way in ["alloc", "allocWithZone:", "new"] {
+        put_methods(get(new).meta, new_method(self::name(way.as_bytes()), none as *const (), c_text("@@:")), true);
+    }
+    ABSENT.take().insert(name.into(), new as usize);
+    new
+}
 pub fn add(class: *mut Class, name: Sel, does: Imp, types: &'static str) {
     put_methods(class, new_method(name, does, c_text(types)), true);
     forget_found();
@@ -1716,7 +1771,8 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_objc_retainAutorelease" | "_objc_retainAutoreleaseReturnValue" => retain_autorelease as *const (),
         "_objc_storeStrong" => store_strong as *const (),
         "_objc_retainBlock" => retain_block as *const (),
-        "_objc_alloc" | "_objc_allocWithZone" => alloc as *const (),
+        "_objc_alloc" => alloc as *const (),
+        "_objc_allocWithZone" => alloc_in as *const (),
         "_objc_alloc_init" => alloc_init as *const (),
         "_objc_opt_new" => opt_new as *const (),
         "_objc_opt_self" => opt_self as *const (),

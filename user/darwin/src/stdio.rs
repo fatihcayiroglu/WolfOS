@@ -509,6 +509,10 @@ open!(dprintf vdprintf 2 "rdx");
 open!(sprintf vsprintf 2 "rdx");
 open!(snprintf vsnprintf 3 "rcx");
 open!(asprintf vasprintf 2 "rdx");
+open!(warn vwarn 1 "rsi");
+open!(warnx vwarnx 1 "rsi");
+open!(err verr 2 "rdx");
+open!(errx verrx 2 "rdx");
 open!(sprintf_checked vsprintf_checked 4 "r8");
 open!(snprintf_checked vsnprintf_checked 5 "r9");
 open!(sscanf vsscanf 2 "rdx");
@@ -531,6 +535,35 @@ pub extern "C" fn vfprintf(stream: *const Stream, form: *const u8, with: *mut Re
         Some(out) if say(stream, &out) == 0 => out.len() as i32,
         _ => END,
     }
+}
+/// What went wrong, with the program's name before it and what `errno` says behind it.
+fn tell_wrong(form: *const u8, with: *mut Rest, errno: Option<i32>) {
+    let mut out = [text(crate::process::getprogname()), b": "].concat();
+    if !form.is_null() {
+        out.extend(made(form, with).unwrap_or_default());
+    }
+    if let Some(errno) = errno {
+        if !form.is_null() {
+            out.extend(b": ");
+        }
+        out.extend(text(crate::string::strerror(errno)));
+    }
+    out.push(b'\n');
+    let _ = crate::sys::write_all(2, &out);
+}
+pub extern "C" fn vwarn(form: *const u8, with: *mut Rest) {
+    tell_wrong(form, with, Some(crate::thread::me().errno.get()));
+}
+pub extern "C" fn vwarnx(form: *const u8, with: *mut Rest) {
+    tell_wrong(form, with, None);
+}
+pub extern "C" fn verr(status: i32, form: *const u8, with: *mut Rest) -> ! {
+    vwarn(form, with);
+    crate::process::exit(status)
+}
+pub extern "C" fn verrx(status: i32, form: *const u8, with: *mut Rest) -> ! {
+    vwarnx(form, with);
+    crate::process::exit(status)
 }
 pub extern "C" fn vprintf(form: *const u8, with: *mut Rest) -> i32 {
     vfprintf(&STANDARD[1], form, with)

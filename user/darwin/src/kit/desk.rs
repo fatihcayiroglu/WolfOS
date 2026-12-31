@@ -499,6 +499,10 @@ pub fn close(of: Id) {
         for id in [window.top, window.xdg, window.surface] {
             desk.out.ask(id, 0);
         }
+        // The key that closed it goes up in no window: it would be held for good.
+        if desk.board == Some(of) {
+            desk.again = None;
+        }
         for held in [&mut desk.pointer, &mut desk.board] {
             if *held == Some(of) {
                 *held = None;

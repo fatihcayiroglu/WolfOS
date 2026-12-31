@@ -54,10 +54,15 @@ class Devices(unittest.TestCase):
         self.assertIn("mapping", self.check([line.replace("mappings_revoked=14", "mappings_revoked=13") for line in good]))
         self.assertIn("domain", self.check([line.replace("domain=2 iova", "domain=1 iova") for line in good]))
 
+    def test_quiet_line_counts_the_closed_bridges(self):
+        from qemu_desktop_devices_smoke import QUIET
+        self.assertEqual(QUIET.findall("x\r\nWOLFOS_DEVICES_QUIET bus_masters_stopped=7 bridges_closed=1\r\ny\r\n"), [("7", "1")])
+        self.assertEqual(QUIET.findall("WOLFOS_DEVICES_QUIET bus_masters_stopped=7\r\n"), [])
+
     def test_a_machine_whose_devices_are_not_used_has_none_touched(self):
         good = "WOLFOS_DEVICES_NOT_USED reason=untried_hardware\r\nWOLFOS_DESKTOP_HALT\r\nWOLFOS_DEVICES_NONE\r\n"
         self.assertIsNone(check_left_alone(good, "untried_hardware"))
-        self.assertIsNotNone(check_left_alone(good, "pci_bridge_present"))
+        self.assertIsNotNone(check_left_alone(good, "no_single_remapping_unit"))
         self.assertIsNotNone(check_left_alone(good + "WOLFOS_DISK_FOUND bus=nvme\r\n", "untried_hardware"))
         self.assertIsNotNone(check_left_alone(good.replace("WOLFOS_DESKTOP_HALT\r\n", ""), "untried_hardware"))
 

@@ -66,11 +66,17 @@ not signed by a key the firmware knows, and no key is added to make it so.
 | Firmware that hands over with the local APIC in x2APIC mode (many newer UEFI PCs) | the desktop runs, its processors through MSRs; devices stay off (ADR-0601) | host, QEMU 9.2 built here |
 | PCIe through ECAM | in QEMU q35 | QEMU |
 | PS/2 keyboard and mouse, also firmware USB legacy emulation | in QEMU; the emulation case is untested | QEMU |
+| The 8259's interrupts (PS/2 keyboard, mouse, the desktop's clock) through the boot CPU's LINT0 | only as the firmware left LINT0; `hw` says `lint0: external`, `masked` or `other` and the log has `WOLFOS_LAPIC_LINT`. With `masked` the firmware routes the 8259 through the I/O APIC, which WolfOS does not set up, and the keyboard and clock stay silent | QEMU (external) |
 | USB keyboard and mouse (xHCI) | only behind one usable DMA remapping unit | QEMU with VT-d |
 | NVMe and AHCI disks | only behind one usable DMA remapping unit | QEMU with VT-d and AMD-Vi |
-| Several VT-d or AMD-Vi units, RMRR or IVMD regions, bridges on bus 0 | devices stay off and the reason is shown; each RMRR and its devices are logged (ADR-0603) | host, QEMU |
+| A VT-d or AMD-Vi unit of any maker | used when its own registers show what the driver needs, read before anything is written (ADR-0607) | host, QEMU with another OEM ID |
+| Several VT-d units (an Intel PC's GPU unit and the rest) | the unit for the rest is used; the others are left alone (ADR-0607) | host, QEMU tables |
+| RMRR regions | keep the unit off only when they name a device it translates; each is logged (ADR-0603, ADR-0607) | host, QEMU tables |
+| PCIe root ports and bridges on bus 0 | closed, cutting off what is behind them; devices on bus 0 are used, nothing behind a bridge yet (ADR-0607) | QEMU |
+| Several AMD-Vi units, IVMD regions | devices stay off and the reason is shown | host, QEMU |
 | Serial log | COM1 at 0x3f8 | QEMU |
 | No HPET (VirtualBox's default PIIX3 chipset, some firmware) | the desktop starts without the network (ADR-0605) | QEMU `hpet=off` |
+| Sleep (S3) | only on QEMU's q35 (ICH9) with a display adapter it knows; elsewhere the desktop refuses or stays awake and says why (`WOLFOS_SLEEP_REFUSED reason=unknown_display`, `WOLFOS_SLEEP_FAILED reason=no_ich9_lpc_for_pm1`) | QEMU, also with `pc,hpet=off` |
 | A stop before the desktop (tables refused, too little memory) | the stop screen says why, with the last log lines, from just after memory setup (ADR-0602) | QEMU |
 | ACPI tables WolfOS cannot read | stop the boot; whether real firmware's pass is not known | host, QEMU |
 

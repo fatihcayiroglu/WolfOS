@@ -1,8 +1,9 @@
 //! WolfDesktop with a USB controller (ADR-0474), a disk, an Ethernet
 //! controller and a sound device at once, each behind Intel VT-d or AMD-Vi
 //! (ADR-0475) in a domain of its own (ADR-0435). This is how a normal boot
-//! ends (ADR-0473). A machine that is not one of those the drivers were tried
-//! on, or has no such unit, keeps every device as the firmware left it.
+//! ends (ADR-0473). A machine without such a unit, or whose unit's own
+//! registers or firmware tables leave something the drivers need unmet
+//! (ADR-0607), keeps every device as the firmware left it.
 //!
 //! `vtd_driver_proof` runs one driver behind the unit. Here every bus master
 //! on bus 0 is stopped, the unit is claimed once and set up with nothing
@@ -76,8 +77,18 @@ pub(crate) enum Family {
 struct Firmware {
     unit: Result<(Family, u64, u8), &'static str>,
     endpoints: [Option<TranslatedEndpoint>; KINDS.len()],
+    /// The bus-0 functions that unit translates, a bit for each function of
+    /// each device (ADR-0607).
+    covered: [u8; 32],
 }
-static mut FIRMWARE: Firmware = Firmware { unit: Err("no_single_remapping_unit"), endpoints: [None; KINDS.len()] };
+static mut FIRMWARE: Firmware =
+    Firmware { unit: Err("no_single_remapping_unit"), endpoints: [None; KINDS.len()], covered: [0; 32] };
+
+/// Display adapters whose picture comes from their own memory, so that the
+/// unit refusing them every DMA leaves the screen as it is: QEMU's Bochs
+/// display (1234:1111), the one tried. Any other display the unit translates
+/// may fetch its picture by DMA, as an integrated GPU does, and would go dark.
+const DISPLAYS_WITHOUT_DMA: [u32; 1] = [0x1111_1234];
 const KINDS: [(&str, u32); 5] = [
     (Usb::NAME, Usb::CLASS),
     (Nvme::NAME, Nvme::CLASS),
@@ -86,22 +97,18 @@ const KINDS: [(&str, u32); 5] = [
     (Sound::NAME, Sound::CLASS),
 ];
 
-/// Whose DMAR or IVRS table is that of a machine these drivers and the unit's were
-/// tried on: QEMU's, by its firmware tables' maker.
-const TRIED: [u8; 6] = *b"BOCHS ";
 /// Each device, before it is let go, has to be refused what is not its own.
 const REFUSALS: bool = cfg!(feature = "protected-desktop-smoke");
 
-/// ACPI discovery: the one remapping unit of this machine, by the table that
-/// `maker` made. Memory reserved for a device's DMA by the firmware is not
-/// mapped by any driver here, so a machine that has some is left alone.
-pub(crate) fn record_unit(family: Family, base: u64, width: u8, maker: Option<&[u8]>, reserved: usize) {
+/// ACPI discovery: the remapping unit of this machine the desktop is to use.
+/// Whoever made the machine, the unit's own registers decide later whether
+/// it is (ADR-0607). Memory the firmware reserves for the DMA of a device it
+/// translates is not mapped by any driver here, so such a unit is left alone.
+pub(crate) fn record_unit(family: Family, base: u64, width: u8, reserved: usize) {
     // SAFETY: boot CPU only, before `run`; no reference is held.
     let known = unsafe { (*(&raw const FIRMWARE)).unit };
     let unit = if known.is_ok_and(|(other, ..)| other != family) {
         Err("units_of_two_makers")
-    } else if maker != Some(&TRIED) {
-        Err("untried_hardware")
     } else if reserved != 0 {
         Err("firmware_reserves_dma_memory")
     } else {
@@ -109,6 +116,12 @@ pub(crate) fn record_unit(family: Family, base: u64, width: u8, maker: Option<&[
     };
     // SAFETY: as above.
     unsafe { (*(&raw mut FIRMWARE)).unit = unit };
+}
+
+/// ACPI discovery: no unit of this machine is used, and why (ADR-0607).
+pub(crate) fn refuse_unit(why: &'static str) {
+    // SAFETY: as in `record_unit`.
+    unsafe { (*(&raw mut FIRMWARE)).unit = Err(why) };
 }
 
 /// The unit counts of the DMAR and IVRS tables, `None` for a table that is
@@ -187,6 +200,31 @@ static ATTACHED: AtomicUsize = AtomicUsize::new(0);
 
 /// ACPI discovery: for each device there is a driver for, the endpoint
 /// `resolve` finds the unit translates.
+pub(crate) fn record_covered(covered: impl Fn(PciAddress) -> bool) {
+    let mut bits = [0u8; 32];
+    pci::for_each_on_bus0(|address, _, _| {
+        if covered(address) {
+            bits[usize::from(address.device)] |= 1 << address.function;
+        }
+    });
+    // SAFETY: as in `record_unit`.
+    unsafe { (*(&raw mut FIRMWARE)).covered = bits };
+}
+
+/// Whether the recorded unit translates a bus-0 function.
+fn covers(firmware: &Firmware, address: PciAddress) -> bool {
+    address.bus == 0 && firmware.covered[usize::from(address.device) & 31] & 1 << (address.function & 7) != 0
+}
+
+/// A display the unit would cut off from its picture, if there is one.
+fn dark_display(firmware: &Firmware) -> bool {
+    let mut dark = false;
+    pci::for_each_on_bus0(|address, identity, class| {
+        dark |= class >> 16 == 0x03 && covers(firmware, address) && !DISPLAYS_WITHOUT_DMA.contains(&identity);
+    });
+    dark
+}
+
 pub(crate) fn record_endpoints(resolve: impl Fn(PciAddress) -> Option<TranslatedEndpoint>) {
     for (index, (name, class)) in KINDS.into_iter().enumerate() {
         let Some(function) = pci::qemu_single_class_on_bus0(class) else { continue };
@@ -857,7 +895,12 @@ pub(crate) fn run(hhdm: u64, entries: &[&Entry]) {
 fn round(hhdm: u64, entries: &[&Entry]) {
     // SAFETY: boot CPU only; ACPI discovery is over and nothing writes it.
     let firmware = unsafe { &*(&raw const FIRMWARE) };
-    let unit = firmware.unit.and_then(|unit| if pci::bridge_on_bus0() { Err("pci_bridge_present") } else { Ok(unit) });
+    // A bridge on bus 0 is closed below with the rest, and the devices behind
+    // it with it (ADR-0607).
+    let unit = firmware.unit.and_then(|unit| if dark_display(firmware) { Err("display_behind_the_unit") } else { Ok(unit) });
+    // Before anything is written: the unit's own registers say whether it has
+    // all the driver needs, whoever made the machine.
+    let unit = unit.and_then(|unit| registers_allow(hhdm, entries, unit).map(|()| unit));
     // A device's interrupt names its processor in the xAPIC format the
     // remapping tables are kept in; in x2APIC mode that needs the unit's
     // extended interrupt mode, which is not used yet (ADR-0601).
@@ -882,6 +925,38 @@ fn round(hhdm: u64, entries: &[&Entry]) {
     }
 }
 
+/// Read a VT-d unit's version and capabilities, and nothing else, and decide
+/// from them (ADR-0607). An AMD-Vi unit's are checked as it is set up.
+fn registers_allow(hhdm: u64, entries: &[&Entry], (family, base, _): (Family, u64, u8)) -> Result<(), &'static str> {
+    if family != Family::Vtd {
+        return Ok(());
+    }
+    let tables = Cell::new(0);
+    map_page(hhdm, entries, IOMMU_SLOT, base, &tables)?;
+    // SAFETY: IOMMU_SLOT maps the unit's first register page, uncached, with
+    // no other alias, until it is unmapped below; only reads go through it.
+    let window = unsafe { IommuMmioWindow::from_mapped(NonNull::new_unchecked(IOMMU_SLOT as *mut u8), base, PAGE_BYTES) };
+    let read = window.map_err(|_| "iommu_window").and_then(|mut window| {
+        let fail = |_| "iommu_register_read";
+        Ok((
+            window.read32(crate::iommu_backend::VTD_REG_VERSION).map_err(fail)?,
+            window.read64(crate::iommu_backend::VTD_REG_CAP).map_err(fail)?,
+            window.read64(crate::iommu_backend::VTD_REG_ECAP).map_err(fail)?,
+        ))
+    });
+    if !unmap_page(hhdm, IOMMU_SLOT, base) {
+        return Err("unmap_failed");
+    }
+    let (version, cap, ecap) = read?;
+    serial::write_fmt(format_args!("WOLFOS_IOMMU_REGISTERS unit={base:#x} version={version:#x} cap={cap:#x} ecap={ecap:#x}\n"));
+    // VER.MAX, bits 7:4, is 1 or more on every unit; all ones or zeros
+    // read where nothing decodes the address.
+    if version == u32::MAX || version >> 4 & 0xf == 0 {
+        return Err("unit_not_answering");
+    }
+    wolfos_model::unit_evidence::vtd(cap, ecap, crate::vtd_unit::DOMAINS)
+}
+
 /// What a unit's session is given besides its registers and frames.
 pub(crate) struct Setup<'a> {
     pub(crate) hhdm: u64,
@@ -894,8 +969,11 @@ pub(crate) struct Setup<'a> {
 }
 
 fn session(hhdm: u64, entries: &[&Entry], firmware: &Firmware, (family, base, width): (Family, u64, u8)) -> Outcome {
-    // Firmware may have left any of them mastering the bus.
-    let stopped = pci::qemu_quiesce_bus_masters()?;
+    // Firmware may have left any of them mastering the bus. An endpoint the
+    // unit does not translate is left to the unit that does; every bridge
+    // is closed, for nothing behind one is used.
+    let (stopped, bridges) = pci::quiesce_bus0(|address, class| covers(firmware, address) || class >> 8 == 0x06_04)?;
+    serial::write_fmt(format_args!("WOLFOS_DEVICES_QUIET bus_masters_stopped={stopped} bridges_closed={bridges}\n"));
     let setup = Setup {
         hhdm,
         declared: DeclaredUnit { segment: 0, register_base: base, physical_address_width: width },

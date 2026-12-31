@@ -21,6 +21,7 @@ from collections.abc import Callable
 from pathlib import Path
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -71,6 +72,29 @@ def build(out: Path, name: str, source: str, system: str, *words: str, kind: lis
     subprocess.run([tool("ld64.lld"), "-arch", "x86_64", "-platform_version", "macos", system, system, "-undefined", "dynamic_lookup", *words,
                     "-o", str(out / name), str(thing), str(SOURCE / "libSystem.tbd")], check=True)
     thing.unlink()
+
+
+def build_old(out: Path) -> None:
+    """A program that starts itself, as before macOS 10.8 (ADR-0582): `lld` writes no such one any more."""
+    build(out, "old", "old.c", "10.15", "-e", "start", "-headerpad", "0x200")
+    file = bytearray((out / "old").read_bytes())
+    count, size = struct.unpack_from("<II", file, 16)
+    at, end = 32, 32 + size
+    if any(file[end:end + 184]):
+        raise ValueError("there is no room behind the commands of the old program")
+    for _ in range(count):
+        command, length = struct.unpack_from("<II", file, at)
+        if command == 0x19 and file[at + 8:at + 24].rstrip(b"\0") == b"__TEXT":
+            base, = struct.unpack_from("<Q", file, at + 24)
+        elif command == 0x80000028:
+            main, (entry,) = at, struct.unpack_from("<Q", file, at + 8)
+        at += length
+    registers = bytearray(struct.pack("<IIII", 5, 184, 4, 42).ljust(184, b"\0"))
+    struct.pack_into("<Q", registers, 144, base + entry)
+    # It takes the place of the 24 bytes that said where `main` is.
+    file[main:end + 160] = file[main + 24:end] + registers
+    struct.pack_into("<I", file, 20, size + 160)
+    (out / "old").write_bytes(file)
 
 
 def build_brought(out: Path) -> None:
@@ -163,7 +187,9 @@ def main() -> int:
         build(out, "objects", "objects.m", "10.15")
         build(out, "counted", "objects.m", "11.0", "-fixup_chains", kind=["-fobjc-arc", "-fobjc-arc-exceptions", "-Wno-arc-performSelector-leaks"])
         build(out, "bundle", "bundle.m", "10.15")
+        build(out, "tasks", "tasks.m", "10.15")
         build(out, "windows", "windows.m", "10.15")
+        build_old(out)
         build_brought(out)
         build_hut(out)
         build_paper(out)

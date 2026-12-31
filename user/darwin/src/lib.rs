@@ -47,6 +47,7 @@ mod system;
 mod terminal;
 mod thread;
 mod time;
+mod tree;
 mod unwind;
 
 /// Where Linux starts a program: all it is told is on its stack.

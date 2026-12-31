@@ -79,15 +79,41 @@ pub extern "C" fn begin(at: *const u64) -> ! {
         stop(&format!("{name}: {why}"));
     }
     process::begin(count as i32, words, around);
+    crate::signal::watch();
     // What Apple tells besides: only this.
     let apple = [b"executable_path=".as_slice(), path, b"\0"].concat().leak();
     WORDS.set((count as i32, words, [apple.as_ptr(), null()].leak_it()));
     graph.begin();
     let image = &program().image;
+    if image.starts_itself {
+        start_itself(image.entry.wrapping_add(program().moved));
+    }
     // SAFETY: the file says that this is its `main`.
     let main: extern "C" fn(i32, *const *const u8, *const *const u8, *const *const u8) -> i32 = unsafe { core::mem::transmute(image.entry.wrapping_add(program().moved)) };
     let (count, words, apple) = *WORDS.get();
     process::exit(main(count, words, process::around(), apple))
+}
+
+/// A program that brings along what calls its `main` finds all words on the stack: how
+/// many, then each, what is around it and what Apple tells, with a zero after each list.
+fn start_itself(at: u64) -> ! {
+    let (count, words, apple) = *WORDS.get();
+    let mut all = alloc::vec![count as usize];
+    for mut list in [words, process::around(), apple] {
+        while !raw::get(list).is_null() {
+            all.push(raw::get(list) as usize);
+            list = list.wrapping_add(1);
+        }
+        all.push(0);
+    }
+    if all.len() % 2 != 0 {
+        all.push(0);
+    }
+    // SAFETY: the file says that it begins there; nothing below is needed after it.
+    unsafe {
+        core::arch::asm!("lea rdx, [rcx * 8]", "sub rsp, rdx", "and rsp, -16", "mov rdi, rsp", "cld", "rep movsq", "xor ebp, ebp", "jmp rax",
+            in("rcx") all.len(), in("rsi") all.as_ptr(), in("rax") at, options(noreturn))
+    }
 }
 
 /// What every first function is told: how many words, the words, and what Apple tells.
@@ -321,6 +347,8 @@ fn put_right(own: &'static Part, file: &[u8], new: &[&'static Part]) -> Result<(
                 Some(at) => at.wrapping_add_signed(add),
                 None if whose == Whose::Shared => return,
                 None if may_miss || own.may_miss(whose) => 0,
+                None if let Some(class) = name.strip_prefix("_OBJC_CLASS_$_") => objc::absent(class) as u64,
+                None if let Some(class) = name.strip_prefix("_OBJC_METACLASS_$_") => raw::get(objc::absent(class)).meta as u64,
                 None => {
                     let known = missing.iter().position(|n| n == name).unwrap_or_else(|| {
                         missing.push(name.into());

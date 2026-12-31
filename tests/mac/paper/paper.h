@@ -91,6 +91,7 @@ __attribute__((objc_root_class)) @interface NSProxy <NSObject> { Class isa; }
 - (NSCharacterSet *)invertedSet;
 @end
 @interface NSMutableCharacterSet : NSCharacterSet
+- (void)addCharactersInRange:(NSRange)range;
 - (void)addCharactersInString:(NSString *)text;
 - (void)removeCharactersInString:(NSString *)text;
 - (void)formUnionWithCharacterSet:(NSCharacterSet *)other;
@@ -271,4 +272,37 @@ extern NSString *const NSFindPboard, *const NSStringPboardType, *const NSFilenam
 - (void)performFindPanelAction:(id)from;
 - (NSRange)selectedRange;
 - (void)setSelectedRange:(NSRange)range;
+@end
+/* What a published program was found to rely on (ADR-0583). */
+@interface NSObject (Habits)
++ (id)allocWithZone:(void *)zone;
+- (BOOL)isEqualTo:(id)other;
+- (BOOL)isNotEqualTo:(id)other;
+@end
+@interface NSFont (Habits)
+- (NSCharacterSet *)coveredCharacterSet;
+- (NSSize)advancementForGlyph:(unsigned)glyph;
+- (void)set;
+@end
+typedef struct { CGFloat a, b, c, d, tx, ty; } CGAffineTransform;
+CGAffineTransform CGContextGetTextMatrix(CGContextRef);
+CFTypeRef CFMakeCollectable(CFTypeRef), CFDictionaryCreateMutable(CFTypeRef, NSInteger, const void *, const void *);
+NSInteger CFGetRetainCount(CFTypeRef);
+@interface NSSplitView : NSView
+@end
+@interface NSView (Habits)
+- (void)viewWillDraw;
+- (void)keyDown:(NSEvent *)event;
+@end
+@interface NSEvent (Habits)
++ (NSEvent *)keyEventWithType:(NSUInteger)kind location:(NSPoint)at modifierFlags:(NSUInteger)flags timestamp:(double)time windowNumber:(NSInteger)window context:(id)context
+    characters:(NSString *)text charactersIgnoringModifiers:(NSString *)plain isARepeat:(BOOL)again keyCode:(unsigned short)code;
+@end
+@interface NSCell : NSObject
+- (instancetype)initTextCell:(NSString *)text;
+- (void)setBackgroundStyle:(NSInteger)style;
+- (NSInteger)backgroundStyle;
+- (NSRect)titleRectForBounds:(NSRect)r;
+@end
+@interface NSButtonCell : NSCell
 @end

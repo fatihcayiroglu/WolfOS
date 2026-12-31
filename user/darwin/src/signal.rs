@@ -2,10 +2,12 @@
 
 use core::{
     arch::naked_asm,
+    fmt::Write,
     sync::atomic::{AtomicUsize, Ordering::*},
 };
 
 use crate::{
+    parts,
     raw::{get, put},
     sys::{fail, sys, told},
     thread,
@@ -126,6 +128,90 @@ extern "C" fn arrived(linux: i32, about: *const u8, context: *mut u64) {
     }
 }
 
+/// The faults of which it is told where they were, by Linux' numbers: of what was to be
+/// run, of memory, of numbers, and where nothing is. Also of the end that a person asks for
+/// with Ctrl+\, who may want to know what it is that takes so long.
+const FAULTS: [u32; 5] = [3, 4, 7, 8, 11];
+/// A line of text that needs no memory of the program's: whose fault it was is not known.
+struct Line([u8; 200], usize);
+impl Write for Line {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        for byte in text.bytes().take(self.0.len() - self.1) {
+            self.0[self.1] = byte;
+            self.1 += 1;
+        }
+        Ok(())
+    }
+}
+fn say_where(what: &str, at: u64, more: core::fmt::Arguments) {
+    let mut line = Line([0; 200], 0);
+    let _ = match parts::at(at as usize) {
+        Some(part) => {
+            let name = part.path.rsplit(|&b| b == b'/').next().unwrap_or(b"").trim_ascii_end();
+            write!(line, "mac: {what} {} + {:#x}{more}", name.split(|&b| b == 0).next().and_then(|name| core::str::from_utf8(name).ok()).unwrap_or("?"), at - part.base as u64)
+        }
+        None => write!(line, "mac: {what} {at:#x}{more}"),
+    };
+    // The end of the line is always there.
+    line.1 = line.1.min(line.0.len() - 1);
+    line.0[line.1] = b'\n';
+    let _ = crate::sys::write(2, &line.0[..=line.1]);
+}
+/// Where something was called from.
+pub fn say_from(at: u64) {
+    say_where(" called from", at, format_args!(""));
+}
+/// A fault that nobody handles: say where it was and from where that was called. It then
+/// comes again, and ends the program.
+extern "C" fn fell(linux: i32, about: *const u8, context: *const u64) {
+    let code: i32 = get(about.wrapping_add(8).cast());
+    if code <= 0 || linux == 3 {
+        // Somebody sent it: it is to end the program all the same.
+        let _ = sys!(200, sys!(186).unwrap_or(0), linux);
+        if linux != 3 {
+            return;
+        }
+    }
+    let of = |n: usize| get(context.wrapping_add(PLACES[n]));
+    let (at, stack): (u64, u64) = (of(16), of(7));
+    if linux == 3 {
+        say_where("it was in", at, format_args!(""));
+        return crate::unwind::who_called(&core::array::from_fn(|n| if n < 17 { of(n) } else { 0 })).into_iter().for_each(say_from);
+    }
+    say_where("fault in", at, format_args!(", at address {:#x}", get(about.wrapping_add(16).cast::<u64>())));
+    let mut frame: u64 = of(6);
+    let mut below = stack;
+    for _ in 0..20 {
+        // Each lies above the one before, and not far.
+        if !frame.is_multiple_of(8) || frame < below || frame - below > 1 << 20 {
+            break;
+        }
+        let from: u64 = get((frame as *const u64).wrapping_add(1));
+        if from == 0 {
+            break;
+        }
+        say_where(" called from", from, format_args!(""));
+        (below, frame) = (frame + 16, get(frame as *const u64));
+    }
+}
+fn watched() -> Own {
+    // Only once, with what is known of it.
+    Own { handler: fell as *const () as usize, flags: BACK | 4 | 0x8000_0000 | 0x0800_0000, back: come_back as *const () as usize, mask: 0 }
+}
+static OWN_STACK: AtomicUsize = AtomicUsize::new(0);
+/// Faults are told of from now on.
+pub fn watch() {
+    // A stack of its own: a program that used up the other one is told of too.
+    static mut ROOM: [u64; 2048] = [0; 2048];
+    let room = [(&raw mut ROOM) as u64, 0, 16384];
+    let _ = sys!(131, room.as_ptr(), 0);
+    OWN_STACK.store((&raw mut ROOM) as usize, Relaxed);
+    let own = watched();
+    for linux in FAULTS {
+        let _ = sys!(13, linux, &raw const own, 0, 8);
+    }
+}
+
 pub extern "C" fn sigaction(number: i32, new: *const Action, old: *mut Action) -> i32 {
     let Some(linux) = to_linux(number).filter(|&n| n != 0) else { return fail(errno::EINVAL) as i32 };
     let place = &HANDLERS[number as usize];
@@ -137,12 +223,12 @@ pub extern "C" fn sigaction(number: i32, new: *const Action, old: *mut Action) -
         }
     } else {
         let action = get(new);
-        let own = Own {
+        let own = if action.handler == 0 && FAULTS.contains(&linux) { watched() } else { Own {
             handler: if action.handler < 2 { action.handler } else { arrived as *const () as usize },
             flags: FLAGS.iter().filter(|f| action.flags & f.0 != 0).fold(BACK | 4, |all, f| all | f.1),
             back: come_back as *const () as usize,
             mask: abi::set_to_linux(action.mask),
-        };
+        } };
         // It may come at once; the old one is to be called no longer then.
         place.store(action.handler, Relaxed);
         if let Err(errno) = sys!(13, linux, &raw const own, &raw mut before, 8) {
@@ -151,6 +237,9 @@ pub extern "C" fn sigaction(number: i32, new: *const Action, old: *mut Action) -
         }
     }
     if !old.is_null() {
+        if before.handler == fell as *const () as usize {
+            before = Own::default();
+        }
         let handler = if before.handler < 2 { before.handler } else { was };
         let flags = FLAGS.iter().filter(|f| before.flags & f.1 != 0).fold(0, |all, f| all | f.0);
         put(old, Action { handler, mask: abi::set_from_linux(before.mask), flags: if handler < 2 { flags } else { flags | INFO } });
@@ -231,6 +320,10 @@ pub extern "C" fn sigaltstack(new: *const [u64; 3], old: *mut [u64; 3]) -> i32 {
         [at, if flags as u32 & 4 != 0 { 2 } else { 0 }, size]
     });
     let answer = sys!(131, given.as_ref().map_or(core::ptr::null(), |g| g.as_ptr()), before.as_mut_ptr());
+    if before[0] as usize == OWN_STACK.load(Relaxed) {
+        // The program has none.
+        before = [0, 2, 0];
+    }
     if answer.is_ok() && !old.is_null() {
         let flags = before[1] as u32;
         put(old, [before[0], before[2], u64::from(flags & 1) | if flags & 2 != 0 { 4 } else { 0 }]);

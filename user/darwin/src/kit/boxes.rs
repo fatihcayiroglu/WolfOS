@@ -85,6 +85,8 @@ struct Split {
     delegate: Known,
     style: Cell<isize>,
     name: Held,
+    /// How long each was when they were laid out last.
+    laid: RefCell<Vec<(Id, f64)>>,
 }
 keeps!(Split);
 struct Stack {
@@ -124,7 +126,7 @@ pub const CLASSES: &[Own] = &[
     }, class_does: does! { "tabViewItemWithViewController:" found::none; } },
     Own { name: "NSSplitView", parent: "NSView", keeps: keeping::<Split>(), does: does! {
         "isFlipped" view::yes; "isVertical" split_down; "setVertical:" split_set_down; "delegate" split_delegate; "setDelegate:" split_set_delegate; "dividerThickness" split_wide; "dividerStyle" split_style; "setDividerStyle:" split_set_style;
-        "adjustSubviews" split_fit; "didAddSubview:" split_added; "resizeSubviewsWithOldSize:" split_sized; "setPosition:ofDividerAtIndex:" split_go; "drawRect:" split_draw; "mouseDown:" split_pressed; "arrangedSubviews" split_all;
+        "adjustSubviews" split_fit; "viewWillDraw" split_will_draw; "didAddSubview:" split_added; "resizeSubviewsWithOldSize:" split_sized; "setPosition:ofDividerAtIndex:" split_go; "drawRect:" split_draw; "mouseDown:" split_pressed; "arrangedSubviews" split_all;
         "addArrangedSubview:" view::add; "autosaveName" split_name; "setAutosaveName:" split_set_name; "setHoldingPriority:forSubviewAtIndex:" split_hold; "isSubviewCollapsed:" split_gone;
     }, class_does: &[] },
     Own { name: "NSStackView", parent: "NSView", keeps: keeping::<Stack>(), does: does! {
@@ -634,6 +636,7 @@ fn split_lay(object: Id, long: &[f64]) {
         view::place(one, if down { Rect::new(at, 0., long, size.height) } else { Rect::new(0., at, size.width, long) });
         at += long + wide;
     }
+    *split(object).laid.borrow_mut() = split_seen(object).into_iter().map(|one| (one, split_long(object, one))).collect();
     note::say("NSSplitViewDidResizeSubviewsNotification", object);
     super::app::tell(split(object).delegate.get(), "splitViewDidResizeSubviews:", object);
     redraw(object);
@@ -648,9 +651,37 @@ extern "C" fn split_fit(object: Id, _: Sel) {
     let old: Vec<f64> = all.iter().map(|&one| split_long(object, one)).collect();
     let whole: f64 = old.iter().sum();
     let mut new: Vec<f64> = old.iter().map(|long| if whole > 0. { long * room / whole } else { room / all.len() as f64 }).collect();
-    // A new one without a size gets some.
-    if whole > 0. && new.iter().any(|&long| long < 1.) {
+    // A new one without a size gets some; one that is only flat is to grow later.
+    let none = |&one: &Id| view::size(one).width == 0. && view::size(one).height == 0.;
+    if whole > 0. && all.iter().any(none) {
         new = alloc::vec![room / all.len() as f64; all.len()];
+    }
+    // The last one has what the others leave, so that all is filled.
+    if let Some((last, others)) = new.split_last_mut() {
+        *last = room - others.iter().map(|long| libm::round(*long)).sum::<f64>();
+    }
+    split_lay(object, &new);
+}
+/// The program may have given one of them another size.
+extern "C" fn split_will_draw(object: Id, name: Sel) {
+    let all = split_seen(object);
+    let wide = send!(object, "dividerThickness"; f64);
+    let filled = all.iter().map(|&one| split_long(object, one)).sum::<f64>() + wide * all.len().saturating_sub(1) as f64;
+    let less = split_long(object, object) - filled;
+    if all.is_empty() || less.abs() < 1. {
+        return;
+    }
+    // That one stays as it was made, and the others have what is left.
+    let laid = split(object).laid.borrow().clone();
+    let old: Vec<(f64, bool)> = all.iter().map(|&one| { let long = split_long(object, one); (long, laid.contains(&(one, long))) }).collect();
+    let others: f64 = old.iter().filter(|one| one.1).map(|one| one.0).sum();
+    if others + less < 1. {
+        return split_fit(object, name);
+    }
+    let mut new: Vec<f64> = old.iter().map(|&(long, other)| if other { libm::round(long * (others + less) / others) } else { long }).collect();
+    let over = new.iter().sum::<f64>() - old.iter().map(|one| one.0).sum::<f64>() - less;
+    if let Some(n) = old.iter().rposition(|one| one.1) {
+        new[n] -= over;
     }
     split_lay(object, &new);
 }

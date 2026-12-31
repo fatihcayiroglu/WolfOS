@@ -486,8 +486,13 @@ fn what_is_held_goes_with_the_keyboard() {
     // It has the keyboard again, with Ctrl; M still writes an M.
     assert_eq!(told.iter().filter(|t| t.0 == KEYBOARD).map(|t| t.1).collect::<Vec<u16>>(), [1, 4, 3]);
     assert_eq!(Program::numbers(&told, KEYBOARD, 4)[0][1], keys::held::CONTROL);
+    program.hear();
     program.person(1, key_with(0xe0, false, 0, ""));
     program.turn();
+    // It went down elsewhere, so its end is no key's here; but it is held no more.
+    let told = program.hear();
+    assert_eq!(told.iter().filter(|t| t.0 == KEYBOARD).map(|t| t.1).collect::<Vec<u16>>(), [4]);
+    assert_eq!(Program::numbers(&told, KEYBOARD, 4)[0][1], 0);
     program.is_fine();
 }
 

@@ -513,7 +513,7 @@ fn files_read(object: Id) {
     let it = files_of(object);
     let folder = it.folder.borrow().clone();
     let base = folder.trim_end_matches('/');
-    let mut all: Vec<(String, bool)> = files::names(&folder).unwrap_or_default().into_iter().filter(|name| it.hidden.get() || !name.starts_with('.')).map(|name| {
+    let mut all: Vec<(String, bool)> = files::names(&folder).unwrap_or_default().into_iter().filter(|name| it.hidden.get() || !files::is_hidden(&format!("{base}/{name}"))).map(|name| {
         let is = files::kind(&format!("{base}/{name}")) == Some(true);
         (name, is)
     }).filter(|one| one.1 || it.files.get().unwrap_or(true) && (!it.opens.get() || is_wanted(object, &one.0))).collect();

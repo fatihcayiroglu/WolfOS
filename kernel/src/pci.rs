@@ -156,21 +156,54 @@ pub(crate) fn qemu_quiesce_other_bus_masters(keep: PciAddress) -> Result<usize, 
     quiesce_bus_masters(Some(keep))
 }
 
-/// Whether functions may be out of reach of a look at bus 0 alone.
+/// Every present bus-0 function, function 0 of each device first.
 #[cfg(protected_desktop)]
-pub(crate) fn bridge_on_bus0() -> bool {
-    (0..32u8).flat_map(|device| (0..8u8).map(move |function| (device, function))).any(|(device, function)| {
-        read_u32(0, device, function, 0x00) != u32::MAX && read_u32(0, device, function, 0x08) >> 16 == 0x06_04
-    })
+pub(crate) fn for_each_on_bus0(mut each: impl FnMut(PciAddress, u32, u32)) {
+    for device in 0..32u8 {
+        let first = PciAddress { bus: 0, device, function: 0 };
+        if config_read_u32(first, 0x00) == u32::MAX {
+            continue;
+        }
+        let multi = config_read_u32(first, 0x0c) >> 16 & 0x80 != 0;
+        for function in 0..if multi { 8u8 } else { 1 } {
+            let address = PciAddress { bus: 0, device, function };
+            let identity = config_read_u32(address, 0x00);
+            if identity != u32::MAX {
+                each(address, identity, config_read_u32(address, 0x08) >> 8);
+            }
+        }
+    }
 }
 
-/// The same for every bus-0 function.
+/// Stop bus mastering on every bus-0 function that `stop` names (ADR-0607).
+/// A PCI-to-PCI bridge's Bus Master Enable decides whether it forwards the
+/// memory requests of the devices behind it upstream (PCI Express Base,
+/// the Type 1 Command register): with it clear they end as Unsupported
+/// Requests, so every device behind such a bridge is cut off too. Returns
+/// how many had it on, and how many bridges it names now read it clear.
 #[cfg(protected_desktop)]
-pub(crate) fn qemu_quiesce_bus_masters() -> Result<usize, &'static str> {
-    quiesce_bus_masters(None)
+pub(crate) fn quiesce_bus0(stop: impl Fn(PciAddress, u32) -> bool) -> Result<(usize, usize), &'static str> {
+    const BUS_MASTER: u16 = 1 << 2;
+    let (mut cleared, mut bridges, mut stuck) = (0, 0, false);
+    for_each_on_bus0(|address, _, class| {
+        if stuck || !stop(address, class) {
+            return;
+        }
+        let command = config_read_u32(address, 0x04) as u16;
+        if command & BUS_MASTER != 0 {
+            crate::qemu_pci_write::config_write_u16(address, 0x04, command & !BUS_MASTER);
+            cleared += 1;
+        }
+        if config_read_u32(address, 0x04) as u16 & BUS_MASTER != 0 {
+            stuck = true;
+            return;
+        }
+        bridges += usize::from(class >> 8 == 0x06_04);
+    });
+    if stuck { Err("bus_master_stuck_on") } else { Ok((cleared, bridges)) }
 }
 
-#[cfg(any(vtd_driver_proof, amdvi_driver_proof))]
+#[cfg(all(any(vtd_driver_proof, amdvi_driver_proof), not(protected_desktop)))]
 fn quiesce_bus_masters(keep: Option<PciAddress>) -> Result<usize, &'static str> {
     const BUS_MASTER: u16 = 1 << 2;
     const BRIDGE_CLASS: u32 = 0x06_04;

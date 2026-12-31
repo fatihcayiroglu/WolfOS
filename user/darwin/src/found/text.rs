@@ -99,7 +99,12 @@ pub const CLASSES: &[Own] = &[
     Own { name: "NSMutableCharacterSet", parent: "NSCharacterSet", keeps: None, does: does! {
         "addCharactersInRange:" set_add_range; "removeCharactersInRange:" set_remove_range; "addCharactersInString:" set_add_text; "removeCharactersInString:" set_remove_text;
         "formUnionWithCharacterSet:" set_unite; "formIntersectionWithCharacterSet:" set_meet; "invert" set_invert;
-    }, class_does: &[] },
+    }, class_does: does! {
+        "whitespaceCharacterSet" set_to_change; "whitespaceAndNewlineCharacterSet" set_to_change; "newlineCharacterSet" set_to_change; "decimalDigitCharacterSet" set_to_change; "letterCharacterSet" set_to_change;
+        "alphanumericCharacterSet" set_to_change; "punctuationCharacterSet" set_to_change; "uppercaseLetterCharacterSet" set_to_change; "lowercaseLetterCharacterSet" set_to_change; "controlCharacterSet" set_to_change;
+        "symbolCharacterSet" set_to_change; "illegalCharacterSet" set_to_change; "characterSet" set_to_change;
+        "characterSetWithCharactersInString:" set_to_change_of; "characterSetWithRange:" set_to_change_of_range;
+    } },
 ];
 
 // Making and reading them.
@@ -740,6 +745,12 @@ fn new_set(has: fn(char) -> bool, or: Vec<char>, not: bool) -> Id {
     kept.not.set(not);
     objc::autorelease(new)
 }
+/// One with all of these.
+pub fn set_of_ranges(ranges: &[Range]) -> Id {
+    let new = new_set(|_| false, Vec::new(), false);
+    kept::<Set>(new).steps.borrow_mut().push(Step::Letters(ranges.iter().map(|range| range.at as u32..(range.at + range.count) as u32).collect(), true));
+    new
+}
 extern "C" fn is_member(set: Id, _: Sel, unit: u16) -> bool {
     char::from_u32(unit.into()).is_some_and(|letter| in_set(set, letter))
 }
@@ -761,6 +772,16 @@ fn copy_set(set: Id, class: &str) -> Id {
         to.steps.borrow_mut().push(step.clone());
     }
     new
+}
+// The same by the class of those that can be changed.
+extern "C" fn set_to_change(_: Id, name: Sel) -> Id {
+    objc::autorelease(copy_set(objc::ask(objc::class("NSCharacterSet").cast(), name), "NSMutableCharacterSet"))
+}
+extern "C" fn set_to_change_of(_: Id, _: Sel, text: Id) -> Id {
+    objc::autorelease(copy_set(send!(objc::class("NSCharacterSet").cast(), "characterSetWithCharactersInString:", text), "NSMutableCharacterSet"))
+}
+extern "C" fn set_to_change_of_range(_: Id, _: Sel, range: Range) -> Id {
+    objc::autorelease(copy_set(send!(objc::class("NSCharacterSet").cast(), "characterSetWithRange:", range), "NSMutableCharacterSet"))
 }
 extern "C" fn set_copy(set: Id, _: Sel, _: usize) -> Id {
     copy_set(set, "NSCharacterSet")

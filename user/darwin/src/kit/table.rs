@@ -1,6 +1,6 @@
 //! `NSTableView`: rows of a program's, in columns with titles.
 
-use alloc::{collections::{BTreeMap, BTreeSet}, vec::Vec};
+use alloc::{collections::{BTreeMap, BTreeSet}, string::String, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
     ptr::null_mut,
@@ -57,6 +57,9 @@ struct Table {
     new: Cell<bool>,
     style: Cell<isize>,
     columns_too: Cell<[bool; 2]>,
+    /// No row is looked for by what is typed; else that, and when the last of it was.
+    no_seeking: Cell<bool>,
+    sought: RefCell<(String, f64)>,
 }
 impl Default for Table {
     fn default() -> Self {
@@ -88,6 +91,8 @@ impl Default for Table {
             new: Cell::new(true),
             style: Cell::default(),
             columns_too: Cell::new([true, true]),
+            no_seeking: Cell::default(),
+            sought: RefCell::default(),
         }
     }
 }
@@ -164,7 +169,7 @@ pub const CLASSES: &[Own] = &[
         "setIntercellSpacing:" set_gap; "usesAlternatingRowBackgroundColors" stripes; "setUsesAlternatingRowBackgroundColors:" set_stripes; "gridStyleMask" grid; "setGridStyleMask:" set_grid; "gridColor" found::none;
         "setGridColor:" view::say_no; "backgroundColor" behind; "setBackgroundColor:" set_behind; "headerView" head; "setHeaderView:" set_head; "cornerView" found::none; "setCornerView:" view::say_no;
         "allowsMultipleSelection" many; "setAllowsMultipleSelection:" set_many; "allowsEmptySelection" none; "setAllowsEmptySelection:" set_none; "allowsColumnSelection" view::no; "setAllowsColumnSelection:" ignored;
-        "allowsColumnReordering" view::no; "setAllowsColumnReordering:" ignored; "allowsColumnResizing" sizes_columns; "setAllowsColumnResizing:" set_sizes_columns; "setAllowsTypeSelect:" ignored; "selectedRow" chosen;
+        "allowsColumnReordering" view::no; "setAllowsColumnReordering:" ignored; "allowsColumnResizing" sizes_columns; "setAllowsColumnResizing:" set_sizes_columns; "allowsTypeSelect" seeks; "setAllowsTypeSelect:" set_seeks; "selectedRow" chosen;
         "selectedRowIndexes" all_chosen; "numberOfSelectedRows" chosen_count; "isRowSelected:" is_chosen; "selectRowIndexes:byExtendingSelection:" choose; "selectRow:byExtendingSelection:" choose_one; "deselectRow:" leave_one;
         "deselectAll:" leave_all; "selectAll:" choose_all; "clickedRow" clicked_row; "clickedColumn" clicked_column; "selectedColumn" no_column; "editedRow" edited_row; "editedColumn" edited_column; "doubleAction" twice;
         "setDoubleAction:" set_twice; "rowAtPoint:" row_at; "columnAtPoint:" column_at; "rectOfRow:" row_rect; "rectOfColumn:" column_rect; "frameOfCellAtColumn:row:" cell_rect; "rowsInRect:" rows_in; "scrollRowToVisible:" show_row;
@@ -894,12 +899,71 @@ extern "C" fn typed(object: Id, name: Sel, event: Id) {
         Some('\u{f72c}') => now.unwrap_or(0).saturating_sub(page.max(1)),
         Some('\u{f72d}') => now.unwrap_or(0) + page.max(1),
         Some('a' | 'A') if its.flags.get() & event::COMMAND != 0 => return choose_all(object, name, null_mut()),
+        Some(ch) if !own.no_seeking.get() && its.flags.get() & (event::COMMAND | event::CONTROL) == 0 && seek(object, ch, now) => return,
         _ => return send!(send!(object, "nextResponder"), "keyDown:", event; ()),
     };
     if count > 0 {
         let to = to.min(count - 1);
         choose_as(object, to, its.flags.get() & event::SHIFT);
         show_row(object, name, to as isize);
+    }
+}
+
+extern "C" fn seeks(object: Id, _: Sel) -> bool {
+    !it(object).no_seeking.get()
+}
+extern "C" fn set_seeks(object: Id, _: Sel, on: bool) {
+    it(object).no_seeking.set(!on);
+}
+/// Choose the next row that begins with what is typed in one go; false if `ch` is no letter
+/// of a search.
+fn seek(object: Id, ch: char, now: Option<usize>) -> bool {
+    const PAUSE: f64 = 1.;
+    let (own, time) = (it(object), crate::found::dates::right_now());
+    let wanted = {
+        let mut sought = own.sought.borrow_mut();
+        if time - sought.1 > PAUSE {
+            sought.0.clear();
+        }
+        if ch.is_control() || ('\u{f700}'..='\u{f8ff}').contains(&ch) || ch == ' ' && sought.0.is_empty() {
+            return false;
+        }
+        sought.0.extend(ch.to_lowercase());
+        sought.1 = time;
+        sought.0.clone()
+    };
+    let count = own.count.get();
+    // A row that still fits stays; the first letter goes to the next one.
+    let from = now.map_or(0, |n| n + usize::from(wanted.chars().nth(1).is_none()));
+    let found = (0..count).map(|n| (from + n) % count).find(|&row| row_begins(object, row, &wanted));
+    if let Some(row) = found {
+        choose_as(object, row, 0);
+        show_row(object, core::ptr::null(), row as isize);
+    }
+    true
+}
+fn row_begins(object: Id, row: usize, wanted: &str) -> bool {
+    let shown = |text: Id| text::shown(text).to_lowercase();
+    all_columns(object).into_iter().enumerate().any(|(n, column)| {
+        let said = if let Some(who) = told(object, sel!("tableView:typeSelectStringForTableColumn:row:")) {
+            shown(send!(who, "tableView:typeSelectStringForTableColumn:row:", object, column, row as isize))
+        } else if by_views(object) {
+            words_in(view_at(object, core::ptr::null(), n as isize, row as isize, true)).map_or_else(String::new, shown)
+        } else {
+            let own = ready(object, column, row);
+            if own.is_null() { String::new() } else { shown(send!(own, "stringValue")) }
+        };
+        said.starts_with(wanted)
+    })
+}
+/// The text of the first field in a view.
+fn words_in(view_: Id) -> Option<Id> {
+    if view_.is_null() {
+        None
+    } else if objc::is_kind(view_, objc::class("NSTextField")) {
+        Some(send!(view_, "stringValue"))
+    } else {
+        view::children_of(view_).into_iter().find_map(words_in)
     }
 }
 

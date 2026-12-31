@@ -33,13 +33,13 @@ keeps!(Holder);
 
 pub const CLASSES: &[Own] = &[
     Own { name: "NSWindowController", parent: "NSResponder", keeps: keeping::<Holder>(), does: does! {
-        "initWithWindow:" init_window; "initWithWindowNibName:" init_named; "initWithWindowNibName:owner:" init_named_for; "initWithWindowNibPath:owner:" init_named_for; "window" window; "setWindow:" set_window; "loadWindow" load_window;
+        "init" init_no_window; "initWithWindow:" init_window; "initWithWindowNibName:" init_named; "initWithWindowNibName:owner:" init_named_for; "initWithWindowNibPath:owner:" init_named_for; "window" window; "setWindow:" set_window; "loadWindow" load_window;
         "isWindowLoaded" is_loaded; "windowWillLoad" crate::block::nothing; "windowDidLoad" crate::block::nothing; "showWindow:" show; "close" close; "windowNibName" nib_name; "windowNibPath" nib_name; "owner" owner; "document" above;
         "setDocument:" set_above; "shouldCloseDocument" ends; "setShouldCloseDocument:" set_ends; "shouldCascadeWindows" cascades; "setShouldCascadeWindows:" set_cascades; "windowFrameAutosaveName" name; "setWindowFrameAutosaveName:" set_name;
         "windowTitleForDocumentDisplayName:" title_for; "synchronizeWindowTitleWithDocumentName" follow_title; "setDocumentEdited:" set_edited; "contentViewController" its_content; "setContentViewController:" set_its_content; "dismissController:" close_for;
     }, class_does: &[] },
     Own { name: "NSViewController", parent: "NSResponder", keeps: keeping::<Holder>(), does: does! {
-        "init" crate::block::same; "initWithNibName:bundle:" init_view; "initWithCoder:" read_view; "view" its_view; "setView:" set_view; "loadView" load_view; "viewDidLoad" crate::block::nothing; "isViewLoaded" is_loaded;
+        "init" init_no_view; "initWithNibName:bundle:" init_view; "initWithCoder:" read_view; "view" its_view; "setView:" set_view; "loadView" load_view; "viewDidLoad" crate::block::nothing; "isViewLoaded" is_loaded;
         "viewWillAppear" crate::block::nothing; "viewDidAppear" crate::block::nothing; "viewWillDisappear" crate::block::nothing; "viewDidDisappear" crate::block::nothing; "viewWillLayout" crate::block::nothing;
         "viewDidLayout" crate::block::nothing; "updateViewConstraints" crate::block::nothing; "representedObject" object; "setRepresentedObject:" set_object; "title" title; "setTitle:" set_title; "nibName" nib_name; "nibBundle" bundle;
         "identifier" name; "setIdentifier:" set_name; "parentViewController" above; "childViewControllers" children; "addChildViewController:" add_child; "removeFromParentViewController" leave; "preferredContentSize" size;
@@ -98,9 +98,17 @@ fn its_bundle(object: Id) -> Id {
 
 // Of a window.
 
+// A program's own class may come here from its `init`, which is then not to be called
+// again: those with less to say go to those with more.
+
+extern "C" fn init_no_window(object: Id, _: Sel) -> Id {
+    send!(object, "initWithWindow:", null_mut::<u8>())
+}
+extern "C" fn init_no_view(object: Id, _: Sel) -> Id {
+    send!(object, "initWithNibName:bundle:", null_mut::<u8>(), null_mut::<u8>())
+}
 extern "C" fn init_window(object: Id, _: Sel, window: Id) -> Id {
-    let object = send!(object, "init");
-    if !object.is_null() && !window.is_null() {
+    if !window.is_null() {
         set_window(object, core::ptr::null(), window);
         it(object).is_loaded.set(true);
     }
@@ -229,12 +237,9 @@ extern "C" fn set_its_content(object: Id, _: Sel, new: Id) {
 // Of a view.
 
 extern "C" fn init_view(object: Id, _: Sel, nib: Id, bundle: Id) -> Id {
-    let new = send!(object, "init");
-    if !new.is_null() {
-        it(new).nib.set_copy(nib);
-        it(new).bundle.set(bundle);
-    }
-    new
+    it(object).nib.set_copy(nib);
+    it(object).bundle.set(bundle);
+    object
 }
 extern "C" fn read_view(object: Id, _: Sel, coder: Id) -> Id {
     let own = it(object);

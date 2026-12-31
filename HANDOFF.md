@@ -1,5 +1,14 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme (36)
+
+- Dal `rpm` (9 commit) origin/main dc75a334 üstüne taşındı: ADR-0575 … ADR-0583. PR'a hazırlanıyor.
+- ADR-0583 bitti: Hex Fiend 2.6 (değiştirilmeden) WolfOS'ta açılıyor, yazıyor, buluyor, kaydediyor, durum 0 ile bitiyor.
+  Tuş basılıyken kapanan pencerenin boş dönmesi giderildi; `~/Library` panellerde gizli.
+- mac dumanı 1 ve 2 işlemcide geçti (QEMU). hut 55, paper 56, tasks 58.
+- Sırada: `make test`, uyarı denetimi, geniş masaüstü dumanları, taslak PR; sonra Swift temeli, NSXMLDocument,
+  sürükle-bırak, daha çok gerçek uygulama (Linux: featherpad, gnome-calculator; Windows: Node boşlukları).
+
 ## Güncelleme (35)
 
 - PR #717 birleşti (`f9065906`). Yerel dal `rpm` artık main'in üzerinde doğrusal: ADR-0575…0581, her biri bir commit.
