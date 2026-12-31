@@ -682,18 +682,20 @@ impl Frame {
         if on.turn != Turn::None || on.inset != (0, 0) {
             let steps = on.turn.steps((self.width, self.height), self.stride, on.inset);
             let mut line = steps.start as isize + tile.x as isize * steps.across + tile.y as isize * steps.down;
+            let order = self.order;
             for row in pixels.chunks_exact(tile.width as usize) {
                 let mut at = line;
                 for &pixel in row {
                     // SAFETY: the tile lies within the turned screen, checked
                     // above, and `steps` keeps such places within the frame.
-                    unsafe { self.pixels.offset(at).write_volatile(pixel) };
+                    unsafe { self.pixels.offset(at).write_volatile(order.put(pixel)) };
                     at += steps.across;
                 }
                 line += steps.down;
             }
             return;
         }
+        let order = self.order;
         for (row, line) in pixels.chunks_exact(tile.width as usize).enumerate() {
             // SAFETY: the frame's address and extent were checked when it was
             // mapped, and the tile lies within it.
@@ -706,15 +708,15 @@ impl Frame {
             // SAFETY: as many pixels as `line` holds, from the same place.
             unsafe {
                 for &pixel in first {
-                    to.write_volatile(pixel);
+                    to.write_volatile(order.put(pixel));
                     to = to.add(1);
                 }
                 for pair in pairs {
-                    to.cast::<u64>().write_volatile(u64::from(pair[0]) | u64::from(pair[1]) << 32);
+                    to.cast::<u64>().write_volatile(u64::from(order.put(pair[0])) | u64::from(order.put(pair[1])) << 32);
                     to = to.add(2);
                 }
                 for &pixel in last {
-                    to.write_volatile(pixel);
+                    to.write_volatile(order.put(pixel));
                 }
             }
         }

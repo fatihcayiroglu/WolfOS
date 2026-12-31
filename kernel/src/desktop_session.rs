@@ -29,6 +29,7 @@ use wolfos_model::net_policy::Policy;
 use wolfos_model::net_service;
 use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{AUTO, Viewport};
+use wolfos_model::pixel_order::Order;
 use wolfos_model::process_calls;
 use wolfos_model::camera_service;
 use wolfos_model::clipboard;
@@ -87,6 +88,8 @@ impl Boot {
             stride: (self.pitch / 4) as usize,
             width: self.width as u32,
             height: self.height as u32,
+            // `desktop` refuses any other layout before it draws.
+            order: Order::of(self.shifts).unwrap_or(Order::BlueFirst),
         };
         Adapters::find(frame, self.millimetres, self.hhdm, self.entries)
     }
@@ -2928,10 +2931,12 @@ fn desktop(
     if Viewport::chosen(boot.width, boot.height, AUTO, None).is_none() {
         unavailable("unsupported_screen");
     }
-    // The composed pixels are 0xAARRGGBB, written as they are.
-    if boot.shifts != (16, 8, 0) {
+    // The composed pixels are 0xAARRGGBB, written as they are or with red
+    // and blue traded (ADR-0606).
+    let Some(order) = Order::of(boot.shifts) else {
         unavailable("pixel_format");
-    }
+    };
+    serial::write_fmt(format_args!("WOLFOS_DESKTOP_PIXELS order={}\n", order.name()));
     let span = boot.pitch.checked_mul(boot.height).and_then(|n| usize::try_from(n).ok());
     if boot.pitch % 4 != 0 || boot.pitch / 4 < boot.width || boot.framebuffer.is_null()
         || (boot.framebuffer as usize) % 4 != 0
