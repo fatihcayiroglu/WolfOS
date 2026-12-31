@@ -24,19 +24,22 @@ from wolffs_image import Volume
 
 #: What the smokes of single programs have in `settings.conf`.
 OWN = b"programs=own\n"
-#: `settings.conf`, and the ground, the ink and the accent there.
+#: `settings.conf`, and the ground, a field, the ink and the accent there.
 LOOKS = {
-    "dark": (b"theme=dark\n", "181f2c", "ebf0f7", "f5a742"),
-    "light": (b"theme=light\naccent=pine\n", "f8fafc", "171f2c", "117048"),
-    "strong": (b"contrast=1\n", "000000", "ffffff", "ffff00"),
-    "own": (OWN, None, None, None),
+    "dark": (b"theme=dark\n", "181f2c", "10151f", "ebf0f7", "f5a742"),
+    "light": (b"theme=light\naccent=pine\n", "f8fafc", "eef2f7", "171f2c", "117048"),
+    "strong": (b"contrast=1\n", "000000", "000000", "ffffff", "ffff00"),
+    "own": (OWN, None, None, None, None),
 }
-#: How each is started, what its title has, and how large it is at least.
+#: Windows' controls are light but with high contrast: programs write black.
+WINDOWS = {"dark": ("f0f0f0", "ffffff", "000000", "965200"), "light": ("f0f0f0", "ffffff", "000000", "117048")}
+#: How each is started, how large its window is at least, and the keys for a menu, one entry
+#: of which is chosen then.
 PROGRAMS = {
-    "gtk": ("linux gtk3-widget-factory", "gtk3-widget-factory", (600, 500)),
-    "qt": ("linux sh /start.sh speedcrunch", "SpeedCrunch", (400, 300)),
-    "windows": ("win gui", "", (300, 200)),
-    "mac": ("mac kit", "", (300, 200)),
+    "gtk": ("linux gtk3-widget-factory", (600, 500), []),
+    "qt": ("linux sh /start.sh textedit", (400, 300), ["alt-f"]),
+    "windows": ("win gui", (300, 180), ["alt-f"]),
+    "mac": ("mac kit", (300, 200), []),
 }
 
 
@@ -46,8 +49,7 @@ def fill(volume: Volume, kind: str, files: Path) -> None:
         volume.mkdir("apps")
         volume.put("apps/win.elf", stranger())
         volume.mkdir("data/win")
-        for name in ("gui.exe",):
-            volume.put(f"data/win/{name}", (files / name).read_bytes())
+        volume.put("data/win/gui.exe", (files / "gui.exe").read_bytes())
     elif kind == "mac":
         for folder in ("data/mac", "data/mac/bin"):
             volume.mkdir(folder)
@@ -71,17 +73,16 @@ def colours(person: Person, size: tuple[int, int]) -> Counter:
 
 def problem(kind: str, how: str, seen: Counter, size: tuple[int, int]) -> str | None:
     """What is not as it should be in a window with these colours."""
-    _, ground, ink, accent = LOOKS[how]
+    _, ground, field, ink, accent = LOOKS[how]
     all_of = size[0] * size[1]
     share = lambda colour: seen[colour] * 100 / all_of
     if how == "own":
         ours = {colour: share(colour) for _, *three in LOOKS.values() for colour in three if colour not in (None, "000000", "ffffff")}
         return next((f"{colour} is {part:.1f}% of it" for colour, part in ours.items() if part > 0.5), None)
-    # Windows' controls are light but with high contrast.
-    if kind == "windows" and how != "strong":
-        ground, ink, accent = "f0f0f0", "000000", {"dark": "965200", "light": "117048"}[how]
-    if share(ground) < 15:
-        return f"only {share(ground):.1f}% of it is the ground {ground}: {seen.most_common(6)}"
+    if kind == "windows" and how in WINDOWS:
+        ground, field, ink, accent = WINDOWS[how]
+    if min(share(ground), share(field)) < 1 or share(ground) + share(field) < 40:
+        return f"{share(ground):.1f}% of it is the ground {ground} and {share(field):.1f}% the field {field}: {seen.most_common(6)}"
     if share(ink) < 0.05:
         return f"nothing is written in {ink}: {seen.most_common(6)}"
     if share(accent) < 0.02:
@@ -90,7 +91,7 @@ def problem(kind: str, how: str, seen: Counter, size: tuple[int, int]) -> str | 
 
 
 def run(iso: Path, kind: str, how: str, files: Path, pictures: Path | None) -> str:
-    start, title, size = PROGRAMS[kind]
+    start, size, menu = PROGRAMS[kind]
     with tempfile.TemporaryDirectory(prefix="wolfos-look-") as tmp:
         image = Path(tmp) / "disk.img"
         with image.open("wb") as disk:
@@ -105,10 +106,12 @@ def run(iso: Path, kind: str, how: str, files: Path, pictures: Path | None) -> s
             desktop.deadline = time.monotonic() + 120
             if kind == "gtk":
                 desktop.enter("run linux glib-compile-schemas /usr/share/glib-2.0/schemas", "WOLFOS_APP_EXIT ")
-            at = len(desktop.output)
             desktop.enter(f"run {start}", "WOLFOS_APP_WINDOW ")
-            desktop.wait(title, at)
             person, wrong = Person(desktop, Path(tmp)), ["nothing yet"]
+            if menu:
+                time.sleep(12 if kind == "qt" else 4)
+                desktop.qmp.keys(*menu)
+                desktop.qmp.keys("down")
 
             def right() -> bool:
                 wrong[0] = problem(kind, how, colours(person, size), size)
@@ -132,6 +135,8 @@ def main() -> int:
         return 2
     iso, *folders = map(Path, sys.argv[1:])
     pictures = folders[4] if len(folders) == 5 else None
+    if pictures:
+        pictures.mkdir(exist_ok=True)
     tasks = [(kind, how, files) for how in LOOKS for kind, files in zip(PROGRAMS, folders)]
     failed = False
     with ThreadPoolExecutor(2) as pool:

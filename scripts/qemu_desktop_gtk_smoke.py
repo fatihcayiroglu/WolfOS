@@ -19,6 +19,7 @@ from linux_windows import LEFT, TOP
 from mac_windows import FRONT, Window
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 from qemu_desktop_linux_smoke import check
+from qemu_desktop_session_smoke import wait_for
 from qemu_desktop_windows_smoke import Person, until
 from terminal_keys import begin, finish
 from wolffs_image import Volume
@@ -111,10 +112,13 @@ def edit(desktop, start: str, name: str) -> None:
         # GTK offers names for a moment, and Enter then only puts them away.
         still("the files again", lambda: dialog.part(rows), lambda _: True)
         dialog.press("ret")
-        # On a slow machine they can come after that moment, and take this one too.
-        saved = f"path=data/linux/note bytes={len(TEXT)}\r\n".encode()
-        until("the file saved, or the names put away", lambda: saved in desktop.output[at:] or dialog.part(rows) != offered)
-        desktop.wait(f"WOLFOS_APP_SAVED pid={editor} path=data/linux/note bytes={len(TEXT)}\r\n", at)
+        saved = f"WOLFOS_APP_SAVED pid={editor} path=data/linux/note bytes={len(TEXT)}\r\n".encode()
+        try:
+            wait_for(desktop.proc, desktop.output, saved, time.monotonic() + 15, at)
+        except TimeoutError:
+            # On a slow machine they came after that moment, and took this one too.
+            dialog.press("ret")
+            wait_for(desktop.proc, desktop.output, saved, desktop.deadline, at)
         window.in_front()
         window.press("ctrl", "q")
     finish(desktop, at, name, pid, 0)

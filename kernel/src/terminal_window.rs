@@ -9964,8 +9964,11 @@ pub mod desk {
             let _ = self.helper.trees[slot].set(b"");
             self.running[self::slot(app)] = true;
             self.helper.spaces.open(self::slot(app), self.main);
-            // The new window draws as focused once the frames are redrawn.
-            self.active = None;
+            // The new window draws as focused once the frames are redrawn, also
+            // where the last one with the keyboard had the same place.
+            if self.active == Some(app) {
+                self.active = None;
+            }
             self.show(app).map_err(|_| ProgramError::Desk)?;
             self.after().map_err(|_| ProgramError::Desk)?;
             Ok(handle)
@@ -12630,6 +12633,24 @@ pub mod desk {
                 .map(|event| event.bytes[app_windows::WAITING])
                 .collect();
             assert_eq!(waiting, [2, 1, 0]);
+        }
+
+        #[test]
+        fn a_new_program_window_takes_the_keyboard_from_the_last_one() {
+            use app_windows::Event;
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let mut handles = [0; 2];
+            for (n, (pid, name)) in [(6, &b"One"[..]), (7, b"Two")].into_iter().enumerate() {
+                handles[n] = desk.program_create(pid, 200, 120, name).unwrap();
+                desk.compose(&mut b.screen).unwrap();
+                let seen = b.screen.to_vec();
+                desk.desktop.damage_all();
+                desk.compose(&mut b.screen).unwrap();
+                assert!(seen == b.screen[..], "a frame stood as it was");
+            }
+            assert_eq!(events(&mut desk, 6, handles[0]), [Event::focus(true, 0), Event::focus(false, 0)]);
         }
 
         #[test]
