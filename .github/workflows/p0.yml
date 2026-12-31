@@ -545,6 +545,8 @@ jobs:
         run: make desktop-mac-smoke
       - name: Two clicks open programs for Linux, Windows and macOS, a macOS application's folder and a package (QEMU)
         run: make desktop-open-smoke
+      - name: Text and files are dragged between windows of programs for Linux, Windows and macOS and from WolfFiles, on one processor and on two (QEMU)
+        run: make desktop-drag-smoke
       - name: Linux programs from Ubuntu's own packages, installed, upgraded and removed, and an AppImage (QEMU)
         run: make desktop-apps-smoke
       - name: What programs for Linux, Windows and macOS use of the processor and of memory to open, and while nobody uses them (QEMU)

@@ -873,11 +873,27 @@ extern "C" fn board_set(object: Id, _: Sel, value: Id, kind: Id) -> bool {
     it.put(kind, value);
     true
 }
-/// What there is of a kind, as it was put there.
+/// What there is of a kind, as it was put there. Files have an old and a new name, and who
+/// put them there under one may be asked for the other.
 fn board_value(object: Id, kind: Id) -> Id {
     if kind.is_null() {
         return kind;
     }
+    let own = board_own(object, kind);
+    if !own.is_null() {
+        return own;
+    }
+    match text::shown(kind).as_str() {
+        drag::FILE => list::items(as_list(board_own(object, text::make(drag::FILES)))).first().map_or(own, |path| send!(found::address::make(&text::shown(*path)), "absoluteString")),
+        drag::FILES => {
+            let one = as_text(board_own(object, text::make(drag::FILE)));
+            let path = if one.is_null() { one } else { send!(send!(objc::class("NSURL").cast(), "URLWithString:", one), "path") };
+            if path.is_null() { path } else { list::make(&[path]) }
+        }
+        _ => own,
+    }
+}
+fn board_own(object: Id, kind: Id) -> Id {
     board_give(object, core::ptr::null(), kind);
     let it = kept::<Board>(object);
     let own = it.all().into_iter().find(|one| (found::alike(one.0, kind) || is_plain(one.0) && is_plain(kind)) && one.1 != number::nothing()).map(|one| one.1);
@@ -935,6 +951,12 @@ fn board_kinds(object: Id) -> Vec<Id> {
     let mut all: Vec<Id> = it.all().into_iter().map(|one| one.0).collect();
     if it.has_others() && !all.iter().any(|&one| is_plain(one)) {
         all.push(text::make(PLAIN));
+    }
+    for (one, other) in [(drag::FILE, drag::FILES), (drag::FILES, drag::FILE)] {
+        let has = |name: &str| all.iter().any(|&kind| found::alike(kind, text::make(name)));
+        if has(one) && !has(other) {
+            all.push(text::make(other));
+        }
     }
     all
 }

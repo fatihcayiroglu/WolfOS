@@ -726,6 +726,45 @@ mod tests {
     }
 
     #[test]
+    fn what_is_dragged_comes_from_a_window_and_goes_to_one() {
+        let (mut desk, mut page) = (Desk::default(), Page([b'x'; 4096]));
+        page.0[1024..1624].fill(b'y');
+        let mut list = std::vec![7u8; LIST_BYTES];
+        let mut now = |desk: &mut Desk, pid, number, args| match call(pid, number, args, (0, 0), &mut page, desk, &mut list) {
+            Answer::Now(value) => value,
+            Answer::Wait => panic!("neither waits"),
+        };
+        let handle = now(&mut desk, 5, SYS_WIN_CREATE, [(64 << 16) | 48, 0x1000, 1]);
+        const FILES: u64 = 1 << 32;
+        // Text, files, and no more of it.
+        assert_eq!(now(&mut desk, 5, SYS_DRAG, [handle, 0x1400, 600]), 0);
+        assert_eq!(desk.drawn.last(), Some(&[&[0][..], &[b'y'; 600]].concat()));
+        assert_eq!(now(&mut desk, 5, SYS_DROPPED, [handle, 0x1000, 1 << 32 | 4096]), 600);
+        assert_eq!(now(&mut desk, 5, SYS_DRAG, [handle, 0x1400, FILES | 3]), 0);
+        assert_eq!(desk.drawn.last(), Some(&vec![1, b'y', b'y', b'y']));
+        assert_eq!(now(&mut desk, 5, SYS_DRAG, [handle, 0, 0]), 0);
+        assert_eq!(desk.drawn.last(), Some(&vec![0]));
+        let before = desk.drawn.len();
+        for (number, args, answer) in [
+            (SYS_DRAG, [handle, 0x1000, 4097], EINVAL),
+            (SYS_DRAG, [handle, 0x1000, 2 << 32 | 1], EINVAL),
+            (SYS_DRAG, [handle, 0x1000, u64::MAX], EINVAL),
+            (SYS_DRAG, [handle, 0, 4], EFAULT),
+            (SYS_DRAG, [handle + 1, 0x1000, 9], EBADF),
+            (SYS_DROPPED, [handle, 0x1000, 0], EINVAL),
+            (SYS_DROPPED, [handle, 0x1000, 4097], EINVAL),
+            (SYS_DROPPED, [handle, u64::MAX, 1], EFAULT),
+            (SYS_DROPPED, [handle + 1, 0x1000, 9], EBADF),
+        ] {
+            assert_eq!(now(&mut desk, 5, number, args), answer, "{number} {args:x?}");
+        }
+        assert_eq!(now(&mut desk, 6, SYS_DROPPED, [handle, 0x1000, 9]), EBADF);
+        assert_eq!(desk.drawn.len(), before);
+        assert_eq!((page.0[599], page.0[600], list.iter().all(|&b| b == 0)), (b'y', b'x', false));
+        assert!(list[..600].iter().all(|&b| b == 0), "none of it stays in the kernel");
+    }
+
+    #[test]
     fn a_window_takes_another_title_and_size() {
         let (mut desk, mut page) = (Desk::default(), Page([b'x'; 4096]));
         let Answer::Now(handle) = run(&mut desk, &mut page, 5, SYS_WIN_CREATE, [(64 << 16) | 48, 0x1000, 1], (0, 0)) else { panic!() };
