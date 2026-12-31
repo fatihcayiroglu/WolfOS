@@ -122,6 +122,58 @@ extern NSString *const NSDecimalNumberDivideByZeroException;
 @interface NSDecimalNumberHandler : NSObject
 + (id)decimalNumberHandlerWithRoundingMode:(NSUInteger)how scale:(short)places raiseOnExactness:(BOOL)exact raiseOnOverflow:(BOOL)big raiseOnUnderflow:(BOOL)small raiseOnDivideByZero:(BOOL)zero;
 @end
+@interface NSDate (Here)
++ (NSDate *)dateWithTimeIntervalSinceReferenceDate:(double)seconds;
+- (double)timeIntervalSince1970;
+- (NSDate *)dateByAddingTimeInterval:(double)by;
+@end
+@interface NSTimeZone : NSObject
++ (NSTimeZone *)timeZoneForSecondsFromGMT:(NSInteger)ahead;
++ (NSTimeZone *)timeZoneWithName:(NSString *)name;
+- (NSInteger)secondsFromGMT;
+@end
+@interface NSDateComponents : NSObject
+@property NSInteger year, month, day, hour, minute, weekday, weekOfYear, yearForWeekOfYear, weekdayOrdinal;
+@end
+extern NSString *const NSCalendarIdentifierISO8601, *const NSCalendarIdentifierHebrew;
+@interface NSCalendar : NSObject
++ (NSCalendar *)currentCalendar;
++ (NSCalendar *)calendarWithIdentifier:(NSString *)name;
+@property NSUInteger firstWeekday;
+@property(retain) NSTimeZone *timeZone;
+- (NSDateComponents *)components:(NSUInteger)units fromDate:(NSDate *)date;
+- (NSDateComponents *)components:(NSUInteger)units fromDate:(NSDate *)from toDate:(NSDate *)to options:(NSUInteger)how;
+- (NSDate *)dateFromComponents:(NSDateComponents *)parts;
+- (NSDate *)dateByAddingComponents:(NSDateComponents *)parts toDate:(NSDate *)date options:(NSUInteger)how;
+- (NSDate *)dateByAddingUnit:(NSUInteger)unit value:(NSInteger)count toDate:(NSDate *)date options:(NSUInteger)how;
+- (NSRange)rangeOfUnit:(NSUInteger)unit inUnit:(NSUInteger)of forDate:(NSDate *)date;
+- (BOOL)rangeOfUnit:(NSUInteger)unit startDate:(NSDate **)from interval:(double *)lasts forDate:(NSDate *)date;
+- (NSUInteger)ordinalityOfUnit:(NSUInteger)unit inUnit:(NSUInteger)of forDate:(NSDate *)date;
+- (BOOL)isDateInToday:(NSDate *)date;
+- (NSArray *)weekdaySymbols;
+@end
+@interface NSDateFormatter (Here)
+- (NSString *)dateFormat;
+- (void)setTimeZone:(NSTimeZone *)zone;
+- (NSDate *)dateFromString:(NSString *)text;
+- (void)setLocalizedDateFormatFromTemplate:(NSString *)asked;
+@end
+@interface NSISO8601DateFormatter : NSObject
+@property NSUInteger formatOptions;
+@property(retain) NSTimeZone *timeZone;
+- (NSString *)stringFromDate:(NSDate *)date;
+- (NSDate *)dateFromString:(NSString *)text;
+@end
+@interface NSDateInterval : NSObject
+- (id)initWithStartDate:(NSDate *)from endDate:(NSDate *)to;
+- (double)duration;
+- (NSDateInterval *)intersectionWithDateInterval:(NSDateInterval *)other;
+@end
+@interface NSLocale : NSObject
++ (NSLocale *)localeWithLocaleIdentifier:(NSString *)name;
+- (id)objectForKey:(NSString *)key;
+@end
+extern NSString *const NSLocaleCountryCode, *const NSLocaleLanguageCode;
 @interface NSScanner : NSObject
 + (id)scannerWithString:(NSString *)text;
 - (void)setCharactersToBeSkipped:(NSCharacterSet *)set;
@@ -260,6 +312,56 @@ static void money(void)
     MUST(NSDecimalDivide(&out, &one, &two, 0) == 0 && SAME(NSDecimalString(&out, nil), @"-14") && SAME(json(@[a, @1], 0), @"[0.1,1]"));
 }
 
+static void days(void)
+{
+    enum { YEAR = 1 << 2, MONTH = 1 << 3, DAY = 1 << 4, HOUR = 1 << 5, WEEK = 1 << 13 };
+    NSDateFormatter *form = OWN([NSDateFormatter new]);
+    form.dateFormat = @"yyyy-MM-dd HH:mm";
+    NSDate *(^at)(NSString *) = ^(NSString *text) { return [form dateFromString:text]; };
+    NSCalendar *calendar = [NSCalendar currentCalendar];
+    NSDate *date = at(@"2024-01-31 10:20");
+    MUST([date timeIntervalSince1970] == 1706696400 && SAME([form stringFromDate:date], @"2024-01-31 10:20") && !at(@"2024-02-30 00:00") && !at(@"2024-02-03 00:00x") && !at(@"wolf"));
+    MUST(SAME([calendar dateByAddingUnit:MONTH value:1 toDate:date options:0], at(@"2024-02-29 10:20")));
+    NSDate *odd = [NSDate dateWithTimeIntervalSinceReferenceDate:0.1];
+    MUST(SAME([calendar dateByAddingUnit:DAY value:1 toDate:odd options:0], [odd dateByAddingTimeInterval:86400]));
+    NSDateComponents *parts = [calendar components:YEAR | MONTH | DAY fromDate:date toDate:at(@"2025-03-02 10:19") options:0];
+    MUST(parts.year == 1 && parts.month == 1 && parts.day == 1 && parts.hour == 0x7fffffffffffffffL);
+    parts = OWN([NSDateComponents new]);
+    parts.year = 2024;
+    parts.month = 11;
+    parts.weekday = 5;
+    parts.weekdayOrdinal = 4;
+    MUST(SAME([calendar dateFromComponents:parts], at(@"2024-11-28 00:00")));
+    parts = OWN([NSDateComponents new]);
+    parts.month = -1;
+    parts.day = 1;
+    MUST(SAME([calendar dateByAddingComponents:parts toDate:at(@"2024-03-31 00:00") options:0], at(@"2024-03-01 00:00")));
+    NSDate *from = nil;
+    double lasts = 0;
+    MUST([calendar rangeOfUnit:MONTH startDate:&from interval:&lasts forDate:date] && SAME(from, at(@"2024-01-01 00:00")) && lasts == 31 * 86400);
+    MUST(IS([calendar rangeOfUnit:DAY inUnit:MONTH forDate:at(@"2023-02-01 00:00")], 1, 28) && [calendar ordinalityOfUnit:DAY inUnit:YEAR forDate:at(@"2024-03-01 00:00")] == 61);
+    MUST([calendar isDateInToday:[NSDate date]] && ![calendar isDateInToday:date] && SAME([calendar weekdaySymbols][6], @"Saturday"));
+    NSCalendar *weeks = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierISO8601];
+    MUST([weeks components:WEEK fromDate:at(@"2027-01-01 00:00")].weekOfYear == 53 && weeks.firstWeekday == 2 && ![NSCalendar calendarWithIdentifier:NSCalendarIdentifierHebrew]);
+
+    NSTimeZone *east = [NSTimeZone timeZoneForSecondsFromGMT:3 * 3600];
+    weeks.timeZone = east;
+    MUST([weeks components:HOUR fromDate:date].hour == 13 && [[NSTimeZone timeZoneWithName:@"GMT-0330"] secondsFromGMT] == -12600 && ![NSTimeZone timeZoneWithName:@"Den/Nowhere"]);
+    [form setTimeZone:east];
+    form.dateFormat = @"EEEE, d MMM yy 'at' h:mm a ZZZZZ";
+    MUST(SAME([form stringFromDate:date], @"Wednesday, 31 Jan 24 at 1:20 PM +03:00") && SAME([form dateFromString:@"Wednesday, 31 Jan 24 at 5:20 AM -05:00"], date));
+    [form setLocalizedDateFormatFromTemplate:@"yMMMMd"];
+    MUST(SAME(form.dateFormat, @"MMMM d, y"));
+    NSISO8601DateFormatter *plain = OWN([NSISO8601DateFormatter new]);
+    MUST(SAME([plain stringFromDate:date], @"2024-01-31T10:20:00Z") && SAME([plain dateFromString:@"2024-01-31T13:20:00+03:00"], date) && ![plain dateFromString:@"2024-01-31"]);
+    plain.formatOptions = 1 | 4 | 16 | 256;
+    MUST(SAME([plain stringFromDate:date], @"2024-W05-03"));
+    NSDateInterval *a = OWN([[NSDateInterval alloc] initWithStartDate:date endDate:[date dateByAddingTimeInterval:60]]), *b = OWN([[NSDateInterval alloc] initWithStartDate:[date dateByAddingTimeInterval:40] endDate:[date dateByAddingTimeInterval:90]]);
+    MUST([a duration] == 60 && [[a intersectionWithDateInterval:b] duration] == 20);
+    NSLocale *here = [NSLocale localeWithLocaleIdentifier:@"tr_TR"];
+    MUST(SAME([here objectForKey:NSLocaleCountryCode], @"TR") && SAME([here objectForKey:NSLocaleLanguageCode], @"tr"));
+}
+
 int main(void)
 {
     NSAutoreleasePool *pool = [NSAutoreleasePool new];
@@ -268,6 +370,7 @@ int main(void)
     addresses();
     letters();
     money();
+    days();
     [pool drain];
     printf("reads: all is as it should be\n");
     return 62;

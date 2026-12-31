@@ -17,6 +17,7 @@ use crate::{
 pub mod address;
 pub mod archive;
 pub mod bundle;
+pub mod calendar;
 pub mod dates;
 pub mod decimal;
 pub mod files;
@@ -741,6 +742,7 @@ pub fn find_name(name: &str) -> Option<*const ()> {
                 .or_else(|| table::find_name(name))
                 .or_else(|| number::find_name(name))
                 .or_else(|| dates::find_name(name))
+                .or_else(|| calendar::find_name(name))
                 .or_else(|| run::find_name(name))
                 .or_else(|| styled::find_name(name))
                 .or_else(|| crate::draw::find_name(name))
