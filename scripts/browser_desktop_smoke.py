@@ -29,12 +29,15 @@ import threading
 import time
 import zlib
 
+import desktop_look as look
 from https_desktop_smoke import certificates
 from protected_desktop_smoke import NETWORK, UNIT_DEVICE, Desktop, nvme
 from qemu_desktop_questions_smoke import key
 from wolffs_image import Volume
 
 DISK_BYTES = 8 << 20
+# Where the inside of the browser's window begins.
+LEFT, TOP = look.PROGRAM
 FILE = bytes(n * 11 % 253 for n in range(100_000))
 #: Colours nothing else on the desktop has.
 GROUND, BOX, PICTURE = (0x13, 0x57, 0x31), (0xE1, 0x2D, 0xC4), (0x2B, 0xD9, 0xE7)
@@ -269,21 +272,21 @@ def browsing(desktop: Seen, root: Path, site: Site, other: Site, elsewhere: Site
         site.wait("GET /wolf.png", begun)
         time.sleep(2)
 
-    desktop.go(120, 228)
+    desktop.go(LEFT + 51, TOP + 132)
     desktop.button(True, False, True, False)
     time.sleep(1)
     desktop.screen(root, "chosen")
     key(desktop, "ctrl", "c")
     field("Kurtlar", "ctrl v")
     # What is chosen and not copied changes nothing on the clipboard.
-    desktop.go(70, 228)
+    desktop.go(LEFT + 1, TOP + 132)
     desktop.button(True)
-    desktop.go(136, 228)
+    desktop.go(LEFT + 67, TOP + 132)
     desktop.button(False)
     field("Kurtlar+Kurtlar", "ctrl v", "spc", "ctrl v")
-    desktop.go(70, 228)
+    desktop.go(LEFT + 1, TOP + 132)
     desktop.button(True)
-    desktop.go(136, 228)
+    desktop.go(LEFT + 67, TOP + 132)
     desktop.button(False)
     key(desktop, "shift", "left")
     key(desktop, "ctrl", "insert")

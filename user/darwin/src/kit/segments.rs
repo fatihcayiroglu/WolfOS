@@ -235,18 +235,18 @@ extern "C" fn draw(object: Id, _: Sel, _: Rect) {
     let (Some(first), Some(last)) = (areas.first(), areas.last()) else { return };
     let good = control(object).enabled.get();
     let whole = Rect::new(first.at.x, first.at.y, last.right() - first.at.x, first.size.height);
-    colour::fill(&colour::round(whole, 5.), Colour::of(look::BUTTON));
+    colour::fill(&colour::round(whole, 5.), colour::ink(look::BUTTON));
     let (it, font) = (row(object), font(object));
     for (at, (one, r)) in it.parts.borrow().iter().zip(&areas).enumerate() {
         let (held, on) = (it.held.get() == Some(at), one.on.get() && it.how.get() != 2);
         if on || held {
             let ink = if on { look::ACCENT } else { look::EDGE };
-            colour::fill(&colour::round(r.within(1., 1.), 4.), Colour { alpha: if good { 1. } else { 0.5 }, ..Colour::of(ink) });
+            colour::fill(&colour::round(r.within(1., 1.), 4.), Colour { alpha: if good { 1. } else { 0.5 }, ..colour::ink(ink) });
         }
         if at > 0 && !on {
-            colour::line(&colour::lines(&[(r.at.x, r.at.y + 5.), (r.at.x, r.top() - 5.)]), Colour::of(look::EDGE), 1.);
+            colour::line(&colour::lines(&[(r.at.x, r.at.y + 5.), (r.at.x, r.top() - 5.)]), colour::ink(look::EDGE), 1.);
         }
-        let ink = Colour::of(if !good || one.off.get() { look::FAINT } else if on { 0xffffff } else { look::TEXT });
+        let ink = colour::ink(if !good || one.off.get() { look::FAINT } else if on { look::ON } else { look::TEXT });
         let mut inner = r.within(4., 0.);
         if !one.menu.get().is_null() {
             let (x, y) = (r.right() - 9., r.at.y + r.size.height / 2.);
@@ -271,7 +271,7 @@ extern "C" fn draw(object: Id, _: Sel, _: Rect) {
             control::draw_text(&words, font, ink, inner, Align::Middle);
         }
     }
-    colour::line(&colour::round(whole.within(0.5, 0.5), 5.), Colour::of(look::EDGE), 1.);
+    colour::line(&colour::round(whole.within(0.5, 0.5), 5.), colour::ink(look::EDGE), 1.);
     control::ring(object, whole, 5.);
 }
 /// As a person does it.

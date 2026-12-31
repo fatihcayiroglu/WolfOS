@@ -346,7 +346,7 @@ extern "C" fn own_size(object: Id, name: Sel) -> Size {
 extern "C" fn draw(object: Id, name: Sel, _: Rect) {
     let it = picker(object);
     let good = control(object).enabled.get();
-    let ink = if good { colour::colour(ink(object, name)) } else { Colour::of(look::FAINT) };
+    let ink = if good { colour::colour(ink(object, name)) } else { colour::ink(look::FAINT) };
     let font = control::font_of(object, name);
     let r = view::area(object);
     if is_leaf(object) {
@@ -357,7 +357,7 @@ extern "C" fn draw(object: Id, name: Sel, _: Rect) {
     if it.bezeled.get() || it.bordered.get() {
         let shape = colour::round(face.within(0.5, 0.5), 5.);
         colour::fill(&shape, colour::colour(behind(object, name)));
-        colour::line(&shape, Colour::of(look::EDGE), 1.);
+        colour::line(&shape, colour::ink(look::EDGE), 1.);
         control::ring(object, face, 5.);
     }
     let here = super::window::has_keys(object);
@@ -365,9 +365,9 @@ extern "C" fn draw(object: Id, name: Sel, _: Rect) {
         let place = Rect::new(x, 3., wide, r.size.height - 6.);
         let at = here && n == it.at.get();
         if at {
-            colour::fill(&colour::round(place.within(-1.5, 0.), 3.), Colour::of(look::ACCENT));
+            colour::fill(&colour::round(place.within(-1.5, 0.), 3.), colour::ink(look::ACCENT));
         }
-        control::draw_text(shown.trim_start(), font, if at { Colour::of(0xffffff) } else { ink }, place.within(-1., 0.), Align::Middle);
+        control::draw_text(shown.trim_start(), font, if at { colour::ink(look::ON) } else { ink }, place.within(-1., 0.), Align::Middle);
         control::draw_text(after, font, ink, Rect::new(x + wide + 1., 3., 12., r.size.height - 6.), Align::Left);
     }
     if arrows {
@@ -383,7 +383,7 @@ fn leaf(object: Id, r: Rect, ink: Colour, font: Id) {
     if !it.clear.get() {
         let shape = colour::round(r.within(0.5, 0.5), 5.);
         colour::fill(&shape, colour::colour(behind(object, core::ptr::null())));
-        colour::line(&shape, Colour::of(look::EDGE), 1.);
+        colour::line(&shape, colour::ink(look::EDGE), 1.);
     }
     let (first, before) = month(object);
     let title = format!("{} {}", MONTHS[first.mon.rem_euclid(12) as usize], first.year + 1900);
@@ -393,16 +393,16 @@ fn leaf(object: Id, r: Rect, ink: Colour, font: Id) {
     }
     let small = control::font(11., false);
     for (n, day) in ["S", "M", "T", "W", "T", "F", "S"].into_iter().enumerate() {
-        control::draw_text(day, small, Colour::of(look::QUIET), Rect::new(6. + n as f64 * CELL.0, 25., CELL.0, 16.), Align::Middle);
+        control::draw_text(day, small, colour::ink(look::QUIET), Rect::new(6. + n as f64 * CELL.0, 25., CELL.0, 16.), Align::Middle);
     }
     let now = dates::split(it.date.get()).mday;
     for day in 1..=days(first.year, first.mon) {
         let n = before + day - 1;
         let place = Rect::new(6. + f64::from(n % 7) * CELL.0, HEAD + f64::from(n / 7) * CELL.1, CELL.0, CELL.1);
         if day == now {
-            colour::fill(&colour::round(place.within(2., 1.), 5.), Colour::of(look::ACCENT));
+            colour::fill(&colour::round(place.within(2., 1.), 5.), colour::ink(look::ACCENT));
         }
-        control::draw_text(&format!("{day}"), font, if day == now { Colour::of(0xffffff) } else { ink }, place, Align::Middle);
+        control::draw_text(&format!("{day}"), font, if day == now { colour::ink(look::ON) } else { ink }, place, Align::Middle);
     }
 }
 extern "C" fn pressed(object: Id, _: Sel, event: Id) {

@@ -81,17 +81,17 @@ pub fn draw(dc: Word, place: Place, down: bool, bar: &Bar, pressed: Option<Part>
     let length = if down { place.height() } else { place.width() };
     let along = |from: i32, to: i32| if down { Place { top: place.top + from, bottom: place.top + to, ..place } } else { Place { left: place.left + from, right: place.left + to, ..place } };
     let (arrow, _) = room(length);
-    gdi::fill_colour(dc, place, 0xf0f0f0);
+    gdi::fill_dressed(dc, place, 0xf0f0f0);
     let on = bar.needed();
     for (part, at) in [(Part::Less, along(0, arrow)), (Part::More, along(length - arrow, length))] {
         let held = pressed == Some(part) && on;
         if held {
-            gdi::fill_colour(dc, at, 0x606060);
+            gdi::fill_dressed(dc, at, 0x606060);
         }
         self::arrow(dc, at, match (down, part) { (true, Part::Less) => 0, (true, _) => 1, (false, Part::Less) => 2, _ => 3 }, if held { 0xff_ffff } else if on { 0x606060 } else { 0xbfbfbf });
     }
     if let Some((from, to)) = bar.thumb(length, if pressed == Some(Part::Thumb) { bar.track } else { bar.pos }) {
-        gdi::fill_colour(dc, along(from, to), if pressed == Some(Part::Thumb) { 0x606060 } else { 0xcdcdcd });
+        gdi::fill_dressed(dc, along(from, to), if pressed == Some(Part::Thumb) { 0x606060 } else { 0xcdcdcd });
     }
 }
 /// A small triangle: up, down, left, right.
@@ -104,7 +104,7 @@ pub fn arrow(dc: Word, place: Place, way: u32, colour: u32) {
             2 => Place::new(x - 2 + n, y - n, x - 1 + n, y + n + 1),
             _ => Place::new(x + 1 - n, y - n, x + 2 - n, y + n + 1),
         };
-        gdi::fill_colour(dc, row, colour);
+        gdi::fill_dressed(dc, row, colour);
     }
 }
 
@@ -351,7 +351,7 @@ pub extern "win64" fn proc(window: Word, what: u32, w: Word, l: Long) -> Long {
             let size = window::client_size(window);
             // SBS_SIZEBOX, SBS_SIZEGRIP: windows are sized at WolfOS' own edge.
             if window::style(window) & 0x18 != 0 {
-                gdi::fill_colour(dc, Place::new(0, 0, size.0, size.1), 0xf0f0f0);
+                gdi::fill_dressed(dc, Place::new(0, 0, size.0, size.1), 0xf0f0f0);
             } else if let Some((bar, pressed)) = state::<Control, _>(window, |c| (c.bar, c.pressed)) {
                 draw(dc, Place::new(0, 0, size.0, size.1), down, &bar, pressed);
             }

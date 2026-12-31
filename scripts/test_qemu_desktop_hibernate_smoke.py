@@ -2,7 +2,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from qemu_desktop_hibernate_smoke import MAGIC, check_back, check_gone, check_void, headers
+import desktop_look as look
+from qemu_desktop_hibernate_smoke import MAGIC, check_back, check_gone, check_void, headers, read_key
 
 ATTACHED = ("WOLFOS_DEVICE_ATTACHED name=nvme bdf=00:02.0 sid=0x0010 domain=1 iova_base=0x4000000000 mapped=8 read_only=2 "
             "write_only=5 read_write=1 isolation=111111 permits=1")
@@ -45,6 +46,21 @@ class Hibernate(unittest.TestCase):
             image = Path(folder) / "disk.img"
             image.write_bytes(b"x" * 100 + MAGIC + bytes(1024 - 116) + MAGIC + bytes(496))
             self.assertEqual(headers(image), [1024])
+
+    def test_the_recovery_key_is_read_off_the_screen(self):
+        def screen(*lines):
+            rows = [bytearray(bytes(look.NIGHT["surface"]) * 1280) for _ in range(800)]
+            for n, line in enumerate(look.lines(416, 250, list(lines))):
+                for y in range(37):
+                    rows[380 + 37 * n + y][432 * 3:848 * 3] = line[y * 416 * 3:(y + 1) * 416 * 3]
+            return b"P6\n1280 800\n255\n" + b"".join(rows)
+
+        groups = [f"{11 * n:06}" for n in (1, 9090, 12345, 0, 0xFFFF, 7, 4321, 33333 // 2)]
+        lines = " ".join(groups[:4]), " ".join(groups[4:])
+        self.assertEqual(read_key(screen(*lines)), " ".join(groups))
+        for wrong in ((lines[0], lines[1][:-1] + "0"), (lines[0], lines[1][:-1] + "x"), (lines[0], "")):
+            with self.assertRaises(ValueError):
+                read_key(screen(*wrong))
 
 
 if __name__ == "__main__":

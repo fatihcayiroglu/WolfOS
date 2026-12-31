@@ -213,7 +213,7 @@ fn draw(window: Word, item: &DrawItem) {
     let chosen = item.state & 1 != 0;
     let written = in_field && field(window) != 0;
     if !written {
-        gdi::fill_colour(item.dc, item.place, if chosen { 0x0078d7 } else { 0xffffff });
+        gdi::fill_dressed(item.dc, item.place, if chosen { 0x0078d7 } else { 0xffffff });
     }
     let (images, size) = (on(window, |b| b.images).unwrap_or(0), picture(window));
     let mut x = item.place.left + 1;
@@ -229,7 +229,7 @@ fn draw(window: Word, item: &DrawItem) {
     // The field writes its text itself.
     if !written {
         use_font(item.dc, send(inside(window), wm::GETFONT, 0, 0) as Word);
-        gdi::set_text_colour(item.dc, if chosen { 0xff_ffff } else { 0 });
+        gdi::set_text_colour(item.dc, gdi::system(if chosen { 14 } else { 8 }));
         user::draw_text(item.dc, &entry.text, &mut Place { left: x, ..item.place }, 0x824);
     }
 }

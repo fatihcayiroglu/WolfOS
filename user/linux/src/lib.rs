@@ -23,6 +23,7 @@ extern crate alloc;
 
 use alloc::{string::String, vec::Vec};
 use wolfos::Args;
+use wolfos_linuxabi::theme;
 
 mod calls;
 mod desk;
@@ -147,7 +148,11 @@ fn main(args: Args) -> i32 {
     if is_own {
         words[0] = path.clone();
     }
-    let surroundings = SURROUNDINGS.into_iter().map(|s| s.as_bytes().to_vec()).collect();
+    let mut surroundings: Vec<Vec<u8>> = SURROUNDINGS.into_iter().map(|s| s.as_bytes().to_vec()).collect();
+    let look = wolfos::Window::look();
+    if !look.apart {
+        surroundings.extend(theme::SURROUNDINGS.into_iter().map(String::from).chain(theme::sized(look.text)).map(String::into_bytes));
+    }
     let words = words.into_iter().map(String::into_bytes).collect();
     if let Err(why) = linux.load(&path, words, surroundings) {
         println!("{}: {}: {}", crate::kind::name(), given, why.text());

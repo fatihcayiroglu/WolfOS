@@ -27,6 +27,7 @@ import sys
 import tempfile
 import time
 
+import desktop_look as look
 from qemu_desktop_pictures_smoke import KEYS, STATUS, command, crop, ended, places
 from qemu_desktop_screens_smoke import FIRST, READY, SECOND, Guest, size_of, upright, whole
 from wolffs_image import Volume
@@ -37,10 +38,11 @@ MONITOR, SETTINGS, FILES, EDITOR, PROGRAM = 3, 4, 7, 8, 9
 CALC = (232, 346)
 CALC_KEYS = "C()/789*456-123+0.%="
 CALC_TOP, CALC_GAP = 92, 6
-EQUALS = b"\xd9\x90\x4a"
-CELL = (6, 10)
-BAR = 20
-CAPTION = 2 * 20 + 2 * 4
+EQUALS = b"\xf5\xa7\x42"
+BAR = look.TASKBAR_H
+# The screen reader's line: two rows of letters twice as large as others.
+CELL = look.TIGHT
+CAPTION = 2 * 2 * CELL[1] + 2 * look.MENU_MARGIN
 SMALL = (75, 100, 125, 150)
 LARGE = (175, 200, 250, 300, 400)
 ZOOMS = (100, 150, 200, 300, 400, 600, 800)
@@ -219,8 +221,8 @@ def magnifier(guest):
         raise ValueError("the desktop is not as before without the magnifier")
     # With the pointer near the top left the lens is there and the strip, a
     # third of the screen, at the bottom.
-    for look, top in (("lens", 0), ("strip", 480)):
-        run_line(guest, f"access magnify {look}", "access")
+    for part, top in (("lens", 0), ("strip", 480)):
+        run_line(guest, f"access magnify {part}", "access")
         run_line(guest, "clear", "clear")
         run_line(guest, "layouts", "layouts")
         for _ in range(3):
@@ -230,8 +232,8 @@ def magnifier(guest):
         # Inside its rim, away from the pointer that it shows too.
         inner = crop(whole(guest.capture("one"), row), 4, top + 4, 180, 90)
         if len({inner[2][at:at + 3] for at in range(0, len(inner[2]), 3)}) < 2:
-            raise ValueError(f"the {look} shows nothing")
-        print(f"PASS: the {look} had the pixels of a screen three times as fine, from {fine_places(finer[300], inner)}")
+            raise ValueError(f"the {part} shows nothing")
+        print(f"PASS: the {part} had the pixels of a screen three times as fine, from {fine_places(finer[300], inner)}")
         for _ in range(3):
             guest.press("meta_l", "minus")
     run_line(guest, "access magnify screen", "access")
@@ -247,10 +249,13 @@ def reader(guest, row):
         shot = whole(guest.capture("one"), row)
         width, height, _ = shot
         top = height - BAR - CAPTION + 4
-        if len(set(crop(shot, 4 + 2 * CELL[0], top, width - 4 - 2 * CELL[0], 2 * CELL[1])[2])) != 1:
+        # What is behind it is seen a little; letters are far lighter.
+        empty = lambda part: all(look.near(tuple(part[at:at + 3]), look.NIGHT["bar"], 40) for at in range(0, len(part), 3))
+        rest = crop(shot, 4 + 2 * CELL[0], top, width - 4 - 2 * CELL[0], 2 * CELL[1])[2]
+        if not empty(rest):
             raise ValueError("the screen reader's line has more than the letter typed")
         said = crop(shot, 4, top, 2 * CELL[0], 2 * CELL[1])[2]
-        if len(set(said)) == 1 or looks.setdefault(letter, said) != said:
+        if empty(said) or looks.setdefault(letter, said) != said:
             raise ValueError(f"the screen reader's line doesn't have {letter!r}")
     if len(set(looks.values())) != 4:
         raise ValueError("the screen reader's line has the same for two letters")
@@ -271,7 +276,7 @@ def calculator(guest):
     raise ValueError("Alt+Tab does not come to the calculator")
 
 
-def calculate(guest, row, percent, pad=False, zoom=100, look="screen"):
+def calculate(guest, row, percent, pad=False, zoom=100, where="screen"):
     """Click 7*6= on the calculator and compare with the same typed."""
     corner(guest)
     x0, y0 = window_corner(whole(guest.capture("one"), row), percent)
@@ -282,7 +287,7 @@ def calculate(guest, row, percent, pad=False, zoom=100, look="screen"):
     for key in "C7*6=":
         x, y = key_place(key)
         # Magnified, the pointer goes as far on the screen as ever.
-        far = zoom if look == "screen" else 100
+        far = zoom if where == "screen" else 100
         corner(guest, 720 * far // 100)
         go(guest, (x0 + x) * far // 100, (y0 + y) * far // 100)
         if pad:
@@ -345,13 +350,13 @@ def programs(guest, first):
 
     # Magnified, each click still lands where it looks to.
     row = screen_of(guest, "1280x720", 100)
-    for look in ("screen", "lens", "strip"):
-        run_line(guest, f"access magnify {look}", "access")
+    for where in ("screen", "lens", "strip"):
+        run_line(guest, f"access magnify {where}", "access")
         calculator(guest)
         for zoom in ZOOMS[1:]:
-            calculate(guest, row, 100, zoom=zoom, look=look)
+            calculate(guest, row, 100, zoom=zoom, where=where)
         guest.press("meta_l", "1")
-        print(f"PASS: magnified on the {look} from {ZOOMS[1]} to {ZOOMS[-1]}% they were where they looked to be")
+        print(f"PASS: magnified on the {where} from {ZOOMS[1]} to {ZOOMS[-1]}% they were where they looked to be")
     run_line(guest, "access magnify screen", "access")
     for size, percent, zoom in (("640x480", 100, 800), ("7680x4320", 400, 200)):
         guest.press("meta_l", "1")
@@ -410,6 +415,13 @@ def screens(iso, work):
     try:
         guest.wait(READY, seconds=180)
         guest.wait("WOLFOS_DESKTOP_VIEWPORT ")
+        # WolfMonitor counts each key's interrupts: it is no part of this.
+        start = guest.mark()
+        guest.press("meta_l", "2")
+        guest.wait("WOLFOS_DESKTOP_FOCUS window=3", start)
+        guest.press("alt", "f4")
+        guest.wait("WOLFOS_DESKTOP_WINDOW app=3 state=closed", start)
+        guest.press("meta_l", "1")
         change("scale 1 150")
         change("screens primary 2")
         for turn in (0, 90, 180, 270):

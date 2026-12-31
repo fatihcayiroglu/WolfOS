@@ -252,19 +252,19 @@ extern "C" fn its_window(object: Id, _: Sel) -> Id {
 fn sign(kind: usize) -> Id {
     let image = objc::autorelease(send!(send!(objc::class("NSImage").cast(), "alloc"), "initWithSize:", Size { width: 48., height: 48. }));
     send!(image, "lockFocus"; ());
-    let ink = Colour::of(match kind {
+    let ink = colour::ink(match kind {
         0 => 0xf2a33a,
         2 => 0xd9483b,
         _ => look::ACCENT,
     });
     if kind == 1 {
         colour::fill(&colour::oval(Rect::new(4., 4., 40., 40.)), ink);
-        colour::fill(&colour::round(Rect::new(22., 13., 4., 14.), 2.), Colour::of(0xffffff));
-        colour::fill(&colour::oval(Rect::new(21.5, 30., 5., 5.)), Colour::of(0xffffff));
+        colour::fill(&colour::round(Rect::new(22., 13., 4., 14.), 2.), colour::ink(0xffffff));
+        colour::fill(&colour::oval(Rect::new(21.5, 30., 5., 5.)), colour::ink(0xffffff));
     } else {
         colour::fill(&colour::lines(&[(24., 45.), (3., 6.), (45., 6.), (24., 45.)]), ink);
-        colour::fill(&colour::round(Rect::new(22., 18., 4., 15.), 2.), Colour::of(0xffffff));
-        colour::fill(&colour::oval(Rect::new(21.5, 10., 5., 5.)), Colour::of(0xffffff));
+        colour::fill(&colour::round(Rect::new(22., 18., 4., 15.), 2.), colour::ink(0xffffff));
+        colour::fill(&colour::oval(Rect::new(21.5, 10., 5., 5.)), colour::ink(0xffffff));
     }
     send!(image, "unlockFocus"; ());
     image
@@ -790,8 +790,8 @@ fn colour_panel() -> Id {
         let one = objc::autorelease(objc::new("NSButton"));
         let image = objc::autorelease(send!(send!(objc::class("NSImage").cast(), "alloc"), "initWithSize:", Size { width: 18., height: 18. }));
         send!(image, "lockFocus"; ());
-        colour::fill(&colour::round(Rect::new(0., 0., 18., 18.), 3.), Colour::of(look::EDGE));
-        colour::fill(&colour::round(Rect::new(1., 1., 16., 16.), 2.), Colour::of(rgb));
+        colour::fill(&colour::round(Rect::new(0., 0., 18., 18.), 3.), colour::ink(look::EDGE));
+        colour::fill(&colour::round(Rect::new(1., 1., 16., 16.), 2.), colour::ink(rgb));
         send!(image, "unlockFocus"; ());
         send!(one, "setImage:", image; ());
         send!(one, "setImagePosition:", 1usize; ());
@@ -851,7 +851,7 @@ fn say_ink(object: Id) {
 extern "C" fn slid(object: Id, _: Sel, from: Id) {
     let it = colours(object);
     let new = if objc::is_kind(from, objc::class("NSButton")) {
-        Colour { alpha: colour::colour(it.colour.get()).alpha, ..Colour::of(send!(from, "tag"; isize) as u32) }
+        Colour { alpha: colour::colour(it.colour.get()).alpha, ..colour::ink(send!(from, "tag"; isize) as u32) }
     } else {
         let bars = it.bars.borrow();
         let of = |n: usize| send!(bars[n].get(), "doubleValue"; f64);
@@ -864,7 +864,7 @@ extern "C" fn coded(object: Id, _: Sel, _: Id) {
     let it = colours(object);
     let code = text::shown(send!(it.code.get(), "stringValue"));
     if let Some(rgb) = u32::from_str_radix(code.trim().trim_start_matches('#'), 16).ok().filter(|&rgb| rgb < 1 << 24) {
-        it.colour.set(colour::make(Colour { alpha: colour::colour(it.colour.get()).alpha, ..Colour::of(rgb) }));
+        it.colour.set(colour::make(Colour { alpha: colour::colour(it.colour.get()).alpha, ..colour::ink(rgb) }));
         say_ink(object);
     } else {
         show_ink(object);

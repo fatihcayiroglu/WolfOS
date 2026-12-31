@@ -51,7 +51,7 @@ pub const CLASSES: &[Own] = &[
         "beginSheet:modalForWindow:modalDelegate:didEndSelector:contextInfo:" begin_sheet; "endSheet:" end_sheet; "endSheet:returnCode:" end_sheet_with; "beginModalSessionForWindow:" session; "runModalSession:" session_step;
         "endModalSession:" session_end; "orderFrontStandardAboutPanel:" about; "orderFrontColorPanel:" show_colours; "arrangeInFront:" super::view::say_no; "miniaturizeAll:" super::view::say_no;
         "requestUserAttention:" zero; "applicationIconImage" found::none; "setApplicationIconImage:" super::view::say_no; "dockTile" found::none; "replyToApplicationShouldTerminate:" reply; "replyToOpenOrPrint:" zero_told; "presentError:" present_it; "presentError:modalForWindow:delegate:didPresentSelector:contextInfo:" present_it_in; "willPresentError:" block::same_with; "presentationOptions" zero;
-        "changeWindowsItem:title:filename:" block::nothing; "addWindowsItem:title:filename:" block::nothing; "removeWindowsItem:" super::view::say_no; "effectiveAppearance" found::none; "setAppearance:" super::view::say_no;
+        "changeWindowsItem:title:filename:" block::nothing; "addWindowsItem:title:filename:" block::nothing; "removeWindowsItem:" super::view::say_no; "effectiveAppearance" super::colour::appearance_now; "setAppearance:" super::colour::set_appearance;
         "occlusionState" seen; "reportException:" report; "wolfEndUnseen:" end_unseen; "isFullKeyboardAccessEnabled" super::view::yes; "preventWindowOrdering" block::nothing;
     }, class_does: does! { "sharedApplication" shared; "load" block::nothing; "detachDrawingThread:toTarget:withObject:" block::nothing; } },
     Own { name: "NSScreen", parent: "NSObject", keeps: None, does: does! { "frame" screen; "visibleFrame" screen; "backingScaleFactor" one; "depth" depth; "userSpaceScaleFactor" one; "deviceDescription" nothing_known; "colorSpace" found::none; },
@@ -943,7 +943,7 @@ extern "C" fn alike(a: Id, b: Id) -> isize {
 }
 
 /// Texts whose value is their name.
-const NAMED: &[&str] = &["NSEventTrackingRunLoopMode", "NSModalPanelRunLoopMode"];
+const NAMED: &[&str] = &["NSEventTrackingRunLoopMode", "NSModalPanelRunLoopMode", "NSAppearanceNameAqua", "NSAppearanceNameDarkAqua"];
 
 pub fn find_name(name: &str) -> Option<*const ()> {
     let name = name.strip_prefix('_')?;

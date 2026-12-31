@@ -180,6 +180,10 @@ impl Editor {
 
     /// The desktop's clipboard: what Ctrl+C or Ctrl+X last copied, here or
     /// in another application.
+    pub fn has_chosen(&self) -> bool {
+        self.selection().is_some()
+    }
+
     pub fn clipboard(&self) -> &[u8] {
         self.clip.text().as_bytes()
     }

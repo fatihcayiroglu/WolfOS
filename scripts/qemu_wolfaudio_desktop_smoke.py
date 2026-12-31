@@ -75,7 +75,8 @@ def run(iso: Path, connected: bool = False) -> None:
             qmp.send(button(True))
             qmp.send(button(False))
             wait("WOLFOS_DESKTOP_WINDOW app=4 state=open\r\n")
-            qmp.keys("down", "down", "left")
+            # Past the pages of the keyboard and the screen to that of sound.
+            qmp.keys("pgdn", "pgdn", "pgdn", "left")
             wait("WOLFOS_DESKTOP_AUDIO volume=95 muted=0\r\n")
             qmp.keys("down", "right")
             wait("WOLFOS_DESKTOP_AUDIO volume=95 muted=1\r\n")

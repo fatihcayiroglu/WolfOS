@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 import tempfile
 
+import desktop_look as look
 from mac_windows import Window
 from qemu_desktop_gtk_smoke import SCHEMAS, WIDE, across, compile_settings, main, still, title, work
 from qemu_desktop_windows_smoke import Person, until
@@ -27,7 +28,7 @@ def use_controls(desktop, start: str, name: str) -> None:
         # How wide it opens is up to how much of its text it has measured by then.
         person.press("meta_l", "up")
         still("the controls", lambda: across(person), lambda ends: ends[1] - ends[0] == WIDE)
-        window = Window(person, WIDE, 727, 1, 48)
+        window = Window(person, WIDE, look.whole_window(800), 1, look.SCREEN_TOP)
         # Without the line that is chosen at first, where the caret blinks.
         still("all of them", lambda: window.part((412, 60, 540, 590)), lambda _: True)
         with window.changes("what is typed", (12, 236, 180, 262)):

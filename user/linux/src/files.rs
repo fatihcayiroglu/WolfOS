@@ -582,7 +582,11 @@ fn place(full: &str) -> Option<Place> {
         "/etc/passwd" | "/etc/group" if native(full).is_ok_and(|native| look(&native).is_err()) => {
             Some(Place::Told(if full == "/etc/group" { Told::Groups } else { Told::People }))
         }
-        _ => path::place(full),
+        _ => match wolfos_linuxabi::theme::file(full) {
+            // A person's own goes before it, and they may want none of it.
+            Some(file) if native(full).is_ok_and(|native| look(&native).is_err()) && !wolfos::Window::look().apart => Some(Place::Told(Told::Theme(file))),
+            _ => path::place(full),
+        },
     }
 }
 

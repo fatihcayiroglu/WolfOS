@@ -12,11 +12,15 @@ import json
 from pathlib import Path
 import tempfile
 
+import desktop_look as look
+from linux_windows import LEFT, TOP
 from mac_windows import Window
 from qemu_desktop_gtk_smoke import TEXT, TYPED, carry, main, still, title, work
 from qemu_desktop_windows_smoke import Person
 from terminal_keys import begin, finish
 
+# The editor makes itself two thirds as high as a window can be.
+HIGH = look.whole_window(800) * 2 // 3
 SUM = "7.5+36"
 HISTORY = "home/.local/share/SpeedCrunch/history.json"
 # What Qt says where there is no OpenGL and every folder may be read.
@@ -29,9 +33,9 @@ def edit(desktop, start: str, name: str) -> None:
     pid = begin(desktop, start, name)
     editor = title(desktop, "example.html - Rich Text", at)
     with tempfile.TemporaryDirectory(prefix="wolfos-qt-") as tmp:
-        window = Window(Person(desktop, Path(tmp)), 639, 484)
+        window = Window(Person(desktop, Path(tmp)), 639, HIGH)
         # Below the first line, where the caret blinks. The mouse is over it.
-        paper = (10, 130, 600, 470)
+        paper = (10, 130, 600, HIGH - 14)
         area = (paper[2] - paper[0]) * (paper[3] - paper[1])
         still("the example", lambda: window.count(paper, "ffffff"), lambda white: 0.3 < white / area < 0.95)
         window.press("ctrl", "n")
@@ -42,13 +46,14 @@ def edit(desktop, start: str, name: str) -> None:
         carry(window, (70, 92, 100, 110), 100, 151)
         window.press("ctrl", "s")
         desktop.wait(" title=Save as...\r\n", at)
-        dialog = Window(window.person, 624, 424, 109, 126)
+        dialog = Window(window.person, 624, 424, LEFT + 40, TOP + 30)
         files = (110, 60, 500, 340)
         area = (files[2] - files[0]) * (files[3] - files[1])
         still("the folder's files", lambda: dialog.count(files, "ffffff"), lambda white: 0.5 < white / area < 0.98)
         window.write("note.txt")
-        # It says so in its last line once the dialog is over.
-        with window.changes("that it is saved", (0, 464, 200, 484)):
+        # It says so in its last line once the dialog is over, whose shadow does not
+        # reach where that line begins.
+        with window.changes("that it is saved", (4, HIGH - 20, 40 - look.SHADOW, HIGH)):
             window.press("ret")
             desktop.wait(f"WOLFOS_APP_SAVED pid={editor} path=data/linux/note.txt bytes={len(TEXT)}\r\n", at)
         window.in_front()

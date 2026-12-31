@@ -112,6 +112,8 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
             disk.truncate(128 << 20)
         volume = Volume(image, Path(tmp))
         volume.format()
+        # Their own colours (ADR-0629): scripts/qemu_desktop_look_smoke.py has the others.
+        volume.put("settings.conf", b"programs=own\n")
         for folder in ("data", "data/linux", "data/mac", *(f"data/mac/{name}" for name in ("bin", "home", "tmp"))):
             volume.mkdir(folder)
         for name in PROGRAMS:

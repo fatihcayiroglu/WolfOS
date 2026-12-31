@@ -328,7 +328,7 @@ pub fn draw_units(units: &[u16], font: Id, ink: Colour, r: Rect, align: usize, e
 /// The line around what has the keyboard.
 pub fn ring(object: Id, r: Rect, by: f64) {
     if window::has_keys(object) && view(object).next_ring() {
-        colour::line(&colour::round(r.within(1., 1.), by), Colour { alpha: 0.75, ..Colour::of(look::ACCENT) }, 2.);
+        colour::line(&colour::round(r.within(1., 1.), by), Colour { alpha: 0.75, ..colour::ink(look::ACCENT) }, 2.);
     }
 }
 
@@ -919,7 +919,7 @@ extern "C" fn button_draw(object: Id, _: Sel, _: Rect) {
     }
     let r = view::area(object);
     let (good, down) = (all.enabled.get(), all.down.get());
-    let mut ink = Colour::of(if good { look::TEXT } else { look::FAINT });
+    let mut ink = colour::ink(if good { look::TEXT } else { look::FAINT });
     let mut inner = r;
     if is_marked(object) {
         let y = libm::floor((r.size.height - 15.) / 2.);
@@ -941,7 +941,7 @@ extern "C" fn button_draw(object: Id, _: Sel, _: Rect) {
         plate(r, round, is_first || on, good, down);
         ring(object, r.within(-1., -1.), round + 1.);
         if is_first || on {
-            ink = Colour::of(0xffffff);
+            ink = colour::ink(look::ON);
         }
         if it.bezel.get() == 9 {
             return draw_text("?", font_of(object, core::ptr::null()), ink, r, Align::Middle);
@@ -1010,19 +1010,19 @@ pub fn plate(r: Rect, round: f64, strong: bool, good: bool, down: bool) {
     let shape = colour::round(r, round);
     colour::fill(&colour::round(r.moved(0., 1.), round), Colour::new(0., 0., 0., 0.08));
     let face = match (strong, down) {
-        (true, false) => Colour::of(look::ACCENT),
-        (true, true) => Colour::of(0x2458c4),
-        (false, true) => Colour::of(0xdfe3ea),
-        _ => Colour::of(if good { look::BUTTON } else { 0xf2f3f6 }),
+        (true, false) => colour::ink(look::ACCENT),
+        (true, true) => colour::ink(look::PRESSED),
+        (false, true) => colour::ink(look::DOWN),
+        _ => colour::ink(if good { look::BUTTON } else { look::DULL }),
     };
     colour::fill(&shape, face);
-    colour::line(&colour::round(r.within(0.5, 0.5), round - 0.5), if strong { Colour::of(0x2458c4) } else { Colour::of(look::EDGE) }, 1.);
+    colour::line(&colour::round(r.within(0.5, 0.5), round - 0.5), if strong { colour::ink(look::PRESSED) } else { colour::ink(look::EDGE) }, 1.);
 }
 /// A box or a circle that is on, off, or neither.
 fn mark(r: Rect, round: bool, state: isize, good: bool, down: bool) {
     let shape = if round { r.size.width / 2. } else { 3.5 };
     plate(r, shape, state != 0 && good, good, down);
-    let ink = Colour::of(if good { 0xffffff } else { look::FAINT });
+    let ink = colour::ink(if good { look::ON } else { look::FAINT });
     let (x, y) = (r.at.x, r.at.y);
     if state == 0 {
     } else if round {
@@ -1256,7 +1256,7 @@ extern "C" fn pop_draw(object: Id, name: Sel, _: Rect) {
         plate(r, 5., false, good, all.down.get());
         ring(object, r.within(-1., -1.), 6.);
     }
-    let ink = Colour::of(if good { look::TEXT } else { look::FAINT });
+    let ink = colour::ink(if good { look::TEXT } else { look::FAINT });
     draw_text(&text::shown(pop_title(object, name)), font_of(object, name), ink, Rect::new(r.at.x + 9., r.at.y, r.size.width - 30., r.size.height), Align::Left);
     let (x, y) = (r.right() - 11., r.at.y + r.size.height / 2.);
     if pop(object).pulls.get() {
@@ -1480,7 +1480,7 @@ fn slider_part(object: Id) -> f64 {
 extern "C" fn slider_draw(object: Id, name: Sel, _: Rect) {
     let it = slider(object);
     let (size, part, good) = (view::size(object), slider_part(object), control(object).enabled.get());
-    let fill = Colour::of(if good { look::ACCENT } else { look::FAINT });
+    let fill = colour::ink(if good { look::ACCENT } else { look::FAINT });
     if it.kind.get() == 1 {
         let r = Rect::new((size.width - 26.) / 2., (size.height - 26.) / 2., 26., 26.);
         plate(r, 13., false, good, control(object).down.get());
@@ -1496,16 +1496,16 @@ extern "C" fn slider_draw(object: Id, name: Sel, _: Rect) {
     let at = KNOB / 2. + (long - KNOB) * part;
     // Along it from its begin, and across it.
     let place = |along: f64, across: f64, l: f64, w: f64| if up { Rect::new(across, long - along - l, w, l) } else { Rect::new(along, across, l, w) };
-    colour::fill(&colour::round(place(3., middle - 2., long - 6., 4.), 2.), Colour::of(0xc9ced7));
+    colour::fill(&colour::round(place(3., middle - 2., long - 6., 4.), 2.), colour::ink(look::TRACK));
     colour::fill(&colour::round(place(3., middle - 2., at - 3., 4.), 2.), fill);
     for n in 0..marks {
         let along = KNOB / 2. + (long - KNOB) * n as f64 / (marks - 1).max(1) as f64;
-        colour::fill(&colour::rect(place(along - 0.5, middle + 10., 1., 5.)), Colour::of(look::QUIET));
+        colour::fill(&colour::rect(place(along - 0.5, middle + 10., 1., 5.)), colour::ink(look::QUIET));
     }
     let r = place(at - KNOB / 2., middle - KNOB / 2., KNOB, KNOB);
     colour::fill(&colour::oval(r.moved(0., 1.)), Colour::new(0., 0., 0., 0.12));
-    colour::fill(&colour::oval(r), Colour::of(if control(object).down.get() { 0xe9ecf2 } else { 0xffffff }));
-    colour::line(&colour::oval(r.within(0.5, 0.5)), Colour::of(look::EDGE), 1.);
+    colour::fill(&colour::oval(r), colour::ink(if control(object).down.get() { look::KNOB_DOWN } else { look::KNOB }));
+    colour::line(&colour::oval(r.within(0.5, 0.5)), colour::ink(look::EDGE), 1.);
     ring(object, r.within(-1., -1.), KNOB / 2.);
 }
 fn slider_go(object: Id, at: Point) {
@@ -1579,9 +1579,9 @@ extern "C" fn stepper_draw(object: Id, _: Sel, _: Rect) {
     let half = slider(object).half.get();
     if half != 0 {
         let y = if half > 0 { r.at.y } else { r.at.y + 11.5 };
-        colour::fill(&colour::round(Rect::new(r.at.x + 1., y + 1., 13., 9.5), 4.), Colour::of(0xcfd5df));
+        colour::fill(&colour::round(Rect::new(r.at.x + 1., y + 1., 13., 9.5), 4.), colour::ink(look::TRACK));
     }
-    let ink = Colour::of(if good { look::TEXT } else { look::FAINT });
+    let ink = colour::ink(if good { look::TEXT } else { look::FAINT });
     let (x, y) = (r.at.x + 7.5, r.at.y);
     colour::line(&colour::lines(&[(x - 3., y + 7.5), (x, y + 4.5), (x + 3., y + 7.5)]), ink, 1.4);
     colour::line(&colour::lines(&[(x - 3., y + 15.5), (x, y + 18.5), (x + 3., y + 15.5)]), ink, 1.4);
@@ -1714,8 +1714,8 @@ extern "C" fn bar_draw(object: Id, _: Sel, _: Rect) {
             path.go(x, y);
             path.arc(Point { x, y }, half - 1., core::f64::consts::FRAC_PI_2, core::f64::consts::FRAC_PI_2 - core::f64::consts::TAU * part, true);
             path.close();
-            colour::fill(&colour::oval(Rect::new(x - half + 1., y - half + 1., 2. * half - 2., 2. * half - 2.)), Colour::of(0xdfe3ea));
-            return colour::fill(&path, Colour::of(look::ACCENT));
+            colour::fill(&colour::oval(Rect::new(x - half + 1., y - half + 1., 2. * half - 2., 2. * half - 2.)), colour::ink(look::DOWN));
+            return colour::fill(&path, colour::ink(look::ACCENT));
         }
         if !it.runs.get() && !it.hides.get() {
             return;
@@ -1725,22 +1725,22 @@ extern "C" fn bar_draw(object: Id, _: Sel, _: Rect) {
             let age = libm::fmod(it.at.get() + 1. - f64::from(n) / 12., 1.);
             let (sin, cos) = (libm::sin(by), libm::cos(by));
             let path = colour::lines(&[(x + sin * half * 0.5, y + cos * half * 0.5), (x + sin * half * 0.85, y + cos * half * 0.85)]);
-            colour::line(&path, Colour { alpha: 0.2 + 0.7 * (1. - age), ..Colour::of(look::QUIET) }, half * 0.16);
+            colour::line(&path, Colour { alpha: 0.2 + 0.7 * (1. - age), ..colour::ink(look::QUIET) }, half * 0.16);
         }
         return;
     }
     let r = Rect::new(1., libm::floor((size.height - 6.) / 2.), size.width - 2., 6.);
-    colour::fill(&colour::round(r, 3.), Colour::of(0xcfd4dd));
+    colour::fill(&colour::round(r, 3.), colour::ink(look::TRACK));
     if it.unknown.get() {
         let Some((context, _)) = draw::current() else { return };
         context.save();
         context.clip_to(&colour::round(r, 3.), false);
         let long = r.size.width * 0.3;
         let x = r.at.x + (r.size.width + long) * it.at.get() - long;
-        colour::fill(&colour::round(Rect::new(x, r.at.y, long, 6.), 3.), Colour::of(look::ACCENT));
+        colour::fill(&colour::round(Rect::new(x, r.at.y, long, 6.), 3.), colour::ink(look::ACCENT));
         context.restore();
     } else if part > 0. {
-        colour::fill(&colour::round(Rect::new(r.at.x, r.at.y, (r.size.width * part).max(6.), 6.), 3.), Colour::of(look::ACCENT));
+        colour::fill(&colour::round(Rect::new(r.at.x, r.at.y, (r.size.width * part).max(6.), 6.), 3.), colour::ink(look::ACCENT));
     }
 }
 
@@ -1797,8 +1797,8 @@ extern "C" fn well_inside(object: Id, name: Sel, r: Rect) {
     let ink = colour::colour(send!(object, "color"));
     let _ = name;
     if ink.alpha < 1. {
-        colour::fill(&colour::rect(r), Colour::of(0xffffff));
-        colour::fill(&colour::lines(&[(r.at.x, r.at.y), (r.right(), r.at.y), (r.at.x, r.top())]), Colour::of(0x000000));
+        colour::fill(&colour::rect(r), colour::ink(0xffffff));
+        colour::fill(&colour::lines(&[(r.at.x, r.at.y), (r.right(), r.at.y), (r.at.x, r.top())]), colour::ink(0x000000));
     }
     colour::fill(&colour::rect(r), ink);
 }
@@ -1836,7 +1836,7 @@ extern "C" fn picture_draw(object: Id, _: Sel, _: Rect) {
     let it = kept::<Picture>(object);
     let (image, r) = (it.image.get(), view::area(object));
     if it.frame.get() != 0 {
-        colour::line(&colour::rect(r.within(0.5, 0.5)), Colour::of(look::EDGE), 1.);
+        colour::line(&colour::rect(r.within(0.5, 0.5)), colour::ink(look::EDGE), 1.);
     }
     let own = image_size(image);
     if image.is_null() || own.width <= 0. || own.height <= 0. {

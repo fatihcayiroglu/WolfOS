@@ -18,7 +18,8 @@ import tempfile
 import threading
 import time
 
-from qemu_desktop_viewport_smoke import BG, READY, SCALE, canvas_of, check_scale, validate_capture
+import desktop_look as look
+from qemu_desktop_viewport_smoke import PERCENT, READY, SCALE, canvas_of, check_scale, validate_capture
 from qemu_wolfdisplay_dual_head_smoke import Qmp, connected_loopback, ppm
 
 SIZES = ("640x480", "800x600", "1024x768", "1280x720", "1280x800", "1600x900",
@@ -44,10 +45,22 @@ def whole(shot, row):
     return shot
 
 
+def bare(shot, bars=False, percent=None):
+    """What a screen of a capture's size shows with no window on it."""
+    width, height, _ = shot
+    return width, height, look.ground(width, height, percent or PERCENT.get((width, height), 100), bars)
+
+
 def blank(shot):
     """Whether a capture is background from edge to edge."""
-    width, height, data = shot
-    return data == BG * (width * height)
+    return shot == bare(shot)
+
+
+def shape(shot, x, y, w, h):
+    """Which pixels of a part differ clearly from the ground with its bars:
+    what is drawn there, on whatever lies behind it."""
+    rows = zip(part(shot, x, y, w, h), part(bare(shot, bars=True), x, y, w, h))
+    return [[max(abs(a - b) for a, b in zip(one[i:i + 3], other[i:i + 3])) > 40 for i in range(0, len(one), 3)] for one, other in rows]
 
 
 def upright(shot, turn):
@@ -232,7 +245,8 @@ def standard(iso, work):
         for _ in range(int(row[5]) // 100):
             guest.move(100, 0)
         width, height, data = guest.capture("two")
-        arrow = [i // 3 for i in range(0, len(data), 3) if data[i:i + 3] != BG]
+        empty = bare((width, height, data))[2]
+        arrow = [i // 3 for i in range(0, len(data), 3) if data[i:i + 3] != empty[i:i + 3]]
         columns, rows = {i % width for i in arrow}, {i // width for i in arrow}
         if (width, height) != (1920, 1080) or not arrow or max(columns) - min(columns) > 60 or max(rows) - min(rows) > 60:
             raise ValueError(f"the arrow is not on the second screen: {len(arrow)} pixels")
@@ -244,7 +258,9 @@ def standard(iso, work):
         if row[2] != "off":
             raise ValueError(f"the second screen is not off: {row[0]}")
         guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED ", start)
-        if BG in set(zip(*[iter(guest.capture("two")[2])] * 3)):
+        off = guest.capture("two")
+        lit = bare(off)[2]
+        if sum(off[2][i:i + 3] == lit[i:i + 3] for i in range(0, len(lit), 3)) > len(lit) // 300:
             raise ValueError("a screen switched off still shows the desktop")
         start = guest.mark()
         guest.type("halt")
@@ -307,22 +323,27 @@ def arranged(iso, work):
         (w, h), (w2, h2) = whole_first[:2], (1280, 720)
 
         start = change("screens second left", (str(w2), ""), None, keep=False)
+        # It may go back while the picture is looked at.
+        shown = guest.mark()
         if not blank(guest.capture("two")):
             raise ValueError("the second screen at the left is not the empty desktop")
-        back = guest.wait(LINE % "1" , guest.mark(), 25)
+        back = guest.wait(LINE % "1", shown, 25)
         if back[5] != "0" or "WOLFOS_DESKTOP_SETTINGS_SAVED" in guest.text[start:]:
             raise ValueError(f"an arrangement nobody confirmed stayed: {back[0]}")
         print("PASS: the second screen stood at the left, and went back when nobody confirmed it")
 
         change("screens primary 2", None, None)
+        # The Wolf button without its round corners, and the wolf at the top left.
+        button = lambda shot: part(shot, shot[0] - 58, shot[1] - 28, 48, 20)
+        sign = lambda shot: shape(shot, 8, 4, 24, 24)
         shot = guest.capture("two")
-        if part(shot, 0, h2 - 20, w2, 20) != part(whole_first, 0, h - 20, w, 20)[:20] and w == w2:
+        name, bar = sign(whole_first), button(whole_first)
+        if button(shot) != bar:
             raise ValueError("the taskbar is not on the second screen")
-        name, bar = part(shot, 0, 0, 40, 14), part(shot, w2 - 60, h2 - 20, 60, 20)
-        if name != part(whole_first, 0, 0, 40, 14):
+        if sign(shot) != name or sum(map(sum, name)) < 60:
             raise ValueError("the status bar is not on the second screen")
-        bare = guest.capture("one")
-        if any(BG * w != row for row in part(bare, 0, 0, w, 14) + part(bare, 0, h - 14, w, 14)):
+        left = guest.capture("one")
+        if part(left, 0, 0, w, 30) + part(left, 0, h - 36, w, 36) != part(bare(left), 0, 0, w, 30) + part(bare(left), 0, h - 36, w, 36):
             raise ValueError("the first screen still has the bars")
         print("PASS: the bars moved to the second screen")
 
@@ -333,16 +354,20 @@ def arranged(iso, work):
                 raise ValueError(f"turning changed the screen's size to {got[:2]}")
             got = upright(got, turn)
             size = (w2, h2) if turn == 180 else (h2, w2)
-            if got[:2] != size or part(got, 0, 0, 40, 14) != name or part(got, size[0] - 60, size[1] - 20, 60, 20) != bar:
+            if got[:2] != size or sign(got) != name or button(got) != bar:
                 raise ValueError(f"the picture turned by {turn} is not the desktop")
-        print("PASS: the second screen turned by 90, 180 and 270 degrees shows the same bars, pixel by pixel")
+            # Between the bars, where no window is, the land stands upright too.
+            rows = slice(size[1] - 60, size[1] - 40)
+            if part(got, 0, 0, *size)[rows] != part(bare(got, bars=True), 0, 0, *size)[rows]:
+                raise ValueError(f"the ground turned by {turn} is not upright")
+        print("PASS: the second screen turned by 90, 180 and 270 degrees shows the same bars and land, pixel by pixel")
         change("screens turn 2 0", None, (str(w), ""))
 
         change("screens second mirror", ("0", f" inset={(w - w2) // 2}x{(h - h2) // 2}"), ("0", ""))
         one, two = guest.capture("one"), guest.capture("two")
         left, top = (w - w2) // 2, (h - h2) // 2
         # The clock may go on between the two.
-        if part(one, left, top + 40, w2, h2 - 40) != part(two, 0, 40, w2, h2 - 40):
+        if part(one, left, top + look.STATUS_H, w2, h2 - look.STATUS_H) != part(two, 0, look.STATUS_H, w2, h2 - look.STATUS_H):
             raise ValueError("the two screens don't show the same")
         around = part(one, 0, 0, w, top) + part(one, 0, top + h2, w, h - top - h2)
         if any(any(row) for row in around) or blank(two):
@@ -354,7 +379,7 @@ def arranged(iso, work):
         guest.type("screens text 200")
         guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED ", start)
         large = guest.capture("two")
-        if large == two or part(large, w2 - 60, h2 - 20, 60, 20) != bar:
+        if large == two or button(large) != bar:
             raise ValueError("the text did not change, or the bars did")
         start = guest.mark()
         guest.type("halt")
@@ -368,12 +393,12 @@ def arranged(iso, work):
 
 
 def inside(shot, width):
-    """The first `width` black pixels side by side: where a terminal's text
-    begins."""
+    """The first `width` pixels side by side of a terminal's ground: where its
+    text begins."""
     w, h, data = shot
     for y in range(h):
         row = data[y * w * 3:(y + 1) * w * 3]
-        at = row.find(bytes(width * 3))
+        at = row.find(bytes(look.TERMINAL) * width)
         if at >= 0:
             return -(-at // 3), y
     raise ValueError("no terminal")
@@ -388,13 +413,13 @@ def moved(iso, work):
 
     def text(shot):
         """The first two lines a terminal shows, at 200%."""
-        return part(shot, *inside(shot, 400), 480, 38)
+        return part(shot, *inside(shot, 400), 480, 64)
 
     try:
         guest.wait(READY, seconds=180)
         guest.wait("WOLFOS_DESKTOP_VIEWPORT ")
         time.sleep(0.5)
-        # WolfMonitor's window is black too: it is closed.
+        # Only WolfTerminal's window is left.
         start = guest.mark()
         guest.press("alt", "tab")
         guest.press("alt", "f4")
@@ -417,7 +442,7 @@ def moved(iso, work):
         if not blank(guest.capture("two")):
             raise ValueError("the second screen should be empty")
         coarse = guest.capture("one")
-        if part(coarse, *inside(coarse, 400), 480, 38) == fine:
+        if part(coarse, *inside(coarse, 400), 480, 64) == fine:
             raise ValueError("the first screen should show the text at 100%")
         # The left Windows key moves a window by any part of it.
         key = lambda down: guest.qmp.run("input-send-event", events=[
@@ -430,8 +455,9 @@ def moved(iso, work):
         key(False)
         if text(guest.capture("two")) != fine:
             raise ValueError("the text of a window moved to a finer screen is not that screen's")
-        bare = guest.capture("one")
-        if any(BG * bare[0] != row for row in part(bare, 0, 40, bare[0], bare[1] - 80)):
+        left = guest.capture("one")
+        between = (0, look.STATUS_H, left[0], left[1] - look.STATUS_H - look.TASKBAR_H)
+        if part(left, *between) != part(bare(left), *between):
             raise ValueError("the window left something on the first screen")
         start = guest.mark()
         guest.type("halt")
@@ -454,6 +480,7 @@ def main():
     args = parser.parse_args()
     if not args.iso.is_file():
         parser.error("ISO missing")
+    look.ground_tool()
     with tempfile.TemporaryDirectory(prefix="wolfos-screens-") as work:
         try:
             for part_name in args.part or PARTS:

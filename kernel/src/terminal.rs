@@ -180,9 +180,20 @@ impl Rows {
         rows.iter().fold(Self::NONE, |mut all, &row| { all.add(row); all })
     }
 
-    #[cfg(not(wolfos_desktop))]
     pub fn has(&self, row: usize) -> bool {
         self.0[row / 64] & 1 << (row % 64) != 0
+    }
+
+    fn set(&mut self, row: usize, on: bool) {
+        self.0[row / 64] = self.0[row / 64] & !(1 << (row % 64)) | u64::from(on) << (row % 64);
+    }
+
+    /// Those of `from..=to` go up or down by `n`, as the rows do.
+    fn shift(&mut self, from: usize, to: usize, n: usize, up: bool) {
+        let before = *self;
+        for row in from..=to {
+            self.set(row, if up { row + n <= to && before.has(row + n) } else { row >= from + n && before.has(row - n) });
+        }
     }
 
     /// The first and the last of them.
@@ -215,13 +226,19 @@ pub struct Past {
     next: usize,
     used: usize,
     clusters: [[u32; CLUSTER]; CLUSTERS],
+    /// Where `wrap` lays the lines out.
+    spare: [(u32, u32); PAST_LINES],
 }
+
+/// On where a kept line begins: it goes on in the next one.
+#[cfg(any(test, wolfos_desktop))]
+const GOES_ON: u32 = 1 << 31;
 
 #[cfg(any(test, wolfos_desktop))]
 impl Past {
     #[cfg(wolfos_desktop)]
     pub const NONE: Self = Self {
-        cells: [BLANK; PAST_CELLS], lines: [(0, 0); PAST_LINES], first: 0, count: 0, next: 0, used: 0, clusters: [[0; CLUSTER]; CLUSTERS],
+        cells: [BLANK; PAST_CELLS], lines: [(0, 0); PAST_LINES], first: 0, count: 0, next: 0, used: 0, clusters: [[0; CLUSTER]; CLUSTERS], spare: [(0, 0); PAST_LINES],
     };
 
     /// Forget all of it: the next person may not read it.
@@ -238,13 +255,14 @@ impl Past {
         self.count -= 1;
     }
 
-    /// Keep `line`, whose cells name clusters of the terminal's table.
-    fn keep(&mut self, line: &[Cell], clusters: &[[u32; CLUSTER]]) {
-        let len = line.iter().rposition(|&cell| cell != BLANK).map_or(0, |last| last + 1);
+    /// Keep `line`, whose cells name clusters of the terminal's table. If it
+    /// `goes_on` in the next one its last blanks are part of the text.
+    fn keep(&mut self, line: &[Cell], goes_on: bool, clusters: &[[u32; CLUSTER]]) {
+        let len = if goes_on { line.len() } else { line.iter().rposition(|&cell| cell != BLANK).map_or(0, |last| last + 1) };
         while self.count == PAST_LINES || self.used + len > PAST_CELLS {
             self.drop_oldest();
         }
-        self.lines[(self.first + self.count) % PAST_LINES] = (self.next as u32, len as u32);
+        self.lines[(self.first + self.count) % PAST_LINES] = (self.next as u32 | if goes_on { GOES_ON } else { 0 }, len as u32);
         for &cell in &line[..len] {
             self.cells[self.next] = match cell.cluster().and_then(|n| clusters.get(n)) {
                 None => cell,
@@ -284,7 +302,57 @@ impl Past {
     /// The cell at `col` of the line `back` lines before the grid, from 1.
     fn cell(&self, back: usize, col: usize) -> Cell {
         let (start, len) = self.lines[(self.first + self.count - back) % PAST_LINES];
-        if col < len as usize { self.cells[(start as usize + col) % PAST_CELLS] } else { BLANK }
+        if col < len as usize { self.cells[((start & !GOES_ON) as usize + col) % PAST_CELLS] } else { BLANK }
+    }
+
+    /// Whether the line `back` lines before the grid goes on in the next, and
+    /// how long it is.
+    fn goes_on(&self, back: usize) -> Option<usize> {
+        let (start, len) = self.lines[(self.first + self.count - back) % PAST_LINES];
+        (start & GOES_ON != 0).then_some(len as usize)
+    }
+
+    /// Lay the lines out for a grid of `cols` columns (ADR-0621). The cells of
+    /// one that goes on lie next to those it goes on with, so that only where
+    /// each begins changes. The oldest make room if there are too many.
+    fn wrap(&mut self, cols: usize) {
+        let mut made = 0;
+        let mut end = self.count;
+        while end != 0 && made < PAST_LINES {
+            // The newest that is left, from where it began.
+            let at = |n: usize| self.lines[(self.first + n) % PAST_LINES];
+            let begin = (0..end - 1).rev().find(|&n| at(n).0 & GOES_ON == 0).map_or(0, |n| n + 1);
+            let start = (at(begin).0 & !GOES_ON) as usize;
+            let len = (begin..end).map(|n| at(n).1 as usize).sum::<usize>();
+            // Its end may be in the grid.
+            let on = at(end - 1).0 & GOES_ON;
+            let row = |from: usize| match len - from {
+                left if left <= cols => left,
+                // Both halves of a wide letter stay together.
+                _ if self.cells[(start + from + cols) % PAST_CELLS].ch() == WIDE_TAIL => cols - 1,
+                _ => cols,
+            };
+            let (mut rows, mut from) = (1, row(0));
+            while from < len {
+                (rows, from) = (rows + 1, from + row(from));
+            }
+            from = 0;
+            for n in (0..rows).rev() {
+                let own = row(from);
+                if let Some(to) = self.spare.get_mut(made + n) {
+                    let on = if n == 0 { on } else { GOES_ON };
+                    *to = (((start + from) % PAST_CELLS) as u32 | on, own as u32);
+                }
+                from += own;
+            }
+            (made, end) = (made + rows, begin);
+        }
+        let made = made.min(PAST_LINES);
+        for (to, from) in self.lines.iter_mut().zip(self.spare[..made].iter().rev()) {
+            *to = *from;
+        }
+        self.used = self.lines[..made].iter().map(|line| line.1 as usize).sum();
+        (self.first, self.count) = (0, made);
     }
 }
 
@@ -297,6 +365,63 @@ struct Chosen {
     from: (usize, usize),
     /// The first and the last cell, once there are any.
     cells: Option<((usize, usize), (usize, usize))>,
+}
+
+/// Where a cursor is while a grid is laid out anew: its row and column before
+/// that, its cell in the text and how far behind the line's end, and its row
+/// and column then.
+#[cfg(any(test, wolfos_desktop))]
+#[derive(Clone, Copy)]
+struct Place {
+    old: usize,
+    col: usize,
+    at: usize,
+    beyond: usize,
+    now: (usize, usize),
+}
+
+/// A grid's text, cell after cell, row by row for another number of columns.
+#[cfg(any(test, wolfos_desktop))]
+#[derive(Clone)]
+struct Flow {
+    /// How long each old row is, which of them go on, and how many there are.
+    lens: [u16; Rows::MOST],
+    wrapped: Rows,
+    used: usize,
+    cols: usize,
+    /// The first old row of the line, and the one behind its last, while it is laid out.
+    rows: (usize, usize),
+    /// Its next cell, and how many it has left.
+    from: usize,
+    left: Option<usize>,
+}
+
+#[cfg(any(test, wolfos_desktop))]
+impl Flow {
+    /// The next row: its first cell, its length, and whether it goes on.
+    fn next(&mut self, cells: &[Cell]) -> Option<(usize, usize, bool)> {
+        let left = match self.left.take() {
+            Some(left) => left,
+            None => {
+                let first = self.rows.1;
+                if first == self.used {
+                    return None;
+                }
+                let last = (first..self.used - 1).find(|&row| !self.wrapped.has(row)).unwrap_or(self.used - 1);
+                self.rows = (first, last + 1);
+                self.lens[first..=last].iter().map(|&len| usize::from(len)).sum()
+            }
+        };
+        let from = self.from;
+        let len = match left <= self.cols {
+            true => left,
+            // Both halves of a wide letter stay together.
+            false => self.cols - usize::from(cells.get(from + self.cols).is_some_and(|cell| cell.ch() == WIDE_TAIL)),
+        }.min(cells.len() - from);
+        self.from += len;
+        self.left = (len < left).then(|| left - len);
+        Some((from, len, len < left))
+    }
 }
 
 /// Where to look for a word: from what is chosen on, or beyond it.
@@ -330,6 +455,10 @@ pub struct Terminal<const COLS: usize, const ROWS: usize, const NAMES: usize = C
     /// Scroll region, inclusive.
     top: usize,
     bottom: usize,
+    /// The rows that go on in the next one, and those of them whose last cell
+    /// is no text: a wide letter had no room there.
+    wrapped: Rows,
+    short: Rows,
     cursor_visible: bool,
     /// DECCKM: cursor keys send `ESC O` instead of `ESC [`.
     application_cursor: bool,
@@ -405,6 +534,8 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             saved: cursor,
             top: 0,
             bottom: ROWS - 1,
+            wrapped: Rows::NONE,
+            short: Rows::NONE,
             cursor_visible: true,
             application_cursor: false,
             asked: false,
@@ -445,7 +576,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
         let () = Self::VALID;
         // Taken apart, so that a field added later can't be forgotten here.
         let Terminal::<2, 2> {
-            cells: _, cols: _, rows: _, top: _, bottom: _, dirty: _, clusters: _, named: _, past: _, back: _, left: _, chosen: _,
+            cells: _, cols: _, rows: _, top: _, bottom: _, wrapped: _, short: _, dirty: _, clusters: _, named: _, past: _, back: _, left: _, chosen: _,
             cursor, saved, cursor_visible, application_cursor, asked, state, params, count, private,
             utf8_left, utf8_value, utf8_len,
         } = Terminal::<2, 2>::new();
@@ -464,6 +595,8 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             (&raw mut (*p).rows).write(ROWS);
             (&raw mut (*p).top).write(0);
             (&raw mut (*p).bottom).write(ROWS - 1);
+            (&raw mut (*p).wrapped).write(Rows::NONE);
+            (&raw mut (*p).short).write(Rows::NONE);
             (&raw mut (*p).dirty).write(Self::all_rows(ROWS));
             (&raw mut (*p).cursor).write(cursor);
             (&raw mut (*p).saved).write(saved);
@@ -491,6 +624,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             line[..cols].fill(BLANK);
         }
         self.named = 0;
+        (self.wrapped, self.short) = (Rows::NONE, Rows::NONE);
         #[cfg(any(test, wolfos_desktop))]
         self.forget();
         let cursor = Cursor {
@@ -552,39 +686,80 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
     }
 
     /// Use a `cols` x `rows` grid, at least 2 x 2 and at most the
-    /// terminal's capacity; false (and nothing changed) otherwise. Text
-    /// keeps its place from the top left without reflowing; when the grid
-    /// loses rows below the cursor's, the rows above it scroll off so the
-    /// cursor's line stays in view. Cells outside the grid are blanked, so
-    /// growing again shows blanks, the scroll region becomes the whole
-    /// grid and every row is redrawn.
+    /// terminal's capacity; false (and nothing changed) otherwise. A line
+    /// that went on in the next row is laid out anew for the columns there
+    /// are, the kept ones too (ADR-0621). Rows above the cursor's leave at
+    /// the top as far as it takes to have the cursor's in view. The rest is
+    /// blank, the scroll region becomes the whole grid and every row is
+    /// redrawn.
     #[cfg(any(test, wolfos_desktop))]
     pub fn resize(&mut self, cols: usize, rows: usize) -> bool {
         if !(2..=COLS).contains(&cols) || !(2..=ROWS).contains(&rows) {
             return false;
         }
-        if self.cursor.row >= rows {
-            let lost = self.cursor.row + 1 - rows;
-            self.keep(lost);
-            self.cells.copy_within(lost..self.rows, 0);
-            self.cursor.row -= lost;
-            self.saved.row = self.saved.row.saturating_sub(lost);
+        if cols != self.cols && let Some(past) = &mut self.past {
+            past.wrap(cols);
         }
-        // Everything outside both the old and the new grid is blank.
-        let (keep_cols, keep_rows) = (cols.min(self.cols), rows.min(self.rows));
-        let (used_cols, used_rows) = (cols.max(self.cols), rows.max(self.rows));
-        for (r, line) in self.cells[..used_rows].iter_mut().enumerate() {
-            let from = if r < keep_rows { keep_cols } else { 0 };
-            line[from..used_cols].fill(BLANK);
+        // The text without what is blank behind its lines, against the end of
+        // the cells: laid out from the start it never reaches what is left.
+        let all = COLS * ROWS;
+        let is_text = |line: &[Cell; COLS]| line[..self.cols].iter().any(|&cell| cell != BLANK);
+        let used = self.cells[..self.rows].iter().rposition(is_text).map_or(0, |row| row + 1).max(self.cursor.row + 1);
+        let mut flow = Flow { lens: [0; Rows::MOST], wrapped: self.wrapped, used, cols, rows: (0, 0), from: all, left: None };
+        let mut places = [self.cursor, self.saved].map(|cursor| Place { old: cursor.row, col: cursor.col + usize::from(cursor.pending_wrap), at: 0, beyond: 0, now: (0, 0) });
+        for row in (0..used).rev() {
+            let line = &self.cells[row][..self.cols];
+            let len = if self.wrapped.has(row) && row + 1 < used { self.cols - usize::from(self.short.has(row)) } else {
+                // Colour behind the text makes no further row.
+                let text = line.iter().rposition(|cell| cell.ch() != ' ').map_or(0, |last| last + 1);
+                line.iter().rposition(|&cell| cell != BLANK).map_or(0, |last| last + 1).min(text.max(1).next_multiple_of(cols))
+            };
+            flow.lens[row] = len as u16;
+            flow.from -= len;
+            self.cells.as_flattened_mut().copy_within(row * COLS..row * COLS + len, flow.from);
+            for place in places.iter_mut().filter(|place| place.old == row) {
+                (place.at, place.beyond) = (flow.from + place.col.min(len), place.col.saturating_sub(len));
+            }
         }
-        self.back = 0;
+        // Where the cursors are then, and so what leaves at the top.
+        let start = flow.from;
+        let mut look = flow.clone();
+        let mut row = 0;
+        while let Some((from, len, on)) = look.next(self.cells.as_flattened()) {
+            for place in places.iter_mut().filter(|place| (look.rows.0..look.rows.1).contains(&place.old)) {
+                if (from..from + len).contains(&place.at) || (!on && place.at == from + len) {
+                    place.now = (row, place.at - from + place.beyond);
+                }
+            }
+            row += 1;
+        }
+        let gone = (places[0].now.0 + 1).saturating_sub(rows);
+        // Rows below the cursor's may have no room.
+        let mut look = flow.clone();
+        let end = (0..gone + rows).map_while(|_| look.next(self.cells.as_flattened())).last().map_or(start, |(from, len, _)| from + len);
+        self.cells.as_flattened_mut().copy_within(start..end, all - (end - start));
+        flow.from = all - (end - start);
+        (self.wrapped, self.short) = (Rows::NONE, Rows::NONE);
+        let mut made = 0;
+        while made < gone + rows && let Some((from, len, on)) = flow.next(self.cells.as_flattened()) {
+            if let Some(to) = made.checked_sub(gone) {
+                self.cells.as_flattened_mut().copy_within(from..from + len, to * COLS);
+                self.cells[to][len..].fill(BLANK);
+                self.wrapped.set(to, on && to + 1 < rows);
+                self.short.set(to, len < cols);
+            } else if let Some(past) = &mut self.past {
+                past.keep(&self.cells.as_flattened()[from..from + len], on, &self.clusters);
+            }
+            made += 1;
+        }
+        self.cells[made - gone..].fill([BLANK; COLS]);
+        (self.back, self.left) = (0, self.past.as_ref().map_or(0, |past| past.count));
         self.chosen = Chosen::default();
         (self.cols, self.rows) = (cols, rows);
         (self.top, self.bottom) = (0, rows - 1);
-        for cursor in [&mut self.cursor, &mut self.saved] {
-            cursor.row = cursor.row.min(rows - 1);
-            cursor.col = cursor.col.min(cols - 1);
-            cursor.pending_wrap = false;
+        for (cursor, Place { now: (row, col), .. }) in [&mut self.cursor, &mut self.saved].into_iter().zip(places) {
+            (cursor.row, cursor.col) = (row.saturating_sub(gone).min(rows - 1), col.min(cols - 1));
+            cursor.pending_wrap = col >= cols;
         }
         self.dirty = Self::all_rows(rows);
         true
@@ -623,8 +798,9 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
     #[cfg(any(test, wolfos_desktop))]
     fn keep(&mut self, rows: usize) {
         let Some(past) = &mut self.past else { return };
-        for line in &self.cells[..rows] {
-            past.keep(&line[..self.cols], &self.clusters);
+        for (row, line) in self.cells[..rows].iter().enumerate() {
+            let on = self.wrapped.has(row);
+            past.keep(&line[..self.cols - usize::from(on && self.short.has(row))], on, &self.clusters);
         }
         self.left += rows;
         if self.back != 0 {
@@ -717,7 +893,8 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
     }
 
     /// The chosen text, a character at a time; false if nothing is chosen. A line
-    /// that is full goes on in the next, and blanks at a line's end are left out.
+    /// that went on in the next row is one line, and blanks at a line's end are
+    /// left out.
     #[cfg(any(test, wolfos_desktop))]
     pub fn chosen_text(&self, put: &mut dyn FnMut(char)) -> bool {
         let Some((first, last)) = self.chosen.cells else { return false };
@@ -727,16 +904,30 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             let from = if line == first.0 { first.1 } else { 0 };
             let to = if line == last.0 { last.1 + 1 } else { self.cols };
             let blank = |col: &usize| cell(*col).ch() == ' ';
-            let end = (from..to).rev().find(|col| !blank(col)).map_or(from, |col| col + 1);
+            // One that goes on has no blanks behind it.
+            let on = self.goes_on(line);
+            let end = match on {
+                Some(len) if line != last.0 => len.max(from),
+                _ => (from..to).rev().find(|col| !blank(col)).map_or(from, |col| col + 1),
+            };
             for cell in (from..end).map(cell).filter(|cell| cell.ch() != WIDE_TAIL || self.is_cluster(*cell)) {
                 let count = self.cluster(cell, &mut all);
                 all[..count].iter().for_each(|&ch| put(ch));
             }
-            if line != last.0 && blank(&(self.cols - 1)) {
+            if line != last.0 && on.is_none() {
                 put('\n');
             }
         }
         true
+    }
+
+    /// Whether a line goes on in the next, and how long it is.
+    #[cfg(any(test, wolfos_desktop))]
+    fn goes_on(&self, line: usize) -> Option<usize> {
+        match line.checked_sub(self.left) {
+            Some(row) => (row < self.rows && self.wrapped.has(row)).then(|| self.cols - usize::from(self.short.has(row))),
+            None => self.past.as_ref()?.goes_on(self.left - line),
+        }
     }
 
     /// The first line that is still kept.
@@ -828,6 +1019,26 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             *out = latin5(self.cell(row, col).ch() as u32).unwrap_or(b'?');
         }
         text
+    }
+
+    /// What tells a row's content from another's: whether anything is in it,
+    /// and a number. None where it has characters kept elsewhere.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn mark_of(&self, row: usize) -> Option<(bool, u64)> {
+        let cells = &self.cells[row][..self.cols];
+        if cells.iter().any(|cell| cell.cluster().is_some()) {
+            return None;
+        }
+        // No two of the same length have the same one but by rare chance: it is
+        // multiplied by an odd number and turned, both of which can be undone.
+        let print = cells.iter().fold(0u64, |print, cell| (print ^ u64::from(cell.0)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29));
+        Some((cells.iter().any(|cell| cell.0 != 0), print))
+    }
+
+    /// Say whether a row has to be drawn again.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn set_dirty(&mut self, row: usize, dirty: bool) {
+        self.dirty.set(row, dirty);
     }
 
     /// Row and column of the cursor.
@@ -968,8 +1179,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             return;
         }
         if self.cursor.pending_wrap {
-            self.cursor.col = 0;
-            self.line_feed();
+            self.go_on(false);
         }
         // Every grid has two columns or more.
         let wide = width == 2;
@@ -979,8 +1189,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             self.unpair(row, col);
             self.cells[row][col] = pen.with_char(' ');
             self.touch(row);
-            self.cursor.col = 0;
-            self.line_feed();
+            self.go_on(true);
         }
         let Cursor { row, col, pen, .. } = self.cursor;
         self.unpair(row, col);
@@ -999,6 +1208,15 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             self.cursor.col = self.cols - 1;
             self.cursor.pending_wrap = true;
         }
+    }
+
+    /// The text goes on in the next row; `short` if the last cell of this one
+    /// is not part of it.
+    fn go_on(&mut self, short: bool) {
+        self.wrapped.set(self.cursor.row, true);
+        self.short.set(self.cursor.row, short);
+        self.cursor.col = 0;
+        self.line_feed();
     }
 
     /// Before `col` is written: if it holds half of a wide character,
@@ -1097,8 +1315,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             if first + 1 == self.cols {
                 // It goes to the next line, as a wide character does.
                 self.cells[row][first] = self.cursor.pen.with_char(' ');
-                self.cursor.col = 0;
-                self.line_feed();
+                self.go_on(true);
                 let row = self.cursor.row;
                 self.unpair(row, 0);
                 self.unpair(row, 1);
@@ -1227,6 +1444,13 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
         } else {
             self.cells.copy_within(from..=to - n, from + n);
             self.cells[from..from + n].fill(blank);
+        }
+        self.wrapped.shift(from, to, n, up);
+        self.short.shift(from, to, n, up);
+        // What went on into these rows no longer does, nor out of them.
+        self.wrapped.set(to, false);
+        if from != 0 {
+            self.wrapped.set(from - 1, false);
         }
         self.touch_rows(from, to);
     }
@@ -1421,6 +1645,12 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
     fn erase(&mut self, row: usize, from: usize, to: usize) {
         let blank = self.blank();
         self.cells[row][from..to].fill(blank);
+        if to == self.cols {
+            self.wrapped.set(row, false);
+            if from == 0 && row != 0 {
+                self.wrapped.set(row - 1, false);
+            }
+        }
         self.heal(row);
         self.touch(row);
     }
@@ -1466,6 +1696,20 @@ mod tests {
             }).collect();
             line.trim_end().into()
         }).collect()
+    }
+
+    #[test]
+    fn a_row_is_told_from_another_by_its_mark() {
+        let mut t = Terminal::<8, 3, 4>::new();
+        assert!((0..3).all(|row| t.mark_of(row).is_some_and(|(any, _)| !any)));
+        t.feed(b"ab\r\nba\r\n\x1b[1mab");
+        let marks = [0, 1, 2].map(|row| t.mark_of(row).unwrap());
+        assert!(marks[0] != marks[1] && marks[1] != marks[2] && marks[0] != marks[2]);
+        t.feed(b"\x1b[0m\x1b[H\x1b[2Jab");
+        assert_eq!((t.mark_of(0), t.mark_of(1)), (Some(marks[0]), t.mark_of(2)));
+        t.take_dirty();
+        t.set_dirty(1, true);
+        assert_eq!(bits(t.take_dirty()), 0b0010);
     }
 
     #[test]
@@ -1570,6 +1814,77 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn long_lines_are_laid_out_anew_for_another_width() {
+        let mut t: Terminal<20, 6> = Terminal::new();
+        t.keep_in(past());
+        t.feed("old line that is long 漢字\r\nabcdefghijklmnopqrstuvwxyz\r\n\r\n> Işık ğüşöç ".as_bytes());
+        assert_eq!((shown(&t), t.cursor()), (std::vec!["old line that is lon".into(), "g 漢字".into(), "abcdefghijklmnopqrst".into(), "uvwxyz".into(), "".into(), "> Işık ğüşöç".into()], (5, 13)));
+        // Narrower: nothing is lost, and the cursor stays behind its letter.
+        assert!(t.resize(9, 4));
+        assert_eq!((shown(&t), t.cursor()), (std::vec!["stuvwxyz".into(), "".into(), "> Işık ğü".into(), "şöç".into()], (3, 4)));
+        t.feed(b"x\x08");
+        assert!(t.look_back(isize::MAX));
+        assert_eq!(shown(&t)[..3], ["old line ", "that is l", "ong 漢字"].map(|row| row.trim_end()));
+        // A wide letter is never cut: the row before it stays shorter.
+        assert!(t.resize(7, 4) && t.look_back(isize::MAX));
+        assert_eq!(shown(&t), ["old lin", "e that", "is long", " 漢字"]);
+        assert!(t.resize(6, 4) && t.look_back(isize::MAX));
+        assert_eq!(shown(&t), ["old li", "ne tha", "t is l", "ong 漢"]);
+        assert!(t.resize(5, 4) && t.look_back(isize::MAX));
+        assert_eq!(shown(&t), ["old l", "ine t", "hat i", "s lon"]);
+        t.look_back(-4);
+        assert_eq!(shown(&t)[0], "g 漢");
+        // Wide again: every line is whole, those that were kept too.
+        assert!(t.resize(20, 6) && t.look_back(isize::MAX));
+        let all = |t: &Terminal<20, 6>| (t.oldest()..t.left + t.cursor.row + 1).map(|line| {
+            (0..t.cols).map(|col| t.at(line, col).ch()).filter(|&ch| ch != WIDE_TAIL).collect::<String>() + if t.goes_on(line).is_some() { "" } else { "\n" }
+        }).collect::<String>();
+        assert_eq!(all(&t).replace(' ', ""), "oldlinethatislong漢字\nabcdefghijklmnopqrstuvwxyz\n\n>Işıkğüşöçx\n");
+    }
+
+    #[test]
+    fn a_grid_made_smaller_and_larger_again_loses_no_letter() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |most: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 9) as usize % most
+        };
+        for _ in 0..200 {
+            let mut t = Terminal::<24, 9>::new();
+            t.keep_in(past());
+            let mut wrote = String::new();
+            for _ in 0..60 {
+                match next(8) {
+                    0 => {
+                        t.feed(b"\r\n");
+                        wrote.push('|');
+                    }
+                    1 => {
+                        let (cols, rows) = (2 + next(23), 2 + next(8));
+                        assert!(t.resize(cols, rows));
+                    }
+                    n => {
+                        let word = ["ab", "ğüş", "漢字", "e\u{301}q", "xyz-xyz", "1"][n - 2];
+                        t.feed(word.as_bytes());
+                        wrote.push_str(word);
+                    }
+                }
+                let (cols, rows) = t.size();
+                assert!(t.cursor.row < rows && t.cursor.col < cols && t.oldest() == 0);
+            }
+            // Copied, it is what was written: with a new line where one was
+            // begun and nowhere else.
+            let mut read = String::new();
+            t.set_chosen(Some(((0, 0), (t.left + t.cursor.row, t.cols - 1))));
+            t.chosen_text(&mut |ch| read.push(ch));
+            let plain = |text: &str| text.replace("e\u{301}", "é").replace('|', "\n").trim_end().to_string();
+            assert_eq!(plain(&read), plain(&wrote));
+        }
+    }
 
     #[test]
     fn a_terminal_built_in_place_is_a_new_one() {

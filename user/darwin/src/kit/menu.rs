@@ -882,15 +882,15 @@ pub fn draw(window: Id, size: Size, high: f64) {
     let menus = it.menus.borrow();
     if high > 0. {
         let place = Rect::new(0., size.height, size.width, high);
-        colour::fill(&colour::rect(place), Colour::of(0xf7f8fa));
-        colour::fill(&colour::rect(Rect::new(0., size.height, size.width, 1.)), Colour::of(look::GRID));
+        colour::fill(&colour::rect(place), colour::ink(look::BAR));
+        colour::fill(&colour::rect(Rect::new(0., size.height, size.width, 1.)), colour::ink(look::GRID));
         let open = menus.first().and_then(|shown| shown.strip);
         for (n, (_, title, x, wide)) in strip().into_iter().enumerate() {
             let is = open == Some(n);
             if is {
-                colour::fill(&colour::round(Rect::new(x, size.height + 2., wide, high - 3.), 4.), Colour::of(look::ACCENT));
+                colour::fill(&colour::round(Rect::new(x, size.height + 2., wide, high - 3.), 4.), colour::ink(look::ACCENT));
             }
-            let ink = Colour::of(if is { 0xffffff } else { look::TEXT });
+            let ink = colour::ink(if is { look::ON } else { look::TEXT });
             control::draw_text(&title, control::font(13., n == 0), ink, Rect::new(x + 8., size.height, wide, high), Align::Left);
         }
     }
@@ -903,8 +903,8 @@ fn draw_menu(shown: &Shown) {
     for (n, dark) in [(4., 0.04), (2., 0.06), (1., 0.1)] {
         colour::fill(&colour::round(place.within(-n, -n).moved(0., -1.), 8.), Colour::new(0., 0., 0., dark));
     }
-    colour::fill(&colour::round(place.within(-1., -1.), 7.), Colour::of(look::EDGE));
-    colour::fill(&colour::round(place, 6.), Colour::of(0xfafbfc));
+    colour::fill(&colour::round(place.within(-1., -1.), 7.), colour::ink(look::EDGE));
+    colour::fill(&colour::round(place, 6.), colour::ink(look::LIST));
     let Some((context, _)) = crate::draw::current() else { return };
     context.save();
     context.clip_to(&colour::rect(place.within(0., 2.)), false);
@@ -918,14 +918,14 @@ fn draw_menu(shown: &Shown) {
             continue;
         }
         if its.is_line.get() {
-            colour::fill(&colour::rect(Rect::new(place.at.x + 10., y + 4., place.size.width - 20., 1.)), Colour::of(look::GRID));
+            colour::fill(&colour::rect(Rect::new(place.at.x + 10., y + 4., place.size.width - 20., 1.)), colour::ink(look::GRID));
             continue;
         }
         let is = shown.at == Some(n) && its.good.get();
         if is {
-            colour::fill(&colour::round(Rect::new(place.at.x + 5., y, place.size.width - 10., high), 4.), Colour::of(look::ACCENT));
+            colour::fill(&colour::round(Rect::new(place.at.x + 5., y, place.size.width - 10., high), 4.), colour::ink(look::ACCENT));
         }
-        let ink = Colour::of(if is {
+        let ink = colour::ink(if is {
             0xffffff
         } else if its.good.get() {
             look::TEXT
@@ -944,7 +944,7 @@ fn draw_menu(shown: &Shown) {
         }
         control::draw_text(&text::shown(its.title.get()), font, ink, Rect::new(x, y, place.right() - x, high), Align::Left);
         if its.sub.get().is_null() {
-            control::draw_text(&key_shown(one), font, if is { ink } else { Colour::of(look::QUIET) }, Rect::new(place.at.x, y, place.size.width - 14., high), Align::Right);
+            control::draw_text(&key_shown(one), font, if is { ink } else { colour::ink(look::QUIET) }, Rect::new(place.at.x, y, place.size.width - 14., high), Align::Right);
         } else {
             let x = place.right() - 16.;
             colour::line(&colour::lines(&[(x, y + 7.), (x + 4., y + 11.), (x, y + 15.)]), ink, 1.5);

@@ -326,6 +326,11 @@ extern "C" fn info(object: Id, _: Sel) -> Id {
 fn says(object: Id, key: &str) -> Id {
     table::get_value(info(object, core::ptr::null()), key)
 }
+/// Whether the program's own bundle says yes to it.
+pub fn says_yes(key: &str) -> bool {
+    let said = says(main(null_mut(), core::ptr::null()), key);
+    !said.is_null() && send!(said, "boolValue"; bool)
+}
 extern "C" fn said(object: Id, _: Sel, key: Id) -> Id {
     says(object, &text::shown(key))
 }

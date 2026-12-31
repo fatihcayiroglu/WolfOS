@@ -5,7 +5,7 @@ use crate::comfort::{Alert, Edges, Filter, Ink};
 use crate::lens::Look;
 use crate::screen_keys::Show;
 use crate::speech::Language;
-use crate::theme::Theme;
+use crate::theme::{Accent, Style, Theme, Wall};
 
 /// The pointer's sizes, in percent.
 pub const POINTERS: [u16; 3] = [100, 150, 200];
@@ -14,6 +14,12 @@ pub const POINTERS: [u16; 3] = [100, 150, 200];
 pub struct Ease {
     /// Dark on light, where the contrast is not high (ADR-0496).
     pub light: bool,
+    /// The colour of what is chosen or on (ADR-0620).
+    pub accent: Accent,
+    /// What is behind the windows (ADR-0627).
+    pub wall: Wall,
+    /// No shadows, nothing seen through, a plain ground.
+    pub plain: bool,
     /// High contrast.
     pub contrast: bool,
     /// Ctrl, Shift, Alt and AltGr wait for the next key.
@@ -52,8 +58,13 @@ pub struct Ease {
 }
 
 impl Ease {
-    pub const PLAIN: Self = Self { light: false, contrast: false, sticky: false, pointer: 100, zoom: 100, look: Look::Screen, reader: false,
+    pub const PLAIN: Self = Self { light: false, accent: Accent::Amber, wall: Wall::Mountains, plain: false, contrast: false, sticky: false, pointer: 100, zoom: 100, look: Look::Screen, reader: false,
         language: Language::English, rate: 100, loud: 100, keys: false, slow: 0, bounce: 0, ink: Ink::White, filter: Filter::Plain, alert: Alert::Line, calm: false, edges: Edges::Grey, board: Show::Auto };
+
+    /// How the desktop is drawn.
+    pub const fn style(&self) -> Style {
+        Style { theme: self.theme(), accent: self.accent, wall: self.wall, plain: self.plain }
+    }
 
     pub const fn theme(&self) -> Theme {
         match (self.contrast, self.light) {

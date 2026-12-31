@@ -283,6 +283,7 @@ fn caps(entry: Entry, shifted: bool) -> char {
     if shifted { entry.shift } else { entry.base }
 }
 
+#[derive(Clone)]
 pub struct Keymap {
     layout: Layout,
     /// Held modifier keys, one bit per usage 0xE0 + n.

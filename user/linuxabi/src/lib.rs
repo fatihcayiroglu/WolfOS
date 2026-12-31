@@ -21,6 +21,7 @@ pub mod rpm;
 pub mod signal;
 pub mod space;
 pub mod start;
+pub mod theme;
 pub mod tty;
 pub mod unpack;
 pub mod wayland;

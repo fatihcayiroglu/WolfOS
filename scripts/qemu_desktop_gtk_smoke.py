@@ -14,9 +14,12 @@ import sys
 import tempfile
 import time
 
+import desktop_look as look
+from linux_windows import LEFT, TOP
 from mac_windows import FRONT, Window
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 from qemu_desktop_linux_smoke import check
+from qemu_desktop_session_smoke import wait_for
 from qemu_desktop_windows_smoke import Person, until
 from terminal_keys import begin, finish
 from wolffs_image import Volume
@@ -25,8 +28,9 @@ SCHEMAS = "linux glib-compile-schemas /usr/share/glib-2.0/schemas"
 # As it is typed, and once its first word was dragged behind the second.
 TYPED = "write wolves "
 TEXT = "wolves write "
-# A line of the title of a window that is as high as the screen lets it.
-TITLE = 34
+# A line of the title of a window that is as high as the screen lets it, below the
+# round corners.
+TITLE = look.STATUS_H + look.TITLE_H // 2
 # Inside a window as large as the screen.
 WIDE = 1278
 
@@ -63,16 +67,25 @@ def carry(window: Window, seen: tuple[int, int, int, int], line: int, by: int) -
     """Drag the first word of the `line`, at the left, to its end by way of a place a
     little below: while it is there, something of it is `seen`."""
     window.press("ctrl", "home")
-    for _ in TYPED.split(" ")[0] + " ":
-        window.press("shift", "right")
+    # The mouse is another device than the keys: it waits until all is chosen.
+    first = (0, line - 8, 14, line + 8)
+    with window.changes("what is chosen", first):
+        for _ in TYPED.split(" ")[0] + " ":
+            window.press("shift", "right")
+    # Qt's cursor blinks at its end, so only what has the colour of the choice counts.
+    ground = window.part(first)[0][:3].hex()
+    still("the word chosen", lambda: window.count((0, line - 8, window.wide, line + 8), ground), bool, 1)
     person = window.person
     with window.changes("what is dragged", seen):
         person.move(window.left + 17, window.top + line)
         person.send(("btn", {"button": "left", "down": True}))
         person.move(window.left + by, window.top + line + 9)
     person.move(window.left + 200, window.top + line)
+    # Only what the program has said it takes is dropped: until it has, letting go
+    # ends the drag. Nothing on the screen tells.
+    time.sleep(1)
     # Where it came from is free once it was moved.
-    with window.changes("what was dropped", (0, line - 8, 14, line + 8)):
+    with window.changes("what was dropped", first):
         person.send(("btn", {"button": "left", "down": False}))
 
 
@@ -91,7 +104,7 @@ def edit(desktop, start: str, name: str) -> None:
         window.press("ctrl", "s")
         desktop.wait(" title=Save As\r\n", at)
         # The folder is listed, and the keys go to the name.
-        dialog = Window(window.person, 1096, 734, 109, 48)
+        dialog = Window(window.person, 1096, look.whole_window(800), LEFT + 40, look.SCREEN_TOP)
         rows = (160, 130, 400, 300)
         still("the folder's files", lambda: dialog.count(rows, "ffffff"), lambda white: 0.8 < white / (240 * 170) < 0.999)
         with dialog.changes("the file's name", (60, 12, 300, 40)):
@@ -99,7 +112,13 @@ def edit(desktop, start: str, name: str) -> None:
         # GTK offers names for a moment, and Enter then only puts them away.
         still("the files again", lambda: dialog.part(rows), lambda _: True)
         dialog.press("ret")
-        desktop.wait(f"WOLFOS_APP_SAVED pid={editor} path=data/linux/note bytes={len(TEXT)}\r\n", at)
+        saved = f"WOLFOS_APP_SAVED pid={editor} path=data/linux/note bytes={len(TEXT)}\r\n".encode()
+        try:
+            wait_for(desktop.proc, desktop.output, saved, time.monotonic() + 15, at)
+        except TimeoutError:
+            # On a slow machine they came after that moment, and took this one too.
+            dialog.press("ret")
+            wait_for(desktop.proc, desktop.output, saved, desktop.deadline, at)
         window.in_front()
         window.press("ctrl", "q")
     finish(desktop, at, name, pid, 0)
@@ -123,7 +142,7 @@ def use_controls(desktop, start: str, name: str) -> None:
         # is to be clicked moves with it. As large as the screen it stays where it is.
         person.press("meta_l", "up")
         left, right = still("the controls", lambda: across(person), lambda ends: ends[1] - ends[0] == WIDE)
-        window = Window(person, right - left, 727, left, 48)
+        window = Window(person, right - left, look.whole_window(800), left, look.SCREEN_TOP)
         with window.changes("what is typed", (12, 238, 150, 262)):
             window.click(250, 250)
             window.write("wolf")
@@ -153,6 +172,8 @@ def work(iso: Path, files: Path, cpus: int, kind: str, tasks: dict, kept: tuple[
             disk.truncate(size)
         volume = Volume(image, Path(tmp))
         volume.format()
+        # Their own colours (ADR-0629): scripts/qemu_desktop_look_smoke.py has the others.
+        volume.put("settings.conf", b"programs=own\n")
         for folder in ("data", "data/linux"):
             volume.mkdir(folder)
         for path in sorted(files.rglob("*")):

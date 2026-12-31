@@ -52,7 +52,8 @@ def frames(disassembly: str) -> dict[str, int]:
         if name is None or seen >= PROLOGUE or not line.strip():
             continue
         seen += 1
-        if m := SUB_R11.search(line):
+        if (m := SUB_R11.search(line)) and int(m.group(1), 16) < 1 << 63:
+            # Taking away a negative number is a sum of the function's own.
             probe = int(m.group(1), 16)
         elif m := SUB_RSP.search(line):
             subs.append(int(m.group(1), 16))

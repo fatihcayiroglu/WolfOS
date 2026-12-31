@@ -90,6 +90,20 @@ impl Civil {
         })
     }
 
+    /// The time as a clock shows it, `19:05`, or `7:05 PM` for who counts to
+    /// twelve twice, and its length.
+    pub fn clock(self, half: bool) -> ([u8; 8], usize) {
+        let two = |v: u8| [b'0' + v / 10 % 10, b'0' + v % 10];
+        let hour = if half { (self.hour + 11) % 12 + 1 } else { self.hour };
+        let ([a, b], [c, d]) = (two(hour), two(self.minute));
+        let all = [a, b, b':', c, d, b' ', if self.hour < 12 { b'A' } else { b'P' }, b'M'];
+        match (half, hour) {
+            (false, _) => (all, 5),
+            (true, 10..) => (all, 8),
+            (true, _) => ([b, b':', c, d, b' ', all[6], b'M', 0], 7),
+        }
+    }
+
     /// `2026-12-27 19:05:09`, the first `out.len()` bytes of it.
     pub fn text(self, out: &mut [u8]) {
         let two = |v: u8| [b'0' + v / 10 % 10, b'0' + v % 10];
@@ -224,6 +238,16 @@ pub fn read(mut register: impl FnMut(u8) -> u8) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clock_counts_to_twelve_or_to_twenty_four() {
+        let at = |hour, half| {
+            let (text, len) = Civil { year: 2026, month: 1, day: 1, hour, minute: 5, second: 0 }.clock(half);
+            String::from_utf8(text[..len].to_vec()).unwrap()
+        };
+        assert_eq!([0, 9, 12, 22].map(|hour| at(hour, false)), ["00:05", "09:05", "12:05", "22:05"]);
+        assert_eq!([0, 9, 12, 13, 22].map(|hour| at(hour, true)), ["12:05 AM", "9:05 AM", "12:05 PM", "1:05 PM", "10:05 PM"]);
+    }
 
     const fn civil(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Civil {
         Civil { year, month, day, hour, minute, second }

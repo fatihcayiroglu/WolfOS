@@ -17,7 +17,7 @@ use wolfos::{Gfx, Image, Window, EV_CLOSE, EV_KEY};
 
 const SIDE: u32 = 32;
 const BACKGROUND: u32 = 0xff10_3040;
-const DISC: u32 = 0xffd9_904a;
+const DISC: u32 = 0xfff5_a742;
 const RING: u32 = 0xfff0_f0f0;
 
 /// The list and the image's pixels, kept off the program's one-page stack.

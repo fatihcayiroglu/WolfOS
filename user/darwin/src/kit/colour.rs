@@ -9,6 +9,7 @@ use core::{
 };
 
 use wolfos_cocoa::{
+    look::{How, Told},
     paint::{Canvas, Colour, Colours, Way},
     path::{Cap, Join, Path, Stroke},
     shape::{Matrix, Point, Rect, Size},
@@ -17,6 +18,7 @@ use wolfos_cocoa::{
 use wolfos_winpe::format::Arguments;
 
 use crate::{
+    lock::Shared,
     draw::{self, context},
     found::{Held, constant, list, one_for_all, text},
     objc::{self, Id, Own, Sel, does, keeping, keeps, kept, send},
@@ -98,9 +100,12 @@ pub const CLASSES: &[Own] = &[
         "windowBackgroundColor" fixed::<{ look::WINDOW }>; "underPageBackgroundColor" fixed::<{ look::WINDOW }>; "controlLightHighlightColor" fixed::<0xffffff>; "controlHighlightColor" fixed::<0xf4f4f4>;
         "controlShadowColor" fixed::<{ look::EDGE }>; "controlDarkShadowColor" fixed::<{ look::EDGE }>; "gridColor" fixed::<{ look::GRID }>; "separatorColor" fixed::<{ look::GRID }>; "headerColor" fixed::<{ look::WINDOW }>;
         "controlAccentColor" fixed::<{ look::ACCENT }>; "keyboardFocusIndicatorColor" fixed::<{ look::ACCENT }>; "alternateSelectedControlColor" fixed::<{ look::ACCENT }>; "selectedMenuItemColor" fixed::<{ look::ACCENT }>;
-        "selectedContentBackgroundColor" fixed::<{ look::ACCENT }>; "unemphasizedSelectedContentBackgroundColor" fixed::<0xdcdcdc>; "secondarySelectedControlColor" fixed::<0xdcdcdc>; "linkColor" fixed::<0x0068da>;
+        "selectedContentBackgroundColor" fixed::<{ look::ACCENT }>; "unemphasizedSelectedContentBackgroundColor" fixed::<{ look::RESTING }>; "secondarySelectedControlColor" fixed::<{ look::RESTING }>; "linkColor" fixed::<{ look::ACCENT }>;
         "selectedTextBackgroundColor" fixed::<{ look::CHOSEN }>; "selectedControlColor" fixed::<{ look::CHOSEN }>; "selectedTextColor" fixed::<{ look::TEXT }>; "selectedControlTextColor" fixed::<{ look::TEXT }>;
-        "alternateSelectedControlTextColor" fixed::<0xffffff>; "selectedMenuItemTextColor" fixed::<0xffffff>; "controlAlternatingRowBackgroundColors" stripes; "alternatingContentBackgroundColors" stripes;
+        "alternateSelectedControlTextColor" fixed::<{ look::ON }>; "selectedMenuItemTextColor" fixed::<{ look::ON }>; "controlAlternatingRowBackgroundColors" stripes; "alternatingContentBackgroundColors" stripes;
+    } },
+    Own { name: "NSAppearance", parent: "NSObject", keeps: keeping::<Appearance>(), does: does! { "name" appearance_name; "bestMatchFromAppearancesWithNames:" appearance_best; }, class_does: does! {
+        "appearanceNamed:" appearance_named; "currentAppearance" appearance_now; "currentDrawingAppearance" appearance_now;
     } },
     Own { name: "NSColorSpace", parent: "NSObject", keeps: None, does: does! { "numberOfColorComponents" three; "colorSpaceModel" one; }, class_does: does! {
         "sRGBColorSpace" space; "genericRGBColorSpace" space; "deviceRGBColorSpace" space; "displayP3ColorSpace" space; "genericGrayColorSpace" space; "deviceGrayColorSpace" space;
@@ -157,18 +162,71 @@ pub const CLASSES: &[Own] = &[
 ];
 
 /// How things of AppKit's look here.
-pub mod look {
-    pub const TEXT: u32 = 0x1d1f24;
-    pub const QUIET: u32 = 0x666b75;
-    pub const FAINT: u32 = 0xa0a5ae;
-    pub const FIELD: u32 = 0xffffff;
-    pub const WINDOW: u32 = 0xeceef2;
-    pub const BUTTON: u32 = 0xfdfdfe;
-    pub const EDGE: u32 = 0xb4bac4;
-    pub const GRID: u32 = 0xd6d9df;
-    pub const ACCENT: u32 = 0x2f6fed;
-    pub const CHOSEN: u32 = 0xb5d0ff;
-    pub const STRIPE: u32 = 0xf3f5f8;
+pub use wolfos_cocoa::look;
+
+/// What the desktop said, and how the program is drawn, asked once; neither where a
+/// person wants programs as they are elsewhere.
+static HOW: Shared<Option<(Option<Told>, How)>> = Shared::new(None);
+fn how() -> (Option<Told>, How) {
+    if let Some(how) = *HOW.take() {
+        return how;
+    }
+    let told = crate::found::list::read_file("/etc/wolfos/look").and_then(|bytes| Told::read(core::str::from_utf8(&bytes).ok()?));
+    // The first macOS with a dark look is 10.14.
+    let follows = crate::parts::program().image.made_for >= 10 << 16 | 14 << 8 && !crate::found::bundle::says_yes("NSRequiresAquaSystemAppearance");
+    let how = (told, told.map_or(How::Own, |told| told.how(follows)));
+    *HOW.take() = Some(how);
+    how
+}
+fn is_dark() -> bool {
+    matches!(how(), (Some(Told { dark: true, .. }), How::Desk(_)))
+}
+/// A colour of `look`, or the one it is.
+pub fn ink(what: u32) -> Colour {
+    Colour::of(how().1.colour(what))
+}
+
+// NSAppearance: there are two, and what they are called.
+
+const LIGHT: &str = "NSAppearanceNameAqua";
+const DARK: &str = "NSAppearanceNameDarkAqua";
+#[derive(Default)]
+struct Appearance(Cell<bool>);
+keeps!(Appearance);
+fn appearance(dark: bool) -> Id {
+    let new = objc::create(objc::class("NSAppearance"), 0);
+    kept::<Appearance>(new).0.set(dark);
+    objc::autorelease(new)
+}
+pub extern "C" fn appearance_now(_: Id, _: Sel) -> Id {
+    appearance(is_dark())
+}
+extern "C" fn appearance_named(_: Id, _: Sel, name: Id) -> Id {
+    match &*text::shown(name) {
+        LIGHT => appearance(false),
+        DARK => appearance(true),
+        _ => null_mut(),
+    }
+}
+extern "C" fn appearance_name(object: Id, _: Sel) -> Id {
+    text::make(if kept::<Appearance>(object).0.get() { DARK } else { LIGHT })
+}
+/// The one of these that is most like it: with none of its own, the light one.
+extern "C" fn appearance_best(object: Id, name: Sel, names: Id) -> Id {
+    let own = text::shown(appearance_name(object, name));
+    let names = list::items(names);
+    let find = |wanted: &str| names.iter().copied().find(|&one| *text::shown(one) == *wanted);
+    find(&own).or_else(|| find(LIGHT)).unwrap_or(null_mut())
+}
+/// A program that wants to be light is, all of it; it is not made dark: what it draws
+/// itself would not follow.
+pub extern "C" fn set_appearance(_: Id, _: Sel, wanted: Id) {
+    if !wanted.is_null() && !kept::<Appearance>(wanted).0.get() && is_dark()
+        && let (Some(told), _) = how()
+        && !told.strong
+    {
+        *HOW.take() = Some((Some(told), told.how(false)));
+    }
 }
 
 // Colours.
@@ -179,7 +237,7 @@ pub fn make(colour: Colour) -> Id {
     objc::autorelease(new)
 }
 pub fn of(rgb: u32) -> Id {
-    make(Colour::of(rgb))
+    make(ink(rgb))
 }
 /// What an `NSColor` is; nothing for none.
 pub fn colour(object: Id) -> Colour {
@@ -588,9 +646,9 @@ pub fn sheet(folder: bool) -> Id {
         };
         for (mut path, colour) in shapes.into_iter().zip(if folder { [0x6ea8dc, 0x8cc0ee] } else { [0xffffff, 0xdfe3e8] }) {
             path.close();
-            context.set_fill(Colour::of(colour));
+            context.set_fill(ink(colour));
             context.fill(&path, false);
-            context.set_stroke(Colour::of(look::EDGE));
+            context.set_stroke(ink(look::EDGE));
             context.stroke(&path);
         }
     })
@@ -1127,7 +1185,7 @@ extern "C" fn rects_fill_greys(all: *const Rect, greys: *const f64, count: isize
 /// What is painted from here on has the light around it that what has the keys has.
 extern "C" fn ring(_: usize) {
     if let Some((context, _)) = draw::current() {
-        let Colour { red, green, blue, .. } = Colour::of(look::ACCENT);
+        let Colour { red, green, blue, .. } = ink(look::ACCENT);
         context.set_shade(Size::default(), 4., Some(Colour::new(red, green, blue, 0.8)));
     }
 }
@@ -1142,7 +1200,7 @@ extern "C" fn rect_frame(r: Rect) {
     rect_frame_wide(r, 1.);
 }
 extern "C" fn rect_erase(r: Rect) {
-    fill(&rect(r), Colour::of(0xffffff));
+    fill(&rect(r), ink(0xffffff));
 }
 
 pub fn find_name(name: &str) -> Option<*const ()> {

@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 
+import desktop_look as look
 from protected_desktop_smoke import DISK_BYTES, UNIT_DEVICE, Desktop, nvme, require
 from qemu_desktop_hibernate_smoke import command as line_of, say
 from qemu_desktop_session_smoke import ppm, ready, taskbar_point
@@ -33,59 +34,42 @@ from wolffs_image import Volume
 PHRASE = "a grey wolf at 3"
 LETTERS = {**{chr(ord("a") + n): 4 + n for n in range(26)}, " ": 0x2C, "\r": 0x28}
 DIGITS = "0123456789"
-CELL = 6, 10
-PROMPT = len("wolf:~$ ")
 
 
-def crop(rows, x, y, w, h):
-    return [row[x:x + w] for row in rows[y:y + h]]
-
-
-def find(rows, piece):
-    """Every place where `piece` is."""
-    places = []
-    for y in range(len(rows) - len(piece) + 1):
-        at = rows[y].find(piece[0])
-        while at >= 0:
-            if crop(rows, at, y, len(piece[0]), len(piece)) == piece:
-                places.append((at, y))
-            at = rows[y].find(piece[0], at + 1)
-    return places
+def apart(picture, drawn, empty) -> int:
+    """How many of the pixels that `drawn` has and an `empty` bar has not are
+    others in a picture of the screen."""
+    return sum(picture[at:at + 3] != drawn[at:at + 3]
+               for at in range(0, len(empty), 3) if drawn[at:at + 3] != empty[at:at + 3])
 
 
 class Reader:
-    """Reads digits off the terminal by how it shows them itself."""
+    """Reads a passkey off the status bar: its letters are drawn here once
+    more, from the kernel's own source."""
 
-    def __init__(self, desktop: Desktop, root: Path):
-        self.desktop, self.path = desktop, root / "screen.ppm"
-        r = ready(desktop.text())
-        desktop.enter("clear", "WOLFOS_DESKTOP_COMMAND name=clear\r\n")
-        desktop.qmp.keys(*DIGITS)
-        time.sleep(1)
-        rows = self.picture()
-        (w, h), at = CELL, r.tx + PROMPT * CELL[0]
-        self.shapes = [crop(rows, at + n * w, r.ty, w, h) for n in range(10)]
-        desktop.qmp.keys(*["backspace"] * 10)
-        if len({tuple(shape) for shape in self.shapes}) != 10:
-            raise ValueError("the digits look alike")
+    def __init__(self, desktop: Desktop, root: Path, name: str = "Wolf Keys"):
+        self.desktop, self.path, self.name = desktop, root / "screen.ppm", name
 
     def picture(self):
-        """Which pixels are light: the status bar has another background."""
         self.desktop.qmp.execute("screendump", filename=str(self.path))
-        width, height, data = ppm(self.path.read_bytes())
-        light = bytes(green > 127 for green in data[1::3])
-        return [light[at:at + width] for at in range(0, width * height, width)]
+        return ppm(self.path.read_bytes())
 
-    def passkeys(self) -> set[str]:
-        """Every six digits side by side on the screen."""
-        rows = self.picture()
-        there = {place: digit for digit, shape in zip(DIGITS, self.shapes) for place in find(rows, shape)}
-        found = set()
-        for x, y in there:
-            text = "".join(there.get((x + n * CELL[0], y), " ") for n in range(-1, 7))
-            if re.fullmatch(r" \d{6} ", text):
-                found.add(text.strip())
-        return found
+    def passkey(self) -> int | None:
+        """What the status bar says to type, if it does."""
+        width, height, data = self.picture()
+        empty, begun = look.notices(width, height, 100, ["", "Type "])
+        if apart(data, begun, empty):
+            return None
+        known = "Type "
+        for _ in range(6):
+            drawn = look.notices(width, height, 100, [known + digit for digit in DIGITS])
+            # The next digit may touch this one's edge: the nearest one is
+            # taken, and all of them together are to be exact.
+            known += min(zip((apart(data, one, empty) for one in drawn), DIGITS))[1]
+        whole, = look.notices(width, height, 100, [f"{known} and Enter on {self.name}"])
+        if apart(data, whole, empty):
+            raise ValueError(f"more or less than {known!r} is on the status bar")
+        return int(known.split()[1])
 
 
 class Person:
@@ -112,13 +96,11 @@ class Person:
             self.radio.keys()
 
     def passkey(self, reader):
-        """What the status bar says to type: its letters are the terminal's."""
+        """What the status bar says to type."""
         for _ in range(20):
             time.sleep(0.5)
-            if shown := reader.passkeys():
-                if len(shown) != 1:
-                    raise ValueError(f"{len(shown)} passkeys are shown")
-                return int(shown.pop())
+            if (shown := reader.passkey()) is not None:
+                return shown
         raise TimeoutError("no passkey was shown")
 
 
@@ -143,7 +125,7 @@ def session(desktop: Desktop, radio: Radio, root: Path) -> str:
     if keyboard.bonds or keyboard.on:
         raise ValueError("paired by a wrong passkey")
     # The status bar says that instead, and only then what to type next.
-    while reader.passkeys():
+    while reader.passkey() is not None:
         time.sleep(0.2)
     ask("bluetooth pair 1")
     right = passkey()
@@ -190,10 +172,12 @@ def session(desktop: Desktop, radio: Radio, root: Path) -> str:
     time.sleep(3)
     if keyboard.host is not None or any(opcode == CONNECT for opcode, _ in radio.commands[-1][calls:]):
         raise ValueError("a keyboard that was forgotten was called again")
-    # Once more without a command: WolfMonitor's last page looks, and the row
+    # Once more without a command: WolfMonitor's page of them looks, and the row
     # below the mouse, which is still known, is the keyboard.
     click(taskbar_point(r, 1), "WOLFOS_DESKTOP_FOCUS window=3\r\n")
-    desktop.qmp.keys("left")
+    for _ in range(look.number(look.WINDOWS, "MONITOR_PAGES") - look.number(look.WINDOWS, "RADIO_PAGE")):
+        desktop.qmp.keys("left")
+        time.sleep(0.3)
     after(lambda: desktop.qmp.keys("ret"), "WOLFOS_BLUETOOTH_LOOKED found=")
     for key in ("down", "down", "ret"):
         time.sleep(0.5)

@@ -167,7 +167,7 @@ fn draw_button(window: Word, dc: Word) {
             gdi::fill(dc, at, fill);
             gdi::set_back_mode(dc, 1);
             if gray {
-                gdi::set_text_colour(dc, gdi::SYSTEM[17]);
+                gdi::set_text_colour(dc, gdi::system(17));
             }
             user::draw_text(dc, &text, &mut Place { left: x, ..at }, 0x20 | 0x100);
         }
@@ -175,7 +175,7 @@ fn draw_button(window: Word, dc: Word) {
     }
     let ink = |dc: Word| {
         if gray {
-            gdi::set_text_colour(dc, gdi::SYSTEM[17]);
+            gdi::set_text_colour(dc, gdi::system(17));
         }
     };
     if is_check(kind) && style & 0x1000 == 0 {
@@ -216,14 +216,14 @@ fn draw_button(window: Word, dc: Word) {
         (_, _, true) => (0xe1e1e1, 0x0078d7),
         _ => (0xe1e1e1, 0xadadad),
     };
-    gdi::fill_colour(dc, all, edge);
-    gdi::fill_colour(dc, all.grown(-1, -1), face);
+    gdi::fill_dressed(dc, all, edge);
+    gdi::fill_dressed(dc, all.grown(-1, -1), face);
     if (focus || kind == 1) && !gray && !down {
-        gdi::fill_colour(dc, all.grown(-1, -1), edge);
-        gdi::fill_colour(dc, all.grown(-2, -2), face);
+        gdi::fill_dressed(dc, all.grown(-1, -1), edge);
+        gdi::fill_dressed(dc, all.grown(-2, -2), face);
     }
     gdi::set_back_mode(dc, 1);
-    gdi::set_text_colour(dc, gdi::SYSTEM[if gray { 17 } else { 18 }]);
+    gdi::set_text_colour(dc, gdi::system(if gray { 17 } else { 18 }));
     let images = state::<Button, _>(window, |b| b.images).flatten();
     if let Some((list, edges, align)) = images {
         let (mut wide, mut high) = (0, 0);
@@ -258,7 +258,7 @@ fn draw_button(window: Word, dc: Word) {
 /// The box, or the circle, and what is in it.
 pub fn draw_check(dc: Word, at: Place, round: bool, now: u32, gray: bool) {
     let ink = if gray { 0xa0a0a0 } else { 0x333333 };
-    let field = if now & 4 != 0 { 0xcce4f7 } else if gray { 0xf0f0f0 } else { 0xff_ffff };
+    let (ink, field) = (gdi::dressed(ink), gdi::dressed(if now & 4 != 0 { 0xcce4f7 } else if gray { 0xf0f0f0 } else { 0xff_ffff }));
     if round {
         gdi::save_dc(dc);
         let (pen, brush) = (gdi::create_pen(0, 1, gdi::colour(ink)), gdi::solid_brush(gdi::colour(field)));
@@ -542,7 +542,7 @@ pub extern "win64" fn label(window: Word, what: u32, w: Word, l: Long) -> Long {
             }
             gdi::set_back_mode(dc, 1);
             if style & ws::DISABLED != 0 {
-                gdi::set_text_colour(dc, gdi::SYSTEM[17]);
+                gdi::set_text_colour(dc, gdi::system(17));
             }
             // Left, middle and right break lines; the others are one.
             let mut format = match kind {
@@ -972,8 +972,8 @@ fn draw_list(window: Word, dc: Word) {
             let told = DrawItem { kind, id: id(by) as u32, item: n as u32, action: 1, state: item_state(selected, gray, focus && n == caret), window: by, dc, place, data: item.data };
             gdi::save_dc(dc);
             if selected {
-                gdi::set_text_colour(dc, gdi::SYSTEM[14]);
-                gdi::set_back_colour(dc, gdi::SYSTEM[13]);
+                gdi::set_text_colour(dc, gdi::system(14));
+                gdi::set_back_colour(dc, gdi::system(13));
             }
             send(to, wm::DRAWITEM, id(by), &raw const told as Long);
             gdi::restore_dc(dc, -1);
@@ -983,7 +983,7 @@ fn draw_list(window: Word, dc: Word) {
         if selected {
             gdi::fill(dc, place, gdi::system_brush(13));
         }
-        gdi::set_text_colour(dc, if gray { gdi::SYSTEM[17] } else if selected { gdi::SYSTEM[14] } else { old });
+        gdi::set_text_colour(dc, if gray { gdi::system(17) } else if selected { gdi::system(14) } else { old });
         gdi::set_back_mode(dc, 1);
         if style & LB_TABS != 0 {
             user::tabbed(dc, place.left + 2, place.top, &item.text, &tabs, place.left + 2);
@@ -1632,13 +1632,13 @@ fn draw_combo(window: Word, dc: Word) {
     let gray = style & ws::DISABLED != 0;
     let own = Place { bottom: height.min(all.bottom), ..all };
     let focus = focused() == window || field != 0 && focused() == field;
-    gdi::fill_colour(dc, own, if focus { 0x0078d7 } else { 0x7a7a7a });
+    gdi::fill_dressed(dc, own, if focus { 0x0078d7 } else { 0x7a7a7a });
     let inner = own.grown(-1, -1);
     if style & 3 != 3 {
         let fill = brush(window, dc, if gray { wm::CTLCOLORSTATIC } else { wm::CTLCOLOREDIT }, 5);
         gdi::fill(dc, inner, fill);
     } else {
-        gdi::fill_colour(dc, inner, if gray { 0xcccccc } else if open { 0xcce4f7 } else { 0xe1e1e1 });
+        gdi::fill_dressed(dc, inner, if gray { 0xcccccc } else if open { 0xcce4f7 } else { 0xe1e1e1 });
     }
     if style & 3 != 1 {
         scroll::arrow(dc, Place { left: inner.right - ARROW, ..inner }, 1, if gray { 0xa0a0a0 } else { 0x444444 });
@@ -1668,14 +1668,14 @@ fn draw_combo(window: Word, dc: Word) {
         // ODS_COMBOBOXEDIT
         let told = DrawItem { kind: 3, id: id(window) as u32, item: chosen as u32, action: 1, state: item_state(focus && !open, gray, focus && !open) | 0x1000, window, dc, place, data: item.data };
         if focus && !open {
-            gdi::set_text_colour(dc, gdi::SYSTEM[14]);
-            gdi::set_back_colour(dc, gdi::SYSTEM[13]);
+            gdi::set_text_colour(dc, gdi::system(14));
+            gdi::set_back_colour(dc, gdi::system(13));
         }
         send(window::get_ancestor(window, 1), wm::DRAWITEM, id(window), &raw const told as Long);
         return;
     }
     gdi::set_back_mode(dc, 1);
-    gdi::set_text_colour(dc, gdi::SYSTEM[if gray { 17 } else { 8 }]);
+    gdi::set_text_colour(dc, gdi::system(if gray { 17 } else { 8 }));
     user::draw_text(dc, &item.text, &mut place.clone(), 0x824);
     if focus && !open {
         gdi::dotted_frame(dc, place.grown(1, 0));

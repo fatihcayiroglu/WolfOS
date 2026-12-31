@@ -138,7 +138,7 @@ pub const CLASSES: &[Own] = &[
         "postsFrameChangedNotifications" tells_frame; "setPostsFrameChangedNotifications:" set_tells_frame; "enclosingMenuItem" crate::found::none; "toolTip" tip; "setToolTip:" set_tip; "wantsLayer" no; "setWantsLayer:" say_no_bool; "layer" crate::found::none; "wantsDefaultClipping" yes; "canDrawConcurrently" no; "inLiveResize" no; "lockFocus" lock;
         "unlockFocus" unlock; "lockFocusIfCanDraw" lock_if; "canDraw" can_draw; "nextKeyView" next_key; "setNextKeyView:" set_next_key; "nextValidKeyView" next_key; "canBecomeKeyView" can_be_key; "focusRingType" ring;
         "setFocusRingType:" set_ring; "performKeyEquivalent:" key_goes_in; "menuForEvent:" menu_for; "menu" its_menu; "setMenu:" set_its_menu; "sortSubviewsUsingFunction:context:" say_no; "registerForDraggedTypes:" say_no;
-        "unregisterDraggedTypes" block::nothing; "userInterfaceLayoutDirection" zero_whole; "effectiveAppearance" crate::found::none; "setAppearance:" say_no; "rightMouseDown:" show_menu; "alphaValue" one;
+        "unregisterDraggedTypes" block::nothing; "userInterfaceLayoutDirection" zero_whole; "effectiveAppearance" super::colour::appearance_now; "setAppearance:" super::colour::set_appearance; "rightMouseDown:" show_menu; "alphaValue" one;
         "setAlphaValue:" no_alpha; "viewDidHide" block::nothing; "viewDidUnhide" block::nothing; "viewWillStartLiveResize" block::nothing; "viewDidEndLiveResize" block::nothing; "layoutMarginsGuide" crate::found::none;
     }, class_does: does! { "requiresConstraintBasedLayout" no; "focusView" focus_view; } },
     Own { name: "NSTrackingArea", parent: "NSObject", keeps: keeping::<Area>(), does: does! {

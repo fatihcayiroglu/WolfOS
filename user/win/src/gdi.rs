@@ -9,7 +9,7 @@
 use alloc::{borrow::Cow, boxed::Box, collections::BTreeMap, vec, vec::Vec};
 use core::{
     mem,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
 use crate::{Long, Unread, WORD, Word, either};
@@ -19,6 +19,8 @@ use crate::raw::{bytes, get, maybe, put, room};
 use crate::{memory, text};
 use wolfos_winpe::dib::{self, Layout};
 use wolfos_winpe::glyph::{self, Outline};
+use wolfos::look::Theme;
+use wolfos_winpe::dress::Dress;
 use wolfos_winpe::draw::{self, Brush, COPY_PATTERN, COPY_SOURCE, Painter, Picture, Pixels, Place, Point, Region};
 
 /// The whole screen, as programs see it: the largest window there can be.
@@ -226,12 +228,31 @@ const DC_BRUSH: Word = STOCK + 18;
 const DC_PEN: Word = STOCK + 19;
 const STOCK_BITMAP: Word = STOCK + 21;
 
+/// What the controls are drawn with, as the desktop looked when it was first asked:
+/// the colours a program began with stay.
+pub fn dress() -> Dress {
+    // The accent, the ink on it, whether it is high contrast, and that it is known.
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    let mut told = TOLD.load(Relaxed);
+    if told == 0 {
+        let look = wolfos::Window::look();
+        let strong = look.theme == Theme::Strong;
+        // The controls are light but for high contrast, and so is their accent.
+        let colours = wolfos::look::Look { theme: if strong { Theme::Strong } else { Theme::Light }, ..look }.colours();
+        let dress = if look.apart { Dress::WINDOWS } else { Dress { accent: colours.accent & 0xff_ffff, on: colours.on_accent & 0xff_ffff, strong } };
+        told = 1 << 49 | u64::from(dress.strong) << 48 | u64::from(dress.accent) << 24 | u64::from(dress.on);
+        TOLD.store(told, Relaxed);
+    }
+    Dress { accent: (told >> 24) as u32 & 0xff_ffff, on: told as u32 & 0xff_ffff, strong: told >> 48 & 1 != 0 }
+}
 /// GetSysColor, by COLOR_*.
-pub static SYSTEM: [u32; 31] = [
-    0xc8c8c8, 0x000000, 0xd1b499, 0xdbcdbf, 0xf0f0f0, 0xffffff, 0x646464, 0x000000, 0x000000, 0x000000, 0xb4b4b4, 0xfcf7f4, 0xababab, 0xd77800,
-    0xffffff, 0xf0f0f0, 0xa0a0a0, 0x6d6d6d, 0x000000, 0x000000, 0xffffff, 0x696969, 0xe3e3e3, 0x000000, 0xe1ffff, 0xffffff, 0xcc6600, 0xead1b9,
-    0xf2e4d7, 0xd77800, 0xf0f0f0,
-];
+pub fn system(n: usize) -> u32 {
+    dress().system().get(n).copied().unwrap_or(0)
+}
+/// A colour of the controls, 0xRRGGBB, as the desktop has it.
+pub fn dressed(colour: u32) -> u32 {
+    dress().colour(colour)
+}
 pub const fn system_brush(n: usize) -> Word {
     COLOURS + n as Word
 }
@@ -244,8 +265,8 @@ fn face(name: &str) -> [u16; 32] {
     face
 }
 fn stock(handle: Word) -> Option<Object> {
-    if let Some(colour) = handle.checked_sub(COLOURS).and_then(|n| SYSTEM.get(n as usize)) {
-        return Some(Object::Brush(Fill::Solid(self::colour(*colour))));
+    if let Some(colour) = handle.checked_sub(COLOURS).filter(|&n| n < 31) {
+        return Some(Object::Brush(Fill::Solid(self::colour(system(colour as usize)))));
     }
     let pen = |style, colour| Some(Object::Pen(Pen { style, width: 1, colour }));
     let brush = |colour| Some(Object::Brush(Fill::Solid(colour)));
@@ -1799,6 +1820,10 @@ pub fn fill_colour(hdc: Word, place: Place, colour: u32) -> bool {
         p.fill(place, &Brush::Solid(colour));
         dc.drawn(place)
     })
+}
+/// The same in a colour of the controls, as the desktop has it.
+pub fn fill_dressed(hdc: Word, place: Place, colour: u32) -> bool {
+    fill_colour(hdc, place, dressed(colour))
 }
 /// Every second pixel around a place turned over: where the keyboard is.
 pub fn dotted_frame(hdc: Word, place: Place) -> bool {

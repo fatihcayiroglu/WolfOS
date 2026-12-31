@@ -996,6 +996,12 @@ impl Window {
         let most = check(call(sys::WIN_MOST, 0, 0, 0)).unwrap_or((1024 << 16) | 768);
         ((most >> 16) as u32, (most & 0xffff) as u32)
     }
+    /// How the desktop looks now, for a program that has to know before it has
+    /// a window (ADR-0629).
+    pub fn look() -> look::Look {
+        let told = check(call(sys::WIN_MOST, 1, 0, 0)).unwrap_or(100);
+        look::Look::told((told >> 16) as u16, told as u16 as i16)
+    }
     /// Put `text` on the desktop's clipboard, at most 32 KiB, after the person
     /// did something in this window; EACCES (13) if they did not (ADR-0553).
     pub fn copy(&self, text: &str) -> Result<(), u64> {

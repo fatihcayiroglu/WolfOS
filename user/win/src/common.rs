@@ -288,7 +288,7 @@ pub fn draw_from(list: Word, n: i32, dc: Word, at: Point, look: Look) -> bool {
                 let light = ((*pixel >> 16 & 0xff) * 3 + (*pixel >> 8 & 0xff) * 6 + (*pixel & 0xff)) / 10;
                 *pixel = light * 0x1_0101 | cover / 2 << 24;
             }
-            Look::Chosen => *pixel = wolfos_winpe::draw::mixed(gdi::colour(gdi::SYSTEM[13]), *pixel & 0xff_ffff, 128) & 0xff_ffff | cover << 24,
+            Look::Chosen => *pixel = wolfos_winpe::draw::mixed(gdi::colour(gdi::system(13)), *pixel & 0xff_ffff, 128) & 0xff_ffff | cover << 24,
         }
     }
     gdi::draw_sign(dc, Place::sized(at.0, at.1, picture.width, picture.height), &picture, &[])
@@ -336,7 +336,7 @@ pub extern "win64" fn mapped_bitmap(module: Word, name: Word, _flags: u32, map: 
     let bitmap = sign::load_bitmap(module, &Name::Number(name as u16));
     let Some((mut picture, _)) = gdi::bitmap_copy(bitmap) else { return 0 };
     gdi::delete_object(bitmap);
-    let usual = [(0x00_0000, 18), (0x80_8080, 16), (0xc0_c0c0, 15), (0xff_ffff, 20)].map(|(from, to)| (from, gdi::SYSTEM[to]));
+    let usual = [(0x00_0000, 18), (0x80_8080, 16), (0xc0_c0c0, 15), (0xff_ffff, 20)].map(|(from, to)| (from, gdi::system(to)));
     let list: Vec<(u32, u32)> = if map.is_null() { usual.into() } else { (0..count.max(0) as usize).map(|n| (get(map.wrapping_add(2 * n)), get(map.wrapping_add(2 * n + 1)))).collect() };
     for pixel in &mut picture.pixels {
         if let Some((_, to)) = list.iter().find(|(from, _)| gdi::colour(*from) == *pixel & 0xff_ffff) {
@@ -424,8 +424,8 @@ fn status_place(window: Word, n: usize) -> Option<Place> {
     })?
 }
 fn draw_status(window: Word, dc: Word, all: Place) {
-    gdi::fill_colour(dc, all, 0xf0f0f0);
-    gdi::fill_colour(dc, Place::new(0, 0, all.right, 1), 0xd7d7d7);
+    gdi::fill_dressed(dc, all, 0xf0f0f0);
+    gdi::fill_dressed(dc, Place::new(0, 0, all.right, 1), 0xd7d7d7);
     let Some((font, simple, count)) = state::<Status, _>(window, |s| (s.font, s.simple.clone(), s.parts.len())) else { return };
     use_font(dc, font);
     if let Some(text) = simple {
@@ -436,7 +436,7 @@ fn draw_status(window: Word, dc: Word, all: Place) {
         let Some(place) = status_place(window, n) else { continue };
         let Some((text, look, data, icon)) = state::<Status, _>(window, |s| s.parts.get(n).map(|p| (p.text.clone(), p.look, p.data, p.icon))).flatten() else { continue };
         if n + 1 < count && look & 0x100 == 0 {
-            gdi::fill_colour(dc, Place::new(place.right, 4, place.right + 1, all.bottom - 2), 0xc8c8c8);
+            gdi::fill_dressed(dc, Place::new(place.right, 4, place.right + 1, all.bottom - 2), 0xc8c8c8);
         }
         if look & 0x1000 != 0 {
             // DRAWITEMSTRUCT
@@ -457,7 +457,7 @@ fn draw_status(window: Word, dc: Word, all: Place) {
     // SBARS_SIZEGRIP
     if window::style(window) & 0x100 != 0 {
         for (x, y) in [(4, 4), (8, 4), (4, 8), (12, 4), (8, 8), (4, 12)] {
-            gdi::fill_colour(dc, Place::sized(all.right - x, all.bottom - y, 2, 2), 0xb0b0b0);
+            gdi::fill_dressed(dc, Place::sized(all.right - x, all.bottom - y, 2, 2), 0xb0b0b0);
         }
     }
 }
@@ -769,13 +769,13 @@ fn by_command(window: Word, id: Word) -> Option<usize> {
 /// with what the whole bar is drawn like.
 fn draw_tools(window: Word, dc: Word, all: Place) {
     let style = window::style(window);
-    gdi::fill_colour(dc, all, 0xf0f0f0);
+    gdi::fill_dressed(dc, all, 0xf0f0f0);
     // TBSTYLE_TRANSPARENT: what is under it comes from its parent, if that paints anything.
     if style & 0x8000 != 0 {
         send(window::get_ancestor(window, 1), wm::ERASEBKGND, dc, 0);
     }
     if top_of(window) != 0 {
-        gdi::fill_colour(dc, Place::new(0, 0, all.right, 1), 0xd7d7d7);
+        gdi::fill_dressed(dc, Place::new(0, 0, all.right, 1), 0xd7d7d7);
     }
     let top = top_of(window);
     let Some((tools, lists, hot, down, font, size, ex)) = with_tools(window, |t| (t.all.clone(), t.lists, t.hot, t.down, t.font, t.picture, t.ex)) else { return };
@@ -789,7 +789,7 @@ fn draw_tools(window: Word, dc: Word, all: Place) {
         if given.style & 1 != 0 {
             if style & FLAT != 0 {
                 let x = (place.left + place.right) / 2;
-                gdi::fill_colour(dc, Place::new(x, place.top + 3, x + 1, place.bottom - 3), 0xc8c8c8);
+                gdi::fill_dressed(dc, Place::new(x, place.top + 3, x + 1, place.bottom - 3), 0xc8c8c8);
             }
             continue;
         }
@@ -797,8 +797,8 @@ fn draw_tools(window: Word, dc: Word, all: Place) {
         let pressed = given.state & 2 != 0 || down == Some(n) && hot == Some(n);
         let (frame, field) = if pressed { (0x7ab0dc, 0xbfdcf3) } else if on { (0x7ab0dc, 0xd3e7f7) } else if hot == Some(n) && enabled { (0xa8cbe8, 0xe3f0fa) } else { (0, 0) };
         if frame != 0 {
-            gdi::fill_colour(dc, place, frame);
-            gdi::fill_colour(dc, place.grown(-1, -1), field);
+            gdi::fill_dressed(dc, place, frame);
+            gdi::fill_dressed(dc, place.grown(-1, -1), field);
         }
         let drops = given.style & 8 != 0 && ex & 1 != 0;
         let inner = if drops { Place { right: place.right - 14, ..place } } else { place };
@@ -812,7 +812,7 @@ fn draw_tools(window: Word, dc: Word, all: Place) {
             draw_from(list, given.picture & 0xffff, dc, (x, y), look);
         }
         if !words.is_empty() {
-            gdi::set_text_colour(dc, if enabled { 0 } else { gdi::colour(0xa0a0a0) });
+            gdi::set_text_colour(dc, gdi::system(if enabled { 18 } else { 17 }));
             let mut to = if beside { Place { left: if has_picture { x + size.0 + 3 } else { x }, ..inner } } else { Place { top: y + if has_picture { size.1 + 1 } else { 0 }, ..inner } };
             user::draw_text(dc, words, &mut to, if beside { 0x24 } else { 0x21 } | if given.style & 0x20 != 0 { 0x800 } else { 0 });
         }
@@ -820,7 +820,7 @@ fn draw_tools(window: Word, dc: Word, all: Place) {
             let x = place.right - 10;
             let y = (place.top + place.bottom) / 2 - 1;
             (0..3).for_each(|k| {
-                gdi::fill_colour(dc, Place::new(x + k, y + k, x + 5 - k, y + k + 1), if enabled { 0x404040 } else { 0xa0a0a0 });
+                gdi::fill_dressed(dc, Place::new(x + k, y + k, x + 5 - k, y + k + 1), if enabled { 0x404040 } else { 0xa0a0a0 });
             });
         }
     }
@@ -1399,20 +1399,20 @@ fn place_bands(window: Word) {
     }
 }
 fn draw_bands(window: Word, dc: Word, all: Place) {
-    gdi::fill_colour(dc, all, 0xf0f0f0);
+    gdi::fill_dressed(dc, all, 0xf0f0f0);
     let Some(font) = with_bands(window, |b| b.font) else { return };
     use_font(dc, font);
     let bands: Vec<(Place, u32, Vec<u16>)> = with_bands(window, |b| b.all.iter().filter(|b| b.style & 8 == 0).map(|b| (b.place, b.style, b.text.clone())).collect()).unwrap_or_default();
     for (place, look, text) in bands {
         if look & 0x100 == 0 {
             for y in (place.top + 4..place.bottom - 4).step_by(3) {
-                gdi::fill_colour(dc, Place::sized(place.left + 3, y, 2, 2), 0xb4b4b4);
+                gdi::fill_dressed(dc, Place::sized(place.left + 3, y, 2, 2), 0xb4b4b4);
             }
         }
         if !text.is_empty() {
             user::draw_text(dc, &text, &mut Place { left: place.left + if look & 0x100 == 0 { 9 } else { 2 }, ..place }, 0x824);
         }
-        gdi::fill_colour(dc, Place::new(place.left, place.bottom - 1, place.right, place.bottom), 0xe0e0e0);
+        gdi::fill_dressed(dc, Place::new(place.left, place.bottom - 1, place.right, place.bottom), 0xe0e0e0);
     }
 }
 /// REBARBANDINFO: size, mask, style, colours, text at 24, room, picture 36,
@@ -1569,9 +1569,9 @@ extern "win64" fn progress(window: Word, what: u32, w: Word, l: Long) -> Long {
         wm::PAINT | wm::PRINTCLIENT => {
             let Some((from, to, at, kind, colour)) = state::<Progress, _>(window, |p| (p.from, p.to, p.at, p.kind, p.colour)) else { return 0 };
             return painted(window, w, |dc, all| {
-                gdi::fill_colour(dc, all, 0xbcbcbc);
+                gdi::fill_dressed(dc, all, 0xbcbcbc);
                 let inner = all.grown(-1, -1);
-                gdi::fill_colour(dc, inner, 0xe6e6e6);
+                gdi::fill_dressed(dc, inner, 0xe6e6e6);
                 let part = |length: i32| (i64::from(length) * (i64::from(at) - i64::from(from)) / (i64::from(to) - i64::from(from)).max(1)) as i32;
                 let colour = match kind { 2 => 0xda2626, 3 => 0xdacb26, _ => colour };
                 // PBS_VERTICAL
@@ -1779,10 +1779,10 @@ extern "win64" fn tips(window: Word, what: u32, w: Word, l: Long) -> Long {
         wm::PAINT | wm::PRINTCLIENT => {
             let Some((words, font, most)) = with_tips(window, |t| (t.words.clone(), t.font, t.most)) else { return 0 };
             return painted(window, w, |dc, all| {
-                gdi::fill_colour(dc, all, 0x767676);
-                gdi::fill_colour(dc, all.grown(-1, -1), 0xffffff);
+                gdi::fill_dressed(dc, all, 0x767676);
+                gdi::fill_dressed(dc, all.grown(-1, -1), 0xffffff);
                 use_font(dc, font);
-                gdi::set_text_colour(dc, gdi::colour(0x404040));
+                gdi::set_text_colour(dc, gdi::colour(gdi::dressed(0x404040)));
                 user::draw_text(dc, &words, &mut Place::new(5, 3, all.right - 4, all.bottom), if most > 0 { 0x810 } else { 0x820 });
             });
         }

@@ -18,7 +18,8 @@ struct Place {
     selected: usize,
     first: usize,
     search: Option<Prompt>,
-    by_size: bool,
+    order: Order,
+    trail: Trail,
 }
 
 pub(super) struct Tabs {
@@ -30,7 +31,7 @@ pub(super) struct Tabs {
 
 impl Tabs {
     pub(super) const NEW: Self = Self {
-        places: [Place { dir: 0, archive_dir: ArchiveDir::Primary, selected: 0, first: 0, search: None, by_size: false }; TABS],
+        places: [Place { dir: 0, archive_dir: ArchiveDir::Primary, selected: 0, first: 0, search: None, order: Order::Name, trail: Trail::NEW }; TABS],
         now: 0,
         count: 1,
     };
@@ -40,6 +41,7 @@ impl Tabs {
         for place in self.places.iter_mut().filter(|place| id == Some(place.dir)) {
             *place = Self::NEW.places[0];
         }
+        self.places.iter_mut().for_each(|place| place.trail.forget(id));
     }
 }
 
@@ -51,7 +53,7 @@ impl Files<'_> {
 
     fn keep_tab(&mut self) {
         self.tabs.places[self.tabs.now] = Place {
-            dir: self.dir, archive_dir: self.archive_dir, selected: self.selected, first: self.first, search: self.search, by_size: self.by_size,
+            dir: self.dir, archive_dir: self.archive_dir, selected: self.selected, first: self.first, search: self.search, order: self.order, trail: self.trail,
         };
     }
 
@@ -60,7 +62,7 @@ impl Files<'_> {
         self.tabs.now = now;
         let place = self.tabs.places[now];
         (self.dir, self.archive_dir, self.selected, self.first) = (place.dir, place.archive_dir, place.selected, place.first);
-        (self.search, self.by_size) = (place.search, place.by_size);
+        (self.search, self.order, self.trail) = (place.search, place.order, place.trail);
         if !self.archive_mounted() {
             self.archive_dir = ArchiveDir::Primary;
         }
@@ -108,7 +110,7 @@ impl Files<'_> {
 
     /// The tab in cell `col` of their row.
     fn tab_at(&self) -> Option<usize> {
-        let at = usize::try_from(self.col).ok()?.checked_div(self.tab_cells(self.grid.0))?;
+        let at = usize::try_from(self.col).ok()?.checked_sub(self.side())?.checked_div(self.tab_cells(self.wide()))?;
         (at < self.tabs.count).then_some(at)
     }
 
@@ -147,6 +149,6 @@ impl Files<'_> {
             w.put(if now { b"]" } else { b" " })?;
             w.spaces(cells.saturating_sub(used + 2))?;
         }
-        w.put(b"\r\n")
+        w.line()
     }
 }

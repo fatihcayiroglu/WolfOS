@@ -11,6 +11,35 @@ pub enum Theme {
     Strong,
 }
 
+/// The colour of what is chosen and what matters most (ADR-0629). One this SDK
+/// does not know is amber.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Accent {
+    #[default]
+    Amber,
+    Frost,
+    Pine,
+    Dusk,
+    Berry,
+    Stone,
+}
+
+impl Accent {
+    const ALL: [Self; 6] = [Self::Amber, Self::Frost, Self::Pine, Self::Dusk, Self::Berry, Self::Stone];
+
+    /// In the dark theme and in the light one.
+    const fn colours(self) -> (u32, u32) {
+        match self {
+            Self::Amber => (0xfff5_a742, 0xff96_5200),
+            Self::Frost => (0xff6f_b4ff, 0xff1f_5fb8),
+            Self::Pine => (0xff57_cf98, 0xff11_7048),
+            Self::Dusk => (0xffb5_9cff, 0xff65_44c2),
+            Self::Berry => (0xffff_8aa8, 0xffb3_2a57),
+            Self::Stone => (0xffa9_b8cc, 0xff4a_5a70),
+        }
+    }
+}
+
 /// The languages the desktop writes. More may come: a program that has not a
 /// newer one writes English.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -24,6 +53,9 @@ pub enum Language {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Look {
     pub theme: Theme,
+    pub accent: Accent,
+    /// A program that brings the look of another system keeps that.
+    pub apart: bool,
     /// Nothing should move by itself.
     pub still: bool,
     /// How large the person wants text, in percent.
@@ -34,7 +66,7 @@ pub struct Look {
 
 impl Default for Look {
     fn default() -> Self {
-        Self { theme: Theme::Dark, still: false, text: 100, language: Language::English }
+        Self { theme: Theme::Dark, accent: Accent::Amber, apart: false, still: false, text: 100, language: Language::English }
     }
 }
 
@@ -69,7 +101,9 @@ impl Look {
             1 => Language::Turkish,
             _ => Language::English,
         };
-        Self { theme, language, still: code & 4 != 0, text: if text > 0 { text as u16 } else { 100 } }
+        let accent = code as usize >> 7 & 7;
+        let accent = if accent < Accent::ALL.len() { Accent::ALL[accent] } else { Accent::Amber };
+        Self { theme, accent, apart: code & 1 << 10 != 0, language, still: code & 4 != 0, text: if text > 0 { text as u16 } else { 100 } }
     }
 
     /// `word` in the person's language, by a table of the program's own with
@@ -84,12 +118,12 @@ impl Look {
     pub const fn colours(self) -> Colours {
         match self.theme {
             Theme::Dark => Colours {
-                ground: 0xff1e_2430, field: 0xff11_151d, button: 0xff33_3d50, other: 0xff3f_4f6e,
-                accent: 0xffd9_904a, text: 0xfff0_f0f0, dim: 0xff93_a0b8, on_accent: 0xff11_151d,
+                ground: 0xff18_1f2c, field: 0xff10_151f, button: 0xff24_2d3e, other: 0xff34_4056,
+                accent: self.accent.colours().0, text: 0xffeb_f0f7, dim: 0xffa9_b5c8, on_accent: 0xff12_1722,
             },
             Theme::Light => Colours {
-                ground: 0xffe9_edf2, field: 0xffff_ffff, button: 0xffd3_dae4, other: 0xffb9_c6d8,
-                accent: 0xff1b_4f8c, text: 0xff1d_222a, dim: 0xff4e_5663, on_accent: 0xffff_ffff,
+                ground: 0xfff8_fafc, field: 0xffee_f2f7, button: 0xffe6_ebf2, other: 0xffcf_d9e6,
+                accent: self.accent.colours().1, text: 0xff17_1f2c, dim: 0xff4b_576a, on_accent: 0xffff_ffff,
             },
             Theme::Strong => Colours {
                 ground: 0xff00_0000, field: 0xff00_0000, button: 0xff00_0000, other: 0xff00_0000,
@@ -117,8 +151,8 @@ mod tests {
 
     #[test]
     fn what_is_read_stands_out_in_every_theme() {
-        for (theme, least) in [(Theme::Dark, 45), (Theme::Light, 45), (Theme::Strong, 150)] {
-            let c = Look { theme, ..Look::default() }.colours();
+        for (n, (theme, least)) in [(Theme::Dark, 45), (Theme::Light, 45), (Theme::Strong, 150)].into_iter().cycle().take(18).enumerate() {
+            let c = Look { theme, accent: Accent::ALL[n / 3], ..Look::default() }.colours();
             for (over, under) in [
                 (c.text, c.ground), (c.text, c.field), (c.text, c.button), (c.text, c.other), (c.dim, c.ground), (c.dim, c.field), (c.on_accent, c.accent),
             ] {
@@ -131,7 +165,9 @@ mod tests {
     fn an_event_says_the_look() {
         assert_eq!(Look::told(0, 100), Look::default());
         assert_eq!(Look::told(1 | 4, 150), Look { theme: Theme::Light, still: true, text: 150, ..Look::default() });
-        assert_eq!(Look::told(2, 0), Look { theme: Theme::Strong, still: false, text: 100, language: Language::English });
+        assert_eq!(Look::told(2, 0), Look { theme: Theme::Strong, still: false, text: 100, language: Language::English, ..Look::default() });
+        assert_eq!(Look::told(4 << 7 | 1 << 10, 100), Look { accent: Accent::Berry, apart: true, ..Look::default() });
+        assert_eq!(Look::told(7 << 7, 100), Look::default());
         let turkish = Look::told(8, 100);
         assert_eq!(turkish, Look { language: Language::Turkish, ..Look::default() });
         // One this SDK does not know yet.

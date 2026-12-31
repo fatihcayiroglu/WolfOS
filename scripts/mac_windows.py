@@ -12,6 +12,7 @@ from pathlib import Path
 import tempfile
 import time
 
+import desktop_look as look
 from linux_windows import LEFT, TOP, opened
 from qemu_desktop_windows_smoke import Person, colour, count, until
 from terminal_keys import finish
@@ -20,7 +21,7 @@ END = 52
 HUT_END = 55
 PAPER_END = 56
 # What the title of the window with the keys is painted with.
-FRONT = "2f6db5"
+FRONT = bytes(look.ACTIVE).hex()
 
 
 class Window:

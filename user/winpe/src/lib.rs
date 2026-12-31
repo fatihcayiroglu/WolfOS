@@ -10,6 +10,7 @@ pub mod dates;
 pub mod dib;
 pub mod digest;
 pub mod draw;
+pub mod dress;
 pub mod format;
 pub mod glyph;
 pub mod ini;

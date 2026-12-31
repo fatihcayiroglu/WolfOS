@@ -97,6 +97,8 @@ import sys
 import tempfile
 import time
 
+import desktop_look as look
+
 TIMEOUT = 90.0
 FORBIDDEN = (
     "WOLFOS_PANIC",
@@ -121,60 +123,32 @@ INPUT = re.compile(
     r"keyboard_lost=([01]) mouse_irqs=(\d+) mouse_eois=(\d+) mouse_dropped=(\d+) mouse_lost=([01]) "
     r"mouse_resync=(\d+) mouse_overflow=(\d+)"
 )
-# The desktop's colours and the arrow, as kernel/src/terminal_window.rs and
-# kernel/src/desktop_cursor.rs define them (0xAARRGGBB without alpha).
-BACKGROUND = (0x1B, 0x24, 0x33)
+# The arrow, as kernel/src/desktop_cursor.rs defines it; colours and measures
+# of the rest are in desktop_look.py.
 ARROW_OUTLINE = (0x00, 0x00, 0x00)
 ARROW_FILL = (0xFF, 0xFF, 0xFF)
-# The status bar is 2 rows of 10-pixel cells, 6 pixels from the top.
-STATUS_Y = 14
+# The middle of the status bar.
+STATUS_Y = look.STATUS_H // 2
 DRAG = (-40, -16)
 # WolfMonitor is dragged by its title bar (ADR-0329).
 MONITOR_DRAG = (-120, 340)
-# Frames: the content sits 1 pixel right of and 16 below its frame's corner.
-FRAME_OFFSET = (1, 16)
-FRAME_SOURCE = Path(__file__).resolve().parent.parent / "kernel" / "src" / "window_frame.rs"
-TASKBAR_SOURCE = Path(__file__).resolve().parent.parent / "kernel" / "src" / "taskbar.rs"
-# Taskbar geometry (ADR-0332): 20 pixels tall at the bottom, 112-pixel
-# buttons 4 apart from x=4, in WolfTerminal, WolfMonitor, WolfSettings order.
-TASKBAR_H = 20
-TASKBAR_BUTTON = (4, 116)
-# The close button's middle, from a frame's right edge and top.
-CLOSE_FROM_RIGHT = 9
-CLOSE_Y = 6
-# Resizable frames (ADR-0333): maximise left of close, a 5-pixel grip
-# strip along the bottom; the work area starts 32 pixels down.
-MAXIMIZE_FROM_RIGHT = CLOSE_FROM_RIGHT + 14
-GRIP = 5
-BELOW_STATUS = 32
-CELL = (6, 10)
-TERMINAL_GRID = (100, 40)
+FRAME_OFFSET = look.OFFSET
+# Taskbar geometry (ADR-0332): buttons from the left, in WolfTerminal,
+# WolfMonitor, WolfSettings order.
+TASKBAR_H = look.TASKBAR_H
+# The close button's middle, from a frame's right edge and top; resizable
+# frames (ADR-0333) have maximise left of it and a grip strip at the bottom.
+CLOSE_FROM_RIGHT = look.CLOSE_FROM_RIGHT
+CLOSE_Y = look.BUTTON_MIDDLE
+MAXIMIZE_FROM_RIGHT = look.MAXIMIZE_FROM_RIGHT
+GRIP = look.GRIP
+BELOW_STATUS = look.STATUS_H
+# WolfTerminal's cells: letters from a font (ADR-0621).
+CELL = look.EVEN
 MAX_GRID = (1706, 568)
-# A grip drag of 120 left and 55 up: 20 columns and 5.5 rows fewer.
 GRIP_DRAG = (-120, -55)
-GRIP_GRID = (80, 34)
-# The terminal's background: WolfTerminal's palette entry 0.
-TERMINAL_BG = (0, 0, 0)
-# The launcher (ADR-0334): the Wolf button, 52 wide, 4 from the bar's
-# right end; the menu, 22x6 cells, right above it with its right edge at
-# the button's; the selected entry in inverse video (palette entry 7).
-START_W = 52
-LAUNCHER_SOURCE = Path(__file__).resolve().parent.parent / "kernel" / "src" / "launcher.rs"
-
-
-def launcher_entries(source: str) -> int:
-    """How many entries the launcher menu has, read from the Rust source."""
-    found = re.findall(r"^pub const ENTRIES: \[\(&\[u8\], Entry\); (\d+)\] = \[", source, re.MULTILINE)
-    if len(found) != 1:
-        raise ValueError("launcher entries not published exactly once")
-    return int(found[0])
-
-
-# A heading row, then one row per entry.
-# Its frame, around the menu itself.
-LAUNCHER_MARGIN = 4
-LAUNCHER_SIZE = (22 * 6, (1 + launcher_entries(LAUNCHER_SOURCE.read_text())) * 10)
-SELECTED = (0xAA, 0xAA, 0xAA)
+COLOURS = {"ACTIVE": look.ACTIVE, "INACTIVE": look.INACTIVE}
+SELECTED = look.AMBER
 
 
 WOLF_FILES_SOURCE = Path(__file__).resolve().parent.parent / "kernel" / "src" / "wolf_files.rs"
@@ -673,47 +647,38 @@ def check_files_line(rows: list[str], ready_at: int) -> tuple[int, int, int]:
 
 def start_point(r: "Ready") -> tuple[int, int]:
     """A point inside the taskbar's Wolf button, in desktop coordinates."""
-    return r.width - TASKBAR_BUTTON[0] - START_W + 10, r.height - TASKBAR_H // 2
+    return look.start_button(r.width, r.height)
 
 
 def launcher_corner(r: "Ready") -> tuple[int, int]:
     """The launcher menu's top-left corner, in desktop coordinates."""
-    right = r.width - TASKBAR_BUTTON[0] - LAUNCHER_MARGIN
-    return right - LAUNCHER_SIZE[0], r.height - TASKBAR_H - LAUNCHER_MARGIN - LAUNCHER_SIZE[1]
+    return look.launcher_box(r.width, r.height)[:2]
+
+
+def terminal_grid(r: "Ready") -> tuple[int, int]:
+    """The grid WolfTerminal opens with on this desktop."""
+    return look.terminal_grid(r.width, r.height)
+
+
+def grip_grid(r: "Ready") -> tuple[int, int]:
+    """The grid after the grip drag: whole cells of what is left."""
+    return tuple((cells * size + drag) // size for cells, size, drag in zip(terminal_grid(r), CELL, GRIP_DRAG))
 
 
 def maximized_grid(r: "Ready") -> tuple[int, int]:
     """The grid a maximised terminal takes on this desktop."""
     work = r.height - BELOW_STATUS - TASKBAR_H
-    cols = min(MAX_GRID[0], (r.width - 2 * FRAME_OFFSET[0]) // CELL[0])
-    rows = min(MAX_GRID[1], (work - FRAME_OFFSET[1] - GRIP) // CELL[1])
+    cols = min(MAX_GRID[0], (r.width - 2 * FRAME_OFFSET[0] - 2 * look.PAPER[0]) // CELL[0])
+    rows = min(MAX_GRID[1], (work - FRAME_OFFSET[1] - GRIP - 2 * look.PAPER[1]) // CELL[1])
     return cols, rows
 
 
 def taskbar_point(r: "Ready", index: int) -> tuple[int, int]:
     """A point inside taskbar button `index`, in desktop coordinates."""
-    return TASKBAR_BUTTON[0] + index * TASKBAR_BUTTON[1] + 20, r.height - TASKBAR_H // 2
+    return look.taskbar_button(r.width, r.height, index)
 
 
-def taskbar_colour(source: str) -> tuple[int, int, int]:
-    """The taskbar's own colour, read from the Rust source."""
-    found = re.findall(r"^pub const BAR: u32 = 0x([0-9a-f_]+);", source, re.MULTILINE)
-    if len(found) != 1:
-        raise ValueError("taskbar colour not published exactly once")
-    value = int(found[0].replace("_", ""), 16)
-    return (value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF
-
-
-def focused_button_colour(source: str) -> tuple[int, int, int]:
-    """The focused taskbar button's colour, read from the Rust source."""
-    found = re.findall(r"State::Focused => Colours \{ button: 0x([0-9a-f_]+),", source)
-    if len(found) != 1:
-        raise ValueError("focused taskbar colour not published exactly once")
-    value = int(found[0].replace("_", ""), 16)
-    return (value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF
-
-
-def check_settings(image: bytes, r: "Ready", colours: dict, focused: tuple[int, int, int]) -> str:
+def check_settings(image: bytes, r: "Ready") -> str:
     """WolfSettings open and active, its taskbar button focused."""
     width, height, pixels = ppm(image)
 
@@ -721,26 +686,19 @@ def check_settings(image: bytes, r: "Ready", colours: dict, focused: tuple[int, 
         i = (y * width + x) * 3
         return tuple(pixels[i:i + 3])
 
-    fx, fy = r.x0 + r.sx - FRAME_OFFSET[0], r.y0 + r.sy - FRAME_OFFSET[1]
-    if at(fx + 2, fy + 2) != colours["ACTIVE"]:
-        raise ValueError(f"WolfSettings' title bar is {at(fx + 2, fy + 2)}, not active")
-    bx, by = taskbar_point(r, 2)
-    # Right of the label.
-    if at(r.x0 + bx + 88, r.y0 + by) != focused:
-        raise ValueError(f"WolfSettings' taskbar button is {at(r.x0 + bx + 88, r.y0 + by)}, not focused")
+    title = title_point(r.x0 + r.sx, r.y0 + r.sy)
+    if at(*title) != COLOURS["ACTIVE"]:
+        raise ValueError(f"WolfSettings' title bar is {at(*title)}, not active")
+    # Left of the button's icon.
+    bx, by = r.x0 + taskbar_point(r, 2)[0] - 17, r.y0 + taskbar_point(r, 2)[1]
+    if at(bx, by) != look.FOCUSED:
+        raise ValueError(f"WolfSettings' taskbar button is {at(bx, by)}, not focused")
     return "screendump: WolfSettings launched from the taskbar, active, its button focused"
 
 
-def frame_colours(source: str) -> dict[str, tuple[int, int, int]]:
-    """The active and inactive title bar colours, read from the Rust source."""
-    colours = {}
-    for name in ("ACTIVE", "INACTIVE"):
-        found = re.findall(rf"const {name}: Colours = Colours {{ edge: 0x[0-9a-f_]+, title: 0x([0-9a-f_]+),", source)
-        if len(found) != 1:
-            raise ValueError(f"{name} frame colours not published exactly once")
-        value = int(found[0].replace("_", ""), 16)
-        colours[name] = ((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF)
-    return colours
+def title_point(x: int, y: int) -> tuple[int, int]:
+    """Where the title bar of the window with content at `x`, `y` is plain."""
+    return x - FRAME_OFFSET[0] + look.TITLE_PLAIN[0], y - FRAME_OFFSET[1] + look.TITLE_PLAIN[1]
 
 
 class Ready:
@@ -767,7 +725,7 @@ def ready(output: str) -> Ready:
 def plan(r: Ready) -> list[tuple[str, int, int]]:
     """Pointer targets: the status bar, the terminal, then the drag."""
     cx, cy = r.centre
-    if not (r.ty + 20 <= cy < r.ty + 380):
+    if not (r.ty + 20 <= cy < r.ty + terminal_grid(r)[1] * CELL[1] - 20):
         raise ValueError("the pointer does not start on the terminal")
     return [("status", 0, STATUS_Y - cy), ("terminal", 0, cy - STATUS_Y)]
 
@@ -866,9 +824,9 @@ def validate(output: str, events: list[dict], returncode: int, adapters: str = "
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_RESIZE window=2 cols={} rows={} maximized=1".format(*maximized_grid(r)),
         f"WOLFOS_DESKTOP_MOVED window=2 x={FRAME_OFFSET[0]} y={BELOW_STATUS + FRAME_OFFSET[1]}",
-        "WOLFOS_DESKTOP_RESIZE window=2 cols={} rows={} maximized=0".format(*TERMINAL_GRID),
+        "WOLFOS_DESKTOP_RESIZE window=2 cols={} rows={} maximized=0".format(*terminal_grid(r)),
         f"WOLFOS_DESKTOP_MOVED window=2 x={r.tx + DRAG[0]} y={r.ty + DRAG[1]}",
-        "WOLFOS_DESKTOP_RESIZE window=2 cols={} rows={} maximized=0".format(*GRIP_GRID),
+        "WOLFOS_DESKTOP_RESIZE window=2 cols={} rows={} maximized=0".format(*grip_grid(r)),
         "WOLFOS_DESKTOP_FOCUS window=6",
         "WOLFOS_DESKTOP_LAUNCHER state=open",
         "WOLFOS_DESKTOP_FOCUS window=4",
@@ -1027,13 +985,13 @@ def monitor_title(r: Ready) -> tuple[int, int]:
     """A point on WolfMonitor's title bar, right of the dragged terminal."""
     fx, fy = r.mx - FRAME_OFFSET[0], r.my - FRAME_OFFSET[1]
     x, y = fx + 150, fy + 8
-    terminal_right = r.tx + DRAG[0] + 600
+    terminal_right = r.tx + DRAG[0] + look.inside(terminal_grid(r))[0]
     if x <= terminal_right or not (0 <= y < r.height):
         raise ValueError("WolfMonitor's title bar is not clear of the terminal")
     return x, y
 
 
-def check_frames(image: bytes, r: Ready, colours: dict[str, tuple[int, int, int]]) -> str:
+def check_frames(image: bytes, r: Ready) -> str:
     """WolfMonitor's frame moved and drawn active; the terminal's inactive."""
     width, height, pixels = ppm(image)
 
@@ -1041,22 +999,38 @@ def check_frames(image: bytes, r: Ready, colours: dict[str, tuple[int, int, int]
         i = (y * width + x) * 3
         return tuple(pixels[i:i + 3])
 
-    mfx = r.x0 + r.mx + MONITOR_DRAG[0] - FRAME_OFFSET[0]
-    mfy = r.y0 + r.my + MONITOR_DRAG[1] - FRAME_OFFSET[1]
-    tfx = r.x0 + r.tx + DRAG[0] - FRAME_OFFSET[0]
-    tfy = r.y0 + r.ty + DRAG[1] - FRAME_OFFSET[1]
-    if at(mfx + 2, mfy + 2) != colours["ACTIVE"]:
-        raise ValueError(f"WolfMonitor's title bar is {at(mfx + 2, mfy + 2)}, not active")
-    if at(tfx + 2, tfy + 2) != colours["INACTIVE"]:
-        raise ValueError(f"WolfTerminal's title bar is {at(tfx + 2, tfy + 2)}, not inactive")
-    # Where WolfMonitor's title bar was is background now.
-    old = (r.x0 + r.mx + 40, r.y0 + r.my - FRAME_OFFSET[1] + 2)
-    if at(*old) != BACKGROUND:
+    monitor = title_point(r.x0 + r.mx + MONITOR_DRAG[0], r.y0 + r.my + MONITOR_DRAG[1])
+    terminal = title_point(r.x0 + r.tx + DRAG[0], r.y0 + r.ty + DRAG[1])
+    if at(*monitor) != COLOURS["ACTIVE"]:
+        raise ValueError(f"WolfMonitor's title bar is {at(*monitor)}, not active")
+    if at(*terminal) != COLOURS["INACTIVE"]:
+        raise ValueError(f"WolfTerminal's title bar is {at(*terminal)}, not inactive")
+    # Where WolfMonitor's title bar was is the ground now, as above it.
+    old = title_point(r.x0 + r.mx, r.y0 + r.my)
+    if not look.is_ground(at, old, (old[0], old[1] - look.TITLE_PLAIN[1] - 4)):
         raise ValueError(f"WolfMonitor's old title bar still shows {at(*old)}")
     return "screendump: WolfMonitor moved by its title bar and focused, WolfTerminal's frame inactive"
 
 
-def check_maximized(image: bytes, r: Ready, colours: dict, bar: tuple[int, int, int]) -> str:
+def capture(qmp, shot: Path) -> bytes:
+    qmp.execute("screendump", filename=str(shot))
+    return shot.read_bytes()
+
+
+def arrived(picture, check, r: Ready, seconds: float = 5) -> str:
+    """What `check` says of the screen once a window that opens or fills the
+    screen is there: a card shows the way for a moment (ADR-0625)."""
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            return check(picture(), r)
+        except ValueError:
+            if time.monotonic() > end:
+                raise
+        time.sleep(0.1)
+
+
+def check_maximized(image: bytes, r: Ready) -> str:
     """WolfTerminal maximised: its active frame at the work area's corner,
     its content out to the far corner, the taskbar still below it."""
     width, height, pixels = ppm(image)
@@ -1066,20 +1040,24 @@ def check_maximized(image: bytes, r: Ready, colours: dict, bar: tuple[int, int, 
         return tuple(pixels[i:i + 3])
 
     cols, rows = maximized_grid(r)
-    if at(r.x0 + 2, r.y0 + BELOW_STATUS + 2) != colours["ACTIVE"]:
-        raise ValueError(f"no active title bar at the work area's corner: {at(r.x0 + 2, r.y0 + BELOW_STATUS + 2)}")
-    cx = r.x0 + FRAME_OFFSET[0] + cols * CELL[0] - 1
-    cy = r.y0 + BELOW_STATUS + FRAME_OFFSET[1] + rows * CELL[1] - 1
-    if at(cx, cy) != TERMINAL_BG:
-        raise ValueError(f"the maximised terminal does not reach {cx},{cy}: {at(cx, cy)}")
-    if at(cx, cy + GRIP + 1) == TERMINAL_BG:
+    title = title_point(r.x0 + FRAME_OFFSET[0], r.y0 + BELOW_STATUS + FRAME_OFFSET[1])
+    if at(*title) != COLOURS["ACTIVE"]:
+        raise ValueError(f"no active title bar at the work area's corner: {at(*title)}")
+    wide, high = look.inside((cols, rows))
+    cx = r.x0 + FRAME_OFFSET[0] + wide - 1
+    cy = r.y0 + BELOW_STATUS + FRAME_OFFSET[1] + high - 1
+    # Its last column above the frame's round corner, and its last row.
+    for x, y in ((cx, cy - CELL[1]), (cx - 2 * CELL[0], cy)):
+        if at(x, y) != look.TERMINAL:
+            raise ValueError(f"the maximised terminal does not reach {x},{y}: {at(x, y)}")
+    if at(cx - 2 * CELL[0], cy + GRIP + 1) == look.TERMINAL:
         raise ValueError("the terminal reaches past its grip strip")
-    if at(r.x0, r.y0 + r.height - 1) != bar:
+    if not look.is_bar(at(r.x0, r.y0 + r.height - 1)):
         raise ValueError("the taskbar is not on top of the maximised terminal")
     return f"screendump: WolfTerminal maximised to {cols}x{rows}, the taskbar still on top"
 
 
-def check_launcher(image: bytes, r: Ready, lit: tuple[int, int, int]) -> str:
+def check_launcher(image: bytes, r: Ready) -> str:
     """The launcher open above the Wolf button, its first entry selected,
     the button lit."""
     width, height, pixels = ppm(image)
@@ -1088,24 +1066,39 @@ def check_launcher(image: bytes, r: Ready, lit: tuple[int, int, int]) -> str:
         i = (y * width + x) * 3
         return tuple(pixels[i:i + 3])
 
-    lx, ly = launcher_corner(r)
-    # Row 1 (the first entry, selected) is inverse: its far right cell is
-    # the selection's background; the heading row's is not.
-    sx, sy = r.x0 + lx + LAUNCHER_SIZE[0] - 3, r.y0 + ly + 10 + 5
-    if at(sx, sy) != SELECTED:
-        raise ValueError(f"no selected launcher entry at {sx},{sy}: {at(sx, sy)}")
-    if at(sx, sy - 10) == SELECTED:
+    # Row 1 is the first entry. The bar of the chosen one ends short of the
+    # menu's edge; the other rows have nothing there.
+    left, _, wide, _ = look.launcher_box(r.width, r.height)
+    x = r.x0 + left + wide - 20
+    row = lambda n: r.y0 + look.launcher_row(r.width, r.height, n)[1]
+    if not look.near(at(x, row(1)), SELECTED, 2):
+        raise ValueError(f"no selected launcher entry at {x},{row(1)}: {at(x, row(1))}")
+    if look.near(at(x, row(0)), SELECTED, 2):
         raise ValueError("the launcher's heading is drawn selected")
-    if at(sx, sy + 10) == SELECTED:
+    if any(look.near(at(x, row(n)), SELECTED, 2) for n in range(2, look.LAUNCHER_GRID[1])):
         raise ValueError("more than one launcher entry is selected")
-    bx = r.x0 + r.width - TASKBAR_BUTTON[0] - START_W + 2
-    by = r.y0 + r.height - TASKBAR_H // 2
-    if at(bx, by) != lit:
+    bx, by = start_point(r)
+    bx, by = r.x0 + bx - 7, r.y0 + by
+    if not look.near(at(bx, by), look.AMBER, 2):
         raise ValueError(f"the Wolf button is {at(bx, by)}, not lit")
     return "screendump: the launcher open above the lit Wolf button, its first entry selected"
 
 
-def check_screen(image: bytes, r: Ready, bar: tuple[int, int, int]) -> str:
+# ΩЖяπ€ as the terminal's font draws them in cells of 8x16: the pixels that
+# are more ink than ground.
+UNICODE_SAMPLE = (
+    (0, 0, 0, 60, 36, 66, 66, 66, 66, 66, 66, 36, 231, 0, 0, 0),
+    (0, 0, 0, 0, 146, 212, 84, 124, 56, 124, 84, 214, 146, 0, 0, 0),
+    (0, 0, 0, 0, 0, 0, 62, 66, 66, 62, 50, 34, 66, 0, 0, 0),
+    (0, 0, 0, 0, 0, 0, 126, 36, 36, 36, 36, 36, 38, 0, 0, 0),
+    (0, 0, 0, 14, 16, 48, 32, 124, 32, 124, 32, 16, 14, 0, 0, 0),
+)
+# A little less than half of the way from the terminal's ground to its ink, all
+# three together: no pixel of the sample is near it.
+INK = sum(look.TERMINAL) + (sum(look.LETTERS) - sum(look.TERMINAL)) * 46 // 100
+
+
+def check_screen(image: bytes, r: Ready) -> str:
     """The arrow at the pointer, the background where the terminal was,
     the taskbar along the desktop's bottom edge."""
     width, height, pixels = ppm(image)
@@ -1123,34 +1116,27 @@ def check_screen(image: bytes, r: Ready, bar: tuple[int, int, int]) -> str:
     if tip != ARROW_OUTLINE or fill != ARROW_FILL:
         raise ValueError(f"no arrow at the pointer: tip={tip} fill={fill}")
     # The terminal's old bottom-right corner is uncovered by the drag.
-    old = at(r.x0 + r.tx + 599, r.y0 + r.ty + 399)
-    if old != BACKGROUND:
-        raise ValueError(f"old terminal corner shows {old}")
-    # The taskbar covers the bottom edge (ADR-0332); the background starts
-    # right above it.
-    if at(r.x0, r.y0 + r.height - 1) != bar:
-        raise ValueError(f"no taskbar at the desktop's bottom-left corner: {at(r.x0, r.y0 + r.height - 1)}")
-    if at(r.x0, r.y0 + r.height - 1 - TASKBAR_H) != BACKGROUND:
+    wide, high = look.inside(terminal_grid(r))
+    old = (r.x0 + r.tx + wide - 1, r.y0 + r.ty + high - 1)
+    if not look.is_ground(at, old, (old[0] + 12, old[1])):
+        raise ValueError(f"old terminal corner shows {at(*old)}")
+    # The taskbar covers the bottom edge (ADR-0332); the ground starts right
+    # above it.
+    bottom = r.y0 + r.height - 1
+    if not look.is_bar(at(r.x0, bottom)):
+        raise ValueError(f"no taskbar at the desktop's bottom-left corner: {at(r.x0, bottom)}")
+    if not look.is_ground(at, (r.x0, bottom - TASKBAR_H), (r.x0, bottom - TASKBAR_H - 6)):
         raise ValueError("desktop corner above the taskbar is not the background")
     # After clear, the prompt and font command are on row zero. The next
-    # row begins with ΩЖяπ€; verify all six-by-ten pixels of each glyph,
-    # independently of the guest's report and away from the mouse cursor.
-    patterns = (
-        (14, 17, 17, 17, 10, 10, 27, 0, 0, 0),
-        (21, 21, 14, 4, 14, 21, 21, 0, 0, 0),
-        (0, 0, 0, 15, 17, 15, 9, 0, 0, 0),
-        (0, 0, 0, 31, 10, 10, 10, 0, 0, 0),
-        (7, 8, 30, 8, 30, 8, 7, 0, 0, 0),
-    )
-    x0 = r.x0 + r.tx + DRAG[0]
-    y0 = r.y0 + r.ty + DRAG[1] + 10
-    if not (0 <= x0 <= width - 30 and 0 <= y0 <= height - 10):
+    # row begins with ΩЖяπ€; verify every pixel of each glyph, independently
+    # of the guest's report and away from the mouse cursor.
+    x0, y0 = r.x0 + r.tx + DRAG[0] + look.PAPER[0], r.y0 + r.ty + DRAG[1] + look.PAPER[1] + CELL[1]
+    if not (0 <= x0 <= width - 5 * CELL[0] and 0 <= y0 <= height - CELL[1]):
         raise ValueError("Unicode sample outside the framebuffer")
-    for col, rows in enumerate(patterns):
-        for y, bits in enumerate(rows):
-            for x in range(6):
-                expected = (0xAA, 0xAA, 0xAA) if x < 5 and bits & (0x10 >> x) else (0, 0, 0)
-                if at(x0 + col * 6 + x, y0 + y) != expected:
+    for col, lines in enumerate(UNICODE_SAMPLE):
+        for y, bits in enumerate(lines):
+            for x in range(CELL[0]):
+                if (sum(at(x0 + col * CELL[0] + x, y0 + y)) > INK) != bool(bits & (0x80 >> x)):
                     raise ValueError(f"Unicode sample pixel mismatch: cell={col} x={x} y={y}")
     return f"screendump {width}x{height}: arrow at {px},{py}, old terminal corner cleared, Unicode sample verified"
 
@@ -1396,10 +1382,9 @@ def main() -> int:
             print("PASS: Left GUI and a drag moved the terminal")
             # The last repaint is shown before the marker is printed.
             qmp.execute("screendump", filename=str(shot))
-            print("PASS: " + check_screen(shot.read_bytes(), r, taskbar_colour(TASKBAR_SOURCE.read_text())))
+            print("PASS: " + check_screen(shot.read_bytes(), r))
             # Alt-Tab to WolfMonitor, drag it by its title bar, check the
             # frames on screen, then Alt-Tab back to the terminal.
-            colours = frame_colours(FRAME_SOURCE.read_text())
             start = len(output)
             qmp.execute("send-key", keys=[{"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "tab"}])
             wait_for(proc, output, b"WOLFOS_DESKTOP_FOCUS window=3\r\n", deadline, start=start)
@@ -1414,7 +1399,7 @@ def main() -> int:
             wait_for(proc, output, moved.encode(), deadline, start=start)
             print("PASS: a title bar drag moved WolfMonitor")
             qmp.execute("screendump", filename=str(shot))
-            print("PASS: " + check_frames(shot.read_bytes(), r, colours))
+            print("PASS: " + check_frames(shot.read_bytes(), r))
             start = len(output)
             qmp.execute("send-key", keys=[{"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "tab"}])
             wait_for(proc, output, b"WOLFOS_DESKTOP_FOCUS window=2\r\n", deadline, start=start)
@@ -1434,9 +1419,7 @@ def main() -> int:
 
             click(taskbar_point(r, 2), b"WOLFOS_DESKTOP_WINDOW app=4 state=open\r\n")
             print("PASS: the taskbar launched WolfSettings")
-            qmp.execute("screendump", filename=str(shot))
-            print("PASS: " + check_settings(shot.read_bytes(), r, colours,
-                                            focused_button_colour(TASKBAR_SOURCE.read_text())))
+            print("PASS: " + arrived(lambda: capture(qmp, shot), check_settings, r))
             for keys, marker, speed in [(("right",), b"WOLFOS_DESKTOP_LAYOUT name=us\r\n", 1),
                                         (("down", "right"), b"WOLFOS_DESKTOP_POINTER_SPEED value=2\r\n", 2),
                                         (("left",), b"WOLFOS_DESKTOP_POINTER_SPEED value=1\r\n", 1)]:
@@ -1447,7 +1430,7 @@ def main() -> int:
                 wait_for(proc, output, saved.encode(), deadline, start=begin)
             print("PASS: WolfSettings switched the layout to US and the pointer speed to 2x and back, "
                   "each change written to WolfFS")
-            close = (r.sx - FRAME_OFFSET[0] + 242 - CLOSE_FROM_RIGHT, r.sy - FRAME_OFFSET[1] + CLOSE_Y)
+            close = (r.sx + look.SETTINGS_COLS * look.sheet_cell(r.width, r.height)[0] + look.BORDER - CLOSE_FROM_RIGHT, r.sy - FRAME_OFFSET[1] + CLOSE_Y)
             click(close, b"WOLFOS_DESKTOP_WINDOW app=4 state=closed\r\n")
             print("PASS: the close button closed WolfSettings")
             click(taskbar_point(r, 1), b"WOLFOS_DESKTOP_FOCUS window=3\r\n")
@@ -1460,14 +1443,13 @@ def main() -> int:
             # Maximise WolfTerminal, look at it, put it back, then shrink
             # it by its grip strip.
             frame = (r.tx + DRAG[0] - FRAME_OFFSET[0], r.ty + DRAG[1] - FRAME_OFFSET[1])
-            outer = (TERMINAL_GRID[0] * CELL[0] + 2 * FRAME_OFFSET[0],
-                     TERMINAL_GRID[1] * CELL[1] + FRAME_OFFSET[1] + GRIP)
+            wide, high = look.inside(terminal_grid(r))
+            outer = (wide + 2 * FRAME_OFFSET[0], high + FRAME_OFFSET[1] + GRIP)
             click((frame[0] + outer[0] - MAXIMIZE_FROM_RIGHT, frame[1] + CLOSE_Y),
                   f"WOLFOS_DESKTOP_MOVED window=2 x={FRAME_OFFSET[0]} y={BELOW_STATUS + FRAME_OFFSET[1]}\r\n".encode())
             print("PASS: the maximise button filled the work area with WolfTerminal")
-            qmp.execute("screendump", filename=str(shot))
-            print("PASS: " + check_maximized(shot.read_bytes(), r, colours, taskbar_colour(TASKBAR_SOURCE.read_text())))
-            maximised_width = maximized_grid(r)[0] * CELL[0] + 2 * FRAME_OFFSET[0]
+            print("PASS: " + arrived(lambda: capture(qmp, shot), check_maximized, r))
+            maximised_width = look.inside(maximized_grid(r))[0] + 2 * FRAME_OFFSET[0]
             click((maximised_width - MAXIMIZE_FROM_RIGHT, BELOW_STATUS + CLOSE_Y),
                   f"WOLFOS_DESKTOP_MOVED window=2 x={r.tx + DRAG[0]} y={r.ty + DRAG[1]}\r\n".encode())
             print("PASS: the maximise button put WolfTerminal back")
@@ -1478,9 +1460,9 @@ def main() -> int:
             qmp.send(*rel(*GRIP_DRAG))
             qmp.send(button(False))
             pointer = (grip[0] + GRIP_DRAG[0], grip[1] + GRIP_DRAG[1])
-            resized = "WOLFOS_DESKTOP_RESIZE window=2 cols={} rows={} maximized=0\r\n".format(*GRIP_GRID)
+            resized = "WOLFOS_DESKTOP_RESIZE window=2 cols={} rows={} maximized=0\r\n".format(*grip_grid(r))
             wait_for(proc, output, resized.encode(), deadline, start=begin)
-            print("PASS: a grip drag resized WolfTerminal to {}x{}".format(*GRIP_GRID))
+            print("PASS: a grip drag resized WolfTerminal to {}x{}".format(*grip_grid(r)))
             # The launcher: a Left GUI tap opens it, Enter launches from it,
             # the Wolf button opens it again, Escape closes it.
             begin = len(output)
@@ -1492,8 +1474,7 @@ def main() -> int:
             wait_for(proc, output, b"WOLFOS_DESKTOP_WINDOW app=4 state=open\r\n", deadline, start=begin)
             print("PASS: the launcher launched WolfSettings")
             click(start_point(r), b"WOLFOS_DESKTOP_LAUNCHER state=open\r\n")
-            qmp.execute("screendump", filename=str(shot))
-            print("PASS: " + check_launcher(shot.read_bytes(), r, focused_button_colour(TASKBAR_SOURCE.read_text())))
+            print("PASS: " + arrived(lambda: capture(qmp, shot), check_launcher, r))
             begin = len(output)
             qmp.keys("esc")
             wait_for(proc, output, b"WOLFOS_DESKTOP_LAUNCHER state=closed\r\n", deadline, start=begin)

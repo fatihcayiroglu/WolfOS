@@ -433,7 +433,7 @@ pub fn draw_bar(window: Word, dc: Word, menu: Word, place: Place, on: Option<usi
         if chosen {
             gdi::fill(dc, at, gdi::system_brush(13));
         }
-        gdi::set_text_colour(dc, gdi::SYSTEM[if item.grayed() { 17 } else if chosen { 14 } else { 7 }]);
+        gdi::set_text_colour(dc, gdi::system(if item.grayed() { 17 } else if chosen { 14 } else { 7 }));
         user::draw_text(dc, &units(word(item)), &mut at.clone(), 0x25 | if marks { 0 } else { 0x10_0000 });
     }
     let _ = window;
@@ -585,7 +585,7 @@ fn draw_row(dc: Word, item: &Item, row: Place, chosen: bool, _window: Word) {
     if chosen {
         gdi::fill(dc, row, gdi::system_brush(13));
     }
-    let ink = gdi::SYSTEM[if item.grayed() { 17 } else if chosen { 14 } else { 7 }];
+    let ink = gdi::system(if item.grayed() { 17 } else if chosen { 14 } else { 7 });
     gdi::set_text_colour(dc, ink);
     let mark = Place { right: row.left + MARK - 4, ..row };
     let picture = if item.state & 8 != 0 { item.marks[1] } else { item.marks[0] };

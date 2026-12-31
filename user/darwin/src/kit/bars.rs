@@ -3,7 +3,6 @@
 use core::{cell::Cell, ptr::null_mut};
 
 use wolfos_cocoa::{
-    paint::Colour,
     shape::{Point, Rect, Size},
 };
 
@@ -305,7 +304,7 @@ extern "C" fn draw(object: Id, name: Sel, r: Rect) {
         colour::fill_with(r, behind(object, name));
     }
     if it.border.get() != 0 {
-        colour::line(&colour::rect(view::area(object).within(0.5, 0.5)), Colour::of(look::EDGE), 1.);
+        colour::line(&colour::rect(view::area(object).within(0.5, 0.5)), colour::ink(look::EDGE), 1.);
     }
 }
 
@@ -495,13 +494,13 @@ fn handle(object: Id) -> (f64, f64, f64) {
 }
 extern "C" fn bar_draw(object: Id, _: Sel, _: Rect) {
     let (it, r) = (bar_of(object), view::area(object));
-    colour::fill(&colour::rect(r), Colour::of(0xf2f4f7));
+    colour::fill(&colour::rect(r), colour::ink(look::BAR));
     if it.part.get() >= 1. {
         return;
     }
     let (at, long, _) = handle(object);
     let r = if it.across.get() { Rect::new(at, 3., long, r.size.height - 6.) } else { Rect::new(3., at, r.size.width - 6., long) };
-    colour::fill(&colour::round(r, 3.5), Colour::of(if control::control(object).down.get() { 0x7f8896 } else { 0xa9b1bd }));
+    colour::fill(&colour::round(r, 3.5), colour::ink(if control::control(object).down.get() { look::QUIET } else { look::FAINT }));
 }
 /// Its handle (2), while it is held.
 extern "C" fn bar_part_held(object: Id, _: Sel) -> usize {

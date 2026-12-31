@@ -11,9 +11,11 @@ from pathlib import Path
 import re
 import tempfile
 
+import desktop_look as look
+from linux_windows import LEFT, TOP
 from mac_windows import Window
 from qemu_desktop_gtk_smoke import main, still, title, work
-from qemu_desktop_qt_smoke import SAID
+from qemu_desktop_qt_smoke import HIGH, SAID
 from qemu_desktop_windows_smoke import Person
 from terminal_keys import begin, finish
 
@@ -25,9 +27,9 @@ def write(desktop, start: str, name: str) -> None:
     pid = begin(desktop, start, name)
     editor = title(desktop, "example.html - Rich Text", at)
     with tempfile.TemporaryDirectory(prefix="wolfos-qt6-") as tmp:
-        window = Window(Person(desktop, Path(tmp)), 639, 484)
+        window = Window(Person(desktop, Path(tmp)), 639, HIGH)
         # Below the first line, where the caret blinks.
-        paper = (10, 130, 600, 460)
+        paper = (10, 130, 600, HIGH - 24)
         area = (paper[2] - paper[0]) * (paper[3] - paper[1])
         still("the example", lambda: window.count(paper, "ffffff"), lambda white: 0.3 < white / area < 0.98)
         window.press("ctrl", "n")
@@ -36,18 +38,18 @@ def write(desktop, start: str, name: str) -> None:
             window.write(TEXT)
         window.click(160, 38)
         desktop.wait(" title=Export PDF\r\n", at)
-        dialog = Window(window.person, 624, 412, 109, 126)
+        dialog = Window(window.person, 624, 412, LEFT + 40, TOP + 30)
         files = (130, 60, 600, 320)
         still("the folder's files", lambda: dialog.count(files, "ffffff"), lambda white: white > 470 * 260 // 2)
         dialog.write("out.pdf")
         # It says so in its last line once the dialog is over.
-        with window.changes("that it is written", (0, 464, 200, 484)):
+        with window.changes("that it is written", (4, HIGH - 20, 40 - look.SHADOW, HIGH)):
             dialog.press("ret")
             desktop.wait(f"WOLFOS_APP_SAVED pid={editor} path=data/linux/out.pdf bytes=", at)
         window.in_front()
         window.press("ctrl", "p")
         desktop.wait(" title=Print Document\r\n", at)
-        dialog = Window(window.person, 339, 183, 109, 126)
+        dialog = Window(window.person, 339, 183, LEFT + 40, TOP + 30)
         dialog.in_front()
         still("how to print", lambda: dialog.part((0, 0, 339, 100)), lambda _: True)
         dialog.click(150, 119)
@@ -70,8 +72,8 @@ def show(file: str):
         pid = begin(desktop, start, name)
         title(desktop, f"{file} - qpdfview", at)
         with tempfile.TemporaryDirectory(prefix="wolfos-qt6-") as tmp:
-            window = Window(Person(desktop, Path(tmp)), 600, 484)
-            page = (10, 70, 580, 460)
+            window = Window(Person(desktop, Path(tmp)), 600, HIGH)
+            page = (10, 70, 580, HIGH - 24)
             area = (page[2] - page[0]) * (page[3] - page[1])
             # One line of text: the page is white, but for its letters.
             still("the page and its text", lambda: area - window.count(page, "ffffff"), lambda dark: 100 < dark < area // 20)

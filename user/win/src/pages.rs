@@ -89,22 +89,22 @@ fn place_tabs(window: Word) {
 }
 fn draw_tabs(window: Word, dc: Word, all: Place) {
     let style = window::style(window);
-    gdi::fill_colour(dc, all, 0xf0f0f0);
+    gdi::fill_dressed(dc, all, 0xf0f0f0);
     let Some((tabs, chosen, font, images, height)) = with_tabs(window, |t| (t.all.clone(), t.chosen, t.font, t.images, t.height)) else { return };
     let (buttons, bottom) = (style & 0x100 != 0, style & 2 != 0);
     if !buttons {
         let page = if bottom { Place { bottom: all.bottom - height, ..all } } else { Place { top: height, ..all } };
-        gdi::fill_colour(dc, page, 0xdcdcdc);
-        gdi::fill_colour(dc, page.grown(-1, -1), 0xf9f9f9);
+        gdi::fill_dressed(dc, page, 0xdcdcdc);
+        gdi::fill_dressed(dc, page.grown(-1, -1), 0xf9f9f9);
     }
     use_font(dc, font);
     for (n, tab) in tabs.iter().enumerate() {
         let on = n as i32 == chosen;
         let place = if on && !buttons { if bottom { Place { top: tab.place.top - 1, ..tab.place } } else { Place { top: tab.place.top - 2, bottom: tab.place.bottom + 1, ..tab.place } } } else { tab.place };
-        gdi::fill_colour(dc, place, 0xd0d0d0);
+        gdi::fill_dressed(dc, place, 0xd0d0d0);
         let field = if on { if buttons { 0xcce4f7 } else { 0xf9f9f9 } } else { 0xf0f0f0 };
         let inner = place.grown(-1, -1);
-        gdi::fill_colour(dc, if on && !buttons { if bottom { Place { top: place.top, ..inner } } else { Place { bottom: place.bottom, ..inner } } } else { inner }, field);
+        gdi::fill_dressed(dc, if on && !buttons { if bottom { Place { top: place.top, ..inner } } else { Place { bottom: place.bottom, ..inner } } } else { inner }, field);
         if style & 0x2000 != 0 {
             let id = control::id(window);
             let mut item = user::DrawItem { kind: 101, id: id as u32, item: n as u32, action: 1, state: on.into(), window, dc, place: inner, data: tab.data as Word };
@@ -395,30 +395,30 @@ fn slider_marks(window: Word) -> Vec<i32> {
     }).unwrap_or_default()
 }
 fn draw_slider(window: Word, dc: Word, all: Place) {
-    gdi::fill_colour(dc, all, 0xf0f0f0);
+    gdi::fill_dressed(dc, all, 0xf0f0f0);
     let Some((line, thumb)) = slider_places(window) else { return };
     let style = window::style(window);
     let down = style & 2 != 0;
     let off = style & ws::DISABLED != 0;
-    gdi::fill_colour(dc, line, 0xc8c8c8);
-    gdi::fill_colour(dc, line.grown(-1, -1), 0xe7eaea);
+    gdi::fill_dressed(dc, line, 0xc8c8c8);
+    gdi::fill_dressed(dc, line.grown(-1, -1), 0xe7eaea);
     if style & 0x20 != 0 && let Some(part) = with_slider(window, |s| s.part).filter(|p| p.1 > p.0) {
         let (from, to) = (mark_place(window, part.0), mark_place(window, part.1));
-        gdi::fill_colour(dc, if down { Place { top: from, bottom: to, ..line } } else { Place { left: from, right: to, ..line } }, 0x0078d7);
+        gdi::fill_dressed(dc, if down { Place { top: from, bottom: to, ..line } } else { Place { left: from, right: to, ..line } }, 0x0078d7);
     }
     for value in slider_marks(window) {
         let at = mark_place(window, value);
         if style & 0xc != 4 {
-            gdi::fill_colour(dc, if down { Place::sized(thumb.right + 2, at, 4, 1) } else { Place::sized(at, thumb.bottom + 2, 1, 4) }, 0xa0a0a0);
+            gdi::fill_dressed(dc, if down { Place::sized(thumb.right + 2, at, 4, 1) } else { Place::sized(at, thumb.bottom + 2, 1, 4) }, 0xa0a0a0);
         }
         if style & 0xc != 0 {
-            gdi::fill_colour(dc, if down { Place::sized(thumb.left - 6, at, 4, 1) } else { Place::sized(at, thumb.top - 6, 1, 4) }, 0xa0a0a0);
+            gdi::fill_dressed(dc, if down { Place::sized(thumb.left - 6, at, 4, 1) } else { Place::sized(at, thumb.top - 6, 1, 4) }, 0xa0a0a0);
         }
     }
     // TBS_NOTHUMB
     if style & 0x80 == 0 {
         let pressed = with_slider(window, |s| s.pressed) == Some(true);
-        gdi::fill_colour(dc, thumb, if off { 0xcccccc } else if pressed { 0x005499 } else { 0x0078d7 });
+        gdi::fill_dressed(dc, thumb, if off { 0xcccccc } else if pressed { 0x005499 } else { 0x0078d7 });
     }
     if focused() == window {
         gdi::dotted_frame(dc, all);
@@ -787,8 +787,8 @@ extern "win64" fn arrows(window: Word, what: u32, w: Word, l: Long) -> Long {
                 let across = style & 0x40 != 0;
                 for up in [true, false] {
                     let place = if across { let half = all.right / 2; if up { Place { left: half, ..all } } else { Place { right: half, ..all } } } else { let half = all.bottom / 2; if up { Place { bottom: half, ..all } } else { Place { top: half, ..all } } };
-                    gdi::fill_colour(dc, place, 0xadadad);
-                    gdi::fill_colour(dc, place.grown(-1, -1), if pressed == Some(up) { 0xcce4f7 } else { 0xe1e1e1 });
+                    gdi::fill_dressed(dc, place, 0xadadad);
+                    gdi::fill_dressed(dc, place.grown(-1, -1), if pressed == Some(up) { 0xcce4f7 } else { 0xe1e1e1 });
                     scroll::arrow(dc, place, match (across, up) { (false, true) => 0, (false, false) => 1, (true, false) => 2, _ => 3 }, if style & ws::DISABLED != 0 { 0xa0a0a0 } else { 0x404040 });
                 }
             });

@@ -66,7 +66,9 @@ impl Fifo {
 }
 
 struct Slot {
-    direction: Option<Direction>,
+    /// 0 while it is free, or the direction and one more: as an `Option` a
+    /// free one would not be all zeros, and the image would hold every queue.
+    used: u8,
     fifo: Fifo,
     /// Output: it has played something, and has not run dry since.
     playing: bool,
@@ -78,10 +80,14 @@ struct Slot {
 }
 
 impl Slot {
-    const EMPTY: Self = Self { direction: None, fifo: Fifo::EMPTY, playing: false, mixed: false, held: 0, xruns: 0 };
+    const EMPTY: Self = Self { used: 0, fifo: Fifo::EMPTY, playing: false, mixed: false, held: 0, xruns: 0 };
+
+    fn direction(&self) -> Option<Direction> {
+        [Direction::Output, Direction::Input].into_iter().find(|&direction| self.used == direction as u8 + 1)
+    }
 
     fn reset(&mut self, direction: Option<Direction>) {
-        self.direction = direction;
+        self.used = direction.map_or(0, |direction| direction as u8 + 1);
         self.fifo.wipe();
         self.xruns = 0;
         (self.playing, self.mixed, self.held) = (false, false, 0);
@@ -139,7 +145,7 @@ impl<D: Backend + ?Sized> Mixer<'_, D> {
     }
 
     fn streams(&mut self, direction: Direction) -> impl Iterator<Item = &mut Slot> {
-        self.queues.slots.iter_mut().filter(move |s| s.direction == Some(direction))
+        self.queues.slots.iter_mut().filter(move |s| s.direction() == Some(direction))
     }
 
     /// Move audio between the queues and the device. Call it often enough
@@ -271,7 +277,7 @@ impl<D: Backend + ?Sized> Backend for Mixer<'_, D> {
 
     fn open(&mut self, stream: usize, direction: Direction) -> Result<(), Error> {
         self.sync();
-        if self.queues.slots.get(stream).ok_or(Error::Invalid)?.direction.is_some() { return Err(Error::Busy); }
+        if self.queues.slots.get(stream).ok_or(Error::Invalid)?.direction().is_some() { return Err(Error::Busy); }
         if self.queues.open[direction as usize] {
             // What was captured before belongs to the streams open then.
             if direction == Direction::Input { self.pump_input(); }
@@ -287,7 +293,7 @@ impl<D: Backend + ?Sized> Backend for Mixer<'_, D> {
     fn close(&mut self, stream: usize, direction: Direction) {
         self.sync();
         let Some(slot) = self.queues.slots.get_mut(stream) else { return };
-        if slot.direction != Some(direction) { return; }
+        if slot.direction() != Some(direction) { return; }
         slot.reset(None);
         // Recording stops with its last reader; playback drains in pump.
         if direction == Direction::Input && self.streams(direction).next().is_none() {
@@ -298,25 +304,25 @@ impl<D: Backend + ?Sized> Backend for Mixer<'_, D> {
 
     fn write(&mut self, stream: usize, pcm: &[u8]) -> Result<(), Error> {
         self.sync();
-        let slot = self.queues.slots.get_mut(stream).filter(|s| s.direction == Some(Direction::Output));
+        let slot = self.queues.slots.get_mut(stream).filter(|s| s.direction() == Some(Direction::Output));
         let fifo = &mut slot.ok_or(Error::NoDevice)?.fifo;
         if fifo.len + pcm.len() <= OUTPUT_BYTES && fifo.push(pcm) { Ok(()) } else { Err(Error::Again) }
     }
 
     fn peek(&mut self, stream: usize, pcm: &mut [u8]) -> Result<usize, Error> {
         self.sync();
-        let slot = self.queues.slots.get(stream).filter(|s| s.direction == Some(Direction::Input));
+        let slot = self.queues.slots.get(stream).filter(|s| s.direction() == Some(Direction::Input));
         match slot.ok_or(Error::NoDevice)?.fifo.peek(pcm) { 0 => Err(Error::Again), n => Ok(n) }
     }
 
     fn consume(&mut self, stream: usize, bytes: usize) {
-        if let Some(s) = self.queues.slots.get_mut(stream).filter(|s| s.direction == Some(Direction::Input)) {
+        if let Some(s) = self.queues.slots.get_mut(stream).filter(|s| s.direction() == Some(Direction::Input)) {
             s.fifo.drop_oldest(bytes);
         }
     }
 
     fn stats(&self, stream: usize, direction: Direction) -> StreamStats {
-        self.queues.slots.get(stream).filter(|s| s.direction == Some(direction))
+        self.queues.slots.get(stream).filter(|s| s.direction() == Some(direction))
             .map_or(StreamStats::default(), |s| StreamStats { queued: s.fifo.len, xruns: s.xruns })
     }
 }
@@ -634,7 +640,7 @@ mod tests {
         m.open(2, Input).unwrap();
         m.stop();
         assert_eq!(m.device.open, [false; 2]);
-        assert!(m.queues.slots.iter().all(|s| s.direction.is_none() && s.fifo.data.iter().all(|&b| b == 0)));
+        assert!(m.queues.slots.iter().all(|s| s.direction().is_none() && s.fifo.data.iter().all(|&b| b == 0)));
         m.stop();
         m.open(0, Output).unwrap();
         assert!(m.device.open[0]);
@@ -649,7 +655,7 @@ mod tests {
         m.write(0, &pcm(4, 8)).unwrap();
         *m.device = Device { epoch: 2, ..Default::default() };
         m.pump();
-        assert!(m.queues.slots.iter().all(|s| s.direction.is_none() && s.fifo.len == 0));
+        assert!(m.queues.slots.iter().all(|s| s.direction().is_none() && s.fifo.len == 0));
         assert_eq!(m.write(0, &pcm(4, 8)), Err(Error::NoDevice));
         m.close(0, Output); // an old close never reaches the new device
         m.open(0, Output).unwrap();
