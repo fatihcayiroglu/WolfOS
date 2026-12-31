@@ -38,7 +38,7 @@ ls /usr/share/wolf-poem > listed
 sha256sum /usr/bin/jq > sum
 """
 WANT = {
-    "poem": "AY 1\n", "sorted": "ay\ndeniz\nkurt\n11\n", "jq": "[14,28,42]\n", "listed": "poem1\nşiir\n",
+    "poem": "AY 1\n", "sorted": "ay\ndeniz\nkurt\n11\n", "jq": "[14,28,42]\n", "listed": "poem1\nşiir\n", "from menu": "AY 2\nKAR\nORMAN\n",
     "links": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2\n",
 }
 LUA = "vim.fn.writefile({ vim.fn.string(6 * 7), tostring(vim.version()), vim.fn.toupper('kurt') }, '/home/nvim')\n"
@@ -100,7 +100,17 @@ def use(desktop) -> None:
     typed("run programs/poem1.deb", 0, window=True)
     typed("run linux bash /wolfos/programs/script.sh", 0, 120)
     typed("run programs/poem2.deb", 0, window=True)
-    typed("run programs/nvim.appimage --headless -u NONE -l /wolfos/programs/nvim.lua", 0, 400)
+    # The desktop's menu has it by the name it gives itself (ADR-0572).
+    desktop.deadline = time.monotonic() + 60
+    at = len(desktop.output)
+    key(desktop, "meta_l")
+    time.sleep(1)
+    for letter in "poem":
+        key(desktop, letter)
+    time.sleep(1)
+    key(desktop, "ret")
+    ended(desktop, at, "linux", spawned(desktop, at, "linux"), 0)
+    typed("run programs/nvim.appimage --clean -l /wolfos/nvim.lua", 0, 400)
     typed("run linux --remove coreutils", 1)
     typed("run linux --remove wolf-poem jq", 0)
     text = desktop.text()
@@ -123,7 +133,7 @@ def proof(iso: Path, apps: Path) -> None:
             if path.is_file():
                 volume.put(f"programs/{path.relative_to(apps)}", path.read_bytes())
         volume.put("programs/script.sh", SCRIPT.encode())
-        volume.put("programs/nvim.lua", LUA.encode())
+        volume.put("nvim.lua", LUA.encode())
         desktop = Desktop(iso, root, [*UNIT_DEVICE, *nvme(disk), "-cpu", PROCESSOR])
         try:
             use(desktop)
@@ -153,6 +163,10 @@ def proof(iso: Path, apps: Path) -> None:
                 found = None
             if found != (None if name in gone else want):
                 raise ValueError(f"{name} is not as it was packed" if found is not None else f"{name} is not there")
+        try:
+            raise AssertionError(volume.get(f"{LINUX}/var/lib/wolfos/menu/Poem Reader"))
+        except ValueError:
+            pass
         # The setting the person changed stays, and nothing else of that package.
         if volume.get(f"{LINUX}/etc/wolf-poem.conf") != b"lines=3\n":
             raise ValueError("the person's own setting is lost")

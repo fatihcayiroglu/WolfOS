@@ -6,6 +6,7 @@
 //!     linux FOLDER_OF_PACKAGES
 //!     linux --packages
 //!     linux --remove NAMES
+//!     linux --menu NAME
 //!     mac [--missing] PROGRAM [WORDS]
 //!
 //! The program runs in this process, in Ring 3, with what this one may do and
@@ -101,6 +102,14 @@ fn main(args: Args) -> i32 {
     match words.first().map(String::as_str) {
         Some("--packages") if words.len() == 1 => return install::list(),
         Some("--remove") if words.len() > 1 => return install::remove(&words[1..]),
+        // As the desktop's menu starts what is installed (ADR-0572).
+        Some("--menu") if words.len() == 2 => match install::from_menu(&words[1]) {
+            Some(program) => words = program,
+            None => {
+                println!("linux: {}: it is not in the menu", words[1]);
+                return 1;
+            }
+        },
         _ => {}
     }
     let missing = words.first().is_some_and(|w| w == "--missing");

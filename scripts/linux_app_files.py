@@ -29,6 +29,12 @@ Depends: bash (>= 5), coreutils
 Description: says a poem
  It is only here to be installed, upgraded and removed.
 """
+ENTRY = r"""[Desktop Entry]
+Type=Application
+Name=Poem Reader
+Name[tr]=Şiir Okuyucu
+Exec=bash -c "wolf-poem | tee \\"/home/from menu\\"" %U
+"""
 SCRIPT = """#!/bin/bash
 . /etc/wolf-poem.conf
 head -n "$lines" /usr/share/wolf-poem/poem{version} | tr a-z A-Z
@@ -46,6 +52,8 @@ def own(out: Path, version: str, packed: str, lines: int) -> None:
         }.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_text(text)
+        (root / "usr/share/applications").mkdir()
+        (root / "usr/share/applications/org.wolfos.poem.desktop").write_text(ENTRY)
         (root / "usr/share/wolf-poem/şiir").symlink_to(f"poem{version}")
         for name in ("DEBIAN/postinst", "usr/bin/wolf-poem"):
             (root / name).chmod(0o755)

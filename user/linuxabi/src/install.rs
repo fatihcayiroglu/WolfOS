@@ -856,6 +856,23 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_shows_what_is_installed() {
+        let entry = |name: &str, exec: &str| format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\n");
+        let deb = package(LIB, &[], &[("usr/share/applications/a.desktop", &entry("Wolf", "wolf \"a b\"")), ("usr/share/applications/b.desktop", &entry("Wolf", "other")), ("usr/share/applications/mimeinfo.cache", "x")], "");
+        let mut disk = Disk::default();
+        crate::menu::renew(&mut disk);
+        assert!(disk.all.is_empty());
+        put_all(&mut disk, &[&deb]).unwrap();
+        crate::menu::renew(&mut disk);
+        assert_eq!((disk.names(crate::menu::FOLDER), crate::menu::started_by(&mut disk, "Wolf")), (vec!["Wolf".into()], Some(vec!["wolf".into(), "a b".into()])));
+        assert_eq!((crate::menu::started_by(&mut disk, "../menu/Wolf"), crate::menu::started_by(&mut disk, "None")), (None, None));
+        let mut installed = Installed::read(&mut disk);
+        remove(&mut disk, &mut installed, "libwolf1").unwrap();
+        crate::menu::renew(&mut disk);
+        assert!(disk.names(crate::menu::FOLDER).is_empty());
+    }
+
+    #[test]
     fn what_is_not_right_changes_nothing() {
         let other = |name: &str, more: &str, files: &[(&str, &str)]| package(&format!("Package: {name}\nVersion: 1\nArchitecture: amd64\n{more}"), &[], files, "");
         let mut disk = Disk::default();

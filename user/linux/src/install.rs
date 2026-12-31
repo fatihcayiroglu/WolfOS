@@ -11,7 +11,7 @@ use wolfos::{
 use wolfos_linuxabi::{
     errno::EIO,
     install::{self, Installed, Kind, No, Package, Root},
-    record,
+    menu, record,
 };
 
 use crate::{
@@ -169,11 +169,17 @@ pub fn remove(names: &[String]) -> i32 {
             }
             Err(no) => {
                 complain(&no);
+                menu::renew(&mut root);
                 return 1;
             }
         }
     }
+    menu::renew(&mut root);
     0
+}
+/// What starts the program that the desktop's menu shows by this name.
+pub fn from_menu(name: &str) -> Option<Vec<String>> {
+    menu::started_by(&mut Files::default(), name)
 }
 
 static DRAWN: Global<(Gfx, Access)> = Global::new((Gfx::new(), Access::new()));
@@ -403,6 +409,7 @@ pub fn install(paths: &[String]) -> i32 {
         }
         before += package.size();
     }
+    menu::renew(&mut root);
     let _ = files::sync();
     (asking.far, asking.focus.on) = (None, 1);
     lines.splice(0..0, packages.iter().map(|package| format!("{} {}", package.name(), package.version())));

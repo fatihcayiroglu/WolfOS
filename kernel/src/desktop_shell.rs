@@ -37,7 +37,7 @@ use wolfos_model::file_seal::Kind;
 use wolfos_model::questions::{self, Question};
 use wolfos_model::tpm_seal::{SEALED, Sealed};
 use wolfos_model::vault::{Part, Purpose, Record};
-use wolfos_model::file_kinds::shown_by;
+use wolfos_model::file_kinds::{From, shown_by};
 use wolfos_model::lens::{Look, ZOOMS};
 use wolfos_model::screen_keys;
 use wolfos_model::speech::{Language, RATES};
@@ -50,11 +50,13 @@ use wolfos_model::civil_time::{local, parse_zone, weekday, zone_text, Civil, WEE
 use wolfos_model::display_viewport::{self, Viewport};
 
 /// Longest line the shell keeps, in bytes.
-pub const LINE: usize = 64;
+pub const LINE: usize = 256;
 /// Most bytes one call can ask the terminal to show.
 pub const OUTPUT: usize = 1024;
 /// Bounded, volatile command history, newest first when recalled.
 const HISTORY: usize = 16;
+/// And its bytes: the desk is on the kernel's stack.
+const HISTORY_BYTES: usize = 1024;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
@@ -1601,7 +1603,7 @@ pub type Programs = &'static [(&'static str, &'static str)];
 pub use wolfos_model::key_layouts::KeyLayout;
 
 /// The longest path the shell builds, in bytes.
-pub const PATH: usize = 128;
+pub const PATH: usize = 256;
 /// The most of a file `cat` shows; a larger one is for WolfEditor.
 pub const CAT_BYTES: usize = 768;
 
@@ -2061,9 +2063,9 @@ pub struct Shell {
     escape: Escape,
     escape_params: [u8; 5],
     escape_len: usize,
-    history: [Line<LINE>; HISTORY],
+    /// The newest first, each with a NUL after it.
+    history: [u8; HISTORY_BYTES],
     history_count: usize,
-    history_next: usize,
     /// Zero is the editable draft, one is newest history, and so on.
     history_pos: usize,
     draft: Line<LINE>,
@@ -2099,8 +2101,8 @@ impl Shell {
             line: Line::EMPTY, copied: None, overflow: false, invalid: false,
             pending: [0; 4], pending_len: 0, pending_need: 0,
             escape: Escape::No, escape_params: [0; 5], escape_len: 0,
-            history: [Line::EMPTY; HISTORY], history_count: 0,
-            history_next: 0, history_pos: 0, draft: Line::EMPTY,
+            history: [0; HISTORY_BYTES], history_count: 0,
+            history_pos: 0, draft: Line::EMPTY,
             cwd: Path::ROOT, edit: Path::ROOT, programs: &[], foreground: None, tabbed: false, parked: false,
         }
     }
@@ -2165,20 +2167,22 @@ impl Shell {
     }
 
     /// Start program `name` in the background, chosen in the launcher
-    /// (ADR-0502): one that came with WolfOS, or that file in /apps.
-    pub fn launch(&self, name: &str, file: bool, volume: &mut dyn Volume, procs: &mut dyn Processes) -> Reply {
-        let mut path = [0u8; PATH];
+    /// (ADR-0502): one that came with WolfOS, that file in /apps, or one that
+    /// WolfLinux knows by this name.
+    pub fn launch(&self, name: &str, from: From, volume: &mut dyn Volume, procs: &mut dyn Processes) -> Reply {
+        let mut words = [0u8; PATH];
         let mut len = 0;
-        for part in ["apps/", name, ".elf"] {
-            if let Some(room) = path.get_mut(len..len + part.len()) {
+        for part in if from == From::Linux { ["--menu\0", name, "\0"] } else { ["apps/", name, ".elf"] } {
+            if let Some(room) = words.get_mut(len..len + part.len()) {
                 room.copy_from_slice(part.as_bytes());
                 len += part.len();
             }
         }
-        let started = match core::str::from_utf8(&path[..len]) {
-            _ if !file => procs.spawn(name, &[]),
-            Ok(path) => procs.spawn_file(name, path, volume, &[]),
-            Err(_) => Err("path too long"),
+        let started = match (from, core::str::from_utf8(&words[..len])) {
+            (From::Own, _) => procs.spawn(name, &[]),
+            (From::Linux, _) => procs.spawn("linux", &words[..len]),
+            (From::File, Ok(path)) => procs.spawn_file(name, path, volume, &[]),
+            (From::File, Err(_)) => Err("path too long"),
         };
         Self::began(name, started)
     }
@@ -3187,16 +3191,23 @@ impl Shell {
         if line.is_empty() || matches!(line, b"halt" | b"poweroff" | b"reboot") {
             return;
         }
-        let saved = Line::of(core::str::from_utf8(line).unwrap_or(""));
-        if self.history_count != 0 {
-            let last = &self.history[(self.history_next + HISTORY - 1) % HISTORY];
-            if last.as_str() == saved.as_str() {
-                return;
-            }
+        if self.history_count != 0 && self.past(1).as_bytes() == line {
+            return;
         }
-        self.history[self.history_next] = saved;
-        self.history_next = (self.history_next + 1) % HISTORY;
-        self.history_count = (self.history_count + 1).min(HISTORY);
+        let mut saved = [0u8; LINE + 1];
+        let end = line.len() + 1;
+        saved[..end - 1].copy_from_slice(line);
+        self.history.copy_within(..HISTORY_BYTES - end, end);
+        self.history[..end].copy_from_slice(&saved[..end]);
+        // What went over the end is no longer whole.
+        let whole = self.history.iter().filter(|&&byte| byte == 0).count();
+        self.history_count = (self.history_count + 1).min(HISTORY).min(whole);
+    }
+
+    /// Entry `n` of the history, 1 the newest.
+    fn past(&self, n: usize) -> &str {
+        let entry = self.history.split(|&byte| byte == 0).nth(n - 1).unwrap_or(b"");
+        core::str::from_utf8(entry).unwrap_or("")
     }
 
     fn recall(&mut self, older: bool, reply: &mut Reply) {
@@ -3217,7 +3228,7 @@ impl Shell {
         self.line = if self.history_pos == 0 {
             self.draft
         } else {
-            self.history[(self.history_next + HISTORY - self.history_pos) % HISTORY]
+            Line::of(self.past(self.history_pos))
         };
         self.redraw(reply, true);
     }
@@ -3927,7 +3938,7 @@ impl Shell {
                 reply.put(printable(line));
                 reply.put(b"\r\ntype help for the list\r\n");
             }
-            Command::TooLong => reply.put(b"line too long: at most 64 bytes\r\n"),
+            Command::TooLong => reply.line(format_args!("line too long: at most {LINE} bytes")),
         }
     }
 }
@@ -4482,6 +4493,21 @@ mod tests {
     }
 
     #[test]
+    fn long_lines_push_older_ones_out_of_the_history_whole() {
+        let mut shell = Shell::new();
+        let line = |n: usize| format!("{n}{}", "x".repeat(LINE - 2));
+        for n in 0..6 {
+            shell.input((line(n) + "\r").as_bytes(), facts);
+        }
+        assert_eq!(shell.history_count, 4);
+        for n in (2..6).rev() {
+            shell.input(b"\x1b[A", facts);
+            assert_eq!(shell.line(), line(n).as_bytes());
+        }
+        assert!(shell.input(b"\x1b[A", facts).as_bytes().is_empty());
+    }
+
+    #[test]
     fn history_is_bounded_deduplicated_and_excludes_shutdown_commands() {
         let mut shell = Shell::new();
         for n in 0..HISTORY + 3 {
@@ -4495,12 +4521,12 @@ mod tests {
         assert!(shell.input(b"\x1b[A", facts).as_bytes().is_empty());
         shell.input(b"\x03", facts);
         shell.input(format!("cmd{}\r", HISTORY + 2).as_bytes(), facts);
-        let next = shell.history_next;
+        let before = shell.history;
         shell.input(b"  reboot \r", facts);
         shell.input(b"halt\r", facts);
         shell.input(b"poweroff\r", facts);
         shell.input(b"  \r", facts);
-        assert_eq!(shell.history_next, next);
+        assert_eq!(shell.history, before);
         shell.input(b"\x1b[A", facts);
         assert_eq!(shell.line(), format!("cmd{}", HISTORY + 2).as_bytes());
     }

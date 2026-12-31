@@ -50,7 +50,6 @@ is refused without what it needs, installed, upgraded beside a changed setting, 
 - No scripts, triggers, alternatives, diversions or `ldconfig`; packages that rely on them are
   installed but may not run.
 - Packages for `amd64` and `all` only.
-- What is installed does not appear in the desktop's menus yet.
 - RPM is not opened: its archive is another one, and what Fedora's packages need is named by files
   and by libraries' symbols. Flatpak is not: it needs `bwrap`'s namespaces and OSTree.
 - QEMU evidence only.

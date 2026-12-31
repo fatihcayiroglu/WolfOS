@@ -9,6 +9,7 @@ pub mod elf;
 pub mod errno;
 pub mod family;
 pub mod install;
+pub mod menu;
 pub mod net;
 pub mod notes;
 pub mod package;

@@ -22,6 +22,17 @@ pub fn application(folder: &str) -> Option<(&'static str, &'static str)> {
     ends(folder, "app").then_some(("mac", "Contents/MacOS"))
 }
 
+/// Where a program that the menu starts is from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum From {
+    /// It came with WolfOS.
+    Own,
+    /// In /apps.
+    File,
+    /// WolfLinux has it, and says itself what it is (ADR-0572).
+    Linux,
+}
+
 /// How many of a file's first bytes `run_by` wants.
 pub const BEGIN: usize = 20;
 
