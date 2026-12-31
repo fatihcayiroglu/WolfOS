@@ -18,7 +18,11 @@ pub mod archive;
 pub mod bundle;
 pub mod dates;
 pub mod files;
+pub mod invoke;
 pub mod list;
+pub mod more;
+pub mod undo;
+pub mod work;
 pub mod note;
 pub mod number;
 pub mod run;
@@ -50,12 +54,14 @@ pub const CLASSES: &[Own] = &[
         does: does! {
             "init" block::same; "dealloc" objc::plain_dealloc; "retain" objc::plain_retain; "release" objc::plain_release; "autorelease" objc::plain_autorelease;
             "retainCount" objc::plain_count; "class" class; "superclass" parent; "self" block::same; "zone" zone;
-            "copy" copy; "mutableCopy" mutable_copy; "isEqual:" same_one; "hash" hash;
+            "copy" copy; "mutableCopy" mutable_copy; "isEqual:" same_one; "hash" hash; "isEqualTo:" same_order::<{ 1 << 1 }>; "isLessThan:" same_order::<1>; "isLessThanOrEqualTo:" same_order::<3>; "isGreaterThan:" same_order::<4>;
+            "isGreaterThanOrEqualTo:" same_order::<6>; "isNotEqualTo:" same_order::<5>;
             "description" description; "debugDescription" debug_description; "isKindOfClass:" is_kind; "isMemberOfClass:" is_member;
             "conformsToProtocol:" conforms; "respondsToSelector:" responds; "methodForSelector:" does_for; "isProxy" no;
             "performSelector:" perform; "performSelector:withObject:" perform; "performSelector:withObject:withObject:" perform;
             "performSelector:withObject:afterDelay:" run::perform_later; "performSelector:withObject:afterDelay:inModes:" run::perform_later;
-            "performSelectorOnMainThread:withObject:waitUntilDone:" run::perform_on_main;
+            "performSelectorOnMainThread:withObject:waitUntilDone:" run::perform_on_main; "performSelectorOnMainThread:withObject:waitUntilDone:modes:" run::perform_on_main;
+            "performSelectorInBackground:withObject:" run::perform_behind;
             "doesNotRecognizeSelector:" not_known; "valueForKey:" value_for; "setValue:forKey:" set_value_for; "valueForKeyPath:" value_for_path;
             "setValue:forKeyPath:" set_value_for; "valueForUndefinedKey:" no_value; "setValue:forUndefinedKey:" no_place;
             "willChangeValueForKey:" note::will_change; "didChangeValueForKey:" note::did_change;
@@ -78,7 +84,8 @@ pub const CLASSES: &[Own] = &[
         "callStackSymbols" empty_list; "callStackReturnAddresses" empty_list;
     }, class_does: does! { "exceptionWithName:reason:userInfo:" thrown_new; "raise:format:" thrown_raise_format; } },
     Own { name: "NSError", parent: "NSObject", keeps: keeping::<Wrong>(), does: does! {
-        "initWithDomain:code:userInfo:" wrong_init; "domain" wrong_domain; "code" wrong_code; "userInfo" wrong_info; "localizedDescription" wrong_says; "description" wrong_says;
+        "initWithDomain:code:userInfo:" wrong_init; "domain" wrong_domain; "code" wrong_code; "userInfo" wrong_info; "localizedDescription" wrong_says; "localizedFailureReason" wrong_part::<0>; "localizedRecoverySuggestion" wrong_part::<1>; "localizedRecoveryOptions" wrong_part::<2>; "recoveryAttempter" wrong_part::<3>;
+        "copyWithZone:" copy_is_itself; "description" wrong_says;
     }, class_does: does! { "errorWithDomain:code:userInfo:" wrong_new; } },
     Own { name: "NSProcessInfo", parent: "NSObject", keeps: None, does: does! {
         "processName" process_name; "processIdentifier" process_number; "arguments" arguments; "environment" surroundings; "systemUptime" uptime;
@@ -128,6 +135,10 @@ extern "C" fn mutable_copy(object: Id, _: Sel) -> Id {
 /// What does not change is its own copy.
 pub extern "C" fn copy_is_itself(object: Id, _: Sel, _: usize) -> Id {
     objc::retain(object)
+}
+/// How two compare: one bit for each answer that is meant, of less, the same and more.
+extern "C" fn same_order<const MEANT: u8>(object: Id, _: Sel, other: Id) -> bool {
+    MEANT >> (send!(object, "compare:", other; isize).clamp(-1, 1) + 1) & 1 != 0
 }
 extern "C" fn same_one(object: Id, _: Sel, other: Id) -> bool {
     object == other
@@ -463,6 +474,11 @@ extern "C" fn wrong_code(object: Id, _: Sel) -> i64 {
 extern "C" fn wrong_info(object: Id, _: Sel) -> Id {
     kept::<Wrong>(object).info.get()
 }
+const WRONG_PARTS: [&str; 4] = ["NSLocalizedFailureReason", "NSLocalizedRecoverySuggestion", "NSLocalizedRecoveryOptions", "NSRecoveryAttempter"];
+extern "C" fn wrong_part<const N: usize>(object: Id, _: Sel) -> Id {
+    let info = kept::<Wrong>(object).info.get();
+    if info.is_null() { info } else { send!(info, "objectForKey:", text_id(WRONG_PARTS[N])) }
+}
 extern "C" fn wrong_says(object: Id, _: Sel) -> Id {
     let kept = kept::<Wrong>(object);
     let said = if kept.info.get().is_null() { null_mut() } else { send!(kept.info.get(), "objectForKey:", text_id("NSLocalizedDescription")) };
@@ -629,6 +645,8 @@ const NAMED: &[&str] = &[
     "NSCocoaErrorDomain", "NSPOSIXErrorDomain", "NSOSStatusErrorDomain", "NSMachErrorDomain", "NSLocalizedDescription", "NSLocalizedDescriptionKey", "NSUnderlyingErrorKey",
     "NSFileSize", "NSFileType", "NSFilePosixPermissions", "NSFileModificationDate", "NSFileTypeDirectory", "NSFileTypeSymbolicLink", "NSFileTypeRegular", "NSFileSystemSize",
     "NSFileSystemFreeSize", "NSKeyValueChangeNewKey", "NSKeyValueChangeOldKey", "NSKeyValueChangeKindKey",
+    "NSUndoManagerCheckpointNotification", "NSUndoManagerDidOpenUndoGroupNotification", "NSUndoManagerWillCloseUndoGroupNotification", "NSUndoManagerDidCloseUndoGroupNotification",
+    "NSUndoManagerWillUndoChangeNotification", "NSUndoManagerDidUndoChangeNotification", "NSUndoManagerWillRedoChangeNotification", "NSUndoManagerDidRedoChangeNotification",
 ];
 
 pub fn find_name(name: &str) -> Option<*const ()> {
@@ -659,6 +677,13 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_kCFAllocatorDefault" | "_kCFAllocatorSystemDefault" | "_kCFAllocatorMalloc" => value(null_mut::<u8>()),
         // Whoever gives this wants the bytes left alone.
         "_kCFAllocatorNull" => value(&raw const NULL_ALLOCATOR),
+        "_NSLocalizedFailureReasonErrorKey" => constant(WRONG_PARTS[0]),
+        "_NSLocalizedRecoverySuggestionErrorKey" => constant(WRONG_PARTS[1]),
+        "_NSLocalizedRecoveryOptionsErrorKey" => constant(WRONG_PARTS[2]),
+        "_NSRecoveryAttempterErrorKey" => constant(WRONG_PARTS[3]),
+        "_NSFilePathErrorKey" => constant("NSFilePath"),
+        "_NSURLErrorKey" => constant("NSURL"),
+        "_NSStringEncodingErrorKey" => constant("NSStringEncoding"),
         _ => {
             let own = name.strip_prefix('_')?;
             if NAMED.contains(&own) {
@@ -667,6 +692,8 @@ pub fn find_name(name: &str) -> Option<*const ()> {
             return text::find_name(name)
                 .or_else(|| bundle::find_name(name))
                 .or_else(|| list::find_name(name))
+                .or_else(|| invoke::find_name(name))
+                .or_else(|| more::find_name(name))
                 .or_else(|| table::find_name(name))
                 .or_else(|| number::find_name(name))
                 .or_else(|| dates::find_name(name))

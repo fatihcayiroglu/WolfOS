@@ -365,6 +365,11 @@ pub extern "C" fn font_of(object: Id, name: Sel) -> Id {
     let own = font_or_none(object, name);
     if own.is_null() { font(if control(object).size.get() == 0 { 13. } else { 11. }, false) } else { own }
 }
+/// Whom one tells what when it is used.
+pub fn sends(object: Id, to: Id, what: Sel) {
+    send!(object, "setTarget:", to; ());
+    send!(object, "setAction:", what; ());
+}
 extern "C" fn target(object: Id, _: Sel) -> Id {
     control(object).target.get()
 }

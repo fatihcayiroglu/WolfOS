@@ -40,6 +40,9 @@ struct Shape {
     after: f64,
     first: f64,
     head: f64,
+    /// How high its lines are at least, and at most if that is not 0.
+    least: f64,
+    most: f64,
 }
 #[derive(Default)]
 struct Paragraph(Cell<Shape>);
@@ -61,6 +64,7 @@ pub const CLASSES: &[Own] = &[
         "pointSize" size; "fontName" name; "familyName" family; "displayName" name; "ascender" ascent; "descender" below; "leading" none; "capHeight" capital; "xHeight" small;
         "boundingRectForFont" box_of; "maximumAdvancement" widest; "isFixedPitch" is_fixed; "fontDescriptor" telling; "isEqual:" same; "hash" hash; "copyWithZone:" found::copy_is_itself; "set" set;
         "description" name; "underlinePosition" under_place; "underlineThickness" line_width; "italicAngle" none; "screenFont" crate::block::same;
+        "advancementForGlyph:" glyph_step; "getAdvancements:forGlyphs:count:" glyph_steps; "coveredCharacterSet" covered; "mostCompatibleStringEncoding" utf8;
     }, class_does: does! {
         "systemFontOfSize:" plain; "boldSystemFontOfSize:" bold; "userFontOfSize:" plain; "userFixedPitchFontOfSize:" fixed; "labelFontOfSize:" plain; "menuFontOfSize:" plain; "menuBarFontOfSize:" plain;
         "messageFontOfSize:" plain; "toolTipsFontOfSize:" plain; "controlContentFontOfSize:" plain; "titleBarFontOfSize:" plain; "paletteFontOfSize:" plain; "systemFontOfSize:weight:" weighted;
@@ -72,11 +76,12 @@ pub const CLASSES: &[Own] = &[
         "fontDescriptorByAddingAttributes:" with_more; "copyWithZone:" found::copy_is_itself;
     }, class_does: does! { "fontDescriptorWithName:size:" new_told; "fontDescriptorWithFontAttributes:" told_by; } },
     Own { name: "NSParagraphStyle", parent: "NSObject", keeps: keeping::<Paragraph>(), does: does! {
-        "alignment" get_align; "lineBreakMode" get_ends; "lineSpacing" get_space; "paragraphSpacing" get_after; "headIndent" get_head; "firstLineHeadIndent" get_first; "copyWithZone:" copy_shape;
+        "alignment" get_align; "lineBreakMode" get_ends; "lineSpacing" get_space; "paragraphSpacing" get_after; "headIndent" get_head; "firstLineHeadIndent" get_first; "minimumLineHeight" get_least; "maximumLineHeight" get_most; "copyWithZone:" copy_shape;
         "mutableCopyWithZone:" change_shape; "isEqual:" same_shape;
     }, class_does: does! { "defaultParagraphStyle" usual_shape; } },
     Own { name: "NSMutableParagraphStyle", parent: "NSParagraphStyle", keeps: None, does: does! {
         "setAlignment:" set_align; "setLineBreakMode:" set_ends; "setLineSpacing:" set_space; "setParagraphSpacing:" set_after; "setHeadIndent:" set_head; "setFirstLineHeadIndent:" set_first;
+        "setMinimumLineHeight:" set_least; "setMaximumLineHeight:" set_most;
         "setParagraphStyle:" set_shape;
     }, class_does: &[] },
     Own { name: "CTFrame", parent: "NSObject", keeps: keeping::<Frame>(), does: &[], class_does: &[] },
@@ -348,6 +353,8 @@ shapes! {
     get_after set_after after f64;
     get_head set_head head f64;
     get_first set_first first f64;
+    get_least set_least least f64;
+    get_most set_most most f64;
 }
 fn shape_of(object: Id) -> Shape {
     if object.is_null() || !objc::is_kind(object, objc::class("NSParagraphStyle")) { Shape { align: 4, ..Shape::default() } } else { kept::<Paragraph>(object).0.get() }
@@ -371,7 +378,7 @@ extern "C" fn same_shape(object: Id, _: Sel, other: Id) -> bool {
         return false;
     }
     let (a, b) = (shape_of(object), shape_of(other));
-    (a.align, a.ends) == (b.align, b.ends) && [a.space, a.before, a.after, a.first, a.head] == [b.space, b.before, b.after, b.first, b.head]
+    (a.align, a.ends) == (b.align, b.ends) && [a.space, a.before, a.after, a.first, a.head, a.least, a.most] == [b.space, b.before, b.after, b.first, b.head, b.least, b.most]
 }
 extern "C" fn usual_shape(_: Id, _: Sel) -> Id {
     objc::autorelease(new_shape("NSParagraphStyle", Shape { align: 4, ..Shape::default() }))
@@ -398,9 +405,11 @@ extern "C" fn paragraph_new(all: *const Setting, count: usize) -> Id {
             1 => shape.first = real(),
             2 => shape.head = real(),
             6 => shape.ends = usize::from(get(one.value)),
-            9 | 14 | 16 => shape.space = real(),
-            10 => shape.after = real(),
-            11 => shape.before = real(),
+            8 => shape.most = real(),
+            9 => shape.least = real(),
+            10 | 15 | 16 => shape.space = real(),
+            11 => shape.after = real(),
+            12 => shape.before = real(),
             _ => {}
         }
     }
@@ -494,6 +503,17 @@ pub fn lay(units: &[u16], parts: &[(usize, Id)], width: f64) -> Laid {
         shorten(&mut fonts, &mut block, &sizes, width);
     }
     drop(fonts);
+    if shape.least > 0. || shape.most > 0. {
+        // What a line has more, or less, is above its letters.
+        let mut more = 0.;
+        for line in &mut block.lines {
+            line.top += more;
+            let high = line.height();
+            let new = high.max(shape.least).min(if shape.most > 0. { shape.most } else { f64::MAX });
+            line.ascent += new - high;
+            more += new - high;
+        }
+    }
     if shape.space != 0. || shape.after != 0. {
         let mut more = 0.;
         for line in &mut block.lines {
@@ -664,26 +684,24 @@ impl Context {
     fn glyph(&self, glyph: Glyph, look: Look, own: &Matrix, paint: &Paint) {
         let now = self.now.borrow();
         let by = own.then(&now.by);
-        let alpha = (now.alpha * 255. + 0.5) as u32;
         let mode = now.mode & 3;
         if mode == 3 {
             return;
         }
-        let canvas = self.canvas.borrow();
         if by.b == 0. && by.c == 0. && by.a > 0. && by.a == -by.d && mode == 0 && by.a * look.em <= 200. && by.tx.abs() < 1e6 && by.ty.abs() < 1e6 {
             let quarters = libm::floor(by.tx * 4. + 0.5) as i64;
             let (x, y) = ((quarters >> 2) as i32, libm::floor(by.ty + 0.5) as i32);
             let mask = FONTS.take().mask(glyph, Look { em: look.em * by.a, ..look }, (quarters & 3) as u8);
             let area = Area::new(mask.area.left + x, mask.area.top + y, mask.area.right + x, mask.area.bottom + y);
-            if !area.common(&now.clip.area).is_empty() {
-                canvas.borrow_mut().fill(&Mask { area, covers: mask.covers.clone() }, &now.clip, paint, alpha);
+            if !area.common(&self.reach(&now)).is_empty() {
+                self.put(&now, &Mask { area, covers: mask.covers.clone() }, paint, now.alpha);
             }
             return;
         }
         let path = FONTS.take().shape(glyph, look);
         let path = if mode == 0 { path } else { path.stroked(&Stroke { width: now.line.width, ..Stroke::default() }, 0.05) };
-        let mask = wolfos_cocoa::paint::cover(&path.moved(&by), false, now.clip.area);
-        canvas.borrow_mut().fill(&mask, &now.clip, paint, alpha);
+        let mask = wolfos_cocoa::paint::cover(&path.moved(&by), false, self.reach(&now));
+        self.put(&now, &mask, paint, now.alpha);
     }
 }
 
@@ -873,6 +891,78 @@ extern "C" fn ct_draw_glyphs(object: Id, glyphs: *const u16, places: *const Poin
         let at = get(places.wrapping_add(n));
         it.glyph(numbered(get(glyphs.wrapping_add(n))), look, &Matrix::move_by(at.x, at.y).then(&it.text.get()), &paint);
     }
+}
+/// With the font the context has; each letter's place is from the text's own.
+fn show(to: Id, glyphs: *const u16, count: usize, mut at: impl FnMut(usize, f64) -> Point) {
+    let Some(it) = context(to) else { return };
+    let Some((look, _)) = it.now.borrow().font else { return };
+    let paint = Paint::Plain(it.now.borrow().fill.pixel());
+    for n in 0..count {
+        let glyph = numbered(get(glyphs.wrapping_add(n)));
+        let at = at(n, FONTS.take().advance(glyph, look));
+        it.glyph(glyph, look, &Matrix::move_by(at.x, at.y).then(&it.text.get()), &paint);
+    }
+}
+pub extern "C" fn show_at(to: Id, glyphs: *const u16, places: *const Point, count: usize) {
+    show(to, glyphs, count, |n, _| get(places.wrapping_add(n)));
+}
+/// One after the other: the text's place is after the last then.
+fn show_on(to: Id, glyphs: *const u16, count: usize, step: impl Fn(usize, f64) -> Size) {
+    let mut next = Point::default();
+    show(to, glyphs, count, |n, wide| {
+        let (at, step) = (next, step(n, wide));
+        next = Point { x: at.x + step.width, y: at.y + step.height };
+        at
+    });
+    if let Some(it) = context(to) {
+        it.text.set(Matrix::move_by(next.x, next.y).then(&it.text.get()));
+    }
+}
+pub extern "C" fn show_along(to: Id, glyphs: *const u16, steps: *const Size, count: usize) {
+    show_on(to, glyphs, count, |n, _| get(steps.wrapping_add(n)));
+}
+pub extern "C" fn show_glyphs(to: Id, glyphs: *const u16, count: usize) {
+    show_on(to, glyphs, count, |_, wide| Size { width: wide, height: 0. });
+}
+extern "C" fn utf8(_: Id, _: Sel) -> usize {
+    4
+}
+/// There is one family, which has what any other would be asked for.
+extern "C" fn ct_for_text(object: Id, _: Id, _: Range) -> Id {
+    objc::retain(object)
+}
+// The same by AppKit's fonts, whose glyphs are of 32 bits.
+fn numbered_long(glyph: u32) -> Glyph {
+    numbered(u16::try_from(glyph).unwrap_or(0))
+}
+extern "C" fn glyph_step(object: Id, _: Sel, glyph: u32) -> Size {
+    Size { width: FONTS.take().advance(numbered_long(glyph), look_of(object)), height: 0. }
+}
+extern "C" fn glyph_steps(object: Id, name: Sel, to: *mut Size, glyphs: *const u32, count: usize) {
+    for n in 0..count {
+        put(to.wrapping_add(n), glyph_step(object, name, get(glyphs.wrapping_add(n))));
+    }
+}
+/// The characters it has a letter for, of those with 16 bits.
+extern "C" fn covered(_: Id, _: Sel) -> Id {
+    let set = send!(objc::class("NSMutableCharacterSet").cast(), "characterSetWithRange:", Range { at: 0x20, count: 0 });
+    let has = |code: u32| char::from_u32(code).is_some_and(|ch| {
+        let mut fonts = FONTS.take();
+        let glyph = fonts.find(ch);
+        fonts.number(glyph) != 0
+    });
+    let mut from = None;
+    for code in 0x20..=0x10000 {
+        match (from, code < 0x10000 && has(code)) {
+            (None, true) => from = Some(code),
+            (Some(first), false) => {
+                send!(set, "addCharactersInRange:", Range { at: first as usize, count: (code - first) as usize }; ());
+                from = None;
+            }
+            _ => {}
+        }
+    }
+    set
 }
 
 // Descriptors.
@@ -1098,7 +1188,7 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "CTFontGetCapHeight" ct_capital; "CTFontGetXHeight" ct_small; "CTFontGetUnitsPerEm" ct_units; "CTFontGetMatrix" ct_matrix; "CTFontGetSymbolicTraits" ct_traits;
         "CTFontCopyFontDescriptor" ct_telling; "CTFontCopyName" ct_name; "CTFontCopyFamilyName" ct_family; "CTFontCopyPostScriptName" ct_postscript; "CTFontCopyTable" ct_table;
         "CTFontCopyVariationAxes" | "CTFontCopyVariation" | "CTFontCopyFeatures" ct_nothing; "CTFontGetGlyphsForCharacters" ct_glyphs; "CTFontGetAdvancesForGlyphs" ct_advances;
-        "CTFontGetBoundingRectsForGlyphs" ct_bounds; "CTFontCreatePathForGlyph" ct_path; "CTFontDrawGlyphs" ct_draw_glyphs;
+        "CTFontGetBoundingRectsForGlyphs" ct_bounds; "CTFontCreatePathForGlyph" ct_path; "CTFontDrawGlyphs" ct_draw_glyphs; "CTFontCreateForString" ct_for_text;
         "CTFontDescriptorCreateWithAttributes" cd_new; "CTFontDescriptorCreateWithNameAndSize" cd_named; "CTFontDescriptorCreateCopyWithAttributes" cd_with; "CTFontDescriptorCopyAttribute" cd_ask;
         "CTFontDescriptorCopyAttributes" cd_all; "CTFontDescriptorCreateMatchingFontDescriptors" cd_matching; "CTFontManagerCopyAvailableFontFamilyNames" families;
         "CTParagraphStyleCreate" paragraph_new;

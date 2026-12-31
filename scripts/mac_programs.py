@@ -17,9 +17,11 @@ They only ever run inside WolfOS.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -72,6 +74,29 @@ def build(out: Path, name: str, source: str, system: str, *words: str, kind: lis
     thing.unlink()
 
 
+def build_old(out: Path) -> None:
+    """A program that starts itself, as before macOS 10.8 (ADR-0582): `lld` writes no such one any more."""
+    build(out, "old", "old.c", "10.15", "-e", "start", "-headerpad", "0x200")
+    file = bytearray((out / "old").read_bytes())
+    count, size = struct.unpack_from("<II", file, 16)
+    at, end = 32, 32 + size
+    if any(file[end:end + 184]):
+        raise ValueError("there is no room behind the commands of the old program")
+    for _ in range(count):
+        command, length = struct.unpack_from("<II", file, at)
+        if command == 0x19 and file[at + 8:at + 24].rstrip(b"\0") == b"__TEXT":
+            base, = struct.unpack_from("<Q", file, at + 24)
+        elif command == 0x80000028:
+            main, (entry,) = at, struct.unpack_from("<Q", file, at + 8)
+        at += length
+    registers = bytearray(struct.pack("<IIII", 5, 184, 4, 42).ljust(184, b"\0"))
+    struct.pack_into("<Q", registers, 144, base + entry)
+    # It takes the place of the 24 bytes that said where `main` is.
+    file[main:end + 160] = file[main + 24:end] + registers
+    struct.pack_into("<I", file, 20, size + 160)
+    (out / "old").write_bytes(file)
+
+
 def build_brought(out: Path) -> None:
     """An application with two libraries, a framework and a bundle of its own (ADR-0580)."""
     contents = out / "brought.app/Contents"
@@ -105,16 +130,32 @@ def build_brought(out: Path) -> None:
     (fang / "Versions/A/Resources/fang.txt").write_text("sharp\n")
 
 
-def build_hut(out: Path) -> None:
+def build_app(out: Path, name: str, nibs: dict[str, Callable[[], bytes]], more: str = "") -> None:
     """An application whose windows are in nib files (ADR-0581)."""
-    contents = out / "hut.app/Contents"
+    contents = out / f"{name}.app/Contents"
     shutil.rmtree(contents.parent, ignore_errors=True)
     for folder in ("MacOS", "Resources/Base.lproj"):
         (contents / folder).mkdir(parents=True)
-    build(contents / "MacOS", "hut", "hut/hut.m", "10.15")
-    mac_nibs.write(contents / "Resources/Base.lproj")
-    (contents / "Info.plist").write_text('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>hut</string><key>CFBundleIdentifier</key>'
-                                         "<string>org.wolfos.hut</string><key>NSMainNibFile</key><string>MainMenu</string><key>NSPrincipalClass</key><string>NSApplication</string></dict></plist>\n")
+    build(contents / "MacOS", name, f"{name}/{name}.m", "10.15")
+    mac_nibs.write(contents / "Resources/Base.lproj", nibs)
+    (contents / "Info.plist").write_text('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>'
+                                         f"<key>CFBundleExecutable</key><string>{name}</string><key>CFBundleIdentifier</key><string>org.wolfos.{name}</string>"
+                                         f"<key>NSMainNibFile</key><string>MainMenu</string><key>NSPrincipalClass</key><string>NSApplication</string>{more}</dict></plist>\n")
+
+
+def build_hut(out: Path) -> None:
+    build_app(out, "hut", mac_nibs.HUT)
+
+
+def build_paper(out: Path) -> None:
+    """One whose windows are of files, which it opens and saves (ADR-0582)."""
+    def kind(shown: str, name: str) -> str:
+        return (f"<dict><key>CFBundleTypeName</key><string>{shown}</string><key>CFBundleTypeRole</key><string>Editor</string><key>NSDocumentClass</key><string>Paper</string>"
+                f"<key>LSItemContentTypes</key><array><string>{name}</string></array></dict>")
+    build_app(out, "paper", mac_nibs.PAPER,
+              f"<key>CFBundleDocumentTypes</key><array>{kind('Wolf Paper', 'org.wolfos.paper')}{kind('Plain Text', 'public.plain-text')}</array>"
+              "<key>UTExportedTypeDeclarations</key><array><dict><key>UTTypeIdentifier</key><string>org.wolfos.paper</string>"
+              "<key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>paper</string></array></dict></dict></array>")
 
 
 def build_kit(out: Path) -> None:
@@ -147,8 +188,10 @@ def main() -> int:
         build(out, "counted", "objects.m", "11.0", "-fixup_chains", kind=["-fobjc-arc", "-fobjc-arc-exceptions", "-Wno-arc-performSelector-leaks"])
         build(out, "bundle", "bundle.m", "10.15")
         build(out, "windows", "windows.m", "10.15")
+        build_old(out)
         build_brought(out)
         build_hut(out)
+        build_paper(out)
         build_kit(out)
         url, sha256 = LIBUI
         examples = checked(fetch(url), sha256, None)

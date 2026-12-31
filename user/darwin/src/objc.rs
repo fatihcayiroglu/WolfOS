@@ -426,12 +426,15 @@ extern "C" fn unknown() {
         "movups [rsp + 64], xmm0", "movups [rsp + 80], xmm1", "movups [rsp + 96], xmm2", "movups [rsp + 112], xmm3",
         "movups [rsp + 128], xmm4", "movups [rsp + 144], xmm5", "movups [rsp + 160], xmm6", "movups [rsp + 176], xmm7",
         "mov rdi, rsp", "call {other}",
-        "test eax, eax", "jz 2f",
+        "test eax, eax", "jz 2f", "cmp eax, 3", "jae 4f",
         // Another object is in the place of the first now.
         "mov rdi, [rsp]", "mov rsi, [rsp + 8]", "mov rdx, [rsp + 16]", "mov rcx, [rsp + 24]", "mov r8, [rsp + 32]", "mov r9, [rsp + 40]", "mov r11, rax", "mov rax, [rsp + 48]",
         "movups xmm0, [rsp + 64]", "movups xmm1, [rsp + 80]", "movups xmm2, [rsp + 96]", "movups xmm3, [rsp + 112]",
         "movups xmm4, [rsp + 128]", "movups xmm5, [rsp + 144]", "movups xmm6, [rsp + 160]", "movups xmm7, [rsp + 176]",
         ".cfi_remember_state", "leave", ".cfi_def_cfa rsp, 8", ".cfi_restore rbp", "cmp r11d, 2", "je 3f", "jmp {send}", "3: jmp {send_struct}",
+        // It was taken: what it gave is there.
+        "4:", ".cfi_restore_state", ".cfi_remember_state", "mov rdx, [rsp + 8]", "movups xmm0, [rsp + 64]", "movups xmm1, [rsp + 80]", "mov rax, [rsp]", "je 5f", "fld tbyte ptr [rsp + 64]",
+        "5:", "leave", ".cfi_def_cfa rsp, 8", ".cfi_restore rbp", "ret",
         "2:", ".cfi_restore_state", "mov rdi, [rsp]", "mov rsi, [rsp + 8]", "mov rdx, [rsp + 16]", "leave", ".cfi_def_cfa rsp, 8", ".cfi_restore rbp", "jmp {throw}", ".cfi_endproc",
         other = sym other_target, send = sym msg_send, send_struct = sym msg_send_struct, throw = sym throw_unknown,
     )
@@ -441,15 +444,16 @@ fn told(words: *const usize) -> (usize, Id, Sel) {
     let last = LAST_UNKNOWN.load(Relaxed) as usize;
     if get(words.wrapping_add(1)) == last { (0, get(words) as Id, last as Sel) } else { (1, get(words.wrapping_add(1)) as Id, get(words.wrapping_add(2)) as Sel) }
 }
-/// 0 nobody takes it, 1 somebody, 2 the same for one that comes back in memory.
+/// 0 nobody takes it, 1 another object does, 2 the same for one that comes back in
+/// memory, 3 and 4 it was taken (`found::invoke`).
 extern "C" fn other_target(words: *mut usize) -> i32 {
     let (at, object, name) = told(words);
-    if name == sel!("forwardingTargetForSelector:") || !responds(object, sel!("forwardingTargetForSelector:")) {
+    if name == sel!("forwardingTargetForSelector:") {
         return 0;
     }
-    let other = send!(object, "forwardingTargetForSelector:", name);
+    let other = if find(class_of(object), sel!("forwardingTargetForSelector:")).is_some() { send!(object, "forwardingTargetForSelector:", name) } else { null_mut() };
     if other.is_null() || other == object {
-        return 0;
+        return crate::found::invoke::pass_on(words.cast(), object, name);
     }
     put(words.wrapping_add(at), other as usize);
     at as i32 + 1
@@ -1423,6 +1427,13 @@ fn given_list(all: &[usize], count: *mut u32) -> *mut usize {
     }
     at
 }
+/// The names of the classes that a file of the program has.
+extern "C" fn copy_class_names(path: *const u8, count: *mut u32) -> *mut usize {
+    let path = raw::text(path);
+    let all: Vec<usize> = RUNTIME.take().classes.values().copied()
+        .filter(|&class| crate::parts::at(class).is_some_and(|part| part.path.strip_suffix(&[0]).unwrap_or(&part.path) == path)).map(|class| known(class as *mut Class).name as usize).collect();
+    given_list(&all, count)
+}
 extern "C" fn copy_methods(class: *mut Class, count: *mut u32) -> *mut usize {
     let all: Vec<usize> = known(class).methods.get().into_iter().flatten().map(|(_, method)| &raw const **method as usize).collect();
     given_list(&all, count)
@@ -1474,6 +1485,10 @@ impl Method {
             let all = String::from_utf8_lossy(raw::text(self.types));
             all.split_once(':').and_then(|(_, rest)| rest.find('{').map(|at| rest[at..].into())).unwrap_or_default()
         }, |own| (*own).into())
+    }
+    /// All of it as the runtime writes it, or null.
+    pub fn written(&self) -> *const u8 {
+        method_types(self)
     }
     pub fn what(&self) -> Imp {
         self.does.load(Relaxed)
@@ -1528,6 +1543,122 @@ extern "C" fn property_name(one: &Property) -> *const u8 {
 }
 extern "C" fn property_attributes(one: &Property) -> *const u8 {
     one.attributes
+}
+/// One attribute of a property: a letter or a name, and what it is.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Attribute {
+    name: *const u8,
+    value: *const u8,
+}
+/// `T@"NSString",&,N,V_name` piece by piece, in one part of memory that the
+/// program frees.
+extern "C" fn property_attributes_list(one: &Property, count: *mut u32) -> *mut Attribute {
+    let text = raw::text(one.attributes);
+    let (mut pieces, mut from, mut quoted) = (Vec::new(), 0, false);
+    for (at, &byte) in text.iter().chain(b",").enumerate() {
+        if byte == b'"' {
+            quoted = !quoted;
+        } else if byte == b',' && !quoted {
+            let piece = &text[from..at];
+            from = at + 1;
+            if let Some((&first, rest)) = piece.split_first() {
+                // A longer name stands between quotes.
+                let (name, value) = if first == b'"' { rest.split_at(rest.iter().position(|&b| b == b'"').unwrap_or(rest.len())) } else { (&piece[..1], rest) };
+                pieces.push((name, value.strip_prefix(b"\"").unwrap_or(value)));
+            }
+        }
+    }
+    maybe(count, pieces.len() as u32);
+    if pieces.is_empty() {
+        return null_mut();
+    }
+    let head = (pieces.len() + 1) * size_of::<Attribute>();
+    let whole = head + pieces.iter().map(|(name, value)| name.len() + value.len() + 2).sum::<usize>();
+    let start = memory::malloc(whole);
+    if start.is_null() {
+        return null_mut();
+    }
+    raw::room(start, whole).fill(0);
+    let mut at = start.wrapping_add(head);
+    let mut write = |text: &[u8]| {
+        raw::room(at, text.len()).copy_from_slice(text);
+        let here = at.cast_const();
+        at = at.wrapping_add(text.len() + 1);
+        here
+    };
+    for (n, (name, value)) in pieces.into_iter().enumerate() {
+        let one = Attribute { name: write(name), value: write(value) };
+        put(start.cast::<Attribute>().wrapping_add(n), one);
+    }
+    start.cast()
+}
+extern "C" fn add_property(class: *mut Class, name: *const u8, all: *const Attribute, count: u32) -> bool {
+    let name = String::from_utf8_lossy(raw::text(name)).into_owned();
+    if class.is_null() || known(class).properties.get().is_some_and(|all| all.contains_key(&name)) {
+        return false;
+    }
+    let mut said = String::new();
+    for n in 0..count as usize {
+        let one = get(all.wrapping_add(n));
+        if one.name.is_null() {
+            continue;
+        }
+        let of = String::from_utf8_lossy(raw::text(one.name));
+        let value = if one.value.is_null() { String::new() } else { String::from_utf8_lossy(raw::text(one.value)).into_owned() };
+        if !said.is_empty() {
+            said.push(',');
+        }
+        said += &if of.len() > 1 { format!("\"{of}\"{value}") } else { format!("{of}{value}") };
+    }
+    let new: &'static Property = Box::leak(Box::new(Property { name: c_text(&name), attributes: c_text(&said) }));
+    let mut all = known(class).properties.get().cloned().unwrap_or_default();
+    all.insert(name, new);
+    known(class).properties.set(Some(Box::leak(Box::new(all))));
+    true
+}
+extern "C" fn add_protocol(class: *mut Class, protocol: *const Protocol) -> bool {
+    if class.is_null() || protocol.is_null() || class_conforms(class, protocol) {
+        return false;
+    }
+    let mut all = known(class).protocols.get().unwrap_or(&[]).to_vec();
+    all.push(protocol);
+    known(class).protocols.set(Some(all.leak()));
+    true
+}
+/// What a protocol asks for under a name: the name and how it is written, or
+/// nothing.
+#[repr(C)]
+struct Asked(Sel, *const u8);
+extern "C" fn protocol_method(protocol: *const Protocol, name: Sel, required: bool, of_objects: bool) -> Asked {
+    if protocol.is_null() || name.is_null() {
+        return Asked(null(), null());
+    }
+    // SAFETY: the program's, which stay.
+    let one = unsafe { &*protocol };
+    let mut all = BTreeMap::new();
+    read_methods(match (required, of_objects) {
+        (true, true) => one.methods,
+        (true, false) => one.class_methods,
+        (false, true) => one.optional,
+        (false, false) => one.optional_class,
+    }, &mut all);
+    if let Some(method) = all.get(&(name as usize)) {
+        return Asked(name, method.types);
+    }
+    protocols(one.protocols).into_iter().map(|before| protocol_method(before, name, required, of_objects)).find(|found| !found.0.is_null()).unwrap_or(Asked(null(), null()))
+}
+extern "C" fn get_meta(name: *const u8) -> *mut Class {
+    let class = listed(raw::text(name));
+    if class.is_null() { class } else { get(class).meta }
+}
+/// What is behind the variables of an object that was made with more room.
+extern "C" fn behind_variables(object: Id) -> Id {
+    if object.is_null() { object } else { object.wrapping_add(known(class_of(object)).size.get().next_multiple_of(8)) }
+}
+/// How the collector was to look at the variables: there is none any more.
+extern "C" fn variables_drawn(_: *mut Class) -> *const u8 {
+    null()
 }
 extern "C" fn allocate_pair(parent: *mut Class, name: *const u8, _: usize) -> *mut Class {
     begin();
@@ -1625,6 +1756,7 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_objc_getClass" | "_objc_lookUpClass" | "_objc_getRequiredClass" => get_class as *const (),
         "_objc_getProtocol" => get_protocol as *const (),
         "_protocol_getName" => protocol_name as *const (),
+        "_objc_copyClassNamesForImage" => copy_class_names as *const (),
         "_objc_allocateClassPair" => allocate_pair as *const (),
         "_objc_registerClassPair" => register_pair as *const (),
         "_objc_constructInstance" | "_class_createInstance" => class_create as *const (),
@@ -1654,6 +1786,13 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_class_getInstanceVariable" => class_variable as *const (),
         "_class_getProperty" => class_property as *const (),
         "_property_getName" => property_name as *const (),
+        "_property_copyAttributeList" => property_attributes_list as *const (),
+        "_class_addProperty" => add_property as *const (),
+        "_class_addProtocol" => add_protocol as *const (),
+        "_class_getIvarLayout" | "_class_getWeakIvarLayout" => variables_drawn as *const (),
+        "_protocol_getMethodDescription" => protocol_method as *const (),
+        "_objc_getMetaClass" => get_meta as *const (),
+        "_object_getIndexedIvars" => behind_variables as *const (),
         "_property_getAttributes" => property_attributes as *const (),
         "_ivar_getName" => variable_name as *const (),
         "_ivar_getTypeEncoding" => variable_types as *const (),

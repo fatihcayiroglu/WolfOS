@@ -4,7 +4,7 @@
 use core::{cell::Cell, ptr::null_mut};
 use wolfos_cocoa::shape::Size;
 
-use super::{Known, nib, view};
+use super::{Known, document, nib, view};
 use crate::{
     found::{Held, archive, list, text},
     objc::{self, Id, Own, Sel, does, keeping, keeps, kept, sel, send},
@@ -128,17 +128,25 @@ extern "C" fn window(object: Id, _: Sel) -> Id {
     if own.what.get().is_null() && !own.is_loaded.get() && !own.is_loading.get() && !send!(object, "windowNibName").is_null() {
         own.is_loading.set(true);
         send!(object, "windowWillLoad"; ());
+        document::loads(object, false);
         send!(object, "loadWindow"; ());
         own.is_loaded.set(true);
         own.is_loading.set(false);
         send!(object, "synchronizeWindowTitleWithDocumentName"; ());
         send!(object, "windowDidLoad"; ());
+        document::loads(object, true);
     }
     own.what.get()
 }
 extern "C" fn load_window(object: Id, name: Sel) {
     let nib = text::shown(send!(object, "windowNibName"));
-    nib::load(its_bundle(object), &nib, owner(object, name), null_mut());
+    let owner = owner(object, name);
+    nib::load(its_bundle(object), &nib, owner, null_mut());
+    // A document's file connects the window with the document.
+    let window = document::window_from(owner);
+    if it(object).what.get().is_null() && !window.is_null() {
+        send!(object, "setWindow:", window; ());
+    }
 }
 extern "C" fn set_window(object: Id, _: Sel, new: Id) {
     let own = it(object);

@@ -11,8 +11,8 @@ reformats a file and Ninja builds what is not up to date, as they were published
 for macOS. Keys are typed for `typed`. `windows` and two examples of libui, as they were
 published, are used in their windows (ADR-0560), also with libui as a library beside them;
 `brought.app` has libraries, a framework and a bundle of its own (ADR-0580), and the windows and menus of
-`hut.app` are in nib files (ADR-0581). A program that breaks its memory ends alone, and `linux` does not take
-one for its own. On one processor and on two.
+`hut.app` are in nib files (ADR-0581). `paper.app` opens and saves files as documents do (ADR-0582). A program that breaks
+its memory ends alone, and `linux` does not take one for its own. On one processor and on two.
 
 The processor has what every Intel Mac's has: the published programs use it
 without asking.
@@ -37,7 +37,7 @@ from wolffs_image import Volume
 PROCESSOR = "qemu64,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt,enforce"
 # What the name of a link ends with on the disk.
 LINK = ".@link"
-PROGRAMS = ["check", "chained", "throws", "threw", "objects", "counted", "kit", "net", "typed", "into", "crash", "sh", "windows", *WINDOWS, *(name for name, *_ in PUBLISHED)]
+PROGRAMS = ["check", "chained", "throws", "threw", "objects", "counted", "kit", "net", "typed", "old", "into", "crash", "sh", "windows", *WINDOWS, *(name for name, *_ in PUBLISHED)]
 # What is run and how it ends.
 RUNS = [
     ("mac check", 47),
@@ -58,6 +58,8 @@ RUNS = [
     ("mac into more ninja --version", 0),
     ("mac into third ninja", 0),
     ("mac into failed ninja out/never", 1),
+    # It begins as programs before macOS 10.8 do.
+    ("mac old gray wolf", 57),
     ("mac typed", terminal_keys.END),
     ("mac windows", mac_windows.END),
     ("mac controlgallery", 0),
@@ -65,6 +67,7 @@ RUNS = [
     # With what they bring along: an application's folder, and libui as a library.
     ("open data/mac/brought.app", 54),
     ("open data/mac/hut.app", mac_windows.HUT_END),
+    ("open data/mac/paper.app", mac_windows.PAPER_END),
     ("mac shared/controlgallery", 0),
     ("mac shared/histogram", 0),
     ("mac crash", 139),
@@ -90,7 +93,7 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
         volume.put("data/linux/check", (programs / "check").read_bytes())
         for path in sorted((SOURCE / "build").iterdir()):
             volume.put(f"data/mac/{path.name}", path.read_bytes())
-        for folder in ("brought.app", "hut.app", "shared"):
+        for folder in ("brought.app", "hut.app", "paper.app", "shared"):
             volume.mkdir(f"data/mac/{folder}")
             for path in sorted((programs / folder).rglob("*")):
                 place = f"data/mac/{path.relative_to(programs)}"

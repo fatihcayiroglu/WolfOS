@@ -18,6 +18,7 @@ from terminal_keys import finish
 
 END = 52
 HUT_END = 55
+PAPER_END = 56
 # What the title of the window with the keys is painted with.
 FRONT = "2f6db5"
 
@@ -150,6 +151,31 @@ def use_hut(window: Window) -> None:
     until("the fire", lambda: window.count(fire, "ff8000") > 7000)
     with window.changes("the time", (18, 172, 188, 196)):
         window.click(160, 184)
+    window.press("ret")
+
+
+@use(380, 220, "Untitled 2", PAPER_END)
+def use_paper(window: Window) -> None:
+    """What a person writes is saved in a file, and nothing of it is lost at the end."""
+    all_ = (0, 0, 380, 60)
+    until("the paper", lambda: window.colour(200, 100) == "ffffff")
+    with window.changes("what is written", all_):
+        window.write("wolf")
+    window.press("ctrl", "s")
+    time.sleep(1)
+    # The name that is there is chosen, so that another takes its place.
+    window.write("woods")
+    window.press("ret")
+    time.sleep(1)
+    with window.changes("more", all_):
+        window.write(" den")
+    # It asks at its end, and there is a way back.
+    window.press("alt", "f4")
+    time.sleep(1)
+    window.press("esc")
+    time.sleep(1)
+    window.press("alt", "f4")
+    time.sleep(1)
     window.press("ret")
 
 

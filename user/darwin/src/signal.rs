@@ -2,10 +2,12 @@
 
 use core::{
     arch::naked_asm,
+    fmt::Write,
     sync::atomic::{AtomicUsize, Ordering::*},
 };
 
 use crate::{
+    parts,
     raw::{get, put},
     sys::{fail, sys, told},
     thread,
@@ -126,6 +128,73 @@ extern "C" fn arrived(linux: i32, about: *const u8, context: *mut u64) {
     }
 }
 
+/// The faults of which it is told where they were, by Linux' numbers: of what was to be
+/// run, of memory, of numbers, and where nothing is.
+const FAULTS: [u32; 4] = [4, 7, 8, 11];
+/// A line of text that needs no memory of the program's: whose fault it was is not known.
+struct Line([u8; 200], usize);
+impl Write for Line {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        for byte in text.bytes().take(self.0.len() - self.1) {
+            self.0[self.1] = byte;
+            self.1 += 1;
+        }
+        Ok(())
+    }
+}
+fn say_where(what: &str, at: u64, more: core::fmt::Arguments) {
+    let mut line = Line([0; 200], 0);
+    let _ = match parts::at(at as usize) {
+        Some(part) => {
+            let name = part.path.rsplit(|&b| b == b'/').next().unwrap_or(b"").trim_ascii_end();
+            write!(line, "mac: {what} {} + {:#x}{more}", name.split(|&b| b == 0).next().and_then(|name| core::str::from_utf8(name).ok()).unwrap_or("?"), at - part.base as u64)
+        }
+        None => write!(line, "mac: {what} {at:#x}{more}"),
+    };
+    // The end of the line is always there.
+    line.1 = line.1.min(line.0.len() - 1);
+    line.0[line.1] = b'\n';
+    let _ = crate::sys::write(2, &line.0[..=line.1]);
+}
+/// A fault that nobody handles: say where it was and from where that was called. It then
+/// comes again, and ends the program.
+extern "C" fn fell(linux: i32, about: *const u8, context: *const u64) {
+    let code: i32 = get(about.wrapping_add(8).cast());
+    if code <= 0 {
+        // Somebody sent it: it is to end the program all the same.
+        let _ = sys!(200, sys!(186).unwrap_or(0), linux);
+        return;
+    }
+    let of = |n: usize| get(context.wrapping_add(PLACES[n]));
+    let (at, stack): (u64, u64) = (of(16), of(7));
+    say_where("fault in", at, format_args!(", at address {:#x}", get(about.wrapping_add(16).cast::<u64>())));
+    let mut frame: u64 = of(6);
+    let mut below = stack;
+    for _ in 0..12 {
+        // Each lies above the one before, and not far.
+        if !frame.is_multiple_of(8) || frame < below || frame - below > 1 << 20 {
+            break;
+        }
+        let from: u64 = get((frame as *const u64).wrapping_add(1));
+        if from == 0 {
+            break;
+        }
+        say_where(" called from", from, format_args!(""));
+        (below, frame) = (frame + 16, get(frame as *const u64));
+    }
+}
+fn watched() -> Own {
+    // Only once, with what is known of it.
+    Own { handler: fell as *const () as usize, flags: BACK | 4 | 0x8000_0000, back: come_back as *const () as usize, mask: 0 }
+}
+/// Faults are told of from now on.
+pub fn watch() {
+    let own = watched();
+    for linux in FAULTS {
+        let _ = sys!(13, linux, &raw const own, 0, 8);
+    }
+}
+
 pub extern "C" fn sigaction(number: i32, new: *const Action, old: *mut Action) -> i32 {
     let Some(linux) = to_linux(number).filter(|&n| n != 0) else { return fail(errno::EINVAL) as i32 };
     let place = &HANDLERS[number as usize];
@@ -137,12 +206,12 @@ pub extern "C" fn sigaction(number: i32, new: *const Action, old: *mut Action) -
         }
     } else {
         let action = get(new);
-        let own = Own {
+        let own = if action.handler == 0 && FAULTS.contains(&linux) { watched() } else { Own {
             handler: if action.handler < 2 { action.handler } else { arrived as *const () as usize },
             flags: FLAGS.iter().filter(|f| action.flags & f.0 != 0).fold(BACK | 4, |all, f| all | f.1),
             back: come_back as *const () as usize,
             mask: abi::set_to_linux(action.mask),
-        };
+        } };
         // It may come at once; the old one is to be called no longer then.
         place.store(action.handler, Relaxed);
         if let Err(errno) = sys!(13, linux, &raw const own, &raw mut before, 8) {
@@ -151,6 +220,9 @@ pub extern "C" fn sigaction(number: i32, new: *const Action, old: *mut Action) -
         }
     }
     if !old.is_null() {
+        if before.handler == fell as *const () as usize {
+            before = Own::default();
+        }
         let handler = if before.handler < 2 { before.handler } else { was };
         let flags = FLAGS.iter().filter(|f| before.flags & f.1 != 0).fold(0, |all, f| all | f.0);
         put(old, Action { handler, mask: abi::set_from_linux(before.mask), flags: if handler < 2 { flags } else { flags | INFO } });

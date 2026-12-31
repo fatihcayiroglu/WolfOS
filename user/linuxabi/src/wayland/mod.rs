@@ -751,7 +751,14 @@ impl<D: Desk> Server<D> {
         self.held = held;
         let number = keys::linux(key);
         if number == 0 || down == self.pressed.contains(&number) {
-            // Programs repeat what is held themselves.
+            // Programs repeat what is held themselves. One that went down in another
+            // window may still have been held until now.
+            let before = self.keys.down;
+            self.keys.hold(held);
+            if self.focus.is_some() && self.keys.down != before {
+                let boards = self.all(|object| matches!(object, Object::Keyboard));
+                self.tell_held(&boards);
+            }
             return;
         }
         if down && key == 0x29 && self.is_dragging() {

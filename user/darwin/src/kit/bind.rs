@@ -99,6 +99,21 @@ extern "C" fn end(object: Id, name: Sel) {
     }
     objc::plain_dealloc(object, name);
 }
+/// The names of what is bound, and of how.
+pub fn find_name(name: &str) -> Option<*const ()> {
+    let name = name.strip_prefix('_')?;
+    Some(crate::found::constant(&match name {
+        "NSObservedObjectKey" | "NSObservedKeyPathKey" | "NSOptionsKey" => name.strip_suffix("Key")?.into(),
+        _ => match name.strip_suffix("BindingOption") {
+            Some(name) => alloc::string::String::from(name),
+            None => {
+                let mut name = alloc::string::String::from(name.strip_prefix("NS")?.strip_suffix("Binding")?);
+                name.get_mut(..1)?.make_ascii_lowercase();
+                name
+            }
+        },
+    }))
+}
 extern "C" fn info(object: Id, _: Sel, what: Id) -> Id {
     let found = objc::get_bound(object, key(&text::shown(what)));
     if found.is_null() {

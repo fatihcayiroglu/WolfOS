@@ -1,9 +1,10 @@
-"""The nib files of `hut.app`, a test program for macOS whose windows are not made in
-its code (ADR-0581). They are archives as Interface Builder's compiler writes them;
+"""The nib files of `hut.app` and `paper.app`, test programs for macOS whose windows are
+not made in their code (ADR-0581, ADR-0582). They are archives as Interface Builder's compiler writes them;
 the names of what is in them are those that published programs' files have.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from plistlib import FMT_BINARY, UID, dumps
 
@@ -239,6 +240,30 @@ def shelf() -> bytes:
     return nib("Shelf", [whole], [outlet(OWNER, "view", whole), outlet(OWNER, "jars", text)], within=[box, text])
 
 
-def write(folder: Path) -> None:
-    for name, what in (("MainMenu", main_menu), ("Room", panel), ("Shelf", shelf)):
+def paper_menu() -> bytes:
+    """The menus of a program whose windows are of files: nobody is named who does it."""
+    keeper, nobody = Thing("NSCustomObject", NSClassName="Keeper"), Thing("NSCustomObject", NSClassName="FirstResponder")
+    told = {item(title, key): what for title, key, what in (
+        ("New", "n", "newDocument:"), ("Open…", "o", "openDocument:"), ("Close", "w", "performClose:"), ("Save", "s", "saveDocument:"), ("Save As…", "S", "saveDocumentAs:"),
+        ("Revert to Saved", "", "revertDocumentToSaved:"), ("Undo", "z", "undo:"), ("Redo", "Z", "redo:"), ("Cut", "x", "cut:"), ("Copy", "c", "copy:"), ("Paste", "v", "paste:"))}
+    files, edits = list(told)[:6], list(told)[6:]
+    clear, quit_ = item("Clear Menu"), item("Quit Paper", "q")
+    files.insert(2, item("Open Recent", NSSubmenu=menu("Open Recent", clear, NSName="_NSRecentDocumentsMenu")))
+    menus = menu("Main", item("Paper", NSSubmenu=menu("Paper", quit_, NSName="_NSAppleMenu")), item("File", NSSubmenu=menu("File", *files)), item("Edit", NSSubmenu=menu("Edit", *edits)), NSName="_NSMainMenu")
+    ties = [outlet(OWNER, "delegate", keeper), action(quit_, "terminate:", OWNER), action(clear, "clearRecentDocuments:", nobody), *(action(one, what, nobody) for one, what in told.items())]
+    return nib("NSApplication", [nobody, menus, keeper], ties, within=[quit_, clear, *told])
+
+
+def paper() -> bytes:
+    """The window of a document, which has it from its file."""
+    sheet = window("Window", (90, 200, 380, 220), [])
+    return nib("Paper", [sheet], [outlet(OWNER, "window", sheet), outlet(sheet, "delegate", OWNER)])
+
+
+HUT = {"MainMenu": main_menu, "Room": panel, "Shelf": shelf}
+PAPER = {"MainMenu": paper_menu, "Paper": paper}
+
+
+def write(folder: Path, all_: dict[str, Callable[[], bytes]]) -> None:
+    for name, what in all_.items():
         (folder / f"{name}.nib").write_bytes(what())

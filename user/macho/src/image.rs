@@ -126,6 +126,8 @@ pub struct Image {
     pub end: u64,
     /// `main`; 0 in a library.
     pub entry: u64,
+    /// That is not `main` but what calls it, as programs before macOS 10.8 have it.
+    pub starts_itself: bool,
     pub sections: Vec<Section>,
     /// They are known by their number in this list.
     pub libraries: Vec<Library>,
@@ -191,7 +193,7 @@ fn parse_one(file: &[u8], kinds: &[u32]) -> Result<Image, Wrong> {
     if count > COMMANDS {
         return Err(Wrong::Damaged);
     }
-    let mut image = Image { offset, length, segments: Vec::new(), begins: Vec::new(), base: 0, end: 0, entry: 0, sections: Vec::new(), libraries: Vec::new(), name: None, places: Vec::new(), fixes: Fixes::default() };
+    let mut image = Image { offset, length, segments: Vec::new(), begins: Vec::new(), base: 0, end: 0, entry: 0, starts_itself: false, sections: Vec::new(), libraries: Vec::new(), name: None, places: Vec::new(), fixes: Fixes::default() };
     let (mut at, mut entry) = (32, None);
     for _ in 0..count {
         let (command, size) = (word(at)?, word(at + 4)? as usize);
@@ -207,7 +209,11 @@ fn parse_one(file: &[u8], kinds: &[u32]) -> Result<Image, Wrong> {
         return Err(Wrong::Damaged);
     }
     // Where `main` is, is said as a place in the file.
-    if kind == PROGRAM {
+    if kind == PROGRAM && image.starts_itself {
+        if !image.segments.iter().any(|s| s.prot & 4 != 0 && (s.at..s.at + s.stored).contains(&image.entry)) {
+            return Err(Wrong::Damaged);
+        }
+    } else if kind == PROGRAM {
         let entry = entry.ok_or(Wrong::Kind)?;
         let holds = image.segments.iter().find(|s| s.prot & 4 != 0 && (s.offset..s.offset + s.stored).contains(&entry)).ok_or(Wrong::Damaged)?;
         image.entry = holds.at + (entry - holds.offset);
@@ -259,6 +265,8 @@ fn command_in(image: &mut Image, command: u32, body: &[u8], length: usize, entry
         }
         // Where it begins
         0x8000_0028 => *entry = Some(word64(body, 8)?),
+        // The registers it begins with, of which only the place counts
+        5 if word32(body, 8)? == 4 => (image.entry, image.starts_itself) = (word64(body, 144)?, true),
         // Libraries: needed; one that may be missing; passed on; needed late; one that needs this.
         0xc | 0x8000_0018 | 0x8000_001f | 0x20 | 0x8000_0023 => image.libraries.push(Library {
             name: text(body, word32(body, 8)? as usize)?.into(),
@@ -357,6 +365,28 @@ pub mod tests {
         assert_eq!(parse_library(&file), Err(Wrong::Kind));
         assert_eq!(image.sections, [Section { kind: Kind::ThreadNames, at: BASE + 4096, size: 24 }, Section { kind: Kind::ThreadZeros, at: BASE + 8192, size: 16 }]);
         assert!(is_one(&file) && !is_one(b"\x7fELF") && !is_one(b""));
+    }
+
+    #[test]
+    fn an_old_program_starts_itself() {
+        let mut file = program(Some([b"", b"", b""]), b"", b"");
+        // Its registers come after all others, and what was there is nothing now.
+        let at = (32..1000).step_by(8).find(|&at| word32(&file, at) == Some(0x8000_0028)).unwrap();
+        file[at..at + 4].copy_from_slice(&0x1bu32.to_le_bytes());
+        let (count, size) = (word32(&file, 16).unwrap(), word32(&file, 20).unwrap());
+        let end = 32 + size as usize;
+        let mut old = Vec::new();
+        put(&mut old, &[5, 184, 4, 42]);
+        old.resize(184, 0);
+        old[144..152].copy_from_slice(&(BASE + 3000).to_le_bytes());
+        file[end..end + 184].copy_from_slice(&old);
+        file[16..20].copy_from_slice(&(count + 1).to_le_bytes());
+        file[20..24].copy_from_slice(&(size + 184).to_le_bytes());
+        let image = parse(&file).unwrap();
+        assert_eq!((image.entry, image.starts_itself), (BASE + 3000, true));
+        // Outside of what may run.
+        file[end + 144..end + 152].copy_from_slice(&(BASE + 5000).to_le_bytes());
+        assert_eq!(parse(&file), Err(Wrong::Damaged));
     }
 
     #[test]

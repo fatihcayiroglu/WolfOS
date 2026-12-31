@@ -55,6 +55,10 @@ impl Drop for Walk {
 #[derive(Default)]
 struct Places(RefCell<places::Places>);
 keeps!(Places);
+/// How often each of a counted set is in it.
+#[derive(Default)]
+struct Counts(RefCell<Vec<(usize, usize)>>);
+keeps!(Counts);
 
 pub const CLASSES: &[Own] = &[
     Own { name: "NSArray", parent: "NSObject", keeps: keeping::<List>(), does: does! {
@@ -65,20 +69,21 @@ pub const CLASSES: &[Own] = &[
         "enumerateObjectsUsingBlock:" each; "enumerateObjectsWithOptions:usingBlock:" each_as; "makeObjectsPerformSelector:" tell; "makeObjectsPerformSelector:withObject:" tell;
         "componentsJoinedByString:" joined; "sortedArrayUsingSelector:" sorted; "sortedArrayUsingComparator:" sorted_by; "sortedArrayUsingDescriptors:" sorted_so; "sortedArrayUsingFunction:context:" sorted_with;
         "subarrayWithRange:" within; "valueForKey:" values; "indexOfObjectPassingTest:" index_passing; "objectsAtIndexes:" at_places; "getObjects:range:" give;
+        "initWithArray:copyItems:" init_copies;
     }, class_does: does! {
         "array" new; "arrayWithObject:" new_one; "arrayWithObjects:" new_these; "arrayWithObjects:count:" new_items; "arrayWithArray:" new_list;
     } },
     Own { name: "NSMutableArray", parent: "NSArray", keeps: None, does: does! {
         "initWithCapacity:" text::init; "addObject:" add; "insertObject:atIndex:" insert; "removeObjectAtIndex:" remove_at; "removeObject:" remove; "removeObjectIdenticalTo:" remove_same;
         "removeLastObject" remove_last; "removeAllObjects" remove_all; "replaceObjectAtIndex:withObject:" replace; "setObject:atIndexedSubscript:" set_at; "addObjectsFromArray:" add_all;
-        "exchangeObjectAtIndex:withObjectAtIndex:" exchange; "removeObjectsInRange:" remove_range; "setArray:" set_list; "sortUsingSelector:" sort; "sortUsingComparator:" sort_by; "sortUsingDescriptors:" sort_so;
+        "exchangeObjectAtIndex:withObjectAtIndex:" exchange; "removeObjectsInRange:" remove_range; "setArray:" set_list; "setObject:atIndex:" set_at; "sortUsingSelector:" sort; "sortUsingComparator:" sort_by; "sortUsingDescriptors:" sort_so;
         "sortUsingFunction:context:" sort_with; "removeObjectsInArray:" remove_these; "removeObjectsAtIndexes:" remove_places;
     }, class_does: does! { "arrayWithCapacity:" new; } },
     Own { name: "NSSet", parent: "NSObject", keeps: keeping::<List>(), does: does! {
         "count" count; "containsObject:" contains; "member:" member; "anyObject" first; "allObjects" all; "initWithObjects:count:" set_init_items; "initWithArray:" set_init_list;
         "initWithSet:" set_init_list; "initWithObjects:" set_init_these; "isEqual:" set_equal; "isEqualToSet:" set_equal; "hash" count; "copyWithZone:" copy; "mutableCopyWithZone:" set_mutable_copy;
         "description" set_description; "countByEnumeratingWithState:objects:count:" go_through; "objectEnumerator" walk; "enumerateObjectsUsingBlock:" set_each;
-        "makeObjectsPerformSelector:" tell; "makeObjectsPerformSelector:withObject:" tell; "isSubsetOfSet:" is_part; "intersectsSet:" meets;
+        "makeObjectsPerformSelector:" tell; "makeObjectsPerformSelector:withObject:" tell; "isSubsetOfSet:" is_part; "setByAddingObject:" set_with; "setByAddingObjectsFromSet:" set_with_all; "setByAddingObjectsFromArray:" set_with_all; "objectsPassingTest:" set_passing; "intersectsSet:" meets;
     }, class_does: does! {
         "set" new; "setWithObject:" new_one; "setWithObjects:" set_these; "setWithObjects:count:" set_items; "setWithArray:" set_list_new; "setWithSet:" set_list_new;
     } },
@@ -86,6 +91,10 @@ pub const CLASSES: &[Own] = &[
         "initWithCapacity:" text::init; "addObject:" set_add; "removeObject:" remove; "removeAllObjects" remove_all; "addObjectsFromArray:" set_add_all; "unionSet:" set_add_all;
         "minusSet:" remove_these; "intersectSet:" set_keep;
     }, class_does: does! { "setWithCapacity:" new; } },
+    Own { name: "NSCountedSet", parent: "NSMutableSet", keeps: keeping::<Counts>(), does: does! {
+        "addObject:" counted_add; "removeObject:" counted_remove; "removeAllObjects" counted_remove_all; "countForObject:" counted; "addObjectsFromArray:" counted_add_all; "unionSet:" counted_add_all;
+        "initWithArray:" counted_init; "initWithSet:" counted_init;
+    }, class_does: &[] },
     Own { name: "NSEnumerator", parent: "NSObject", keeps: keeping::<Walk>(), does: does! { "nextObject" next; "allObjects" rest; "countByEnumeratingWithState:objects:count:" walk_through; }, class_does: &[] },
     Own { name: "NSData", parent: "NSObject", keeps: keeping::<Bytes>(), does: does! {
         "length" bytes_count; "bytes" bytes_at; "initWithBytes:length:" bytes_init; "initWithBytesNoCopy:length:" bytes_init_taken; "initWithBytesNoCopy:length:freeWhenDone:" bytes_init_maybe;
@@ -95,15 +104,16 @@ pub const CLASSES: &[Own] = &[
     }, class_does: does! { "data" new; "dataWithBytes:length:" bytes_new; "dataWithData:" bytes_new_data; "dataWithBytesNoCopy:length:" bytes_new_taken; "dataWithContentsOfFile:" bytes_new_file; } },
     Own { name: "NSMutableData", parent: "NSData", keeps: None, does: does! {
         "initWithCapacity:" text::init; "initWithLength:" bytes_init_zeros; "mutableBytes" bytes_at; "appendBytes:length:" bytes_add; "appendData:" bytes_add_data; "setLength:" bytes_set_count;
-        "setData:" bytes_set_data; "increaseLengthBy:" bytes_more; "replaceBytesInRange:withBytes:" bytes_replace;
+        "setData:" bytes_set_data; "increaseLengthBy:" bytes_more; "replaceBytesInRange:withBytes:" bytes_replace; "replaceBytesInRange:withBytes:length:" bytes_replace_with; "resetBytesInRange:" bytes_clear;
     }, class_does: does! { "dataWithCapacity:" new; "dataWithLength:" bytes_new_zeros; } },
     Own { name: "NSIndexSet", parent: "NSObject", keeps: keeping::<Places>(), does: does! {
         "count" places_count; "firstIndex" places_first; "lastIndex" places_last; "containsIndex:" places_has; "initWithIndex:" places_init; "initWithIndexesInRange:" places_init_range;
         "indexGreaterThanIndex:" places_after; "indexGreaterThanOrEqualToIndex:" places_from; "indexLessThanIndex:" places_before; "initWithIndexSet:" places_init_set;
-        "copyWithZone:" places_copy; "mutableCopyWithZone:" places_mutable_copy; "enumerateIndexesUsingBlock:" places_each; "isEqual:" places_equal;
+        "copyWithZone:" places_copy; "mutableCopyWithZone:" places_mutable_copy; "enumerateIndexesUsingBlock:" places_each; "enumerateRangesUsingBlock:" places_each_range; "countOfIndexesInRange:" places_count_in; "getIndexes:maxCount:inIndexRange:" places_give;
+        "containsIndexes:" places_have; "containsIndexesInRange:" places_have_range; "intersectsIndexesInRange:" places_meet; "indexLessThanOrEqualToIndex:" places_up_to; "isEqual:" places_equal;
     }, class_does: does! { "indexSet" new; "indexSetWithIndex:" places_new; "indexSetWithIndexesInRange:" places_new_range; } },
     Own { name: "NSMutableIndexSet", parent: "NSIndexSet", keeps: None, does: does! {
-        "addIndex:" places_add; "removeIndex:" places_remove; "removeAllIndexes" places_clear; "addIndexesInRange:" places_add_range; "addIndexes:" places_add_set; "removeIndexesInRange:" places_remove_range;
+        "addIndex:" places_add; "removeIndex:" places_remove; "removeAllIndexes" places_clear; "addIndexesInRange:" places_add_range; "addIndexes:" places_add_set; "removeIndexesInRange:" places_remove_range; "removeIndexes:" places_remove_set; "shiftIndexesStartingAtIndex:by:" places_shift;
     }, class_does: &[] },
 ];
 
@@ -216,6 +226,9 @@ extern "C" fn last(object: Id, _: Sel) -> Id {
     kept::<List>(object).items.borrow().last().copied().unwrap_or(null_mut())
 }
 fn place(object: Id, item: Id) -> Option<usize> {
+    if kept::<List>(object).plain.get() {
+        return items(object).into_iter().position(|one| one == item);
+    }
     if item.is_null() {
         return None;
     }
@@ -623,6 +636,80 @@ extern "C" fn set_keep(object: Id, name: Sel, other: Id) {
     }
 }
 
+extern "C" fn set_with(object: Id, _: Sel, item: Id) -> Id {
+    let mut all = items(object);
+    all.push(item);
+    objc::autorelease(filled("NSSet", &single(all)))
+}
+extern "C" fn set_with_all(object: Id, _: Sel, other: Id) -> Id {
+    let mut all = items(object);
+    all.extend(items(other));
+    objc::autorelease(filled("NSSet", &single(all)))
+}
+extern "C" fn set_passing(object: Id, _: Sel, test: Id) -> Id {
+    let mut stop = false;
+    let mut found = Vec::new();
+    for item in items(object) {
+        if block::call_two(test, item as usize, &raw mut stop as usize) & 0xff != 0 {
+            found.push(item);
+        }
+        if stop {
+            break;
+        }
+    }
+    objc::autorelease(filled("NSSet", &found))
+}
+fn count_of(object: Id, item: Id) -> Option<usize> {
+    kept::<Counts>(object).0.borrow().iter().position(|one| alike(one.0 as Id, item))
+}
+extern "C" fn counted(object: Id, _: Sel, item: Id) -> usize {
+    count_of(object, item).map_or(0, |at| kept::<Counts>(object).0.borrow()[at].1)
+}
+extern "C" fn counted_add(object: Id, name: Sel, item: Id) {
+    match count_of(object, item) {
+        Some(at) => kept::<Counts>(object).0.borrow_mut()[at].1 += 1,
+        None => {
+            set_add(object, name, item);
+            kept::<Counts>(object).0.borrow_mut().push((item as usize, 1));
+        }
+    }
+}
+extern "C" fn counted_remove(object: Id, name: Sel, item: Id) {
+    let Some(at) = count_of(object, item) else { return };
+    let left = {
+        let mut all = kept::<Counts>(object).0.borrow_mut();
+        all[at].1 -= 1;
+        all[at].1
+    };
+    if left == 0 {
+        kept::<Counts>(object).0.borrow_mut().swap_remove(at);
+        remove(object, name, item);
+    }
+}
+extern "C" fn counted_remove_all(object: Id, name: Sel) {
+    kept::<Counts>(object).0.take();
+    remove_all(object, name);
+}
+extern "C" fn counted_add_all(object: Id, name: Sel, other: Id) {
+    for item in items(other) {
+        counted_add(object, name, item);
+    }
+}
+extern "C" fn counted_init(object: Id, name: Sel, other: Id) -> Id {
+    counted_add_all(object, name, other);
+    object
+}
+extern "C" fn init_copies(object: Id, _: Sel, other: Id, copies: bool) -> Id {
+    let all = items(other);
+    if copies {
+        let all: Vec<Id> = all.into_iter().map(|one| objc::autorelease(send!(one, "copy"))).collect();
+        fill(object, &all);
+    } else {
+        fill(object, &all);
+    }
+    object
+}
+
 // Bytes.
 
 pub fn data(bytes: Vec<u8>) -> Id {
@@ -755,12 +842,21 @@ extern "C" fn bytes_more(object: Id, name: Sel, by: usize) {
 extern "C" fn bytes_set_data(object: Id, _: Sel, other: Id) {
     set_bytes(object, bytes_of(other));
 }
-extern "C" fn bytes_replace(object: Id, _: Sel, range: Range, from: *const u8) {
-    let new = raw::bytes(from, range.count).to_vec();
-    let mut bytes = kept::<Bytes>(object).0.borrow_mut();
-    let count = bytes.len().max(range.end());
-    bytes.resize(count, 0);
-    bytes[range.all()].copy_from_slice(&new);
+extern "C" fn bytes_replace(object: Id, name: Sel, range: Range, from: *const u8) {
+    bytes_replace_with(object, name, range, from, range.count);
+}
+extern "C" fn bytes_replace_with(object: Id, name: Sel, range: Range, from: *const u8, count: usize) {
+    let new = if from.is_null() { Vec::new() } else { raw::bytes(from, count).to_vec() };
+    let there = bytes_count(object, name);
+    if range.at > there {
+        out_of_bounds(object, name, range.at, there);
+    }
+    // It may go on behind what is there.
+    kept::<Bytes>(object).0.borrow_mut().splice(range.at..range.end().min(there), new);
+}
+extern "C" fn bytes_clear(object: Id, name: Sel, range: Range) {
+    let zeros = alloc::vec![0; range.count];
+    bytes_replace(object, name, range, zeros.as_ptr());
 }
 
 // Files.
@@ -877,6 +973,74 @@ extern "C" fn places_remove(object: Id, _: Sel, at: usize) {
 extern "C" fn places_remove_range(object: Id, _: Sel, range: Range) {
     kept::<Places>(object).0.borrow_mut().remove(range.all());
 }
+extern "C" fn places_remove_set(object: Id, _: Sel, other: Id) {
+    for range in places_of(other).ranges() {
+        kept::<Places>(object).0.borrow_mut().remove(range.clone());
+    }
+}
+extern "C" fn places_shift(object: Id, _: Sel, from: usize, by: isize) {
+    let old = places_of(object);
+    let mut new = places::Places::default();
+    for range in old.ranges() {
+        // What is before stays, and what is moved over goes.
+        if range.start < from {
+            let end = range.end.min(from).min(if by < 0 { from.saturating_add_signed(by) } else { from });
+            if range.start < end {
+                new.add(range.start..end);
+            }
+        }
+        if range.end > from {
+            let (start, end) = (range.start.max(from), range.end);
+            new.add(start.saturating_add_signed(by)..end.saturating_add_signed(by));
+        }
+    }
+    *kept::<Places>(object).0.borrow_mut() = new;
+}
+/// Those of its ranges that are in this one, as far as they are.
+fn places_in(object: Id, range: Range) -> Vec<core::ops::Range<usize>> {
+    places_of(object).ranges().iter().map(|one| one.start.max(range.at)..one.end.min(range.end())).filter(|one| one.start < one.end).collect()
+}
+extern "C" fn places_each_range(object: Id, _: Sel, what: Id) {
+    let mut stop = false;
+    for range in places_of(object).ranges() {
+        block::call_three(what, range.start, range.len(), &raw mut stop as usize);
+        if stop {
+            break;
+        }
+    }
+}
+extern "C" fn places_count_in(object: Id, _: Sel, range: Range) -> usize {
+    places_in(object, range).iter().map(ExactSizeIterator::len).sum()
+}
+extern "C" fn places_have_range(object: Id, name: Sel, range: Range) -> bool {
+    places_count_in(object, name, range) == range.count
+}
+extern "C" fn places_have(object: Id, name: Sel, other: Id) -> bool {
+    places_of(other).ranges().iter().all(|one| places_have_range(object, name, Range { at: one.start, count: one.len() }))
+}
+extern "C" fn places_meet(object: Id, _: Sel, range: Range) -> bool {
+    !places_in(object, range).is_empty()
+}
+extern "C" fn places_up_to(object: Id, _: Sel, at: usize) -> usize {
+    or_none(kept::<Places>(object).0.borrow().before(at.saturating_add(1)))
+}
+/// The next few of a range, which then begins behind them.
+extern "C" fn places_give(object: Id, _: Sel, to: *mut usize, most: usize, range: *mut Range) -> usize {
+    let all = Range { at: 0, count: usize::MAX };
+    let within = if range.is_null() { all } else { get(range) };
+    let mut count = 0;
+    let mut last = None;
+    for at in places_in(object, within).into_iter().flatten().take(most) {
+        put(to.wrapping_add(count), at);
+        count += 1;
+        last = Some(at);
+    }
+    if !range.is_null() {
+        let from = last.map_or(within.end(), |last| last + 1);
+        put(range, Range { at: from, count: within.end() - from });
+    }
+    count
+}
 extern "C" fn places_clear(object: Id, _: Sel) {
     kept::<Places>(object).0.take();
 }
@@ -910,6 +1074,116 @@ extern "C" fn cf_add(object: Id, item: Id) {
     }
     kept.items.borrow_mut().push(item);
     touch(kept);
+}
+/// `CFArrayAppendArray`: a part of another.
+extern "C" fn cf_add_all(object: Id, other: Id, range: Range) {
+    for item in part(other, core::ptr::null(), range) {
+        cf_add(object, item);
+    }
+}
+extern "C" fn cf_replace(object: Id, range: Range, at: *const Id, count: isize) {
+    let kept = kept::<List>(object);
+    let there = kept.items.borrow().len();
+    if range.end() > there {
+        out_of_bounds(object, core::ptr::null(), range.end(), there);
+    }
+    let new = words_at(at, count.max(0) as usize);
+    if !kept.plain.get() {
+        for &item in &new {
+            objc::retain(item);
+        }
+    }
+    let old: Vec<Id> = kept.items.borrow_mut().splice(range.all(), new).collect();
+    touch(kept);
+    if !kept.plain.get() {
+        for item in old {
+            objc::release(item);
+        }
+    }
+}
+extern "C" fn cf_insert(object: Id, at: isize, item: Id) {
+    cf_replace(object, Range { at: at as usize, count: 0 }, &raw const item, 1);
+}
+extern "C" fn cf_set(object: Id, at: isize, item: Id) {
+    let at = at as usize;
+    let is_new = at == kept::<List>(object).items.borrow().len();
+    cf_replace(object, Range { at, count: usize::from(!is_new) }, &raw const item, 1);
+}
+extern "C" fn cf_give(object: Id, range: Range, to: *mut Id) {
+    for (n, item) in part(object, core::ptr::null(), range).into_iter().enumerate() {
+        put(to.wrapping_add(n), item);
+    }
+}
+type Order = extern "C" fn(Id, Id, *mut u8) -> isize;
+/// Where a value is in a sorted part, or would be.
+extern "C" fn cf_search(object: Id, range: Range, item: Id, order: Order, with: *mut u8) -> isize {
+    let all = part(object, core::ptr::null(), range);
+    (range.at + all.partition_point(|&one| order(one, item, with) < 0)) as isize
+}
+extern "C" fn cf_sort(object: Id, range: Range, order: Order, with: *mut u8) {
+    let mut all = part(object, core::ptr::null(), range);
+    all.sort_by(|&a, &b| order(a, b, with).cmp(&0));
+    let kept = kept::<List>(object);
+    kept.items.borrow_mut()[range.all()].copy_from_slice(&all);
+    touch(kept);
+}
+extern "C" fn cf_index_of(object: Id, range: Range, item: Id) -> isize {
+    let is_plain = kept::<List>(object).plain.get();
+    part(object, core::ptr::null(), range).into_iter().position(|one| one == item || !is_plain && alike(one, item)).map_or(-1, |at| (range.at + at) as isize)
+}
+extern "C" fn cf_has(object: Id, range: Range, item: Id) -> bool {
+    cf_index_of(object, range, item) >= 0
+}
+
+/// `kCFTypeSetCallBacks`.
+static SET_OF_OBJECTS: [usize; 7] = [0; 7];
+extern "C" fn cf_set_new(_: Id, _: isize, how: *const usize) -> Id {
+    let new = objc::create(objc::class("NSMutableSet"), 0);
+    kept::<List>(new).plain.set(how != SET_OF_OBJECTS.as_ptr());
+    new
+}
+extern "C" fn cf_set_make(all: Id, at: *const Id, count: isize, how: *const usize) -> Id {
+    let new = cf_set_new(all, count, how);
+    for item in words_at(at, count.max(0) as usize) {
+        cf_set_add(new, item);
+    }
+    new
+}
+extern "C" fn cf_set_add(object: Id, item: Id) {
+    if place(object, item).is_none() {
+        cf_add(object, item);
+    }
+}
+extern "C" fn cf_set_put(object: Id, item: Id) {
+    match place(object, item) {
+        Some(at) => cf_set(object, at as isize, item),
+        None => cf_add(object, item),
+    }
+}
+extern "C" fn cf_set_remove(object: Id, item: Id) {
+    if let Some(at) = place(object, item) {
+        cf_replace(object, Range { at, count: 1 }, core::ptr::null(), 0);
+    }
+}
+extern "C" fn cf_set_remove_all(object: Id) {
+    let count = kept::<List>(object).items.borrow().len();
+    cf_replace(object, Range { at: 0, count }, core::ptr::null(), 0);
+}
+extern "C" fn cf_set_has(object: Id, item: Id) -> bool {
+    place(object, item).is_some()
+}
+extern "C" fn cf_set_get(object: Id, item: Id) -> Id {
+    place(object, item).map_or(null_mut(), |at| items(object)[at])
+}
+extern "C" fn cf_set_give(object: Id, to: *mut Id) {
+    for (n, item) in items(object).into_iter().enumerate() {
+        put(to.wrapping_add(n), item);
+    }
+}
+extern "C" fn cf_each(object: Id, does: extern "C" fn(Id, *mut u8), with: *mut u8) {
+    for item in items(object) {
+        does(item, with);
+    }
 }
 extern "C" fn cf_remove(object: Id, at: isize) {
     send!(object, "removeObjectAtIndex:", at as usize; ());
@@ -946,6 +1220,27 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_CFArrayCreateMutable" => cf_new as *const (),
         "_CFArrayCreateCopy" => cf_copy as *const (),
         "_CFArrayCreateMutableCopy" => cf_mutable_copy as *const (),
+        "_CFArrayAppendArray" => cf_add_all as *const (),
+        "_CFArrayReplaceValues" => cf_replace as *const (),
+        "_CFArrayInsertValueAtIndex" => cf_insert as *const (),
+        "_CFArraySetValueAtIndex" => cf_set as *const (),
+        "_CFArrayGetValues" => cf_give as *const (),
+        "_CFArrayBSearchValues" => cf_search as *const (),
+        "_CFArraySortValues" => cf_sort as *const (),
+        "_CFArrayGetFirstIndexOfValue" => cf_index_of as *const (),
+        "_CFArrayContainsValue" => cf_has as *const (),
+        "_kCFTypeSetCallBacks" | "_kCFCopyStringSetCallBacks" => SET_OF_OBJECTS.as_ptr().cast(),
+        "_CFSetCreate" => cf_set_make as *const (),
+        "_CFSetCreateMutable" => cf_set_new as *const (),
+        "_CFSetGetCount" => cf_count as *const (),
+        "_CFSetAddValue" => cf_set_add as *const (),
+        "_CFSetSetValue" => cf_set_put as *const (),
+        "_CFSetRemoveValue" => cf_set_remove as *const (),
+        "_CFSetRemoveAllValues" => cf_set_remove_all as *const (),
+        "_CFSetContainsValue" => cf_set_has as *const (),
+        "_CFSetGetValue" => cf_set_get as *const (),
+        "_CFSetGetValues" => cf_set_give as *const (),
+        "_CFSetApplyFunction" => cf_each as *const (),
         "_CFArrayGetCount" => cf_count as *const (),
         "_CFArrayGetValueAtIndex" => cf_at as *const (),
         "_CFArrayAppendValue" => cf_add as *const (),

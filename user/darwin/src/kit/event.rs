@@ -72,13 +72,13 @@ pub const ALL: usize = SHIFT | CONTROL | OPTION | COMMAND;
 
 pub const CLASSES: &[Own] = &[Own { name: "NSEvent", parent: "NSObject", keeps: keeping::<Event>(), does: does! {
     "type" kind; "locationInWindow" place; "modifierFlags" flags; "timestamp" time; "window" its_window; "windowNumber" number; "keyCode" key; "characters" characters; "charactersIgnoringModifiers" plain;
-    "clickCount" clicks; "buttonNumber" button; "deltaX" across; "deltaY" down; "deltaZ" none; "scrollingDeltaX" across; "scrollingDeltaY" down; "hasPreciseScrollingDeltas" no; "isARepeat" again; "subtype" sub;
+    "clickCount" clicks; "buttonNumber" button; "deltaX" across; "deltaY" down; "deltaZ" none; "deviceDeltaX" across; "deviceDeltaY" down; "deviceDeltaZ" none; "scrollingDeltaX" across; "scrollingDeltaY" down; "hasPreciseScrollingDeltas" no; "isARepeat" again; "subtype" sub;
     "data1" data1; "data2" data2; "copyWithZone:" found::copy_is_itself; "userData" found::none; "trackingArea" area; "pressure" full; "phase" zero; "momentumPhase" zero; "isDirectionInvertedFromDevice" no;
     "eventNumber" zero; "context" found::none;
 }, class_does: does! {
     "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:" other; "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:" new_key;
     "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:" new_mouse; "pressedMouseButtons" pressed; "modifierFlags" held_now; "mouseLocation" mouse;
-    "doubleClickInterval" twice; "keyRepeatDelay" twice;
+    "doubleClickInterval" twice; "startPeriodicEventsAfterDelay:withPeriod:" super::app::begin_ticks; "stopPeriodicEvents" super::app::end_ticks; "keyRepeatDelay" twice;
 } }];
 
 pub fn event(object: Id) -> &'static Event {
