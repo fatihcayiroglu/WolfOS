@@ -535,10 +535,12 @@ jobs:
         run: make desktop-windows-smoke
       - name: Linux programs on the desktop, on one processor and on two, with the C library in them and beside them
         run: make desktop-linux-smoke
-      - name: GTK programs on the desktop, on one processor and on two, as Ubuntu published them; a text is typed and saved
+      - name: GTK programs on the desktop, on one processor and on two, as Ubuntu published them; a text is typed, dragged and saved
         run: make desktop-gtk-smoke
-      - name: Qt programs on the desktop, on one processor and on two, as Ubuntu published them; a text is typed and saved, a sum is found
+      - name: Qt programs on the desktop, on one processor and on two, as Ubuntu published them; a text is typed, dragged and saved, a sum is found
         run: make desktop-qt-smoke
+      - name: A GTK 4 program and Qt 6 programs on the desktop, on one processor and on two, as Ubuntu published them; a text is written and printed as PDF, and read
+        run: make desktop-gtk4-smoke desktop-qt6-smoke
       - name: Programs for macOS on the desktop, on one processor and on two; ripgrep, fd and jq as they were published
         run: make desktop-mac-smoke
       - name: Two clicks open programs for Linux, Windows and macOS, a macOS application's folder and a package (QEMU)
