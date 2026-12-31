@@ -148,6 +148,12 @@ pub struct Machine {
     pub iommu_detail: &'static str,
     /// What the person can do about it.
     pub iommu_advice: &'static str,
+    /// The commit this kernel was built from, or `unknown`.
+    pub build: &'static str,
+    /// `hpet`, or `none`: then the network stays off (ADR-0605).
+    pub clock: &'static str,
+    /// What the desktop does with disks: `live` writes none (ADR-0604).
+    pub disks: &'static str,
 }
 
 /// A reason as people write it; the serial log has `port_reset_timeout`.
@@ -905,6 +911,8 @@ fn hardware(facts: &Facts, reply: &mut Reply) {
     if !facts.machine.iommu_advice.is_empty() {
         reply.line(format_args!("  {}", facts.machine.iommu_advice));
     }
+    reply.line(format_args!("  clock: {}, disks: {}", unknown(facts.machine.clock), unknown(facts.machine.disks)));
+    reply.line(format_args!("  build: {}", unknown(facts.machine.build)));
 }
 
 fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
@@ -4883,7 +4891,7 @@ mod tests {
         let (text, ran, _) = run_on(&mut shell, &mut mem, "hw");
         assert_eq!(ran, Some("hw"));
         // Nothing known yet: every field still says so.
-        for line in ["  maker: unknown", "  firmware: unknown", "  hypervisor: unknown", "  keyboard: unknown, pointer: unknown", "  iommu: unknown (unknown)"] {
+        for line in ["  maker: unknown", "  firmware: unknown", "  hypervisor: unknown", "  keyboard: unknown, pointer: unknown", "  iommu: unknown (unknown)", "  clock: unknown, disks: unknown", "  build: unknown"] {
             assert!(text.contains(line), "{line}\n{text}");
         }
         let machine = Machine {
@@ -4895,6 +4903,9 @@ mod tests {
             iommu: "off_or_absent",
             iommu_detail: "no_table_cpu_capable",
             iommu_advice: "Devices are off: no VT-d; turn on 'VT-d' in the firmware setup if it has it",
+            build: "22a874444b14",
+            clock: "none",
+            disks: "live",
         };
         let reply = shell.input_on(b"hw\r", || Facts { machine, ..facts() }, &mut mem);
         let text = String::from_utf8(reply.as_bytes().to_vec()).unwrap();
@@ -4905,6 +4916,8 @@ mod tests {
             "  keyboard: none, pointer: none\r\n",
             "  iommu: off_or_absent (no_table_cpu_capable)\r\n",
             "  Devices are off: no VT-d; turn on 'VT-d' in the firmware setup if it has it\r\n",
+            "  clock: none, disks: live\r\n",
+            "  build: 22a874444b14\r\n",
         ] {
             assert!(text.contains(line), "{line}\n{text}");
         }

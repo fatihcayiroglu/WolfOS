@@ -26,6 +26,7 @@ use wolfos_model::ati_2d;
 use wolfos_model::display_features::{self, Features};
 use wolfos_model::display_scale::{self, EDID_BYTES};
 use wolfos_model::display_viewport::Area;
+use wolfos_model::pixel_order::Order;
 use crate::iommu_detect::TableAllocator;
 use crate::pci::{self, PciAddress};
 use crate::terminal_window::desk;
@@ -45,13 +46,15 @@ const DISPI: usize = 0x500;
 const SECOND_STARTS: (u32, u32) = (1280, 720);
 const COMMAND_MEMORY: u16 = 1 << 1;
 
-/// Pixels in memory: 32 bits each, `stride` of them from row to row.
+/// Pixels in memory: 32 bits each, `stride` of them from row to row, their
+/// colours in `order` (ADR-0606).
 #[derive(Clone, Copy)]
 pub struct Frame {
     pub pixels: *mut u32,
     pub stride: usize,
     pub width: u32,
     pub height: u32,
+    pub order: Order,
 }
 
 struct Registers(*mut u8);
@@ -208,10 +211,10 @@ impl Adapters {
     pub fn frame(&self, screen: usize) -> Option<Frame> {
         match &self.cards[screen] {
             // `shown` accepts no padding between rows.
-            Some(Card::Bochs(card)) => card.size.map(|(width, height)| Frame { pixels: card.pixels, stride: width as usize, width, height }),
+            Some(Card::Bochs(card)) => card.size.map(|(width, height)| Frame { pixels: card.pixels, stride: width as usize, width, height, order: Order::BlueFirst }),
             Some(Card::Ati(card)) => card.size.map(|(width, height)| {
                 let (pixels, stride) = card.target();
-                Frame { pixels, stride, width, height }
+                Frame { pixels, stride, width, height, order: Order::BlueFirst }
             }),
             None => (screen == 0).then_some(self.boot),
         }

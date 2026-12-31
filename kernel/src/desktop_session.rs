@@ -29,6 +29,7 @@ use wolfos_model::net_policy::Policy;
 use wolfos_model::net_service;
 use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{AUTO, Viewport};
+use wolfos_model::pixel_order::Order;
 use wolfos_model::process_calls;
 use wolfos_model::camera_service;
 use wolfos_model::clipboard;
@@ -87,6 +88,8 @@ impl Boot {
             stride: (self.pitch / 4) as usize,
             width: self.width as u32,
             height: self.height as u32,
+            // `desktop` refuses any other layout before it draws.
+            order: Order::of(self.shifts).unwrap_or(Order::BlueFirst),
         };
         Adapters::find(frame, self.millimetres, self.hhdm, self.entries)
     }
@@ -1823,7 +1826,16 @@ fn machine() -> crate::desktop_shell::Machine {
         firmware: if crate::start_medium::by_uefi() { "uefi" } else { "bios" },
         keyboard,
         pointer,
+        // The Makefile names the commit; a build outside it says so.
+        build: option_env!("WOLFOS_COMMIT").filter(|commit| !commit.is_empty()).unwrap_or("unknown"),
+        disks: if cfg!(feature = "live-usb") { "live" } else { "ram_or_legacy_ide" },
         ..Default::default()
+    };
+    // Only the protected desktop sets the clock up whatever the flavor.
+    #[cfg(protected_desktop)]
+    let machine = crate::desktop_shell::Machine {
+        clock: if crate::hpet_clock::counter().is_some() { "hpet" } else { "none" },
+        ..machine
     };
     #[cfg(protected_desktop)]
     if let Some((facts, status)) = crate::protected_devices::status() {
@@ -2958,10 +2970,12 @@ fn desktop(
     if Viewport::chosen(boot.width, boot.height, AUTO, None).is_none() {
         unavailable("unsupported_screen");
     }
-    // The composed pixels are 0xAARRGGBB, written as they are.
-    if boot.shifts != (16, 8, 0) {
+    // The composed pixels are 0xAARRGGBB, written as they are or with red
+    // and blue traded (ADR-0606).
+    let Some(order) = Order::of(boot.shifts) else {
         unavailable("pixel_format");
-    }
+    };
+    serial::write_fmt(format_args!("WOLFOS_DESKTOP_PIXELS order={}\n", order.name()));
     let span = boot.pitch.checked_mul(boot.height).and_then(|n| usize::try_from(n).ok());
     if boot.pitch % 4 != 0 || boot.pitch / 4 < boot.width || boot.framebuffer.is_null()
         || (boot.framebuffer as usize) % 4 != 0
@@ -3229,6 +3243,10 @@ fn session(
             if machine.iommu_detail.is_empty() { "unknown" } else { machine.iommu_detail },
             Quoted(named(boot.device.smbios.maker)),
             Quoted(named(boot.device.smbios.product)),
+        ));
+        let named = |text: &'static str| if text.is_empty() { "unknown" } else { text };
+        serial::write_fmt(format_args!(
+            "WOLFOS_BUILD commit={} clock={} disks={}\n", machine.build, named(machine.clock), machine.disks,
         ));
     }
     serial::write_fmt(format_args!(
