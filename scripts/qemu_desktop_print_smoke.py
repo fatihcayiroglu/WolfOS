@@ -5,7 +5,10 @@ The printer is a program on this machine that speaks the Internet Printing Proto
 keeps what it is given. `print` learns of it and prints a PDF, which has to come whole and
 with the person's wishes; it says so when the printer gives up, and when there is none.
 Then an editor for Linux, as Ubuntu published it, prints what was typed from GTK's own
-dialog, by CUPS's own library: that finds the same printer. No printer of paper was tried."""
+dialog, by CUPS's own library: that finds the same printer. Programs for Windows find it too,
+in 64 bits and in 32, and one that makes PDF files (ADR-0587): `prints.exe`, which is ours,
+checks what it is told and prints by GDI, and Notepad2, as it was published, prints from its
+own menu. No printer of paper was tried."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
@@ -99,7 +102,59 @@ def print_from_editor(desktop, printer: Printer, folder: Path) -> None:
     finish(desktop, at, "linux", pid, 0)
 
 
-def run(iso: Path, files: Path, cpus: int) -> str:
+def pictures(document: bytes) -> list[tuple[int, int, int, bytes]]:
+    """Of a PDF made of them: each one's width, height, bytes a pixel, and pixels."""
+    found = []
+    for head, kind in re.findall(rb"/Subtype/Image(.*?)/ColorSpace/Device(Gray|RGB)", document):
+        wide, high = (int(number) for number in re.findall(rb"\d+", head))
+        at = document.index(b"stream\n", document.index(head)) + 7
+        pixels = zlib.decompressobj().decompress(document[at:])
+        each = 1 if kind == b"Gray" else 3
+        if len(pixels) != wide * high * each:
+            raise ValueError(f"a picture of {wide} by {high} has {len(pixels)} bytes")
+        found.append((wide, high, each, pixels))
+        document = document[at:]
+    return found
+
+
+def windows(desktop, printer: Printer, folder: Path, name: str) -> None:
+    before = len(printer.jobs)
+    at = len(desktop.output)
+    finish(desktop, at, name, begin(desktop, f"run {name} prints{name[3:]}", name), 0)
+    # What it was let go of never came, or ended unfinished.
+    if len(printer.jobs) != before + 1:
+        raise ValueError(f"{name}: {len(printer.jobs) - before} jobs")
+    job = printer.jobs[-1]
+    wishes = {"copies": [3], "media": ["iso_a5_148x210mm"], "sides": ["one-sided"], "print-color-mode": ["monochrome"]}
+    if job.wishes != wishes or job.about["job-name"] != ["Mektup"]:
+        raise ValueError(f"{name}: wished {job.wishes} for {job.about}")
+    (wide, high, each, pixels), = pictures(job.document)
+    if (wide, high, each) != (1748, 2480, 1) or not 1000 < pixels.count(0) < 20000:
+        raise ValueError(f"{name}: a page of {wide} by {high}, {pixels.count(0)} dots of it black")
+
+    at = len(desktop.output)
+    pid = begin(desktop, f"run {name} notepad2{name[3:]}", name)
+    title(desktop, "Untitled - Notepad2", at)
+    person = Person(desktop, folder)
+    time.sleep(1)
+    person.write("kurt ulur")
+    person.press("ctrl", "p")
+    title(desktop, "Print", at)
+    time.sleep(1)
+    person.press("ret")
+    until("a job", lambda: len(printer.jobs) == before + 2 and printer.jobs[-1].state() == 9)
+    time.sleep(1)
+    person.press("alt", "f4")
+    title(desktop, "Notepad2", at)
+    time.sleep(1)
+    person.press("alt", "n")
+    finish(desktop, at, name, pid, 0)
+    (wide, high, _, pixels), = pictures(printer.jobs[-1].document)
+    if (wide, high) != (2480, 3508) or len(set(pixels)) < 3:
+        raise ValueError(f"{name}: Notepad2 printed {wide} by {high}")
+
+
+def run(iso: Path, files: Path, programs: Path, cpus: int) -> str:
     where = f"{cpus} processors"
     with tempfile.TemporaryDirectory(prefix="wolfos-print-") as tmp, Printer() as printer:
         image = Path(tmp) / "disk.img"
@@ -107,22 +162,28 @@ def run(iso: Path, files: Path, cpus: int) -> str:
             disk.truncate(96 << 20)
         volume = Volume(image, Path(tmp))
         volume.format()
-        for name in ("data", "data/linux"):
+        for name in ("data", "data/linux", "data/win"):
             volume.mkdir(name)
         volume.put("siir.pdf", DOCUMENT)
         volume.put("notes.txt", b"kurt\n")
         for path in sorted(files.rglob("*")):
             place = f"data/linux/{path.relative_to(files)}"
             volume.mkdir(place) if path.is_dir() else volume.put(place, path.read_bytes())
+        for place, short in ((programs, ""), (programs / "x86", "32")):
+            for name in ("prints", "notepad2"):
+                volume.put(f"data/win/{name}{short}.exe", (place / f"{name}.exe").read_bytes())
         desktop = Desktop(iso, Path(tmp), [*UNIT_DEVICE, *nvme(image), *NETWORK, "-smp", str(cpus), "-m", "1G"])
-        desktop.deadline = time.monotonic() + 150
+        desktop.deadline = time.monotonic() + 240
         try:
             desktop.enter("layout us", "WOLFOS_DESKTOP_LAYOUT name=us\r\n")
-            for n, name in enumerate(("print", "linux")):
+            for n, name in enumerate(("print", "linux", "win", "win32")):
                 desktop.enter(f"net app {name} allow", f"WOLFOS_NET_POLICY network=on apps={n + 1} ")
             print_files(desktop, printer)
             compile_settings(desktop, "run linux glib-compile-schemas /usr/share/glib-2.0/schemas", "linux")
             print_from_editor(desktop, printer, Path(tmp))
+            letter = printer.jobs[-1]
+            for name in ("win", "win32"):
+                windows(desktop, printer, Path(tmp), name)
             text = desktop.text()
             for bad in ("WOLFOS_APP_FAULT", "WOLFOS_APP_BAD_FRAME", "WOLFOS_EXCEPTION_UNEXPECTED", "WOLFOS_APP_LEAKED", "WOLFOS_DESKTOP_ERROR"):
                 if bad in text:
@@ -137,24 +198,31 @@ def run(iso: Path, files: Path, cpus: int) -> str:
             desktop.stop()
         if printer.wrong:
             raise ValueError(f"{where}: the printer did not understand: {printer.wrong}")
-        job = printer.jobs[-1]
+        job = letter
         if not job.document.startswith(b"%PDF-") or b"%%EOF" not in job.document[-10:]:
             raise ValueError(f"{where}: the editor printed {len(job.document)} bytes that begin with {job.document[:9]}")
         if missing := {ord(letter) for letter in TYPED if letter != " "} - letters(job.document):
             raise ValueError(f"{where}: the printed text lacks {''.join(map(chr, missing))}")
+        written = pictures(volume.get("data/win/kurt.pdf"))
+        if [page[:3] for page in written] != [(3508, 2480, 1), (3508, 2480, 3)]:
+            raise ValueError(f"{where}: a program for Windows wrote pages of {[page[:3] for page in written]}")
+        wide, _, each, pixels = written[1]
+        # Its red circle is 5 to 15 centimetres from the page's corner.
+        if [pixels[(y * wide + x) * each:][:3].hex() for x, y in ((1181, 1181), (600, 600))] != ["ff0000", "ffffff"]:
+            raise ValueError(f"{where}: the circle is not where it was drawn")
         wishes = {"copies": [2], "sides": ["one-sided"], "media": ["iso_a4_210x297mm"], "print-color-mode": ["color"]}
         if {name: job.wishes.get(name) for name in wishes} != wishes or "job-sheets" in job.wishes:
             raise ValueError(f"{where}: the editor wished {job.wishes}")
-    return f"PASS: {where}: a PDF and an editor's text are printed on a printer of the network, with the person's wishes"
+    return f"PASS: {where}: a PDF and an editor's text are printed on a printer of the network, with the person's wishes; so are pages of programs for Windows"
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        print(f"usage: {sys.argv[0]} ISO GTK_PROGRAMS", file=sys.stderr)
+    if len(sys.argv) != 4:
+        print(f"usage: {sys.argv[0]} ISO GTK_PROGRAMS WINDOWS_PROGRAMS", file=sys.stderr)
         return 2
     try:
         with ThreadPoolExecutor(2) as pool:
-            for line in pool.map(lambda cpus: run(Path(sys.argv[1]), Path(sys.argv[2]), cpus), (1, 2)):
+            for line in pool.map(lambda cpus: run(*map(Path, sys.argv[1:]), cpus), (1, 2)):
                 print(line, flush=True)
     except (ValueError, OSError, TimeoutError) as error:
         print(f"FAIL: {error}", file=sys.stderr)

@@ -12,12 +12,13 @@ use core::{
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
-use crate::{Long, Unread, WORD, Word, either};
+use crate::{Long, WORD, Word, either};
 use crate::font::{self, Look};
 use crate::global::Global;
 use crate::raw::{bytes, get, maybe, put, room};
 use crate::{memory, text};
 use wolfos_winpe::dib::{self, Layout};
+use wolfos_winpe::paper::Mode;
 use wolfos_winpe::glyph::{self, Outline};
 use wolfos_winpe::draw::{self, Brush, COPY_PATTERN, COPY_SOURCE, Painter, Picture, Pixels, Place, Point, Region};
 
@@ -149,6 +150,15 @@ enum Target {
     Memory,
     /// The picture of this outermost window.
     Window(Word),
+    /// The page a printer gets next: its bitmap is there while there is one.
+    Page,
+}
+/// What a printer's page is like.
+#[derive(Clone, Copy)]
+struct Sheet {
+    dpi: i32,
+    pixels: Point,
+    millimetres: Point,
 }
 /// How a program's numbers become pixels.
 #[derive(Clone, Copy)]
@@ -163,6 +173,8 @@ struct Map {
 pub struct Dc {
     target: Target,
     pub window: Word,
+    /// Of a printer, or like one.
+    sheet: Option<Sheet>,
     /// Where its (0, 0) is in the picture, and what may be drawn on there.
     origin: Point,
     visible: Region,
@@ -328,6 +340,10 @@ impl Gdi {
     }
     fn target_bounds(&self, dc: &Dc) -> Place {
         match dc.target {
+            Target::Page => {
+                let size = dc.sheet.map_or((1, 1), |sheet| sheet.pixels);
+                Place::new(0, 0, size.0, size.1)
+            }
             Target::Screen => Place::default(),
             Target::Window(window) => self.surfaces.get(&window).map_or(Place::default(), |s| s.picture.bounds()),
             Target::Memory => match self.objects.get(&dc.bitmap) {
@@ -369,7 +385,7 @@ fn paint_as(hdc: Word, code: Option<u8>, draws: impl FnOnce(&mut Painter<'_>, &D
             surface.changed = surface.changed.around(&area);
             true
         }
-        Target::Memory => {
+        Target::Memory | Target::Page => {
             let Some(Object::Bitmap(bitmap)) = gdi.objects.get_mut(&dc.bitmap) else { return dc.bitmap == STOCK_BITMAP };
             draws(&mut Painter { on: bitmap, clip: &clip, code }, &dc);
             true
@@ -408,13 +424,14 @@ impl Dc {
         Self {
             target,
             window: 0,
+            sheet: None,
             origin: (0, 0),
             visible: Region::none(),
             clip: None,
             pen: BLACK_PEN,
             brush: WHITE_BRUSH,
             font: SYSTEM_FONT,
-            bitmap: if target == Target::Memory { STOCK_BITMAP } else { 0 },
+            bitmap: if matches!(target, Target::Memory | Target::Page) { STOCK_BITMAP } else { 0 },
             palette: STOCK_PALETTE,
             text: 0,
             back: 0xff_ffff,
@@ -843,22 +860,53 @@ pub extern "win64" fn get_object_w(object: Word, size: i32, to: *mut u8) -> i32 
 
 pub extern "win64" fn compatible_dc(hdc: Word) -> Word {
     let mut gdi = GDI.get();
-    if hdc != 0 && gdi.dc(hdc).is_none() {
-        return 0;
+    let sheet = match gdi.dc(hdc) {
+        Some(dc) => dc.sheet,
+        None if hdc == 0 => None,
+        None => return 0,
+    };
+    gdi.add(Object::Dc(Box::new(Dc { sheet, ..Dc::new(Target::Memory) })))
+}
+/// The page as this mode has it.
+fn sheet_of(mode: &Mode) -> Sheet {
+    Sheet { dpi: mode.dpi.into(), pixels: mode.pixels(), millimetres: mode.millimetres() }
+}
+/// A printer's device context, without a page yet.
+pub fn paper_dc(mode: &Mode) -> Word {
+    let dc = Dc { sheet: Some(sheet_of(mode)), ..Dc::new(Target::Page) };
+    GDI.get().add(Object::Dc(Box::new(dc)))
+}
+/// Its next page is of another kind.
+pub fn set_paper(hdc: Word, mode: &Mode) -> bool {
+    change(hdc, false, |dc| {
+        dc.sheet = Some(sheet_of(mode));
+        true
+    })
+}
+/// A white page to draw on. False if there is no memory for it.
+pub fn begin_page(hdc: Word) -> bool {
+    drop(end_page(hdc));
+    let Some((wide, high)) = change(hdc, None, |dc| dc.sheet.map(|sheet| sheet.pixels)) else { return false };
+    let Some(mut picture) = Picture::new(wide, high) else { return false };
+    picture.pixels.fill(0xff_ffff);
+    let bitmap = new_bitmap(picture, false);
+    change(hdc, false, |dc| {
+        dc.bitmap = bitmap;
+        true
+    })
+}
+/// What was drawn on it.
+pub fn end_page(hdc: Word) -> Option<Picture> {
+    let mut gdi = GDI.get();
+    let dc = gdi.dc(hdc).filter(|dc| dc.target == Target::Page)?;
+    let bitmap = mem::replace(&mut dc.bitmap, STOCK_BITMAP);
+    match gdi.objects.remove(&bitmap)? {
+        Object::Bitmap(Bitmap { bits: Bits::Ours(picture), .. }) => Some(picture),
+        _ => None,
     }
-    gdi.add(Object::Dc(Box::new(Dc::new(Target::Memory))))
-}
-/// Only of the screen: WolfOS lets no program print.
-fn create_dc(driver: &str) -> Word {
-    if driver.eq_ignore_ascii_case("display") { window_dc(0, None) } else { 0 }
-}
-pub extern "win64" fn create_dc_a(driver: *const u8, _device: Word, _port: Word, _mode: Word) -> Word {
-    create_dc(&text::narrow(driver))
-}
-pub extern "win64" fn create_dc_w(driver: *const u16, _device: Word, _port: Word, _mode: Word) -> Word {
-    create_dc(&text::wide(driver))
 }
 pub extern "win64" fn delete_dc(hdc: Word) -> u32 {
+    crate::print::forget(hdc);
     end_dc(hdc).into()
 }
 pub extern "win64" fn save_dc(hdc: Word) -> i32 {
@@ -880,8 +928,19 @@ pub extern "win64" fn restore_dc(hdc: Word, to: i32) -> u32 {
     1
 }
 pub extern "win64" fn device_caps(hdc: Word, what: i32) -> i32 {
-    if GDI.get().dc(hdc).is_none() {
-        return 0;
+    let Some(sheet) = GDI.get().dc(hdc).map(|dc| dc.sheet) else { return 0 };
+    if let Some(sheet) = sheet {
+        // A raster printer, and its page with nothing it can't print on.
+        match what {
+            2 => return 2,
+            4 => return sheet.millimetres.0,
+            6 => return sheet.millimetres.1,
+            8 | 110 => return sheet.pixels.0,
+            10 | 111 => return sheet.pixels.1,
+            88 | 90 => return sheet.dpi,
+            112..=118 => return 0,
+            _ => {}
+        }
     }
     match what {
         // Version, a raster display, its size in millimetres and pixels.
@@ -983,8 +1042,9 @@ pub extern "win64" fn set_justification(hdc: Word, extra: i32, breaks: i32) -> u
 // How numbers become pixels.
 
 pub extern "win64" fn set_map_mode(hdc: Word, mode: u32) -> u32 {
+    let dpi = change(hdc, 96, |dc| dc.sheet.map_or(96, |sheet| sheet.dpi));
     // Ten thousandths of an inch, or thousandths of a millimetre, per pixel.
-    let inch = |per: i32| ((per, per), (96, -96));
+    let inch = |per: i32| ((per, per), (dpi, -dpi));
     let (window, view) = match mode {
         1 => ((1, 1), (1, 1)),
         2 => inch(254),
@@ -992,7 +1052,7 @@ pub extern "win64" fn set_map_mode(hdc: Word, mode: u32) -> u32 {
         4 => inch(100),
         5 => inch(1000),
         6 => inch(1440),
-        7 => ((2540, 2540), (96, 96)),
+        7 => ((2540, 2540), (dpi, dpi)),
         8 => ((1, 1), (1, 1)),
         _ => return 0,
     };
@@ -2141,7 +2201,7 @@ fn grab(hdc: Word, x: i32, y: i32, width: i32, height: i32) -> Option<(Picture, 
     match dc.target {
         Target::Screen => return None,
         Target::Window(window) => copy(&gdi.surfaces.get(&window)?.picture),
-        Target::Memory => match gdi.objects.get(&dc.bitmap) {
+        Target::Memory | Target::Page => match gdi.objects.get(&dc.bitmap) {
             Some(Object::Bitmap(bitmap)) => {
                 mono = bitmap.mono;
                 copy(bitmap);
@@ -2715,12 +2775,6 @@ pub extern "win64" fn charset_info(from: Word, to: *mut u32, by: u32) -> u32 {
     }
     1
 }
-/// Printing: WolfOS has no printer for programs. SP_ERROR.
-pub extern "win64" fn no_printer<const N: usize>(_: Unread<N>) -> i32 {
-    crate::thread::set_error(crate::files::error::NOT_SUPPORTED);
-    -1
-}
-
 /// What was drawn is shown at once.
 pub extern "win64" fn flush() -> u32 {
     crate::window::show();

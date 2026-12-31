@@ -644,7 +644,8 @@ desktop-drag-smoke: mac-programs
 desktop-print-smoke:
 	python3 scripts/linux_gtk_programs.py $(OUT)/gtk
 	$(MAKE) iso FLAVOR=normal
-	python3 scripts/qemu_desktop_print_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/gtk
+	python3 scripts/windows_programs.py $(OUT)/windows
+	python3 scripts/qemu_desktop_print_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/gtk $(OUT)/windows
 
 # Linux programs from Ubuntu's packages, which WolfLinux installs, and from an AppImage
 # (ADR-0570, ADR-0571).

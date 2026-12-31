@@ -3,7 +3,7 @@
 //!
 //! `message` reads and writes what is asked and answered, `http` what it comes in, `media`
 //! knows sheets, and `relay` stands between programs for Linux, which speak to CUPS, and the
-//! printers. Nothing here opens a file or a connection: who uses it does.
+//! printers. `pages` makes a PDF of pixels. Nothing here opens a file or a connection: who uses it does.
 #![no_std]
 
 extern crate alloc;
@@ -11,8 +11,10 @@ extern crate alloc;
 pub mod http;
 pub mod media;
 pub mod message;
+pub mod pages;
 pub mod ppd;
 pub mod printer;
 pub mod relay;
+mod squeeze;
 #[cfg(test)]
 mod tests;

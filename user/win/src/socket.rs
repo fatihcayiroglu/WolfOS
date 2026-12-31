@@ -106,7 +106,7 @@ impl Place {
 }
 
 /// One of WolfOS's handles; closed when it is let go.
-struct Line(u64);
+pub struct Line(u64);
 impl Drop for Line {
     fn drop(&mut self) {
         wolfos::call(sys::NET_CLOSE, self.0, 0, 0);
@@ -117,24 +117,24 @@ impl Line {
         let host = to.ip().to_canonical().to_string();
         Self::name(number, &host, to.port())
     }
-    fn name(number: u64, host: &str, port: u16) -> Result<Self, u32> {
+    pub fn name(number: u64, host: &str, port: u16) -> Result<Self, u32> {
         check(wolfos::call(number, host.as_ptr() as u64, host.len() as u64, port.into())).map(Self).map_err(wsa)
     }
     fn listen(kind: u64, port: u16) -> Result<Self, u32> {
         check(wolfos::call(sys::NET_LISTEN, kind, port.into(), 0)).map(Self).map_err(|why| if why == 16 { TAKEN } else { wsa(why) })
     }
     /// 0 on the way, 1 open, 2 the other side has sent everything.
-    fn state(&self) -> Result<u64, u64> {
+    pub fn state(&self) -> Result<u64, u64> {
         check(wolfos::call(sys::NET_STATUS, 1, self.0, 0))
     }
     fn end(&self, what: u64) -> Result<SocketAddr, u64> {
         let mut who = Place([0; 24]);
         check(wolfos::call(sys::NET_STATUS, what, self.0, who.0.as_mut_ptr() as u64)).map(|_| Place::read(&who.0))
     }
-    fn receive(&self, to: &mut [u8]) -> Result<usize, u64> {
+    pub fn receive(&self, to: &mut [u8]) -> Result<usize, u64> {
         check(wolfos::call(sys::NET_RECEIVE, self.0, to.as_mut_ptr() as u64, to.len() as u64)).map(|n| n as usize)
     }
-    fn send(&self, from: &[u8]) -> Result<usize, u64> {
+    pub fn send(&self, from: &[u8]) -> Result<usize, u64> {
         check(wolfos::call(sys::NET_SEND, self.0, from.as_ptr() as u64, from.len() as u64)).map(|n| n as usize)
     }
 }
@@ -591,7 +591,7 @@ static STARTED: Global<Started> = Global::new(Started { users: 0, asked: [false;
 
 /// Ask the person once, in the terminal the program was started from, and
 /// give them a minute. What they decided before holds without a question.
-fn permitted(serve: bool) -> Result<(), u32> {
+pub fn permitted(serve: bool) -> Result<(), u32> {
     let bit = if serve { wolfos::net::SERVE | wolfos::net::ALLOWED } else { wolfos::net::ALLOWED };
     let may = || (wolfos::net::status() & bit == bit).then_some(());
     if may().is_some() {

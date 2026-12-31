@@ -8,6 +8,7 @@ use crate::{
     media,
     message::{self, Attribute, Broken, Group, Message, Value},
     ppd,
+    pages::Pages,
     printer::{self, Errand, Known, Place, Step, World},
     relay::{Caller, Office},
 };
@@ -437,4 +438,96 @@ fn a_document_says_what_it_is() {
     }
     let about = printer::about(errand.answer().unwrap().unwrap()).unwrap().to_owned();
     assert!(printer::takes(&about, "Application/PDF") && !printer::takes(&about, "image/png"));
+}
+
+#[test]
+fn pages_of_pixels_become_a_document() {
+    let mut chance = Chance(5);
+    let (wide, high) = (1240, 1754);
+    let mut page = vec![0xff_ffffu32; wide * high];
+    for at in 0..page.len() {
+        if at / wide % 40 < 12 && chance.below(3) == 0 {
+            page[at] = 0;
+        }
+    }
+    let mut colours = page.clone();
+    (0..5000).for_each(|at| colours[at * 7] = chance.below(1 << 24) as u32);
+    let mut pages = Pages::default();
+    let mut document = pages.page((595, 842), &page, wide);
+    assert!(document.len() < wide * high / 4, "{}", document.len());
+    document.extend(pages.page((842, 595), &colours, wide));
+    // Longer than anything can be named from.
+    let noise: Vec<u32> = (0..70_000).map(|_| chance.below(1 << 24) as u32).collect();
+    document.extend(pages.page((100, 100), &noise, 350));
+    document.extend(pages.end());
+    assert_eq!(crate::printer::format_of(&document), Some("application/pdf"));
+    if let Some(path) = std::env::var_os("WOLFOS_PAGES_OUT") {
+        std::fs::write(path, &document).unwrap();
+    }
+
+    // Every object is where the table says.
+    let find = |what: &[u8], from: usize| document[from..].windows(what.len()).position(|part| part == what).map(|at| at + from).unwrap();
+    let number = |at: usize| document[at..].iter().take_while(|byte| byte.is_ascii_digit()).fold(0, |all, byte| all * 10 + usize::from(byte - b'0'));
+    let table = number(find(b"startxref\n", 0) + 10);
+    assert!(document[table..].starts_with(b"xref\n0 12\n"));
+    for object in 1..12 {
+        let place = number(table + 10 + 20 * object);
+        assert!(document[place..].starts_with(format!("{object} 0 obj\n").as_bytes()), "{object}");
+    }
+    // The pixels come out as they went in.
+    let mut from = 0;
+    for (pixels, each) in [(&page, 1), (&colours, 3), (&noise, 3)] {
+        let at = find(b"/FlateDecode/Length ", from);
+        let stream = find(b"stream\n", at) + 7;
+        let count = number(at + 20);
+        let bytes = inflated(&document[stream..stream + count]);
+        from = stream + count;
+        assert_eq!(bytes.len(), pixels.len() * each);
+        assert!(bytes.chunks(each).zip(pixels.iter()).all(|(bytes, pixel)| *bytes == pixel.to_be_bytes()[1..][..each]));
+    }
+}
+
+/// What zlib's fixed codes say, by the book.
+fn inflated(bytes: &[u8]) -> Vec<u8> {
+    assert_eq!((bytes[0] & 15, u16::from_be_bytes([bytes[0], bytes[1]]) % 31), (8, 0));
+    let mut at = 16;
+    let mut bit = || {
+        let bit = bytes[at / 8] >> (at % 8) & 1;
+        at += 1;
+        u32::from(bit)
+    };
+    assert_eq!([bit(), bit(), bit()], [1, 1, 0]);
+    let mut out = Vec::new();
+    loop {
+        let mut code = (0..7).fold(0, |code, _| code * 2 + bit());
+        let symbol = if code < 0x18 {
+            256 + code
+        } else {
+            code = code * 2 + bit();
+            match code {
+                0x30..=0xbf => code - 0x30,
+                0xc0..=0xc7 => 280 + code - 0xc0,
+                _ => 144 + code * 2 + bit() - 0x190,
+            }
+        };
+        let mut more = |count: u32| (0..count).fold(0, |all, n| all | bit() << n);
+        match symbol {
+            0..=255 => out.push(symbol as u8),
+            256 => break,
+            _ => {
+                let long = symbol - 257;
+                let count = match long {
+                    28 => 258,
+                    0..=7 => 3 + long,
+                    _ => 3 + ((4 + long % 4) << (long / 4 - 1)) + more(long / 4 - 1),
+                };
+                let far = (0..5).fold(0, |all, _| all * 2 + more(1));
+                let back = if far < 4 { 1 + far } else { 1 + ((2 + far % 2) << (far / 2 - 1)) + more(far / 2 - 1) };
+                (0..count).for_each(|_| out.push(out[out.len() - back as usize]));
+            }
+        }
+    }
+    let (a, b) = out.iter().fold((1u32, 0u32), |(a, b), &byte| ((a + u32::from(byte)) % 65521, (b + a + u32::from(byte)) % 65521));
+    assert_eq!(bytes[bytes.len() - 4..], (b << 16 | a).to_be_bytes());
+    out
 }

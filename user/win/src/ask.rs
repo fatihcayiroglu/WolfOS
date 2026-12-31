@@ -16,13 +16,16 @@ use crate::{common, shlwapi, things, user};
 use wolfos_winpe::path;
 
 static ERROR: Global<u32> = Global::new(0);
+pub fn set_error(why: u32) {
+    *ERROR.get() = why;
+}
 pub extern "win64" fn error() -> u32 {
     *ERROR.get()
 }
-fn units(text: &str) -> Vec<u16> {
+pub fn units(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
-fn text_of(window: Word, id: i32) -> String {
+pub fn text_of(window: Word, id: i32) -> String {
     let control = item(window, id);
     String::from_utf16_lossy(&window::with(control, |w| w.text.clone()).unwrap_or_default())
 }
@@ -30,9 +33,13 @@ fn set_text(window: Word, id: i32, text: &str) {
     let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
     send(item(window, id), wm::SETTEXT, 0, text.as_ptr() as Long);
 }
-fn add_line(combo: Word, text: &str) {
+pub fn add_line(combo: Word, text: &str) {
     let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
     send(combo, 0x143, 0, text.as_ptr() as Long);
+}
+
+pub fn checked(window: Word, id: i32) -> bool {
+    send(item(window, id), 0xf0, 0, 0) == 1
 }
 
 // Files.
@@ -290,6 +297,15 @@ fn run(owner: Word, title: &str, name: &str, files_: Files) -> Option<Files> {
 pub fn folder(owner: Word, title: &str, start: Option<&str>) -> Option<String> {
     let folder = start.filter(|p| files::info(p).is_ok_and(|i| i.folder)).map_or_else(files::current, String::from);
     run(owner, title, "", Files { folder, folders_only: true, ..Files::default() })?.chosen.pop()
+}
+
+/// Where to save what is printed into a file.
+pub fn pdf_name(title: &str) -> Option<String> {
+    let name: String = title.chars().map(|letter| if "\\/:*?\"<>|".contains(letter) { '-' } else { letter }).collect();
+    let kinds = vec![("PDF (*.pdf)".into(), "*.pdf".into())];
+    let files_ = Files { folder: files::current(), kinds, save: true, flags: 2, ending: "pdf".into(), ..Files::default() };
+    // A name that is there is asked about.
+    run(crate::message::focused(), "Save As PDF", &alloc::format!("{name}.pdf"), files_)?.chosen.pop()
 }
 
 /// OPENFILENAME in its two kinds, which only differ in the letters.
@@ -612,21 +628,4 @@ pub extern "win64" fn font_w(at: *mut u8) -> u32 {
     // CF_INITTOLOGFONTSTRUCT
     let old = (get(at.wrapping_add(either(36, 20)).cast::<u32>()) & 0x40 != 0 && !to.is_null()).then(|| get(to));
     ask_font(at, old).map(|(font, _)| maybe(to, font)).is_some().into()
-}
-
-// Printing, of which there is none.
-
-pub extern "win64" fn print(at: *const u8) -> u32 {
-    // PDERR_NODEFAULTPRN; PD_RETURNDEFAULT and PD_NOWARNING ask silently.
-    *ERROR.get() = 0x1008;
-    let flags = get(at.wrapping_add(either(40, 20)).cast::<u32>());
-    if flags & 0x480 == 0 {
-        message_box(get(at.wrapping_add(either(8, 4)).cast()), "WolfOS has no printer for programs.", "Print", 0x30);
-    }
-    0
-}
-pub extern "win64" fn page(at: *const u8) -> u32 {
-    *ERROR.get() = 0x1008;
-    message_box(get(at.wrapping_add(either(8, 4)).cast()), "WolfOS has no printer for programs.", "Page Setup", 0x30);
-    0
 }

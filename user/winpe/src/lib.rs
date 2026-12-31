@@ -15,6 +15,7 @@ pub mod glyph;
 pub mod ini;
 pub mod listing;
 pub mod pages;
+pub mod paper;
 pub mod path;
 pub mod pe;
 pub mod registry;
