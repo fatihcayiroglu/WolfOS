@@ -206,6 +206,24 @@ pub fn read_header(
     Ok(header)
 }
 
+/// What a partition is for, as WolfOS uses them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Start,
+    Files,
+    Other,
+}
+
+impl Part {
+    pub fn of(kind: &[u8; 16]) -> Self {
+        match *kind {
+            ESP_TYPE | BIOS_BOOT_TYPE => Self::Start,
+            DATA_TYPE => Self::Files,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// One used entry of a partition array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {

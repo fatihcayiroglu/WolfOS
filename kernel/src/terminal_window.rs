@@ -297,7 +297,8 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
     /// Draw what the painter's tile shows of the window it is at.
     #[cfg(any(test, wolfos_desktop))]
     pub fn paint(&self, theme: Theme, painter: &mut Painter<'_, '_>) {
-        self.paint_on((terminal_render::palette(theme)[0], theme), painter);
+        let own = terminal_render::palette(theme);
+        self.paint_on((own[0], theme, own), painter);
     }
 
     /// Draw it as a sheet (ADR-0620); without the fonts, as its cells.
@@ -323,7 +324,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
 
     /// The same with a colour for its black background.
     #[cfg(any(test, wolfos_desktop))]
-    fn paint_on(&self, ground: (u32, Theme), painter: &mut Painter<'_, '_>) {
+    fn paint_on(&self, ground: (u32, Theme, &[u32; 16]), painter: &mut Painter<'_, '_>) {
         let (x, y) = self.inset;
         if (x, y) != (0, 0) {
             let (w, h) = self.pixel_size();
@@ -1024,7 +1025,7 @@ pub mod desk {
     use super::wolf_settings::{self, Change, Guard, NetNow, Settings, Task};
     #[cfg(test)]
     use wolfos_model::habits::Habits;
-    use wolfos_model::habits::{KEYS, OPENS, Opener};
+    use wolfos_model::habits::{Shade, KEYS, OPENS, Opener};
     use wolfos_model::file_seal::Kind as Seals;
     use wolfos_model::net_policy::{self, Name, Policy};
     use wolfos_model::overview::{self, Grid};
@@ -3028,7 +3029,8 @@ pub mod desk {
             }
             if self.setup.ease.reader {
                 let mut line = Line::<40>::new();
-                line.say(b"Tab ", self.setup.words);
+                line.say(b"Tab", self.setup.words);
+                line.put(b" ");
                 line.number(self.tab as u64 + 1);
                 line.put(b"/");
                 line.number(self.tab_count as u64);
@@ -3144,11 +3146,6 @@ pub mod desk {
                     cross(painter, (x + each as i32 - 4 - close as i32, 4, close, high - 6), t.soft);
                 }
             }
-        }
-
-        /// The program WolfTerminal waits for, if any.
-        pub fn foreground(&self) -> Option<u64> {
-            self.shell.foreground()
         }
 
         /// Serve a call for WolfTerminal's keys of a program that `may` have
@@ -3551,6 +3548,10 @@ pub mod desk {
                 return self.show_settings();
             }
             self.lay_out()?;
+            if setup.habits.shade != before.habits.shade {
+                let (_, _, width, height) = self.desktop.bounds(TERMINAL_ID)?;
+                self.desktop.changed(TERMINAL_ID, Rect { x: 0, y: 0, width, height })?;
+            }
             let safe = Setup { scales: before.scales, letters: before.letters, typed: before.typed, ease: before.ease, device: before.device, apart: before.apart, keep: before.keep, quiet: before.quiet, power: before.power, lid: before.lid, bright: before.bright, words: before.words, exposed: before.exposed, vault: before.vault, patient: before.patient, off_bar: before.off_bar, known: before.known, habits: before.habits, ..setup } == before;
             if safe {
                 self.store_settings()?;
@@ -4228,7 +4229,7 @@ pub mod desk {
                     // The words offered are told apart by their strokes: they
                     // stay in their cells.
                     if self.on_sheet(id, (width, height), painter) {
-                        self.input.window.paint_on((style.tokens().surface, theme), painter);
+                        self.input.window.paint_on((style.tokens().surface, theme, super::terminal_render::palette(theme)), painter);
                     }
                 }
                 TASKBAR_ID => {
@@ -4317,6 +4318,11 @@ pub mod desk {
             sheet::line(self.status.terminal(), 1, (&mut left, right), high, (style, if plain { soft } else { ink }), STATUS_EM, painter);
         }
 
+        /// The colours of WolfTerminal.
+        fn shades(&self) -> &'static [u32; 16] {
+            super::terminal_render::shades(self.theme(), self.setup.habits.shade)
+        }
+
         /// Where in all its lines WolfTerminal is, at its right edge, while
         /// that is not the end.
         fn paint_place(&self, width: u32, height: u32, painter: &mut Painter<'_, '_>) {
@@ -4327,7 +4333,7 @@ pub mod desk {
             let whole = (all + rows) as u32;
             let long = (height * rows as u32 / whole).clamp(PLACE_LEAST, height);
             let top = (height - long) * (all - back) as u32 / all as u32;
-            let colours = super::terminal_render::palette(self.theme());
+            let colours = self.shades();
             painter.zoom(100);
             painter.fill((width - PLACE_WIDTH) as i32, 0, PLACE_WIDTH, height, colours[8]);
             painter.fill((width - PLACE_WIDTH) as i32, top as i32, PLACE_WIDTH, long, colours[15]);
@@ -4362,13 +4368,14 @@ pub mod desk {
             while !bar.wraps_next() {
                 bar.feed(b" ");
             }
-            let ground = super::terminal_render::palette(self.theme())[usize::from(super::terminal::DEFAULT_FG)];
+            let colours = self.shades();
+            let ground = colours[usize::from(super::terminal::DEFAULT_FG)];
             let top = if covered { 0 } else { ((rows - 1) as u32 * line + 2 * inset) as i32 };
             painter.zoom(100);
             painter.fill(0, top, width, line, ground);
             painter.enter_part(0, top, width, line);
             painter.zoom(self.term.zoom);
-            super::terminal_render::paint(&bar, None, (super::terminal_render::palette(self.theme())[0], self.theme()), super::TIGHT, painter);
+            super::terminal_render::paint(&bar, None, (colours[0], self.theme(), colours), super::TIGHT, painter);
         }
 
         /// Look for a word in WolfTerminal from now on, or for the next one.
@@ -4479,8 +4486,12 @@ pub mod desk {
             let (theme, style) = (self.theme(), self.style());
             // What is written in stands a little deeper than what is around.
             let ground = style.tokens().sunk;
+            let look = (ground, theme, super::terminal_render::palette(theme));
             match app {
                 TERMINAL_ID => {
+                    let colours = self.shades();
+                    let ground = if self.setup.habits.shade == Shade::Own { ground } else { colours[0] };
+                    let look = (ground, theme, colours);
                     if let Some(other) = self.beside().and_then(|n| self.tabs[n].as_ref()) {
                         let place = painter.place();
                         // The bigger part first: what is between them too.
@@ -4488,15 +4499,15 @@ pub mod desk {
                         painter.fill(x as i32, y as i32, width - 2 * x, height - 2 * y, ground);
                         let at = (x + other.term.grid().0.min(self.term.grid().0) as u32 * w + w / 2) as i32;
                         painter.fill(at, 0, 1, height, style.tokens().line);
-                        other.term.paint_on((ground, theme), painter);
+                        other.term.paint_on(look, painter);
                         painter.back_to(place);
-                        self.term.paint_on((ground, theme), painter);
+                        self.term.paint_on(look, painter);
                         painter.back_to(place);
                         // Which of them has the keyboard.
                         let (from, to) = if self.side(self.tab) == Side::Left { (0, at) } else { (at, width as i32) };
                         painter.fill(from, 0, (to - from) as u32, 2, style.accent());
                     } else {
-                        self.term.paint_on((ground, theme), painter);
+                        self.term.paint_on(look, painter);
                     }
                     self.paint_place(width, height, painter);
                     self.paint_finding(width, painter);
@@ -4514,11 +4525,11 @@ pub mod desk {
                     };
                     self.settings_window.paint_sheet(style, plan, &row, painter);
                 }
-                FILES_ID if self.files.viewed().is_some() => self.files_window.paint_on((ground, theme), painter),
+                FILES_ID if self.files.viewed().is_some() => self.files_window.paint_on(look, painter),
                 FILES_ID => {
                     self.paint_files(style, painter);
                 }
-                EDITOR_ID => self.editor_window.paint_on((ground, theme), painter),
+                EDITOR_ID => self.editor_window.paint_on(look, painter),
                 _ => {
                     if let (Ok(pixels), Ok(detail)) = (self.desktop.pixels(app), self.desktop.detail(app)) {
                         painter.image(width, height, detail, pixels);
@@ -5632,8 +5643,8 @@ pub mod desk {
                     self.store_settings()?;
                 }
                 Change::Do(task) => self.pending = self.run_task(task)?,
-                Change::Radio => {
-                    self.monitor_page = RADIO_PAGE;
+                change @ (Change::Radio | Change::Plugged) => {
+                    self.monitor_page = if change == Change::Radio { RADIO_PAGE } else { DEVICE_PAGE };
                     self.launch(MONITOR_ID)?;
                     self.show_monitor()?;
                 }
@@ -11391,6 +11402,8 @@ pub mod desk {
                 virtual_by: self.facts.machine.hypervisor,
                 on_disk: self.files.on_disk(),
                 room: self.files.summary().map(|(_, _, free)| (free * wolf_files::BLOCK as u64 / 1024, self.files.capacity_kib())),
+                disk: self.files.disk_kib(),
+                parts: if self.settings.about("Storage") { self.files.partitions() } else { [None; 2] },
                 battery: self.charge.map(|(percent, flow)| (percent, flow == Flow::Charging)),
                 no_sleep: self.facts.no_sleep,
                 // Only who looks at it has the disk asked.
@@ -15746,6 +15759,29 @@ pub mod desk {
         }
 
         #[test]
+        fn the_terminal_has_the_colours_that_were_chosen() {
+            use super::super::terminal_render::shades;
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let (x, y, w, h) = desk.window(TERMINAL_ID).unwrap();
+            let at = (y as usize + h as usize - 40) * 1280 + x as usize + w as usize - 40;
+            let own = b.screen[at];
+            for shade in &Shade::ALL[1..] {
+                desk.change_setup(Setup { habits: Habits { shade: *shade, ..desk.setup.habits }, ..desk.setup }).unwrap();
+                desk.compose(&mut b.screen).unwrap();
+                assert_eq!(b.screen[at], shades(desk.theme(), *shade)[0], "{shade:?}");
+                // Everything can be read on it, and high contrast stays that.
+                let colours = shades(desk.theme(), *shade);
+                assert!(colours[1..].iter().all(|&ink| wolfos_model::ease::contrast(ink, colours[0]) >= 45), "{shade:?}");
+                assert_eq!(shades(Theme::Strong, *shade), shades(Theme::Strong, Shade::Own));
+            }
+            desk.change_setup(Setup { habits: Habits { shade: Shade::Own, ..desk.setup.habits }, ..desk.setup }).unwrap();
+            desk.compose(&mut b.screen).unwrap();
+            assert_eq!(b.screen[at], own);
+        }
+
+        #[test]
         fn two_terminals_stand_beside_each_other() {
             let mut b = bufs();
             let mut desk = open!(1280, 800, b).unwrap();
@@ -18641,7 +18677,7 @@ pub mod desk {
             desk.set_programs(PROGS, &mut procs);
             type_us(&mut desk, "layout us\r", &mut b.screen);
             type_us(&mut desk, "run spin\r", &mut b.screen);
-            assert_eq!(desk.foreground(), Some(1));
+            assert_eq!(desk.shell.foreground(), Some(1));
             // A line that is changed, seen, and read once it is whole.
             type_us(&mut desk, "helpp", &mut b.screen);
             press(&mut desk, 0x2a, &mut b.screen);
@@ -18680,7 +18716,7 @@ pub mod desk {
             assert_eq!(desk.terminal().cell(told, 0).fg(), super::super::terminal::DEFAULT_FG);
             // Nothing that was typed for it is the shell's or the next one's.
             type_us(&mut desk, "run spin\r", &mut b.screen);
-            assert_eq!((desk.foreground(), read(&mut desk)), (Some(2), vec![]));
+            assert_eq!((desk.shell.foreground(), read(&mut desk)), (Some(2), vec![]));
             assert_eq!(mode(&mut desk, console_input::KEEP) & 0xffff, console_input::LINES | console_input::ECHO);
         }
 

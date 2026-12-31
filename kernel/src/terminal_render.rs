@@ -17,6 +17,8 @@ use crate::terminal;
 
 #[cfg(any(test, wolfos_desktop))]
 use wolfos_model::theme::Theme;
+#[cfg(any(test, wolfos_desktop))]
+use wolfos_model::habits::Shade;
 use terminal::{BOLD, Cell, INVERSE, Rows, Terminal, UNDERLINE};
 
 pub const GLYPH_COLS: usize = 5;
@@ -94,6 +96,39 @@ pub const fn palette(theme: Theme) -> &'static [u32; 16] {
         Theme::Light => &LIGHT,
         Theme::Dark => &NIGHT,
         Theme::Strong => &PALETTE,
+    }
+}
+
+/// One colour's lights on a ground, for whoever likes their terminal so.
+#[cfg(any(test, wolfos_desktop))]
+const fn one_colour(ground: u32, soft: u32, plain: u32, strong: u32) -> [u32; 16] {
+    let mut all = [plain; 16];
+    all[0] = ground;
+    all[8] = soft;
+    let mut n = 9;
+    while n < 16 {
+        all[n] = strong;
+        n += 1;
+    }
+    all
+}
+
+#[cfg(any(test, wolfos_desktop))]
+static AMBER: [u32; 16] = one_colour(0xff17_1005, 0xffa8_7a35, 0xfff0_ac4a, 0xffff_d596);
+#[cfg(any(test, wolfos_desktop))]
+static GREEN: [u32; 16] = one_colour(0xff06_140c, 0xff4f_9266, 0xff6f_d892, 0xffb9_f7cd);
+
+/// The colours of WolfTerminal, as chosen (ADR-0627). High contrast has its
+/// own whatever was chosen.
+#[cfg(any(test, wolfos_desktop))]
+pub fn shades(theme: Theme, shade: Shade) -> &'static [u32; 16] {
+    match shade {
+        _ if theme == Theme::Strong => palette(theme),
+        Shade::Own => palette(theme),
+        Shade::Black => &NIGHT,
+        Shade::Paper => &LIGHT,
+        Shade::Amber => &AMBER,
+        Shade::Green => &GREEN,
     }
 }
 
@@ -579,7 +614,7 @@ fn colours_on(cell: Cell, cursor: bool, ground: u32, palette: &[u32; 16]) -> (u3
 pub fn paint<const COLS: usize, const ROWS: usize, const NAMES: usize>(
     term: &Terminal<COLS, ROWS, NAMES>,
     cursor: Option<(usize, usize)>,
-    (ground, theme): (u32, Theme),
+    (ground, theme, palette): (u32, Theme, &[u32; 16]),
     (width, height): (u32, u32),
     painter: &mut wolfos_model::paint::Painter<'_, '_>,
 ) {
@@ -588,7 +623,7 @@ pub fn paint<const COLS: usize, const ROWS: usize, const NAMES: usize>(
     let cols = cols.start..cols.end.min(all_cols);
     for row in rows.start..rows.end.min(all_rows) {
         let look = |col: usize| {
-            let (fg, bg) = colours_on(term.cell(row, col), (cursor == Some((row, col))) != term.is_chosen(row, col), ground, palette(theme));
+            let (fg, bg) = colours_on(term.cell(row, col), (cursor == Some((row, col))) != term.is_chosen(row, col), ground, palette);
             (wolfos_model::ease::readable(fg, bg, theme.least()), bg)
         };
         let y = (row as u32 * height) as i32;
@@ -816,7 +851,7 @@ mod tests {
                 let mut tile = vec![0; (w * h) as usize];
                 let mut painter = Painter::new(&mut tile, map, Area { x, y, width: w, height: h }, &mut glyphs).unwrap();
                 painter.enter(0, 0, width, height);
-                paint(&term, renderer.cursor(), (PALETTE[0], Theme::Dark), (CELL_W as u32, CELL_H as u32), &mut painter);
+                paint(&term, renderer.cursor(), (PALETTE[0], Theme::Dark, palette(Theme::Dark)), (CELL_W as u32, CELL_H as u32), &mut painter);
                 for (row, line) in tile.chunks(w as usize).enumerate() {
                     let at = (y as usize + row) * width as usize + x as usize;
                     assert_eq!(line, &drawn[at..at + w as usize], "{x},{y} row {row}");

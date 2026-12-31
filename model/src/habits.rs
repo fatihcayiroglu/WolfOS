@@ -55,6 +55,40 @@ impl Opener {
     }
 }
 
+/// The colours of WolfTerminal (ADR-0627).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shade {
+    /// Those of the windows around it.
+    Own,
+    Black,
+    Paper,
+    Amber,
+    Green,
+}
+
+impl Shade {
+    pub const ALL: [Self; 5] = [Self::Own, Self::Black, Self::Paper, Self::Amber, Self::Green];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Own => "Like the windows",
+            Self::Black => "Black",
+            Self::Paper => "Paper",
+            Self::Amber => "Amber",
+            Self::Green => "Green",
+        }
+    }
+
+    /// In `settings.conf`.
+    const fn word(self) -> &'static str {
+        ["own", "black", "paper", "amber", "green"][self as usize]
+    }
+
+    pub fn step(self, step: i8) -> Self {
+        Self::ALL[(self as isize + isize::from(step)).rem_euclid(Self::ALL.len() as isize) as usize]
+    }
+}
+
 /// What Left GUI does with a letter, in the order of `Habits::keys`, and the
 /// letter it is by itself.
 pub const KEYS: [u8; 7] = *b"nvtlryp";
@@ -74,6 +108,7 @@ pub struct Habits {
     pub opens: [Opener; OPENS.len()],
     /// A small letter each, or 0 for none.
     pub keys: [u8; KEYS.len()],
+    pub shade: Shade,
 }
 
 impl Default for Habits {
@@ -83,7 +118,7 @@ impl Default for Habits {
 }
 
 impl Habits {
-    pub const PLAIN: Self = Self { left: false, paper: false, pair: PAIRS[0], half: false, opens: [Opener::OWN; OPENS.len()], keys: KEYS };
+    pub const PLAIN: Self = Self { left: false, paper: false, pair: PAIRS[0], half: false, opens: [Opener::OWN; OPENS.len()], keys: KEYS, shade: Shade::Own };
 
     /// What opens the file `name`, if that was chosen.
     pub fn opener(&self, name: &str) -> Option<Opener> {
@@ -143,6 +178,11 @@ impl Habits {
                 out(part.as_bytes());
             }
         }
+        if self.shade != Shade::Own {
+            for part in ["terminal=", self.shade.word(), "\n"] {
+                out(part.as_bytes());
+            }
+        }
         if self.keys != KEYS {
             out(b"guikeys=");
             out(&self.keys.map(|key| if key == 0 { b'-' } else { key }));
@@ -157,6 +197,7 @@ impl Habits {
             (b"wheel", b"paper") => self.paper = true,
             (b"clock", b"12") => self.half = true,
             (b"doubleclick", _) => self.pair = PAIRS.into_iter().find(|&own| value == [b'0' + (own / 100) as u8, b'0', b'0'])?,
+            (b"terminal", _) => self.shade = Shade::ALL.into_iter().find(|own| own.word().as_bytes() == value)?,
             (b"guikeys", _) => {
                 let keys: [u8; KEYS.len()] = value.try_into().ok()?;
                 let keys = keys.map(|key| if key == b'-' { 0 } else { key });
@@ -195,8 +236,9 @@ mod tests {
         let mut all = Habits { left: true, paper: true, pair: 900, half: true, ..Habits::PLAIN };
         all.opens = [Opener::new("draw", true), Opener::new("media", false), Opener::new(EDITOR, false), Opener::new(FILES, false)].map(Option::unwrap);
         all.keys = *b"\0abcdef";
+        all.shade = Shade::Amber;
         let kept = text(&all);
-        assert_eq!(kept, "buttons=left\nwheel=paper\nclock=12\ndoubleclick=900\nopen-picture=apps/draw\nopen-sound=media\nopen-text=WolfEditor\nopen-page=WolfFiles\nguikeys=-abcdef\n");
+        assert_eq!(kept, "buttons=left\nwheel=paper\nclock=12\ndoubleclick=900\nopen-picture=apps/draw\nopen-sound=media\nopen-text=WolfEditor\nopen-page=WolfFiles\nterminal=amber\nguikeys=-abcdef\n");
         let mut read = Habits::PLAIN;
         for line in kept.lines() {
             let (name, value) = line.split_once('=').unwrap();

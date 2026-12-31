@@ -415,6 +415,13 @@ def screens(iso, work):
     try:
         guest.wait(READY, seconds=180)
         guest.wait("WOLFOS_DESKTOP_VIEWPORT ")
+        # WolfMonitor counts each key's interrupts: it is no part of this.
+        start = guest.mark()
+        guest.press("meta_l", "2")
+        guest.wait("WOLFOS_DESKTOP_FOCUS window=3", start)
+        guest.press("alt", "f4")
+        guest.wait("WOLFOS_DESKTOP_WINDOW app=3 state=closed", start)
+        guest.press("meta_l", "1")
         change("scale 1 150")
         change("screens primary 2")
         for turn in (0, 90, 180, 270):

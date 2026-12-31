@@ -7,6 +7,7 @@
 
 use core::fmt::Write;
 
+use wolfos_model::gpt::Part;
 use wolfos_model::audio_service::Controls;
 use wolfos_model::device_profile::{Decision, Profile};
 use wolfos_model::comfort::{Alert, Edges, Filter, PAUSES};
@@ -23,6 +24,8 @@ use wolfos_model::screen_setup::Setup;
 use wolfos_model::file_seal::Kind;
 use wolfos_model::theme::{Accent, Wall};
 use wolfos_model::habits::{Habits, OPENS, Opener};
+#[cfg(test)]
+use wolfos_model::habits::Shade;
 use wolfos_model::icons::Icon;
 use wolfos_model::marks::{self, Mark};
 
@@ -128,6 +131,8 @@ pub enum Row {
     App(usize),
     /// How many firewall rules there are; they are made in WolfTerminal.
     Rules,
+    /// What is plugged into USB; WolfMonitor has the page.
+    Plugged,
     /// Bluetooth's devices; WolfMonitor has the page about them (ADR-0554).
     Radio,
     /// What kind of machine it is, or that the firmware says (ADR-0469).
@@ -149,6 +154,7 @@ pub enum Row {
     Left,
     Paper,
     Pair,
+    Shade,
     Zone,
     Clock,
     Opens(usize),
@@ -202,7 +208,12 @@ pub enum About {
     Rate,
     /// The sound device, whether there is one.
     Audio,
+    Microphone,
+    Wifi,
     Place,
+    /// The disk they are on, and its partitions.
+    Disk,
+    Part(usize),
     Room,
     Battery,
     Sleep,
@@ -228,6 +239,10 @@ pub struct Known {
     pub on_disk: bool,
     /// Free and all, in KiB, if the volume can be read.
     pub room: Option<(u64, u64)>,
+    /// The disk's KiB, and its partitions, if it has any: what they are for
+    /// and their KiB.
+    pub disk: Option<u64>,
+    pub parts: [Option<(Part, u64)>; 2],
     /// In percent, and whether it is being charged.
     pub battery: Option<(u8, bool)>,
     pub no_sleep: Option<&'static str>,
@@ -293,6 +308,11 @@ impl Row {
             Self::Vault(Guard::Locks) => "Locks by itself",
             Self::About(About::Rate) => "Refresh rate",
             Self::About(About::Audio) => "Sound device",
+            Self::About(About::Microphone) => "Microphone",
+            Self::About(About::Wifi) => "Wi-Fi",
+            Self::About(About::Disk) => "Disk",
+            Self::About(About::Part(0)) => "Partition 1",
+            Self::About(About::Part(_)) => "Partition 2",
             Self::About(About::Place) => "Files are on",
             Self::About(About::Room) => "Room for files",
             Self::About(About::Battery) => "Battery",
@@ -307,6 +327,8 @@ impl Row {
             Self::Left => "Main button",
             Self::Paper => "Wheel",
             Self::Pair => "Double press",
+            Self::Shade => "Terminal look",
+            Self::Plugged => "USB devices",
             Self::Zone => "Time zone",
             Self::Clock => "Clock",
             Self::Opens(kind) => ["Pictures", "Sounds", "Texts", "Web pages"][kind],
@@ -379,7 +401,11 @@ impl Row {
             Self::Vault(Guard::Files) => "Sealed, only your passphrase opens them, their names too.",
             Self::Vault(Guard::Locks) => "Locks the desktop when nobody has used it for a while.",
             Self::About(About::Rate) => "How often the screen shows a new picture. WolfOS leaves it as the screen has it.",
-            Self::About(About::Audio) => "Programs hear the microphone only when you allow it: mic allow PID in WolfTerminal.",
+            Self::About(About::Audio) => "All sound goes to this one. WolfOS uses one sound device, so there is no other to choose.",
+            Self::About(About::Microphone) => "Programs hear the microphone only when you allow it: mic allow PID in WolfTerminal.",
+            Self::About(About::Wifi) => "WolfOS has no driver for Wi-Fi yet. The network comes by cable.",
+            Self::About(About::Disk) => "The disk your files are on. WolfOS uses one, and leaves all others alone.",
+            Self::About(About::Part(_)) => "What this part of the disk is for. Installing WolfOS makes them.",
             Self::About(About::Place) => "Where your files and settings are kept.",
             Self::About(About::Room) => "How much of your files' volume is free.",
             Self::About(About::Battery) => "The charge the firmware tells.",
@@ -393,6 +419,8 @@ impl Row {
             Self::Wall => "What is behind the windows. One colour takes the least work.",
             Self::Left => "Which mouse button chooses; the other one shows menus.",
             Self::Paper => "Whether the wheel moves the bar, or the page as fingers do.",
+            Self::Shade => "What WolfTerminal writes with and on. High contrast has its own.",
+            Self::Plugged => "Opens WolfMonitor's page of devices, with what each is and what drives it.",
             Self::Pair => "How soon the second press must come to count with the first.",
             Self::Zone => "How far the clock here is from UTC.",
             Self::Clock => "How the bar's clock counts the hours.",
@@ -441,16 +469,16 @@ pub enum NetNow {
     Connected,
 }
 
-const ROWS: [Row; 93] = [
+const ROWS: [Row; 100] = [
     Row::Layout, Row::Speed, Row::Other, Row::Pointer, Row::Ink, Row::Left, Row::Paper, Row::Pair,
     Row::Key(0), Row::Key(1), Row::Key(2), Row::Key(3), Row::Key(4), Row::Key(5), Row::Key(6),
     Row::Scale, Row::Screen, Row::Turn(0), Row::Bright, Row::Second, Row::SecondScale, Row::Turn(1), Row::Place, Row::Primary, Row::Apart, Row::About(About::Rate),
-    Row::Volume, Row::Mute, Row::About(About::Audio),
-    Row::Network, Row::App(0), Row::App(1), Row::App(2), Row::App(3), Row::Rules, Row::Radio,
-    Row::Colours, Row::Accent, Row::Wall, Row::Effects, Row::Motion, Row::Letters, Row::Type, Row::Edges, Row::Quiet, Row::Keep,
+    Row::Volume, Row::Mute, Row::About(About::Audio), Row::About(About::Microphone),
+    Row::Network, Row::App(0), Row::App(1), Row::App(2), Row::App(3), Row::Rules, Row::About(About::Wifi), Row::Radio,
+    Row::Colours, Row::Accent, Row::Wall, Row::Effects, Row::Motion, Row::Letters, Row::Type, Row::Shade, Row::Edges, Row::Quiet, Row::Keep,
     Row::Contrast, Row::Filter, Row::Magnifier, Row::Look, Row::Reader, Row::Voice, Row::Rate, Row::Loud, Row::Alert, Row::Sticky, Row::Slow, Row::Bounce, Row::Keys, Row::Board,
     Row::Opens(0), Row::Opens(1), Row::Opens(2), Row::Opens(3), Row::Do(Task::Store), Row::Do(Task::Packages),
-    Row::About(About::Place), Row::About(About::Room), Row::Vault(Guard::Files),
+    Row::About(About::Place), Row::About(About::Room), Row::About(About::Disk), Row::About(About::Part(0)), Row::About(About::Part(1)), Row::Plugged, Row::Vault(Guard::Files),
     Row::Do(Task::People), Row::Do(Task::SignOut),
     Row::Vault(Guard::Passphrase), Row::Vault(Guard::Recovery), Row::Vault(Guard::Chip), Row::Vault(Guard::Locks),
     Row::Power, Row::Lid, Row::About(About::Battery), Row::About(About::Sleep),
@@ -461,8 +489,8 @@ const ROWS: [Row; 93] = [
 
 /// What settings are about, in the order of `ROWS`, with how many there are.
 pub const KINDS: [(&str, Icon, usize); 15] = [
-    ("Input devices", Icon::Keyboard, 8), ("Shortcuts", Icon::Terminal, 7), ("Display", Icon::Screen, 11), ("Sound", Icon::Sound, 3), ("Network", Icon::Network, 7), ("Personalisation", Icon::Colours, 10),
-    ("Accessibility", Icon::Search, 14), ("Applications", Icon::Program, 6), ("Storage", Icon::Archive, 3), ("Users", Icon::Person, 2), ("Security", Icon::Shield, 4), ("Power", Icon::Power, 4), ("Date and region", Icon::Bell, 4), ("Recovery", Icon::Restart, 5), ("System", Icon::Monitor, 5),
+    ("Input devices", Icon::Keyboard, 8), ("Shortcuts", Icon::Terminal, 7), ("Display", Icon::Screen, 11), ("Sound", Icon::Sound, 4), ("Network", Icon::Network, 8), ("Personalisation", Icon::Colours, 11),
+    ("Accessibility", Icon::Search, 14), ("Applications", Icon::Program, 6), ("Storage", Icon::Archive, 7), ("Users", Icon::Person, 2), ("Security", Icon::Shield, 4), ("Power", Icon::Power, 4), ("Date and region", Icon::Bell, 4), ("Recovery", Icon::Restart, 5), ("System", Icon::Monitor, 5),
 ];
 
 /// The first setting of a kind, and the one after its last.
@@ -562,6 +590,8 @@ pub enum Change {
     Ease(Ease),
     /// Go to the page of Bluetooth's devices.
     Radio,
+    /// WolfMonitor's page of devices.
+    Plugged,
     /// The next size this screen offers (+1) or the one before (-1).
     Screen(usize, i8),
     /// The next wish of theirs (ADR-0627), and what opens a kind of files.
@@ -787,7 +817,7 @@ pub struct Settings {
 
 impl Settings {
     pub const fn new() -> Self {
-        Self { row: 0, first: 0, sought: [0; SOUGHT], long: 0, found: 0, known: Known { build: "", cpu: "", cpus: 0, memory: (0, 0), virtual_by: "", on_disk: false, room: None, battery: None, no_sleep: None, system: None }, sound: false, net: Net { off: false, state: NetNow::NoDevice, apps: [Access::Ask; NET_APPS.len()], rules: 0 }, radio: None, device: Decision { profile: Profile::Unknown, source: wolfos_model::device_profile::Source::Fallback }, panel: None, files: Kind::Open, tpm: false, habits: Habits::PLAIN, zone: 0, catching: None }
+        Self { row: 0, first: 0, sought: [0; SOUGHT], long: 0, found: 0, known: Known { build: "", cpu: "", cpus: 0, memory: (0, 0), virtual_by: "", on_disk: false, room: None, disk: None, parts: [None; 2], battery: None, no_sleep: None, system: None }, sound: false, net: Net { off: false, state: NetNow::NoDevice, apps: [Access::Ask; NET_APPS.len()], rules: 0 }, radio: None, device: Decision { profile: Profile::Unknown, source: wolfos_model::device_profile::Source::Fallback }, panel: None, files: Kind::Open, tpm: false, habits: Habits::PLAIN, zone: 0, catching: None }
     }
 
     pub const fn selected(&self) -> Row {
@@ -846,6 +876,7 @@ impl Settings {
             Row::Left => Change::Habits(Habits { left: !habits.left, ..habits }),
             Row::Paper => Change::Habits(Habits { paper: !habits.paper, ..habits }),
             Row::Pair => Change::Habits(Habits { pair: habits.pair(step as i8), ..habits }),
+            Row::Shade => Change::Habits(Habits { shade: habits.shade.step(step as i8), ..habits }),
             Row::Clock => Change::Habits(Habits { half: !habits.half, ..habits }),
             // By quarters of an hour, from one end to the other.
             Row::Zone => Change::Zone((self.zone / 15 * 15 + 15 * step as i16).clamp(-MAX_ZONE, MAX_ZONE)),
@@ -878,6 +909,7 @@ impl Settings {
             Row::App(app) => Change::App(app, step as i8),
             Row::Rules | Row::About(_) => Change::None,
             Row::Radio => Change::Radio,
+            Row::Plugged => Change::Plugged,
             Row::Letters => Change::Letters(step as i8),
             Row::Type => Change::Type(step as i8),
             Row::Device => Change::Device(step as i8),
@@ -1130,7 +1162,9 @@ impl Settings {
     /// this machine.
     fn said(&self, row: Row, setup: Setup, screens: [Info; SCREENS]) -> &'static str {
         match row {
-            Row::Volume | Row::Mute | Row::About(About::Audio) if !self.sound => "No sound device WolfOS has a driver for was found, so nothing is heard.",
+            Row::About(About::Disk | About::Part(_)) if !self.known.on_disk => "Your files are only in memory now, on no disk.",
+            Row::About(About::Part(_)) if self.known.parts == [None; 2] => "The disk has no partitions: your files have all of it.",
+            Row::Volume | Row::Mute | Row::About(About::Audio | About::Microphone) if !self.sound => "No sound device WolfOS has a driver for was found, so nothing is heard.",
             Row::Bright if self.panel.is_none() => "This machine offers no way to set its screen's brightness that WolfOS knows.",
             Row::Network if self.net.state == NetNow::NoDevice => "No network adapter WolfOS has a driver for was found.",
             Row::Network if self.net.state == NetNow::NoLink => "The adapter works, but no cable is plugged in.",
@@ -1179,17 +1213,18 @@ impl Settings {
             Row::Zone | Row::Clock | Row::Do(Task::Date) => Icon::Bell,
             Row::About(About::System | About::Before) => Icon::Wolf,
             Row::Quiet | Row::Alert => Icon::Bell,
-            Row::Letters | Row::Type | Row::Edges => Icon::Text,
+            Row::Letters | Row::Type | Row::Shade | Row::Edges => Icon::Text,
             Row::Colours | Row::Accent | Row::Effects | Row::Contrast | Row::Filter | Row::Ink => Icon::Colours,
-            Row::Network | Row::App(_) | Row::Rules | Row::Radio => Icon::Network,
+            Row::Network | Row::App(_) | Row::Rules | Row::Radio | Row::About(About::Wifi) => Icon::Network,
+            Row::Plugged => Icon::Monitor,
             Row::Vault(_) => Icon::Shield,
             Row::Magnifier | Row::Look => Icon::Search,
             Row::Power | Row::Lid => Icon::Power,
             Row::Apart | Row::Keep => Icon::Program,
             Row::Device | Row::About(About::Processor | About::Memory | About::Machine) => Icon::Monitor,
             Row::About(About::Rate) => Icon::Screen,
-            Row::About(About::Audio) => Icon::Sound,
-            Row::About(About::Place | About::Room) => Icon::Archive,
+            Row::About(About::Audio | About::Microphone) => Icon::Sound,
+            Row::About(About::Place | About::Room | About::Disk | About::Part(_)) => Icon::Archive,
             Row::About(About::Battery | About::Sleep) => Icon::Power,
             Row::About(About::Version) => Icon::Wolf,
             Row::Speed | Row::Pointer | Row::Motion | Row::Left | Row::Paper | Row::Pair => Icon::Settings,
@@ -1316,6 +1351,8 @@ impl Settings {
             }
             Row::Left => out(if setup.habits.left { b"Right" } else { b"Left" }),
             Row::Paper => out(if setup.habits.paper { b"Moves the page" } else { b"Moves the bar" }),
+            Row::Shade => out(setup.habits.shade.name().as_bytes()),
+            Row::Plugged => out(b"WolfMonitor shows them"),
             Row::Pair => {
                 out(&digits(setup.habits.pair));
                 out(b" ms");
@@ -1505,6 +1542,20 @@ impl Settings {
                 let _ = match about {
                     About::Rate => put.write_str("The screen's own"),
                     About::Audio => put.write_str(if self.sound { "WolfAudio" } else { "None" }),
+                    About::Microphone => put.write_str(if self.sound { "Only when allowed" } else { "None" }),
+                    About::Wifi => put.write_str("No driver yet"),
+                    About::Disk => match known.disk {
+                        Some(kib) => write!(put, "{} MiB", kib / 1024),
+                        None => put.write_str("None"),
+                    },
+                    About::Part(n) => match known.parts[*n] {
+                        Some((part, kib)) => put.write_str(match part {
+                            Part::Start => "Starts WolfOS",
+                            Part::Files => "Files",
+                            Part::Other => "Something else",
+                        }).and_then(|()| write!(put, ", {} MiB", kib / 1024)),
+                        None => put.write_str("None"),
+                    },
                     About::Place => put.write_str(if known.on_disk { "A disk" } else { "Memory only" }),
                     About::Room => match known.room {
                         Some((free, all)) if all >= 100_000 => share_of(&mut put, (free / 1024, all / 1024), "MiB"),
@@ -1889,7 +1940,7 @@ mod audio_tests {
         assert!(all(&s).contains("> Sound device     WolfAudio") && !all(&s).contains("No sound device"));
         to(&mut s, Row::About(About::Battery));
         assert!(all(&s).contains("> Battery          None") && all(&s).contains("no battery"));
-        s.known = Known { build: "0123456789abcdef", cpu: "A processor whose name is long enough to be cut", cpus: 4, memory: (700, 904), virtual_by: "KVM", on_disk: true, room: Some((3000, 4096)), battery: Some((57, true)), no_sleep: Some("no plan"), system: None };
+        s.known = Known { build: "0123456789abcdef", cpu: "A processor whose name is long enough to be cut", cpus: 4, memory: (700, 904), virtual_by: "KVM", on_disk: true, room: Some((3000, 4096)), disk: None, parts: [None; 2], battery: Some((57, true)), no_sleep: Some("no plan"), system: None };
         assert!(all(&s).contains("> Battery          57% (charging)") && all(&s).contains("Sleep            Not possible"));
         to(&mut s, Row::About(About::Memory));
         for row in ["WolfOS build     0123456789ab ", "Processors       4 x A processor whose ", "Memory           700 / 904 MiB free", "Machine          Virtual: KVM"] {
@@ -1903,11 +1954,11 @@ mod audio_tests {
     #[test]
     fn a_time_zone_is_kept_and_the_longest_file_fits() {
         let app = |name| Opener::new(name, true).unwrap();
-        let habits = Habits { left: true, paper: true, pair: 900, half: true, opens: [app("a-program-of-24-letters1"), app("a-program-of-24-letters2"), app("a-program-of-24-letters3"), app("a-program-of-24-letters4")], keys: *b"abcdefg" };
+        let habits = Habits { left: true, paper: true, pair: 900, half: true, shade: Shade::Green, opens: [app("a-program-of-24-letters1"), app("a-program-of-24-letters2"), app("a-program-of-24-letters3"), app("a-program-of-24-letters4")], keys: *b"abcdefg" };
         let all = Setup { habits, words: Language::English, scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, apart: true, keep: true, quiet: true, letters: 200, typed: 250, device: Some(Profile::Workstation), power: wolfos_model::power_policy::Profile::Performance, lid: wolfos_model::power_policy::Lid::Nothing, bright: 100, exposed: true, vault: Some(wolfos_model::vault::Record { cost: wolfos_model::argon2id::Cost { blocks: 65536, passes: 3 }, salt: [255; 16], public: [255; 32], chip: false, spare: true }), patient: true, off_bar: 31, known: true, ease: Ease { light: true, wall: Wall::Forest, accent: Accent::Berry, plain: true, contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 900, ink: wolfos_model::comfort::Ink::Yellow, filter: Filter::Green, alert: Alert::Flash, calm: true, edges: Edges::Bgr, board: Show::Auto.next(-1) } };
         let mut out = [0u8; FILE_BYTES];
         let n = store((KeyLayout::TurkishQ, KeyLayout::find(b"us-intl").unwrap()), 3, Controls::new(), all, -570, [Some(Some((7680, 4320))); 2], &mut out);
-        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntype=250\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\neffects=0\nknown=1\noffbar=031\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=900\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nletteredges=bgr\nalerts=flash\nscreenkeys=off\naccent=berry\nwallpaper=forest\nbuttons=left\nwheel=paper\nclock=12\ndoubleclick=900\nopen-picture=apps/a-program-of-24-letters1\nopen-sound=apps/a-program-of-24-letters2\nopen-text=apps/a-program-of-24-letters3\nopen-page=apps/a-program-of-24-letters4\nguikeys=abcdefg\nbrightness=100\ndevice=workstation\nvault=030000010003ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\nautolock=0\nlanguage=en\npower=performance\nlid=nothing\nhibernation=unprotected\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
+        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntype=250\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\neffects=0\nknown=1\noffbar=031\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=900\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nletteredges=bgr\nalerts=flash\nscreenkeys=off\naccent=berry\nwallpaper=forest\nbuttons=left\nwheel=paper\nclock=12\ndoubleclick=900\nopen-picture=apps/a-program-of-24-letters1\nopen-sound=apps/a-program-of-24-letters2\nopen-text=apps/a-program-of-24-letters3\nopen-page=apps/a-program-of-24-letters4\nterminal=green\nguikeys=abcdefg\nbrightness=100\ndevice=workstation\nvault=030000010003ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\nautolock=0\nlanguage=en\npower=performance\nlid=nothing\nhibernation=unprotected\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
         assert_eq!((load(&out[..n]).zone, load(&out[..n]).setup), (Some(-570), Some(all)));
         assert_eq!(load(b"zone=+3\nzone=+15:00\n").zone, None);
     }

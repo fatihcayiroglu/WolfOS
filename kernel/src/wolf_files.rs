@@ -1680,6 +1680,37 @@ impl<'a> Files<'a> {
         (self.disk.blocks() * BLOCK as u64) / 1024
     }
 
+    /// KiB of the disk they are on, if they are.
+    pub fn disk_kib(&self) -> Option<u64> {
+        match &self.disk {
+            Store::Ram(_) => None,
+            Store::Disk(disk) | Store::System(disk, _) => Some(disk.blocks() * disk.block_size() as u64 / 1024),
+        }
+    }
+
+    /// Its first partitions, as its table has them now.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn partitions(&mut self) -> [Option<(gpt::Part, u64)>; 2] {
+        let mut parts = [None; 2];
+        let Store::System(disk, _) = &mut self.disk else { return parts };
+        let (disk, mut scratch) = (&mut Whole(*disk), [0; BLOCK]);
+        let mut count = 0;
+        if let Ok(header) = gpt::read_header(disk, &mut scratch, 1) {
+            let read = gpt::each_entry(disk, &mut scratch, &header, |entry| {
+                if let Some(part) = parts.get_mut(count).filter(|_| entry.usable) {
+                    *part = Some((gpt::Part::of(&entry.kind), entry.extent.blocks() * BLOCK as u64 / 1024));
+                    count += 1;
+                }
+                Ok::<_, ()>(())
+            });
+            // A table that does not match its checksum says nothing.
+            if read.is_err() {
+                return [None; 2];
+            }
+        }
+        parts
+    }
+
     /// KiB of the volume: all, and free.
     #[cfg(any(test, wolfos_desktop))]
     pub fn room_kib(&self) -> Option<(u64, u64)> {
