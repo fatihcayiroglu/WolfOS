@@ -22,6 +22,8 @@ pub mod kind {
     pub const KEY_DOWN: usize = 10;
     pub const KEY_UP: usize = 11;
     pub const HELD: usize = 12;
+    /// One of AppKit itself.
+    pub const SYSTEM: usize = 13;
     pub const APPLICATION: usize = 15;
     pub const SCROLL: usize = 22;
     pub const OTHER_DOWN: usize = 25;

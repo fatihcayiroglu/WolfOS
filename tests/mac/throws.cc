@@ -220,6 +220,17 @@ static void throwing(void)
         seen += one.value;
     }
     MUST(seen == 9 && alive == 0);
+
+    /* Out of a function of the library's, which goes on to work after it. */
+    int numbers[] = {3, 1, 2};
+    seen = 0;
+    try {
+        qsort(numbers, 3, sizeof(int), [](const void *, const void *) -> int { throw Counted(6); });
+    } catch (const Counted &one) {
+        seen = one.value;
+    }
+    qsort(numbers, 3, sizeof(int), [](const void *a, const void *b) { return *static_cast<const int *>(a) - *static_cast<const int *>(b); });
+    MUST(seen == 6 && alive == 0 && numbers[0] == 1 && numbers[2] == 3);
 }
 
 static void library(void)

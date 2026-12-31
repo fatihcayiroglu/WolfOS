@@ -9,7 +9,8 @@ Rust's own library, whose panics are caught. `net` tries sockets and `kqueue` wi
 the machine. ripgrep and fd search the disk, jq
 reformats a file and Ninja builds what is not up to date, as they were published
 for macOS. Keys are typed for `typed`. A program that breaks its memory ends alone, and `linux` does not take
-one for its own. On one processor and on two.
+one for its own. `windows` and examples of libui, which draws its windows with Cocoa,
+are used with keys and the mouse (mac_windows.py). On one processor and on two.
 
 The processor has what every Intel Mac's has: the published programs use it
 without asking.
@@ -24,13 +25,14 @@ import tempfile
 
 from linux_programs import POEM
 from mac_programs import PUBLISHED, SOURCE
+import mac_windows
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 from qemu_desktop_linux_smoke import RECORD, drive
 import terminal_keys
 from wolffs_image import Volume
 
 PROCESSOR = "qemu64,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt,enforce"
-PROGRAMS = ["check", "chained", "throws", "threw", "objects", "counted", "kit", "net", "typed", "into", "crash", "sh", *(name for name, *_ in PUBLISHED)]
+PROGRAMS = ["check", "chained", "throws", "threw", "objects", "counted", "windows", "kit", "net", "typed", "into", "crash", "sh", *(name for name, *_ in PUBLISHED)]
 # What is run and how it ends.
 RUNS = [
     ("mac check", 47),
@@ -52,6 +54,10 @@ RUNS = [
     ("mac into third ninja", 0),
     ("mac into failed ninja out/never", 1),
     ("mac typed", terminal_keys.END),
+    ("mac windows", mac_windows.END),
+    ("mac timer", 0),
+    ("mac test", 0),
+    ("mac cpp-multithread", 0),
     ("mac crash", 139),
     ("mac check", 47),
     ("open data/mac/bin/check", 47),

@@ -556,6 +556,8 @@ fn understand(one: Happens) {
             let modal = state().modal.last().map(|one| one.0);
             if !window.is_null() && modal.is_none_or(|one| one == window) {
                 objc::pooled(|| send!(window, "performClose:", window; ()));
+                // On a Mac a click did it: an event after which `run` looks whether to stop.
+                push(event::new(kind::SYSTEM));
             }
         }
         // What waited is still to be drawn, and `next` shows it.

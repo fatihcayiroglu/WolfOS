@@ -67,12 +67,10 @@ sockets behind Linux' system calls, is all such a library stands on.
 
 ## Limits
 
-- Only for x86-64, not for Apple's own processors, and only for programs in the
-  terminal: there is no Cocoa and nothing to draw with. Libraries a program
-  brings along are not loaded.
+- Only for x86-64, not for Apple's own processors. Windows came with ADR-0560.
+  Libraries a program brings along are not loaded.
 - Of the C++ library there are no streams but those three, and only for what
-  goes out, no `std::thread`, no file system and no locale but C's. Nothing can be
-  thrown out of a function that the library itself calls, as `qsort` does.
+  goes out, no file system and no locale but C's.
 - What is expected of the functions is what is published about them. There was
   no Mac to ask.
 - Published programs use what every Intel Mac's processor has, SSSE3 and SSE4.1

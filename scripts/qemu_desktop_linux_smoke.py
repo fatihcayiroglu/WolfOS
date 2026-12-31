@@ -27,6 +27,7 @@ import time
 
 from linux_programs import LOADER, OWN, PACKAGED, POEM, PUBLISHED
 import linux_windows
+import mac_windows
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 import terminal_keys
 from wolffs_image import Volume
@@ -61,7 +62,8 @@ RUNS = [
     ("apps/linux.elf", 22),
 ]
 TYPED = {"linux typed": terminal_keys.type_in, "mac typed": terminal_keys.type_in, "linux sh": terminal_keys.type_shell,
-         "linux window": linux_windows.use_window, "linux simple-shm": linux_windows.use_published}
+         "linux window": linux_windows.use_window, "linux simple-shm": linux_windows.use_published,
+         "mac windows": mac_windows.use_windows, "mac timer": mac_windows.use_timer, "mac test": mac_windows.use_table, "mac cpp-multithread": mac_windows.use_threads}
 EXIT = re.compile(r"^WOLFOS_APP_EXIT name=(?:linux|mac) pid=(\d+) exit=(-?\d+) .*\bframes_freed=[1-9]\d* pmm_no_leak=(\d)$", re.M)
 CHILD = re.compile(r"^WOLFOS_APP_CHILD pid=(\d+) parent=\d+$", re.M)
 SPAWN = re.compile(r"^WOLFOS_APP_SPAWN name=\S+ pid=(\d+) ", re.M)

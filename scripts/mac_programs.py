@@ -7,8 +7,8 @@ tests/mac by clang and LLVM's linker, with a header of our own: there is nothing
 them. `check` and `throws` are there twice, with what is to be put right when they
 start said in the older way and in the newer. `objects`, in Objective-C with a
 header of our own too, keeps count of who holds what itself, `counted` is the same
-with the compiler doing it. `kit` is in Rust, with Rust's own
-library for macOS. ripgrep, fd, jq and Ninja are the files their projects
+with the compiler doing it, and `windows` has windows. `kit` is in Rust, with Rust's own
+library for macOS. ripgrep, fd, jq, Ninja and the examples of libui are the files their projects
 published for macOS, taken only if every byte is as it was when they were first
 looked at.
 They only ever run inside WolfOS.
@@ -37,6 +37,8 @@ PUBLISHED = [
      "4155822bbf5ea90f5c79cf254665975eb4274d426d0709770c21774de5407443", None),
     ("ninja", "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip",
      "89a287444b5b3e98f88a945afa50ce937b8ffd1dcc59c555ad9b1baf855298c9", "ninja"),
+    *((name, "https://github.com/andlabs/libui/releases/download/alpha4.1/examples-alpha4.1-darwin-amd64-static.tgz",
+       "3461d0bb560b89f9b88d3b0cbce2bd443f3fc36f9d1bdc1e465ad0395b175a3e", f"./{name}") for name in ("timer", "test", "cpp-multithread")),
 ]
 
 
@@ -86,6 +88,7 @@ def main() -> int:
         build(out, "threw", "throws.cc", "11.0", "-fixup_chains")
         build(out, "objects", "objects.m", "10.15")
         build(out, "counted", "objects.m", "11.0", "-fixup_chains", kind=["-fobjc-arc", "-fobjc-arc-exceptions", "-Wno-arc-performSelector-leaks"])
+        build(out, "windows", "windows.m", "10.15")
         build_kit(out)
         for name, url, sha256, part in PUBLISHED:
             (out / name).write_bytes(inside(checked(fetch(url), sha256, None), part))
