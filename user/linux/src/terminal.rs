@@ -7,7 +7,7 @@ use crate::{
     family,
     linux::{Answer, Linux, Stop},
     open::{MOST_AT_ONCE, Open, flag},
-    thread::Wait,
+    thread::{Wait, soon},
     time,
 };
 use wolfos::terminal;
@@ -167,7 +167,7 @@ impl Linux {
         if wolfos::ticks() >= until {
             return Ok(0);
         }
-        Err(Stop::Wait(Wait { until, outside: true }))
+        Err(Stop::Wait(Wait { until, looks: soon() }))
     }
 
     /// `ioctl` for the terminal.

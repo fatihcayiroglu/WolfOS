@@ -5,10 +5,9 @@
 
 use aes::Aes256;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
-use wolfos_model::file_seal::{self, Cipher, NAME};
+use wolfos_model::file_seal::{self, Cipher, NAME, PIECE};
 use wolfos_model::vault::{KEY, wipe};
 
-const PIECE: usize = 16;
 /// Pieces that are turned at once: what the cipher does fastest.
 const AT_ONCE: usize = 8;
 
@@ -83,6 +82,22 @@ impl Cipher for FileCipher {
             let round = if seal { round } else { 3 - round };
             if round % 2 == 0 { self.mix(parent, round, right, left) } else { self.mix(parent, round, left, right) }
         }
+    }
+
+    /// AES in a chain (CBC-MAC) over what it is for and how long it is, then
+    /// the text. The third byte tells it from a round of `mix`.
+    fn mix_text(&self, parent: u16, place: u8, text: &[u8], into: &mut [u8; PIECE]) {
+        let mut piece = [0; PIECE];
+        piece[..2].copy_from_slice(&parent.to_le_bytes());
+        (piece[2], piece[3]) = (4, place);
+        piece[4..12].copy_from_slice(&(text.len() as u64).to_le_bytes());
+        let mut block = piece.into();
+        self.names.encrypt_block(&mut block);
+        for part in text.chunks(PIECE) {
+            block.iter_mut().zip(part).for_each(|(byte, part)| *byte ^= part);
+            self.names.encrypt_block(&mut block);
+        }
+        into.iter_mut().zip(&block).for_each(|(byte, mixed)| *byte ^= mixed);
     }
 }
 

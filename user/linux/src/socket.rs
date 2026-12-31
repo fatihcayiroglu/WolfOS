@@ -20,7 +20,7 @@ use crate::{
     linux::{Answer, Linux, Stop},
     open::{ERR, HUP, IN, Kind, OUT, Open, PART, RDHUP, flag},
     pipe::{Pipe, Reader, WHOLE, Writer},
-    thread::{Wait, FOREVER},
+    thread::{FOREVER, Wait, soon},
     time,
 };
 use wolfos::{check, net::DATAGRAM, println, sys};
@@ -242,14 +242,16 @@ impl Socket {
 
     // What there is.
 
-    pub fn is_outside(&self) -> bool {
-        match &*self.state.borrow() {
+    /// When it is looked at again (`Wait`).
+    pub fn looks(&self) -> u64 {
+        let outside = match &*self.state.borrow() {
             State::Near(..) => self.pipes() != (None, None),
             State::Listening(line) => line.is_some(),
             State::Letters(letters) => letters.all.is_some() || !letters.lines.is_empty() || !letters.names.is_empty(),
             State::Stream(_) => true,
             State::New | State::Lost => false,
-        }
+        };
+        if outside { soon() } else { FOREVER }
     }
     pub fn came(&self) -> u64 {
         self.came.get() + if let State::Near(Some(pipe), _) = &*self.state.borrow() { pipe.came() } else { 0 }
@@ -599,7 +601,7 @@ impl Linux {
                     let (what, word) = if serve { ("to be called over the network", "serve") } else { ("the network", "allow") };
                     println!("{} wants {}: answer the question, or type net {} {}", name, what, word, wolfos::pid());
                 }
-                Err(Stop::Wait(Wait { until: self.until(Some(ANSWER)), outside: true }))
+                Err(Stop::Wait(Wait { until: self.until(Some(ANSWER)), looks: soon() }))
             }
             Err(_) => Err(EACCES.into()),
         }
@@ -840,7 +842,7 @@ impl Linux {
         }
         self.me().woken = false;
         let until = self.until((patience != 0).then_some(patience));
-        Err(Stop::Wait(Wait { until, outside: socket.is_outside() }))
+        Err(Stop::Wait(Wait { until, looks: socket.looks() }))
     }
 
     pub fn receive(&mut self, open: &Open, socket: &Rc<Socket>, to: &mut [u8], flags: u64) -> Result<Came, Stop> {

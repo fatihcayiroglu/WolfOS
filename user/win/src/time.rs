@@ -87,6 +87,15 @@ pub extern "win64" fn system_to_local(_zone: Word, from: *const Parts, to: *mut 
     unsafe { to.write_unaligned(parts(time.wrapping_add_signed(zone() * 10_000_000))) }
     1
 }
+pub extern "win64" fn local_to_system(_zone: Word, from: *const Parts, to: *mut Parts) -> u32 {
+    let mut time = 0;
+    if system_to_file(from, &mut time) == 0 {
+        return 0;
+    }
+    // SAFETY: the program's.
+    unsafe { to.write_unaligned(parts(time.wrapping_add_signed(-zone() * 10_000_000))) }
+    1
+}
 pub extern "win64" fn system_to_file(from: *const Parts, to: *mut u64) -> u32 {
     // SAFETY: the program's.
     let [year, month, _, day, hour, minute, second, milliseconds] = unsafe { from.read_unaligned() }.map(u64::from);

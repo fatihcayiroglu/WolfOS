@@ -1451,18 +1451,41 @@ struct Combo {
     /// What was selected when it opened.
     before: i32,
     wide: i32,
+    /// Before the field, for a picture.
+    room: i32,
 }
 fn on_combo<R>(window: Word, f: impl FnOnce(&mut Combo) -> R) -> Option<R> {
     state::<Combo, R>(window, f)
 }
 const ARROW: i32 = 17;
+pub fn combo_field(window: Word) -> Word {
+    on_combo(window, |c| c.field).unwrap_or(0)
+}
+/// As high as it is with its list open.
+pub fn combo_drop(window: Word) -> i32 {
+    on_combo(window, |c| c.height + c.drop).unwrap_or(0)
+}
+/// Room for a picture before the field, and how high what it shows is.
+pub fn combo_room(window: Word, room: i32, high: i32) {
+    on_combo(window, |c| (c.room, c.height) = (room, high + 8));
+    combo_lay_out(window);
+}
+/// Whether this is the field of a list that is open.
+pub fn field_open(field: Word) -> bool {
+    on_combo(window::get_ancestor(field, 1), |c| c.field == field && c.open) == Some(true)
+}
+/// A key in the field, if it is one of a list's: whether that took it.
+pub fn field_key(field: Word, key: Word) -> bool {
+    let parent = window::get_ancestor(field, 1);
+    on_combo(parent, |c| c.field == field) == Some(true) && combo_key(parent, key)
+}
 fn combo_lay_out(window: Word) {
     let (width, height) = window::client_size(window);
-    let Some((list, field, own, open)) = on_combo(window, |c| (c.list, c.field, c.height, c.open)) else { return };
+    let Some((list, field, own, open, room)) = on_combo(window, |c| (c.list, c.field, c.height, c.open, c.room)) else { return };
     let simple = window::style(window) & 3 == 1;
     let quiet = window::NOZORDER | window::NOACTIVATE;
     if field != 0 {
-        window::set_place(field, 0, 3, 3, width - 6 - if simple { 0 } else { ARROW }, own - 6, quiet);
+        window::set_place(field, 0, 3 + room, 3, width - 6 - room - if simple { 0 } else { ARROW }, own - 6, quiet);
     }
     if simple {
         window::set_place(list, 0, 0, own + 1, width, (height - own - 1).max(0), quiet);
@@ -1621,6 +1644,13 @@ fn draw_combo(window: Word, dc: Word) {
         scroll::arrow(dc, Place { left: inner.right - ARROW, ..inner }, 1, if gray { 0xa0a0a0 } else { 0x444444 });
     }
     if style & 3 != 3 {
+        // What is before the field is drawn by who asked for the room.
+        let room = on_combo(window, |c| c.room).unwrap_or(0);
+        if room > 0 {
+            let place = Place { left: 3, top: 3, right: 3 + room, bottom: own.bottom - 3 };
+            let told = DrawItem { kind: 3, id: id(window) as u32, item: selection(list) as u32, action: 1, state: 0x1000, window, dc, place, data: 0 };
+            send(window::get_ancestor(window, 1), wm::DRAWITEM, id(window), &raw const told as Long);
+        }
         return;
     }
     if font != 0 {

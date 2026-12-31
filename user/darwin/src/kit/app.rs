@@ -270,7 +270,8 @@ fn take_one(news: News) {
             }
         }
         News::Size { window, size } => window::sized(window, size),
-        News::Close { window } => window::wants_to_close(window),
+        // What was typed before is still to be done.
+        News::Close { window } => put(event::new(event::CLOSES, window, Point::default(), 0), false),
     }
 }
 /// The next event of these kinds, waiting for it until then.
@@ -389,6 +390,9 @@ extern "C" fn send_event(object: Id, _: Sel, event: Id) {
     let it = event::event(event);
     let window = it.window.get();
     let kind = it.kind.get();
+    if kind == event::CLOSES && !window.is_null() {
+        return window::wants_to_close(window);
+    }
     let modal = modal_window(object, core::ptr::null());
     if !modal.is_null() && !window.is_null() && window != modal && !window::is_sheet_of(modal, window) && !window::works_anyway(window) {
         // Only that window is worked with; it comes to the front.
@@ -608,7 +612,7 @@ extern "C" fn screens(_: Id, _: Sel) -> Id {
     list::make(&[one_for_all!("NSScreen")])
 }
 extern "C" fn screen(_: Id, _: Sel) -> wolfos_cocoa::shape::Rect {
-    wolfos_cocoa::shape::Rect::new(0., 0., desk::MOST.0.into(), desk::MOST.1.into())
+    wolfos_cocoa::shape::Rect::new(0., 0., desk::most().0.into(), desk::most().1.into())
 }
 extern "C" fn one(_: Id, _: Sel) -> f64 {
     1.

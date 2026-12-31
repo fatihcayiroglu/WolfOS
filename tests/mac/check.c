@@ -128,6 +128,13 @@ static void files(void)
     MUST(fopen("none", "r") == NULL && errno == ENOENT);
     MUST((two = tmpfile()) != NULL && fwrite("wolf", 2, 2, two) == 2 && fclose(two) == 0);
 
+    struct statfs volume, again;
+    struct statvfs short_one;
+    _Static_assert(sizeof volume == 2168 && sizeof short_one == 64, "as macOS has them");
+    MUST(statfs(".", &volume) == 0 && volume.f_bsize != 0 && 0 < volume.f_bavail && volume.f_bavail < volume.f_blocks && same(volume.f_mntonname, "/"));
+    MUST(fstatfs(0, &again) == 0 && statfs("none", &again) == -1 && errno == ENOENT);
+    MUST(statvfs(".", &short_one) == 0 && short_one.f_blocks * short_one.f_frsize == volume.f_blocks * volume.f_bsize);
+
     int seen = 0;
     struct dirent *entry, own, *found;
     DIR *here = opendir(".");
@@ -137,9 +144,19 @@ static void files(void)
     MUST(seen == 2 && closedir(here) == 0 && (here = opendir(".")) != NULL && readdir_r(here, &own, &found) == 0 && found == &own && closedir(here) == 0);
     MUST(rename("two", "three") == 0 && access("two", 0) == -1 && remove("three") == 0);
     MUST(getcwd(a, sizeof a) == a && same(basename(a), "check.dir") && realpath("../check.dir/./one", NULL) != NULL && realpath("none", a) == NULL);
+    /* A link, what it goes to, and that alone it goes. */
+    MUST(symlink("one", "goes") == 0 && readlink("goes", a, sizeof a) == 3 && a[0] == 'o' && lstat("goes", &about) == 0 && S_ISLNK(about.st_mode) && stat("goes", &about) == 0 && S_ISREG(about.st_mode));
+    MUST(realpath("goes", a) == a && same(basename(a), "one") && unlink("goes") == 0 && stat("one", &about) == 0);
     char path[] = "/a/b/", plain[] = "x";
     MUST(same(dirname(path), "/a") && same(dirname(plain), "."));
     MUST(chdir("..") == 0 && rmdir("check.dir") == -1 && errno == ENOTEMPTY && unlink("check.dir/one") == 0 && rmdir("check.dir") == 0);
+    char longest[257] = "";
+    memset(longest, 'n', 255);
+    MUST(close(open(longest, O_CREAT | O_WRONLY, 0644)) == 0 && stat(longest, &about) == 0 && pathconf(".", 4) == 255 && (here = opendir(".")) != NULL);
+    for (seen = 0; (entry = readdir(here)) != NULL;) seen += same(entry->d_name, longest) && entry->d_namlen == 255;
+    MUST(seen == 1 && closedir(here) == 0 && unlink(longest) == 0);
+    longest[255] = 'n';
+    MUST(open(longest, O_CREAT | O_WRONLY, 0644) == -1 && errno == ENAMETOOLONG);
     char name[] = "check.XXXXXX";
     MUST((one = mkstemp(name)) >= 0 && !same(name, "check.XXXXXX") && close(one) == 0 && unlink(name) == 0);
 }

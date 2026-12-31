@@ -593,6 +593,45 @@ desktop-linux-smoke: linux-programs
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_linux_smoke.py
 	python3 scripts/qemu_desktop_linux_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/linux
 
+# GTK 3 programs with their libraries, all as Ubuntu published them (ADR-0563).
+.PHONY: desktop-gtk-smoke
+desktop-gtk-smoke:
+	python3 scripts/linux_gtk_programs.py $(OUT)/gtk
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_gtk_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/gtk
+
+# Qt 5 programs with their libraries, all as Ubuntu published them (ADR-0566).
+.PHONY: desktop-qt-smoke
+desktop-qt-smoke:
+	python3 scripts/linux_qt_programs.py $(OUT)/qt
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_qt_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/qt
+
+# What programs of other systems cost to open, and while they wait (ADR-0567).
+.PHONY: desktop-cost-smoke
+desktop-cost-smoke: mac-programs
+	python3 scripts/linux_qt_programs.py $(OUT)/qt
+	python3 scripts/linux_gtk_programs.py $(OUT)/gtk
+	python3 scripts/windows_programs.py $(OUT)/windows
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_cost_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/qt $(OUT)/gtk $(OUT)/windows $(OUT)/mac
+
+# Programs for other systems are opened as any file is, by two clicks (ADR-0569).
+.PHONY: desktop-open-smoke
+desktop-open-smoke: mac-programs
+	python3 scripts/linux_programs.py $(OUT)/linux
+	python3 scripts/windows_programs.py $(OUT)/windows
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_open_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/linux $(OUT)/windows $(OUT)/mac
+
+# Linux programs from Ubuntu's packages, which WolfLinux installs, and from an AppImage
+# (ADR-0570, ADR-0571).
+.PHONY: desktop-apps-smoke
+desktop-apps-smoke:
+	python3 scripts/linux_app_files.py $(OUT)/apps
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_apps_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/apps
+
 # Programs for macOS on the desktop (WolfDarwin, ADR-0544): own ones, made here
 # with clang and LLVM's linker, and ripgrep, fd and jq as they were published.
 .PHONY: desktop-mac-smoke mac-programs
@@ -2074,6 +2113,8 @@ test:
 	$(OUT)/win_calls_tests --skip app_files::
 	rustc --edition=2024 --test kernel/src/user_heap.rs -o $(OUT)/user_heap_tests
 	$(OUT)/user_heap_tests
+	rustc --edition=2024 --test kernel/src/user_wide.rs -o $(OUT)/user_wide_tests
+	$(OUT)/user_wide_tests --skip user_heap::
 	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/ipc_ports.rs -o $(OUT)/ipc_ports_tests
 	$(OUT)/ipc_ports_tests --skip app_files::
 	rustc --edition=2024 --test kernel/src/shared_memory.rs -o $(OUT)/shared_memory_tests

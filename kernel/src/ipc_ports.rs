@@ -173,19 +173,23 @@ struct Port {
     queue: [Message; DEPTH],
     head: usize,
     len: usize,
+    /// The number of the last message.
+    news: u64,
 }
 
 /// Every port.
 pub struct Ports {
     slots: [Option<Port>; PORTS],
     generation: u64,
+    /// How many messages were sent.
+    news: u64,
 }
 
 const EMPTY: Message = Message { from: 0, len: 0, bytes: [0; MESSAGE_BYTES] };
 
 impl Ports {
     pub const fn new() -> Self {
-        Self { slots: [None; PORTS], generation: 0 }
+        Self { slots: [None; PORTS], generation: 0, news: 0 }
     }
 
     /// A port for `owner`, named `name` if it isn't empty: its id.
@@ -206,6 +210,7 @@ impl Ports {
             queue: [EMPTY; DEPTH],
             head: 0,
             len: 0,
+            news: 0,
         };
         port.name[..name.len()].copy_from_slice(name);
         self.slots[slot] = Some(port);
@@ -223,11 +228,17 @@ impl Ports {
         })
     }
 
+    /// It changes when a message came for `owner` (`rest.rs` of the model).
+    pub fn news(&self, owner: u64) -> u64 {
+        self.slots.iter().flatten().filter(|p| p.owner == owner).map(|p| p.news).max().unwrap_or(0)
+    }
+
     /// Queue `message` from `from` on port `port`.
     pub fn send(&mut self, from: u64, port: u64, message: &[u8]) -> Result<(), Fail> {
         if message.len() > MESSAGE_BYTES {
             return Err(Fail::Invalid);
         }
+        let news = self.news + 1;
         let port = self.port_mut(port)?;
         if port.len == DEPTH {
             return Err(Fail::Busy);
@@ -236,6 +247,8 @@ impl Ports {
         port.queue[at] = Message { from, len: message.len(), bytes: [0; MESSAGE_BYTES] };
         port.queue[at].bytes[..message.len()].copy_from_slice(message);
         port.len += 1;
+        port.news = news;
+        self.news = news;
         Ok(())
     }
 
@@ -319,6 +332,21 @@ mod tests {
         let second = ports.receive(3, port).unwrap().unwrap();
         assert_eq!(u64::from_le_bytes(second[..8].try_into().unwrap()), 5);
         assert_eq!(ports.receive(3, port), Ok(None));
+    }
+
+    #[test]
+    fn a_message_is_news_for_its_owner_only() {
+        let mut ports = Ports::new();
+        let (mine, _) = (ports.create(3, b"").unwrap(), ports.create(4, b"").unwrap());
+        let before = [ports.news(3), ports.news(4)];
+        ports.send(4, mine, b"a").unwrap();
+        let told = ports.news(3);
+        assert!(told != before[0] && ports.news(4) == before[1]);
+        // Hearing it is none, the next message is.
+        ports.receive(3, mine).unwrap();
+        assert_eq!(ports.news(3), told);
+        ports.send(4, mine, b"b").unwrap();
+        assert_ne!(ports.news(3), told);
     }
 
     #[test]

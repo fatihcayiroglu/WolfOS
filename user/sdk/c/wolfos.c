@@ -349,11 +349,11 @@ i64 wolf_rename(const char *from, const char *to) {
 }
 
 i64 wolf_each_entry(const char *path, void (*each)(const char *, int, void *), void *ctx) {
-    char buf[256];
-    char name[64];
+    char buf[1024];
+    char name[256];
     i64 count = 0;
     for (;;) {
-        i64 n = wolf_list(path, strlen(path), (u64)count, buf);
+        i64 n = wolf_list_wide(path, strlen(path), (u64)count, buf);
         if (n < 0) return n;
         if (n == 0) return count;
         i64 start = 0;
@@ -362,7 +362,7 @@ i64 wolf_each_entry(const char *path, void (*each)(const char *, int, void *), v
             i64 len = i - start;
             int folder = len > 0 && buf[i - 1] == '/';
             if (folder) len--;
-            if (len > 63) len = 63;
+            if (len > 255) len = 255;
             memcpy(name, buf + start, (size_t)len);
             name[len] = 0;
             each(name, folder, ctx);

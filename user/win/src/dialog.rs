@@ -85,11 +85,18 @@ pub extern "win64" fn map_rect(window: Word, place: *mut Place) -> u32 {
 
 /// `template` is read half by half, as nobody says how long it is.
 fn make(module: Word, template: *const u8, owner: Word, call: Word, with_: Long, wide: bool) -> Word {
+    make_as(module, template, owner, call, with_, wide, false)
+}
+fn make_as(module: Word, template: *const u8, owner: Word, call: Word, with_: Long, wide: bool, page: bool) -> Word {
     let read = |n: usize| Some(get(template.cast::<u16>().wrapping_add(n)));
-    let Some(d) = resource::dialog(&read) else {
+    let Some(mut d) = resource::dialog(&read) else {
         set_error(1812);
         return 0;
     };
+    if page {
+        // DS_MODALFRAME 0x80, WS_THICKFRAME 0x40000; DS_CONTROL 0x400
+        d.style = d.style & !(ws::POPUP | ws::CAPTION | ws::SYSMENU | ws::DISABLED | ws::VISIBLE | 0x4_0080) | ws::CHILD | 0x400;
+    }
     let font = match &d.font {
         Some((points, weight, italic, face)) => {
             let mut font = Font { height: -(i32::from(*points) * 96 / 72), weight: (*weight).into(), italic: u8::from(*italic), charset: 1, ..Font::default() };
@@ -123,7 +130,7 @@ fn make(module: Word, template: *const u8, owner: Word, call: Word, with_: Long,
         }
         if d.style & 0x800 != 0 || owner == 0 {
             // DS_CENTER
-            (x, y) = ((gdi::SCREEN.0 - area.width()) / 2, (gdi::SCREEN.1 - area.height()) / 2);
+            (x, y) = ((gdi::screen().0 - area.width()) / 2, (gdi::screen().1 - area.height()) / 2);
         }
     }
     let class = match &d.class {
@@ -688,7 +695,7 @@ pub fn frame(owner: Word, title: &str, size: Point, call: Call) -> (Word, Word) 
         class: "#32770",
         text: &title,
         style: frame,
-        place: ((gdi::SCREEN.0 - area.width()) / 2, (gdi::SCREEN.1 - area.height()) / 2, area.width(), area.height()),
+        place: ((gdi::screen().0 - area.width()) / 2, (gdi::screen().1 - area.height()) / 2, area.width(), area.height()),
         parent: owner,
         menu: 0,
         instance: 0,
@@ -707,6 +714,26 @@ pub fn part(window: Word, class: &str, text: &[u16], style: u32, place: (i32, i3
     send(control, wm::SETFONT, gdi::GUI_FONT, 0);
     control
 }
+/// The template of a dialog in a module.
+pub fn template_of(module: Word, name: Word, wide: bool) -> Option<*const u8> {
+    template(module, user::name(name, wide))
+}
+/// A page of a sheet: its template says nothing of frames then.
+pub fn make_page(module: Word, template: *const u8, sheet: Word, call: Word, with_: Long, wide: bool) -> Word {
+    make_as(module, template, sheet, call, with_, wide, true)
+}
+/// What the system asks for of a dialog's font: `units`.
+pub fn units_of_text() -> Point {
+    let screen = gdi::compatible_dc(0);
+    gdi::select_object(screen, gdi::GUI_FONT);
+    let unit = units(screen);
+    gdi::delete_dc(screen);
+    unit
+}
+/// What a dialog's procedure answers to a message: DWLP_MSGRESULT.
+pub fn set_answer(window: Word, answer: Long) {
+    set_extra(window, 0, answer as Word);
+}
 /// Run one until `end`; `first` has the keys, `default` is what Return presses.
 pub fn run_frame((window, owner): (Word, Word), first: Word, default: u32) -> Long {
     with(window, |d| (d.default, d.kept) = (default, first));
@@ -719,6 +746,7 @@ pub fn is_wide(window: Word) -> Option<bool> {
 
 /// Shows a text, and answers which button: IDOK 1 to IDCONTINUE 11.
 pub fn message_box(owner: Word, words: &str, title: &str, kind: u32) -> i32 {
+    let of = |all: &[(&str, i32)]| all.iter().map(|(text, id)| (String::from(*text), *id)).collect::<Vec<_>>();
     static BUTTONS: [&[(&str, i32)]; 7] = [
         &[("OK", 1)],
         &[("OK", 1), ("Cancel", 2)],
@@ -732,6 +760,10 @@ pub fn message_box(owner: Word, words: &str, title: &str, kind: u32) -> i32 {
         set_error(crate::files::error::INVALID_PARAMETER);
         return 0;
     };
+    question(owner, words, title, kind & 0x70, &of(buttons), (kind >> 8 & 0xf) as usize)
+}
+/// The same with any buttons, `default` the one that Return presses: its number.
+pub fn question(owner: Word, words: &str, title: &str, kind: u32, buttons: &[(String, i32)], default: usize) -> i32 {
     let text: Vec<u16> = words.encode_utf16().collect();
     let dc = gdi::compatible_dc(0);
     gdi::select_object(dc, gdi::GUI_FONT);
@@ -740,7 +772,9 @@ pub fn message_box(owner: Word, words: &str, title: &str, kind: u32) -> i32 {
     user::draw_text(dc, &text, &mut size, 0xc50);
     gdi::delete_dc(dc);
     let left = if sign { 60 } else { 14 };
-    let line = buttons.len() as i32 * 88 + 20;
+    // A button is as wide as what is on it, and 80 pixels at least.
+    let wide = |text: &str| (crate::common::measure(gdi::GUI_FONT, &text.encode_utf16().collect::<Vec<u16>>()).0 + 20).clamp(80, 400);
+    let line = buttons.iter().map(|(text, _)| wide(text) + 8).sum::<i32>() + 20;
     let width = (left + size.width() + 20).max(line).max(160);
     let tall = size.height().max(if sign { 32 } else { 0 });
     let (window, owner) = frame(owner, title, (width, 22 + tall + 22 + 44), box_proc);
@@ -753,16 +787,15 @@ pub fn message_box(owner: Word, words: &str, title: &str, kind: u32) -> i32 {
         send(icon, 0x170, user::standard_icon(match kind & 0x70 { 0x10 => 32513, 0x20 => 32514, 0x30 => 32515, _ => 32516 }), 0);
     }
     part("Static", &text, 0x80, (left, 22 + (tall - size.height()) / 2, size.width() + 4, size.height()), 0xffff);
-    let default = (kind >> 8 & 0xf) as usize;
     let mut x = width - line + 12;
     for (n, (text, id)) in buttons.iter().enumerate() {
         let first = n == default.min(buttons.len() - 1);
-        let text: Vec<u16> = text.encode_utf16().collect();
-        let button = part("Button", &text, ws::TABSTOP | u32::from(first) | if n == 0 { ws::GROUP } else { 0 }, (x, 44 + tall + 9, 80, 26), *id as Word);
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let button = part("Button", &units, ws::TABSTOP | u32::from(first) | if n == 0 { ws::GROUP } else { 0 }, (x, 44 + tall + 9, wide(text), 26), *id as Word);
         if first {
             with(window, |d| (d.default, d.kept) = (*id as u32, button));
         }
-        x += 88;
+        x += wide(text) + 8;
     }
     // Esc does nothing where nothing can be cancelled; a single OK is that.
     window::with(window, |w| w.data = Long::from(buttons.len() == 1) | Long::from(buttons.iter().any(|b| b.1 == 2)) << 1);

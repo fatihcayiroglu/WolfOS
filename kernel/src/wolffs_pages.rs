@@ -243,6 +243,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         if ids.iter().any(|slot| !(1..=u64::from(u16::MAX)).contains(&id(slot))) || ids.windows(2).any(|two| id(&two[0]) == id(&two[1])) {
             return false;
         }
+        let mut deep = false;
         for entry in entries.iter().filter(|entry| entry.used()) {
             let (mut parent, mut names) = (entry.parent, 1);
             while parent != 0 {
@@ -253,7 +254,9 @@ impl<const FILES: usize> VolumeOf<FILES> {
                     return false;
                 }
             }
+            deep |= names > FEW_NAMES;
         }
+        let Some(spelled) = names::sound(entries) else { return false };
 
         let records = gather(entries, room, |raw| Entry::kind_of(raw) == 2);
         let records = &mut room[..records];
@@ -287,12 +290,14 @@ impl<const FILES: usize> VolumeOf<FILES> {
         // `records` is in order of whose they are.
         let split = (0..records.len().saturating_sub(FEW_RECORDS)).any(|at| owner(&records[at]) == owner(&records[at + FEW_RECORDS]));
 
-        let names = gather(entries, room, |raw| Entry::kind_of(raw) != 2);
-        let names = &mut room[..names];
-        let key = |slot: u16| (&raw(slot)[60..62], Entry::tag_of(raw(slot)), &raw(slot)[..NAME_BYTES]);
-        names.sort_unstable_by(|&a, &b| key(a).cmp(&key(b)));
-        let unique = names.windows(2).all(|two| key(two[0]) != key(two[1]));
+        let named = gather(entries, room, |raw| Entry::kind_of(raw) < 2);
+        let named = &mut room[..named];
+        let key = |slot: u16| (&raw(slot)[60..62], Entry::tag_of(raw(slot)));
+        let order = |a: u16, b: u16| key(a).cmp(&key(b)).then_with(|| names::order(entries, raw(a), raw(b)));
+        named.sort_unstable_by(|&a, &b| order(a, b));
+        let unique = named.windows(2).all(|two| order(two[0], two[1]).is_ne());
         self.split = split;
+        self.spelled = deep || spelled != 0;
         unique
     }
 
@@ -321,12 +326,12 @@ impl<const FILES: usize> VolumeOf<FILES> {
     /// The most the commit of one more file may need.
     #[cfg(any(test, wolfos_desktop))]
     pub(super) fn directory_margin(&self) -> u64 {
-        let reach = reach(&self.entries) + 1 + MAX_RECORDS;
+        let reach = reach(&self.entries) + 1 + MAX_RECORDS + MORE_RECORDS;
         if FILES <= LONG_FILES || reach <= LONG_FILES {
             return directory_blocks(&self.entries, self.block_size) + 1;
         }
         let pages = reach.div_ceil(PAGE_FILES);
-        let written = if self.paged { pages.min(2 + 2 * MAX_RECORDS) } else { pages };
+        let written = if self.paged { pages.min(2 + 2 * (MAX_RECORDS + MORE_RECORDS)) } else { pages };
         written as u64 * page_blocks(self.block_size) + list_blocks(pages, self.block_size)
     }
 

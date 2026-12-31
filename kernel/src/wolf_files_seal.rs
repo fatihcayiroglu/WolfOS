@@ -203,7 +203,7 @@ impl Files<'_> {
 mod tests {
     use super::*;
     use wolfos_model::argon2id::Cost;
-    use wolfos_model::file_seal::NAME;
+    use wolfos_model::file_seal::{NAME, PIECE};
 
     struct Turned;
     impl Cipher for Turned {
@@ -212,6 +212,10 @@ mod tests {
         }
         fn name(&self, parent: u16, name: &mut [u8; NAME], _seal: bool) {
             name.iter_mut().for_each(|byte| *byte ^= 0x80 | parent as u8);
+        }
+        fn mix_text(&self, parent: u16, place: u8, text: &[u8], into: &mut [u8; PIECE]) {
+            let sum = text.iter().fold(parent as u8 ^ place, |sum, &byte| sum.wrapping_mul(31).wrapping_add(byte));
+            into.iter_mut().for_each(|byte| *byte ^= sum);
         }
     }
 

@@ -56,7 +56,8 @@ i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
         return 0;
     case SYS_LIST: {
         const char *all = "docs/\nhello.txt\nnotes/\n";
-        u64 first = b >> 16;
+        assert(b >> 32 == 1); /* The wide buffer (ADR-0564). */
+        u64 first = b >> 16 & 0xffff;
         const char *p = all;
         for (u64 i = 0; i < first && *p; i++) p = strchr(p, '\n') + 1;
         size_t n = strlen(p) > 12 ? (size_t)(strchr(p, '\n') - p + 1) : strlen(p);

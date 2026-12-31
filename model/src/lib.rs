@@ -169,6 +169,7 @@ pub mod audio_route;
 pub mod audio_ring;
 pub mod audio_service;
 pub mod random_service;
+pub mod rest;
 // USB Audio Class descriptors, requests and packets.
 pub mod usb_audio;
 pub mod touchpad;

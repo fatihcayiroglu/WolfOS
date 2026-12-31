@@ -1,6 +1,6 @@
 /* What Linux programs rely on of sockets, `epoll` and timers, all within this
  * machine: streams and letters by 127.0.0.1, Unix sockets, pairs, and what is
- * told of them. It is run on Linux too, so what it expects is what Linux does.
+ * told of them; of changed files, and of what `/proc` says. It is run on Linux too, so what it expects is what Linux does.
  * It ends with 44. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -17,10 +17,12 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/timerfd.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -423,6 +425,108 @@ static void loop(void)
     close(watch);
 }
 
+/* What `inotify` told of `name` until `last` came, or 0 after five seconds. */
+static unsigned heard(int notes, int watch, const char *name, unsigned last)
+{
+    unsigned all = 0;
+    struct pollfd one = {.fd = notes, .events = POLLIN};
+    while (!(all & last)) {
+        if (poll(&one, 1, 5000) != 1 || one.revents != POLLIN) return 0;
+        _Alignas(struct inotify_event) char room[4096];
+        long count = read(notes, room, sizeof room);
+        if (count <= 0) return 0;
+        for (long at = 0; at < count;) {
+            struct inotify_event *event = (void *)(room + at);
+            if (event->wd == watch && strcmp(event->len ? event->name : "", name) == 0) all |= event->mask;
+            at += sizeof *event + event->len;
+        }
+    }
+    return all;
+}
+static void put(const char *path, const char *text)
+{
+    int file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    ASK(file >= 0 && write(file, text, strlen(text)) == (long)strlen(text) && close(file) == 0);
+}
+
+static void changes(void)
+{
+    const unsigned wants = IN_CREATE | IN_DELETE | IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF;
+    ASK(FAILS(inotify_init1(1), EINVAL));
+    int notes = inotify_init1(IN_CLOEXEC);
+    ASK(notes >= 0 && mkdir("watched", 0755) == 0);
+    put("watched/old", "one");
+    ASK(FAILS(inotify_add_watch(notes, "nothing", wants), ENOENT));
+    ASK(FAILS(inotify_add_watch(notes, "watched", 0), EINVAL));
+    ASK(FAILS(inotify_add_watch(notes, "watched/old", wants | IN_ONLYDIR), ENOTDIR));
+    int folder = inotify_add_watch(notes, "watched", wants);
+    ASK(folder > 0 && inotify_add_watch(notes, "watched", wants) == folder);
+    int file = inotify_add_watch(notes, "watched/old", IN_DELETE_SELF);
+    ASK(file > folder);
+    struct pollfd one = {.fd = notes, .events = POLLIN};
+    ASK(poll(&one, 1, 0) == 0);
+    put("watched/new", "text");
+    ASK(heard(notes, folder, "new", IN_CLOSE_WRITE) & IN_CREATE);
+    put("watched/old", "another");
+    ASK(heard(notes, folder, "old", IN_CLOSE_WRITE) & IN_MODIFY);
+    ASK(mkdir("watched/in", 0755) == 0 && heard(notes, folder, "in", IN_CREATE) == (IN_CREATE | IN_ISDIR));
+    ASK(rmdir("watched/in") == 0 && heard(notes, folder, "in", IN_DELETE) == (IN_DELETE | IN_ISDIR));
+    /* What another process does is told too. */
+    pid_t child = fork();
+    if (child == 0) _exit(unlink("watched/new") ? 1 : 0);
+    int how;
+    ASK(waitpid(child, &how, 0) == child && how == 0 && heard(notes, folder, "new", IN_DELETE) == IN_DELETE);
+    ASK(unlink("watched/old") == 0 && heard(notes, file, "", IN_IGNORED) == (IN_DELETE_SELF | IN_IGNORED));
+    ASK(FAILS(inotify_rm_watch(notes, file), EINVAL));
+    ASK(inotify_rm_watch(notes, folder) == 0 && heard(notes, folder, "", IN_IGNORED) & IN_IGNORED);
+    ASK(FAILS(inotify_rm_watch(0, folder), EINVAL));
+    ASK(close(notes) == 0 && rmdir("watched") == 0);
+}
+
+/* A file of `/proc`, whole. */
+static const char *all_of(const char *path)
+{
+    static char room[1 << 16];
+    int file = open(path, O_RDONLY);
+    long count = 0, more;
+    while (file >= 0 && (more = read(file, room + count, sizeof room - 1 - count)) > 0) count += more;
+    if (file >= 0) close(file);
+    room[count] = 0;
+    return room;
+}
+static void told(void)
+{
+    struct stat about;
+    ASK(stat("/proc/self/status", &about) == 0 && S_ISREG(about.st_mode) && about.st_size == 0);
+    ASK(stat("/proc/self", &about) == 0 && S_ISDIR(about.st_mode));
+    const char *status = all_of("/proc/self/status"), *pid = strstr(status, "\nPid:\t");
+    int number = 0, parent = 0;
+    ASK(pid && sscanf(pid, " Pid: %d PPid: %d", &number, &parent) == 2 && number == getpid() && parent == getppid());
+    ASK(strstr(all_of("/proc/mounts"), " / ") && strstr(all_of("/proc/self/mountinfo"), " / / "));
+    ASK(strncmp(all_of("/proc/meminfo"), "MemTotal:", 9) == 0 && strncmp(all_of("/proc/cpuinfo"), "processor\t: 0\n", 14) == 0);
+    ASK(sscanf(all_of("/proc/self/stat"), "%d (", &number) == 1 && number == getpid());
+    ASK(strstr(all_of("/proc/self/cmdline"), "net"));
+    /* Where this function is may be read and run. */
+    unsigned long from, to, place = (unsigned long)told;
+    char can[5];
+    int found = 0;
+    for (const char *at = all_of("/proc/self/maps"); at && sscanf(at, "%lx-%lx %4s", &from, &to, can) == 3; at = strchr(at, '\n'), at = at ? at + 1 : at)
+        found |= from <= place && place < to && strcmp(can, "r-xp") == 0;
+    ASK(found);
+    ASK(FAILS(open("/proc/nothing", O_RDONLY), ENOENT));
+    /* Room on the volume. */
+    struct statfs volume, same;
+    ASK(statfs(".", &volume) == 0 && volume.f_bsize > 0 && 0 < volume.f_bavail && volume.f_bavail < volume.f_blocks);
+    int file = open(".", O_RDONLY);
+    ASK(fstatfs(file, &same) == 0 && same.f_blocks == volume.f_blocks && same.f_type == volume.f_type && close(file) == 0);
+    ASK(statfs("/proc", &volume) == 0 && volume.f_type == 0x9fa0 && FAILS(statfs("nothing", &volume), ENOENT));
+    /* New mounts can be waited for. */
+    int watch = epoll_create1(0);
+    struct epoll_event event = {.events = EPOLLIN | EPOLLET};
+    file = open("/proc/self/mountinfo", O_RDONLY);
+    ASK(epoll_ctl(watch, EPOLL_CTL_ADD, file, &event) == 0 && close(file) == 0 && close(watch) == 0);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -433,6 +537,8 @@ int main(void)
     files_sent();
     events();
     loop();
+    changes();
+    told();
     printf("net: %d questions, %d wrong\n", asked, wrong);
     return wrong ? 1 : 44;
 }

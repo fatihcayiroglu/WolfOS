@@ -26,8 +26,10 @@ use wolfos::{File, NewFile};
 use wolfos_linuxabi::{
     errno::*,
     family::{Board, file as hash},
+    notes::{self, There},
     path::{self, Device, Place},
-    record::{self, About},
+    proc::Told,
+    record::{self, About, Volume},
 };
 
 /// A file up to this size is read whole when it is opened: WolfOS has few open
@@ -52,6 +54,8 @@ pub struct Kept {
     bytes: RefCell<Vec<u8>>,
     /// Not saved yet.
     changed: Cell<bool>,
+    /// And never was: it is new.
+    fresh: Cell<bool>,
     date: Cell<u64>,
     /// How many files the family had saved when this was read.
     seen: Cell<u32>,
@@ -356,6 +360,7 @@ impl Kept {
         let Some(native) = native.as_ref().filter(|_| self.changed.get()) else { return Ok(()) };
         write(native, &self.bytes.borrow())?;
         self.changed.set(false);
+        self.fresh.set(false);
         done_with(native);
         Ok(())
     }
@@ -458,7 +463,7 @@ pub fn nameless(bytes: Vec<u8>) -> Rc<Body> {
 }
 
 fn keep(native: Option<String>, bytes: Vec<u8>, date: u64, seen: u32) -> Rc<Body> {
-    let body = Rc::new(Body::Kept(Kept { seen: Cell::new(seen), native: RefCell::new(native), bytes: RefCell::new(bytes), changed: Cell::new(false), date: Cell::new(date) }));
+    let body = Rc::new(Body::Kept(Kept { seen: Cell::new(seen), native: RefCell::new(native), bytes: RefCell::new(bytes), changed: Cell::new(false), fresh: Cell::new(false), date: Cell::new(date) }));
     let mut open = OPEN.get();
     open.retain(|body| body.strong_count() != 0);
     open.push(Rc::downgrade(&body));
@@ -470,6 +475,7 @@ pub enum What {
     File(Rc<Body>),
     Folder,
     Device(Device),
+    Told(Told),
 }
 
 /// Where a path is on the volume, without a `/` at its end.
@@ -478,19 +484,69 @@ fn native(full: &str) -> Result<String, u64> {
         Place::Own(rest) => format!("{}{rest}", kind::own()),
         Place::Whole(rest) => rest,
         Place::Program => native(&program())?,
-        Place::Device(_) | Place::Devices => return Err(EACCES),
+        Place::Device(_) | Place::Devices | Place::Told(_) | Place::Proc(_) => return Err(EACCES),
     };
-    if path::split(full).1.len() > path::NAME { Err(ENAMETOOLONG) } else { Ok(found.trim_end_matches('/').into()) }
+    let found = found.trim_end_matches('/');
+    if path::fits(found) { Ok(found.into()) } else { Err(ENAMETOOLONG) }
 }
 
 /// The same for what is to be changed.
 fn mine(full: &str) -> Result<String, u64> {
     match path::place(full) {
+        // What is a link is only made by `link_to`.
+        Some(Place::Own(rest)) if rest.split('/').any(|name| name.ends_with(path::LINK)) => Err(EINVAL),
         Some(Place::Own(rest)) if !rest.is_empty() => native(full),
         Some(Place::Own(_)) => Err(EBUSY),
         Some(Place::Whole(_)) => Err(EROFS),
         _ => Err(EACCES),
     }
+}
+
+/// The file a link at this path is in.
+fn link_file(full: &str) -> Result<String, u64> {
+    let native = mine(full)? + path::LINK;
+    if path::fits(&native) { Ok(native) } else { Err(ENAMETOOLONG) }
+}
+/// Where the link at this path goes, if one is there.
+pub fn link(full: &str) -> Option<String> {
+    let native = link_file(full).ok()?;
+    let info = wolfos::file_info(&native).ok().filter(|info| !info.folder && (1..path::MOST as u64).contains(&info.size))?;
+    if look(&mine(full).ok()?).is_ok() {
+        return None;
+    }
+    String::from_utf8(hold(&native, &info).ok()?.all().ok()?).ok()
+}
+pub fn link_to(to: &str, full: &str) -> Result<(), u64> {
+    let native = link_file(full)?;
+    if about(full).is_ok() || link(full).is_some() {
+        return Err(EEXIST);
+    }
+    write(&native, to.as_bytes())
+}
+/// Take the link away that a file of the same name goes before.
+pub fn drop_link(full: &str) -> Result<(), u64> {
+    wolfos::remove(own(&link_file(full)?))
+}
+/// A new version of a file, however large, written from the front.
+pub fn begin(full: &str) -> Result<NewFile, u64> {
+    let native = mine(full)?;
+    for _ in 0..300 {
+        match NewFile::create(own(&native)) {
+            Err(EAGAIN | ENOMEM | EBUSY | EMFILE) => wolfos::sleep(1),
+            done => return done,
+        }
+    }
+    Err(EBUSY)
+}
+/// The path without links in it.
+pub fn follow(here: &str, text: &str, last: bool) -> Result<String, u64> {
+    path::follow(here, text, last, &mut |full| {
+        let native = match path::place(full) {
+            Some(Place::Own(rest)) if !rest.is_empty() => native(full)?,
+            _ => return Ok(path::Seen::There),
+        };
+        Ok(if opened(&native).is_some() || look(&native).is_ok() { path::Seen::There } else { link(full).map_or(path::Seen::Nothing, path::Seen::Link) })
+    })
 }
 
 static PROGRAM: Global<String> = Global::new(String::new());
@@ -502,6 +558,11 @@ pub fn set_program(full: &str) {
     *PROGRAM.get() = full.into();
 }
 
+/// A new file at this place that only this process has yet.
+fn fresh(native: &str) -> Option<Rc<Body>> {
+    opened(native).filter(|body| matches!(&**body, Body::Kept(kept) if kept.fresh.get()))
+}
+
 fn look(native: &str) -> Result<wolfos::Info, u64> {
     if native.is_empty() || native == kind::own().trim_end_matches('/') {
         // Nothing may ever have been written there; it is there all the same.
@@ -509,14 +570,42 @@ fn look(native: &str) -> Result<wolfos::Info, u64> {
     }
     // Another process may have more of it than the volume.
     let _ = wait_for(native, false);
-    wolfos::file_info(native)
+    match wolfos::file_info(native) {
+        Err(ENOENT) if let Some(body) = fresh(native) => Ok(wolfos::Info { size: body.size(), folder: false, own: true, date: body.date() }),
+        info => info,
+    }
+}
+
+/// Where a path is; who the person is said is told if the volume doesn't have it.
+fn place(full: &str) -> Option<Place> {
+    match full {
+        "/etc/passwd" | "/etc/group" if native(full).is_ok_and(|native| look(&native).is_err()) => {
+            Some(Place::Told(if full == "/etc/group" { Told::Groups } else { Told::People }))
+        }
+        _ => path::place(full),
+    }
+}
+
+/// What volume a path is on.
+pub fn volume(full: &str) -> Result<Volume, u64> {
+    about(full)?;
+    let memory = |kind| Volume { kind, ..Volume::default() };
+    Ok(match path::place(full) {
+        Some(Place::Told(_) | Place::Proc(_) | Place::Program) => memory(Volume::PROC),
+        Some(Place::Device(_) | Place::Devices) => Volume { writes: true, ..memory(Volume::MEMORY) },
+        place => {
+            let (all, free) = wolfos::volume_room()?;
+            Volume { kind: Volume::WOLFFS, all, free, writes: matches!(place, Some(Place::Own(_))) }
+        }
+    })
 }
 
 pub fn about(full: &str) -> Result<About, u64> {
     let number = path::number(full);
-    let info = match path::place(full).ok_or(ENOENT)? {
+    let info = match place(full).ok_or(ENOENT)? {
         Place::Device(_) => return Ok(About { number, mode: record::DEVICE | 0o666, ..About::default() }),
-        Place::Devices => wolfos::Info { size: 0, folder: true, own: false, date: 0 },
+        Place::Told(_) => wolfos::Info { size: 0, folder: false, own: false, date: 0 },
+        Place::Devices | Place::Proc(_) => wolfos::Info { size: 0, folder: true, own: false, date: 0 },
         _ => {
             let native = native(full).map_err(|errno| if errno == EACCES { ENOENT } else { errno })?;
             match opened(&native) {
@@ -529,6 +618,20 @@ pub fn about(full: &str) -> Result<About, u64> {
     // WolfOS doesn't mark programs: every file may be tried.
     let mode = if info.folder { record::FOLDER | 0o555 | writes } else { record::FILE | 0o555 | writes };
     Ok(About { number, mode, size: if info.folder { 4096 } else { info.size }, date: info.date })
+}
+
+/// The same through links, and where it is; of a link itself if it is the last and that
+/// is not to be followed.
+pub fn found(full: &str, last: bool) -> Result<About, u64> {
+    match about(full) {
+        Err(ENOENT) => {}
+        known => return known,
+    }
+    let real = follow("/", full, last)?;
+    if !last && let Some(to) = link(&real) {
+        return Ok(About { number: path::number(&real), mode: record::LINK | 0o777, size: to.len() as u64, ..About::default() });
+    }
+    if real == full { Err(ENOENT) } else { about(&real) }
 }
 
 pub fn is_file(full: &str) -> bool {
@@ -548,10 +651,27 @@ pub struct How {
     pub empties: bool,
 }
 
+/// The same through links, and its real path. With `stays` the last may be none.
+pub fn open_found(full: &str, how: How, stays: bool) -> Result<(What, String), u64> {
+    let new = how.new && how.makes;
+    if !new {
+        match open(full, How { makes: false, ..how }) {
+            Err(ENOENT) => {}
+            done => return done.map(|what| (what, full.into())),
+        }
+    }
+    let real = follow("/", full, !new && !stays)?;
+    if (new || stays) && link(&real).is_some() {
+        return Err(if new { EEXIST } else { ELOOP });
+    }
+    if real == full && !how.makes { Err(ENOENT) } else { open(&real, how).map(|what| (what, real)) }
+}
+
 pub fn open(full: &str, how: How) -> Result<What, u64> {
-    match path::place(full) {
+    match if how.writes || how.makes { path::place(full) } else { place(full) } {
         Some(Place::Device(device)) => return Ok(What::Device(device)),
-        Some(Place::Devices) => return if how.writes { Err(EISDIR) } else { Ok(What::Folder) },
+        Some(Place::Told(told)) => return if how.writes || how.empties { Err(EACCES) } else { Ok(What::Told(told)) },
+        Some(Place::Devices | Place::Proc(_)) => return if how.writes { Err(EISDIR) } else { Ok(What::Folder) },
         // Nothing can be made there.
         None => return Err(if how.makes { EACCES } else { ENOENT }),
         _ => {}
@@ -574,9 +694,20 @@ pub fn open(full: &str, how: How) -> Result<What, u64> {
         Ok(info) => info,
         Err(ENOENT) if how.makes => {
             mine(full)?;
-            // Saved at once: others may look whether it is there.
-            write(&native, &[])?;
-            return Ok(What::File(keep(Some(native), Vec::new(), time::day() / time::SECOND, seen)));
+            let is_shared = family::others().is_some();
+            if is_shared {
+                // Saved at once: others may look whether it is there.
+                write(&native, &[])?;
+            } else if !look(path::split(&native).0)?.folder {
+                return Err(ENOTDIR);
+            }
+            let body = keep(Some(native), Vec::new(), time::day() / time::SECOND, seen);
+            if let Body::Kept(kept) = &*body {
+                // Alone, it is saved once, with what is written to it.
+                kept.changed.set(!is_shared);
+                kept.fresh.set(!is_shared);
+            }
+            return Ok(What::File(body));
         }
         Err(errno) => return Err(errno),
     };
@@ -650,6 +781,9 @@ pub fn sync() -> Result<(), u64> {
 
 pub fn remove(full: &str, folder: bool) -> Result<(), u64> {
     let native = mine(full)?;
+    if link(full).is_some() {
+        return if folder { Err(ENOTDIR) } else { wolfos::remove(own(&link_file(full)?)) };
+    }
     let info = look(&native)?;
     match (folder, info.folder) {
         (true, false) => return Err(ENOTDIR),
@@ -657,9 +791,12 @@ pub fn remove(full: &str, folder: bool) -> Result<(), u64> {
         _ => {}
     }
     wait_for(&native, true)?;
+    let is_fresh = fresh(&native).is_some();
     let gone = wolfos::remove(own(&native));
     done_with(&native);
-    gone?;
+    if !is_fresh || gone != Err(ENOENT) {
+        gone?;
+    }
     // Who has it open goes on with it; nobody else finds it.
     if let Some(Body::Kept(kept)) = opened(&native).as_deref() {
         *kept.native.borrow_mut() = None;
@@ -668,7 +805,7 @@ pub fn remove(full: &str, folder: bool) -> Result<(), u64> {
 }
 
 pub fn make_folder(full: &str) -> Result<(), u64> {
-    if about(full).is_ok() {
+    if about(full).is_ok() || link(full).is_some() {
         return Err(EEXIST);
     }
     wolfos::make_folder(own(&mine(full)?))
@@ -676,7 +813,23 @@ pub fn make_folder(full: &str) -> Result<(), u64> {
 
 pub fn rename(from: &str, to: &str, over: bool) -> Result<(), u64> {
     let (source, place) = (mine(from)?, mine(to)?);
+    if link(from).is_some() {
+        let there = look(&place).ok();
+        match there {
+            _ if source == place => return Ok(()),
+            Some(there) if over && there.folder => return Err(EISDIR),
+            _ if !over && (there.is_some() || link(to).is_some()) => return Err(EEXIST),
+            _ => {}
+        }
+        // The file that is there goes before the link until it is gone.
+        wolfos::rename(own(&link_file(from)?), own(&link_file(to)?))?;
+        return if there.is_some() { remove(to, false) } else { Ok(()) };
+    }
     let what = look(&source)?;
+    let over_link = link(to).is_some();
+    if over_link && (!over || what.folder) {
+        return Err(if over { ENOTDIR } else { EEXIST });
+    }
     match look(&place) {
         _ if source == place => return Ok(()),
         Ok(_) if !over => return Err(EEXIST),
@@ -701,6 +854,10 @@ pub fn rename(from: &str, to: &str, over: bool) -> Result<(), u64> {
     done_with(&source);
     done_with(&place);
     done?;
+    // What came goes before the link that was there.
+    if over_link {
+        wolfos::remove(own(&link_file(to)?))?;
+    }
     if let Some(Body::Kept(kept)) = gone.as_deref() {
         *kept.native.borrow_mut() = None;
     }
@@ -730,16 +887,53 @@ pub fn from_native(path: &str) -> String {
 /// What is in a folder: name, and whether it is a folder.
 pub fn entries(full: &str) -> Result<Vec<(String, bool)>, u64> {
     let mut all = Vec::new();
-    if full == "/dev" {
-        all.extend(path::DEVICES.iter().map(|(name, _)| (String::from(*name), false)));
-        return Ok(all);
+    match path::place(full) {
+        Some(Place::Devices) => {
+            all.extend(path::DEVICES.iter().map(|(name, _)| (String::from(*name), false)));
+            return Ok(all);
+        }
+        Some(Place::Proc(there)) => return Ok(there),
+        _ => {}
     }
     let native = native(full)?;
     let folder = if native.is_empty() { "/" } else { &native };
+    // What is new and only in memory is there too.
+    let open: Vec<Rc<Body>> = OPEN.get().iter().filter_map(Weak::upgrade).collect();
+    for body in open {
+        if matches!(&*body, Body::Kept(kept) if kept.fresh.get()) {
+            // Who closes it learns if that fails.
+            let _ = body.save();
+        }
+    }
     match wolfos::each_entry(folder, |name, folder| all.push((String::from(name), folder))) {
         Ok(_) => {}
         Err(ENOENT) if full == "/" => {}
         Err(errno) => return Err(errno),
     }
     Ok(all)
+}
+
+/// How many files of a folder are looked at closely at a time.
+const CLOSELY: usize = 64;
+
+/// What is at a path now, for who watches it, and what was there `before`. In a large
+/// folder some files are looked at closely each time, in `turn`, and all by and by.
+pub fn there(full: &str, before: &There, turn: usize) -> There {
+    // What it is on the volume: what this process has not saved others don't see either.
+    let mark = |full: &str| {
+        let native = native(full).ok()?;
+        wolfos::file_info(&native).ok().map(|info| (info.size, info.date))
+    };
+    if !is_folder(full) {
+        return mark(full).map_or(There::Nothing, There::File);
+    }
+    let Ok(all) = entries(full) else { return There::Nothing };
+    let old = |name: &str| if let There::Folder(old) = before { old.get(name).and_then(|entry| entry.mark) } else { None };
+    let groups = all.len().div_ceil(CLOSELY).max(1);
+    let entries = all.into_iter().enumerate().map(|(n, (name, folder))| {
+        let mark = if !folder && n % groups == turn % groups { mark(&path::full(full, &name)) } else { old(&name) };
+        let name = name.strip_suffix(path::LINK).map(String::from).unwrap_or(name);
+        (name, notes::Entry { folder, mark })
+    });
+    There::Folder(entries.collect())
 }

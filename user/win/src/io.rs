@@ -8,7 +8,7 @@ use crate::files::{self, How, Info, error::*};
 use crate::object::{self, End, INVALID, Kind, Object, Overlapped, PENDING, Packet, Waiting, Way};
 use crate::text::{maybe_narrow, maybe_wide, narrow, wide};
 use crate::thread::{self, set_error};
-use crate::{console, sync, time};
+use crate::{calls, console, sync, time};
 
 const READ: u32 = 0x8000_0000;
 const WRITE: u32 = 0x4000_0000;
@@ -57,7 +57,7 @@ pub fn create(path: &str, access: u32, attributes: *const u32, how: u32, flags: 
     };
     // FILE_FLAG_BACKUP_SEMANTICS: a folder may be opened, to ask about it.
     if flags & 0x0200_0000 != 0 && files::info(&full).is_ok_and(|info| info.folder) {
-        return Ok((object::add(Object::new(Kind::Folder(full)), inherit), false));
+        return Ok((object::add(Object::new(Kind::Folder(full, RefCell::default())), inherit), false));
     }
     let reads = access & (READ | ALL | READ_DATA) != 0;
     let writes = access & (WRITE | ALL | WRITE_DATA | APPEND_DATA) != 0;
@@ -126,10 +126,10 @@ pub extern "win64" fn duplicate(from: Word, handle: Word, to: Word, copy: *mut W
 pub fn read_now(object: &Object, to: &mut [u8]) -> Option<Result<usize, u32>> {
     Some(Ok(match &object.kind {
         Kind::File { data, at, reads: true, .. } => {
-            let bytes = data.bytes.borrow();
-            let rest = bytes.get(at.get().min(bytes.len() as u64) as usize..).unwrap_or(&[]);
-            let count = to.len().min(rest.len());
-            to[..count].copy_from_slice(&rest[..count]);
+            let count = match data.read(at.get(), to) {
+                Ok(count) => count,
+                Err(why) => return Some(Err(why)),
+            };
             at.set(at.get() + count as u64);
             count
         }
@@ -153,21 +153,7 @@ pub fn read_now(object: &Object, to: &mut [u8]) -> Option<Result<usize, u32>> {
 pub fn write_now(object: &Object, from: &[u8]) -> Result<usize, u32> {
     match &object.kind {
         Kind::File { data, at, writes: true, append, .. } => {
-            let mut bytes = data.bytes.borrow_mut();
-            let start = if *append { bytes.len() } else { at.get() as usize };
-            let end = start + from.len();
-            if end > files::MOST {
-                return Err(FILE_TOO_LARGE);
-            }
-            if end > bytes.len() {
-                let more = end - bytes.len();
-                bytes.try_reserve(more).map_err(|_| NOT_ENOUGH_MEMORY)?;
-                bytes.resize(end, 0);
-            }
-            bytes[start..end].copy_from_slice(from);
-            drop(bytes);
-            at.set(end as u64);
-            data.touch();
+            at.set(data.write((!*append).then(|| at.get()), from)?);
             Ok(from.len())
         }
         Kind::Console => {
@@ -305,7 +291,7 @@ pub fn seek(handle: Word, by: i64, from: u32) -> Result<u64, u32> {
     let base = match from {
         0 => 0,
         1 => at.get() as i64,
-        2 => data.bytes.borrow().len() as i64,
+        2 => data.size() as i64,
         _ => return Err(INVALID_PARAMETER),
     };
     let to = base.checked_add(by).and_then(|to| u64::try_from(to).ok()).ok_or(131u32)?;
@@ -345,28 +331,15 @@ pub extern "win64" fn set_pointer(handle: Word, low: i32, high: *mut i32, from: 
 pub extern "win64" fn set_end(handle: Word) -> u32 {
     let object = object::get(handle);
     answer(match object.as_deref().map(|o| &o.kind) {
-        Some(Kind::File { data, at, writes: true, .. }) => set_size(data, at.get()),
+        Some(Kind::File { data, at, writes: true, .. }) => data.set_size(at.get()),
         Some(Kind::File { .. }) => Err(ACCESS_DENIED),
         _ => Err(INVALID_HANDLE),
     })
 }
-fn set_size(data: &files::Data, size: u64) -> Result<(), u32> {
-    if size > files::MOST as u64 {
-        return Err(FILE_TOO_LARGE);
-    }
-    let mut bytes = data.bytes.borrow_mut();
-    let more = (size as usize).saturating_sub(bytes.len());
-    bytes.try_reserve(more).map_err(|_| NOT_ENOUGH_MEMORY)?;
-    bytes.resize(size as usize, 0);
-    drop(bytes);
-    data.touch();
-    Ok(())
-}
-
 pub fn about(handle: Word) -> Result<Info, u32> {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::File { data, .. }) => Ok(data.info()),
-        Some(Kind::Folder(path)) => files::info(path),
+        Some(Kind::Folder(path, _)) => files::info(path),
         Some(_) => Err(1),
         None => Err(INVALID_HANDLE),
     }
@@ -396,7 +369,7 @@ pub extern "win64" fn size(handle: Word, high: *mut u32) -> u32 {
 /// 1 a file, 2 a terminal or nothing, 3 a pipe.
 pub extern "win64" fn kind(handle: Word) -> u32 {
     match object::get(handle).as_deref().map(|o| &o.kind) {
-        Some(Kind::File { .. } | Kind::Folder(_)) => 1,
+        Some(Kind::File { .. } | Kind::Folder(..)) => 1,
         Some(Kind::Console | Kind::Keys | Kind::Null) => 2,
         Some(Kind::Pipe(_) | Kind::Outside(_)) => 3,
         Some(_) => {
@@ -411,7 +384,7 @@ pub extern "win64" fn kind(handle: Word) -> u32 {
 }
 
 /// FILE_ATTRIBUTE_*: a folder, one that can't be written, a file.
-fn attributes(info: &Info) -> u32 {
+pub fn attributes(info: &Info) -> u32 {
     match (info.folder, info.own) {
         (true, _) => 0x10,
         (false, true) => 0x80,
@@ -467,7 +440,7 @@ pub extern "win64" fn information(handle: Word, to: *mut [u32; 13]) -> u32 {
     answer(about(handle).map(|info| {
         let r = record(&info);
         let number = match object::get(handle).as_deref().map(|o| &o.kind) {
-            Some(Kind::File { path, .. } | Kind::Folder(path)) => number(path),
+            Some(Kind::File { path, .. } | Kind::Folder(path, _)) => number(path),
             _ => 0,
         };
         let whole = [r[0], r[1], r[2], r[3], r[4], r[5], r[6], 0x574f_4c46, r[7], r[8], 1, (number >> 32) as u32, number as u32];
@@ -477,13 +450,24 @@ pub extern "win64" fn information(handle: Word, to: *mut [u32; 13]) -> u32 {
 }
 
 /// Two paths of one file give one number.
-fn number(path: &str) -> u64 {
+pub fn number(path: &str) -> u64 {
     path.to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325, |sum, byte| (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3))
 }
 
 /// `GetFileInformationByHandleEx`: FileBasicInfo, FileStandardInfo and
 /// FileAttributeTagInfo.
 pub extern "win64" fn information_ex(handle: Word, class: u32, to: *mut u8, room: u32) -> u32 {
+    // FileIdBothDirectoryInfo and FileFullDirectoryInfo, each with one that
+    // begins again.
+    if let Some((native, again)) = match class {
+        10 | 11 => Some((37, class == 11)),
+        14 | 15 => Some((2, class == 15)),
+        _ => None,
+    } {
+        let listed = crate::native::list(handle, native, crate::raw::room(to, room as usize), None, again, false);
+        // What there is not enough room for is said another way here.
+        return answer(listed.map(drop).map_err(|why| if why == 0x8000_0005 { 24 } else { crate::nt::error(why) }));
+    }
     let info = match about(handle) {
         Ok(info) => info,
         Err(code) => return answer(Err(code)),
@@ -506,6 +490,10 @@ pub extern "win64" fn information_ex(handle: Word, class: u32, to: *mut u8, room
 /// `SetFileInformationByHandle`: dates, name, whether it goes, and size.
 pub extern "win64" fn set_information(handle: Word, class: u32, from: *const u8, _bytes: u32) -> u32 {
     let object = object::get(handle);
+    // A folder goes at once, as Windows has it for those who ask for POSIX's way.
+    if let (Some(Kind::Folder(path, _)), 4 | 21) = (object.as_deref().map(|o| &o.kind), class) {
+        return answer(if crate::raw::get(from) & 1 != 0 { files::remove_folder(path) } else { Ok(()) });
+    }
     let Some(Kind::File { data, path, .. }) = object.as_deref().map(|o| &o.kind) else {
         return answer(Err(INVALID_HANDLE));
     };
@@ -520,18 +508,18 @@ pub extern "win64" fn set_information(handle: Word, class: u32, from: *const u8,
                 Ok(())
             }
             // Flags, a handle, the length in bytes, the name.
-            3 => {
+            3 | 22 => {
                 let units = from.add(either(16, 8)).cast::<u32>().read_unaligned() as usize / 2;
                 let name: Vec<u16> = (0..units).map(|n| from.add(either(20, 12) + n * 2).cast::<u16>().read_unaligned()).collect();
-                files::rename(path, &files::full(&String::from_utf16_lossy(&name)), from.read() != 0)
+                files::rename(path, &files::full(&String::from_utf16_lossy(&name)), from.read() & 1 != 0)
             }
-            4 => {
-                data.goes.set(from.read() != 0);
+            4 | 21 => {
+                data.goes.set(from.read() & 1 != 0);
                 Ok(())
             }
             5 | 6 => match u64::try_from(from.cast::<i64>().read_unaligned()) {
                 // Room set aside is not something WolfOS has.
-                Ok(size) if class == 6 => set_size(data, size),
+                Ok(size) if class == 6 => data.set_size(size),
                 Ok(_) => Ok(()),
                 Err(_) => Err(INVALID_PARAMETER),
             },
@@ -572,7 +560,7 @@ pub extern "win64" fn set_file_time(handle: Word, _made: *const u64, _read: *con
 
 pub extern "win64" fn final_path(handle: Word, to: *mut u16, room: u32, _flags: u32) -> u32 {
     match object::get(handle).as_deref().map(|o| &o.kind) {
-        Some(Kind::File { path, .. } | Kind::Folder(path)) => {
+        Some(Kind::File { path, .. } | Kind::Folder(path, _)) => {
             crate::text::give_wide(&alloc::format!("\\\\?\\{}", files::spelled(path)), to, room as usize)
         }
         _ => {
@@ -628,10 +616,9 @@ pub extern "win64" fn rename_a(from: *const u8, to: *const u8) -> u32 {
 
 pub fn copy(from: &str, to: &str, only_new: bool) -> Result<(), u32> {
     let (source, _) = files::open(&files::full(from), How::There, false)?;
-    let bytes = source.bytes.borrow().clone();
+    let bytes = source.whole()?.clone();
     let (data, _) = files::open(&files::full(to), if only_new { How::New } else { How::Always }, true)?;
-    *data.bytes.borrow_mut() = bytes;
-    data.touch();
+    data.put(bytes);
     data.save()
 }
 pub extern "win64" fn copy_w(from: *const u16, to: *const u16, only_new: u32) -> u32 {
@@ -652,7 +639,20 @@ fn matches(pattern: &[char], name: &[char]) -> bool {
     }
 }
 
-fn find(path: &str) -> Result<(Word, (String, Info)), u32> {
+/// The entries of a folder that a pattern is for, with the two for itself and
+/// for the one above.
+pub fn matching(folder: &str, pattern: &str) -> Result<VecDeque<(String, Info)>, u32> {
+    let mut all = files::entries(folder)?;
+    if folder.len() > 3 {
+        let info = files::info(folder)?;
+        all.splice(..0, [(String::from("."), info), (String::from(".."), info)]);
+    }
+    // `*.*` means everything.
+    let pattern: Vec<char> = if pattern == "*.*" { "*" } else { pattern }.chars().collect();
+    Ok(all.into_iter().filter(|(name, _)| matches(&pattern, &name.chars().collect::<Vec<char>>())).collect())
+}
+
+pub fn find(path: &str) -> Result<(Word, (String, Info)), u32> {
     let full = files::full(path);
     let (folder, pattern) = full.rsplit_once('\\').ok_or(INVALID_NAME)?;
     let folder = if folder.len() == 2 { String::from(folder) + "\\" } else { String::from(folder) };
@@ -661,14 +661,7 @@ fn find(path: &str) -> Result<(Word, (String, Info)), u32> {
     }
     let mut left = VecDeque::new();
     if pattern.contains(['*', '?']) {
-        let mut all = files::entries(&folder)?;
-        if folder.len() > 3 {
-            let info = files::info(&folder)?;
-            all.splice(..0, [(String::from("."), info), (String::from(".."), info)]);
-        }
-        // `*.*` means everything.
-        let pattern: Vec<char> = if pattern == "*.*" { "*" } else { pattern }.chars().collect();
-        left.extend(all.into_iter().filter(|(name, _)| matches(&pattern, &name.chars().collect::<Vec<char>>())));
+        left = matching(&folder, pattern)?;
     } else {
         let info = files::info(&full)?;
         let spelled = files::spelled(&full);
@@ -678,7 +671,7 @@ fn find(path: &str) -> Result<(Word, (String, Info)), u32> {
     Ok((object::add(Object::new(Kind::Find { left: RefCell::new(left) }), false), first))
 }
 
-fn found_next(handle: Word) -> Result<(String, Info), u32> {
+pub fn found_next(handle: Word) -> Result<(String, Info), u32> {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::Find { left }) => left.borrow_mut().pop_front().ok_or(NO_MORE_FILES),
         _ => Err(INVALID_HANDLE),
@@ -735,7 +728,7 @@ pub extern "win64" fn find_next_a(handle: Word, to: *mut u8) -> u32 {
 
 // Pipes.
 
-fn pipe_name(path: &str) -> Option<&str> {
+pub fn pipe_name(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("\\\\.\\pipe\\").or(path.strip_prefix("\\\\?\\pipe\\"));
     rest.or_else(|| path.get(..9).filter(|start| start.eq_ignore_ascii_case("\\\\.\\pipe\\")).map(|_| &path[9..]))
 }
@@ -769,6 +762,7 @@ fn named_pipe(path: &str, open: u32, mode: u32, attributes: *const u32) -> Resul
     if let Some(way) = &end.goes {
         way.begun.set(false);
     }
+    *end.name.borrow_mut() = Some(String::from(name));
     *end.waits.borrow_mut() = Some(Waiting { name: String::from(name), overlapped: None });
     Ok(object::add(Object::new(Kind::Pipe(end)), passed_on(attributes)))
 }
@@ -882,14 +876,22 @@ pub extern "win64" fn create_port(file: Word, port: Word, key: Word, _threads: u
     handle
 }
 
-fn packet(port: Word, milliseconds: u32) -> Result<Packet, u32> {
+fn packet(port: Word, milliseconds: u32, alertable: bool) -> Result<Packet, u32> {
     let port = object::get(port).ok_or(INVALID_HANDLE)?;
     let Kind::Port(packets) = &port.kind else { return Err(INVALID_HANDLE) };
-    thread::wait(thread::after(milliseconds), || packets.borrow_mut().pop_front()).ok_or(WAIT_TIMEOUT)
+    let next = || match packets.borrow_mut().pop_front() {
+        Some(packet) => Some(Some(packet)),
+        None => (alertable && calls::any()).then_some(None),
+    };
+    let next = thread::wait(thread::after(milliseconds), next).ok_or(WAIT_TIMEOUT)?;
+    next.ok_or_else(|| {
+        calls::make();
+        calls::CALLED
+    })
 }
 
 pub extern "win64" fn port_status(port: Word, bytes: *mut u32, key: *mut Word, overlapped: *mut *mut Overlapped, milliseconds: u32) -> u32 {
-    match packet(port, milliseconds) {
+    match packet(port, milliseconds, false) {
         Ok(packet) => {
             // SAFETY: the program's.
             unsafe {
@@ -908,10 +910,10 @@ pub extern "win64" fn port_status(port: Word, bytes: *mut u32, key: *mut Word, o
 }
 
 /// `GetQueuedCompletionStatusEx`: entries of four words.
-pub extern "win64" fn port_status_ex(port: Word, to: *mut [Word; 4], room: u32, count: *mut u32, milliseconds: u32, _alertable: u32) -> u32 {
+pub extern "win64" fn port_status_ex(port: Word, to: *mut [Word; 4], room: u32, count: *mut u32, milliseconds: u32, alertable: u32) -> u32 {
     let mut n = 0;
     while n < room {
-        match packet(port, if n == 0 { milliseconds } else { 0 }) {
+        match packet(port, if n == 0 { milliseconds } else { 0 }, alertable != 0 && n == 0) {
             // SAFETY: the program says that there is so much room.
             Ok(p) => unsafe { to.add(n as usize).write([p.key, p.overlapped as Word, p.status.into(), p.bytes.into()]) },
             Err(code) if n == 0 => {
@@ -1008,9 +1010,9 @@ pub fn mapping(file: Word, protect: u32, size: u64, name: Option<String>, inheri
     } else {
         match object::get(file).as_deref().map(|o| &o.kind) {
             Some(Kind::File { data, writes: may, .. }) if *may || !writes => {
-                let there = data.bytes.borrow().len() as u64;
+                let there = data.size();
                 if size > there && writes {
-                    if let Err(code) = set_size(data, size) {
+                    if let Err(code) = data.set_size(size) {
                         set_error(code);
                         return 0;
                     }
@@ -1078,10 +1080,13 @@ pub extern "win64" fn map_view(mapping: Word, access: u32, high: u32, low: u32, 
         return 0;
     };
     if let Some(data) = data {
-        let held = data.bytes.borrow();
-        let part = held.get(from as usize..).unwrap_or(&[]);
         // SAFETY: just mapped, for so many bytes.
-        unsafe { at.copy_from_nonoverlapping(part.as_ptr(), part.len().min(bytes as usize)) };
+        let to = unsafe { core::slice::from_raw_parts_mut(at, bytes as usize) };
+        if let Err(why) = data.read(from, to) {
+            let _ = wolfos::unmap(at, pages);
+            set_error(why);
+            return 0;
+        }
     }
     if !write && access & 1 == 0 {
         let _ = wolfos::call(wolfos::sys::MEM_PROTECT, at as u64, pages, 1);
@@ -1093,7 +1098,7 @@ pub extern "win64" fn map_view(mapping: Word, access: u32, high: u32, low: u32, 
 
 fn view_back(view: &View) {
     if let (true, Kind::Mapping { data: Some(data), .. }) = (view.back, &view.object.kind) {
-        let mut held = data.bytes.borrow_mut();
+        let Ok(mut held) = data.whole() else { return };
         let end = (view.from + view.bytes).min(held.len());
         if let Some(part) = held.get_mut(view.from..end) {
             // SAFETY: mapped until the view is taken away.

@@ -1,7 +1,10 @@
 //! WolfOS desktop application "store" (ADR-0537), in Rust: what the
 //! publishers the person trusts offer, to get, upgrade and remove.
 //!
-//!     store [--ca FILE]
+//!     store [--ca FILE | FILE.wpkg]
+//!
+//! With a package it asks for that one, which WolfFiles does for a double click on it
+//! (ADR-0569); the catalogs are for whoever presses Look again.
 //!
 //! It reads whom the person trusts and what is installed, which WolfPkg keeps
 //! in `/apps`, and gets each publisher's catalog. It can change none of that:
@@ -35,8 +38,8 @@ const LIST: i32 = 56;
 const ROW: i32 = 38;
 /// How often a page may say that it moved.
 const MOVES: usize = 5;
-/// The most of a file read whole.
-const MOST_FILE: usize = 256 * 1024;
+/// The most of a file read whole: more than a package has (`wolfpkg::MAX_PACKAGE`).
+const MOST_FILE: usize = 1025 * 1024;
 const SEEN: &str = "seen";
 const EACCES: u64 = 13;
 const EAGAIN: u64 = 11;
@@ -56,7 +59,7 @@ const TURKISH: &[(&str, &str)] = &[
     ("may not use the network", "ağı kullanamaz"), ("looking", "bakılıyor"), ("getting it", "indiriliyor"),
     ("installed", "kuruldu"), ("removed", "kaldırıldı"), ("you did not allow it", "izin vermediniz"),
     ("the package is not what was offered", "paket sunulan paket değil"), ("is not from who you trust", "güvendiğiniz birinden değil"),
-    ("is there already", "zaten var"), ("there is no room", "yer yok"), ("could not be done", "yapılamadı"), ("could not be saved", "kaydedilemedi"),
+    ("is there already", "zaten var"), ("there is no room", "yer yok"), ("could not be done", "yapılamadı"), ("could not be saved", "kaydedilemedi"), ("could not be read", "okunamadı"), ("the package is not one", "bu bir paket değil"),
     ("the catalog is older than one seen before", "katalog daha önce görülenden eski"),
     ("the catalog is not from who you trust", "katalog güvendiğiniz kişiden değil"), ("that is no catalog", "bu bir katalog değil"),
     ("the server did not prove its name", "sunucu adını kanıtlayamadı"), ("no whole answer", "yanıt eksik"),
@@ -479,11 +482,36 @@ impl Store {
         if !item.is(&package) {
             return Err("the package is not what was offered".into());
         }
-        let name = format!("{}.wpkg", item.name);
-        save(&name, &package).map_err(|why| if why == 28 { "there is no room" } else { "could not be saved" })?;
+        self.hand_over(&item.name, &package)
+    }
+
+    /// The desktop reads the package from this program's own folder, and asks.
+    fn hand_over(&mut self, name: &str, package: &[u8]) -> Result<(), No> {
+        let name = format!("{name}.wpkg");
+        save(&name, package).map_err(|why| if why == 28 { "there is no room" } else { "could not be saved" })?;
         let done = self.asks(ask::INSTALL, &name);
         let _ = wolfos::remove(&name);
         done
+    }
+
+    fn given(&mut self, path: &str) -> Result<(), No> {
+        let file = path.rsplit('/').next().unwrap_or_default();
+        let done = match read(path) {
+            // Its own name is in it, and the desktop shows that one.
+            Ok(package) => {
+                self.say(file, "Answer the question above first");
+                self.hand_over("given", &package)
+            }
+            Err(27) => Err("the package is not one".into()),
+            Err(_) => Err("could not be read".into()),
+        };
+        let said = match done {
+            Ok(()) => "installed",
+            Err(No::Because(why)) => why,
+            Err(No::Leave) => return Err(No::Leave),
+        };
+        self.say(file, said);
+        Ok(())
     }
 
     fn act(&mut self, n: usize) -> Result<(), No> {
@@ -509,8 +537,14 @@ impl Store {
         Ok(())
     }
 
-    fn run(&mut self) -> Result<(), No> {
+    /// With the package in `file`, or with what is offered.
+    fn run(&mut self, file: Option<&str>) -> Result<(), No> {
         let mut next = Some(Do::Again);
+        if let Some(path) = file {
+            self.given(path)?;
+            self.busy = false;
+            next = self.turn(1000)?;
+        }
         loop {
             self.busy = true;
             match next {
@@ -526,11 +560,12 @@ impl Store {
 }
 
 fn main(args: wolfos::Args) -> i32 {
-    let authorities = match (args.get(1), args.get(2), args.len()) {
-        (None, ..) => None,
-        (Some("--ca"), Some(path), 3) => Some(path),
+    let (authorities, file) = match (args.get(1), args.get(2), args.len()) {
+        (None, ..) => (None, None),
+        (Some("--ca"), Some(path), 3) => (Some(path), None),
+        (Some(path), None, 2) if !path.starts_with('-') => (None, Some(path)),
         _ => {
-            println!("store: store [--ca FILE]");
+            println!("store: store [--ca FILE | FILE.wpkg]");
             return 2;
         }
     };
@@ -557,7 +592,7 @@ fn main(args: wolfos::Args) -> i32 {
         about: String::new(), said: "looking", stale: true, busy: true,
     };
     // Only closing it ends it.
-    let _ = store.run();
+    let _ = store.run(file);
     0
 }
 

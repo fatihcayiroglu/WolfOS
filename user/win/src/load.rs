@@ -3,10 +3,9 @@
 
 use alloc::{string::String, vec::Vec};
 
-use crate::Word;
 use crate::global::Global;
 use crate::machine::peb as at;
-use crate::{WORD, files, library, thread};
+use crate::{WORD, Word, either, files, library, thread};
 use wolfos::sys;
 use wolfos_winpe::pe::{self, Export, Image, Page, Wanted};
 
@@ -221,7 +220,6 @@ pub fn handle(name: &str) -> Option<Word> {
     loaded.modules.iter().find(|m| m.name == name).map(|m| m.base).or_else(|| library::by_name(&name))
 }
 
-/// The program's own handle.
 /// The program's file name.
 pub fn program_name() -> String {
     let base = program();
@@ -229,8 +227,25 @@ pub fn program_name() -> String {
     let path = loaded.modules.iter().find(|m| m.base == base).map_or("", |m| &m.path);
     String::from(path.rsplit('\\').next().unwrap_or(path))
 }
+/// The program's own handle.
 pub fn program() -> Word {
     LOADED.get().modules.iter().find(|m| !m.image.library).map_or(0, |m| m.base)
+}
+
+/// One that is loaded, as others are told of it.
+pub struct Known {
+    pub base: Word,
+    pub bytes: u32,
+    pub name: String,
+    pub path: String,
+}
+/// The program first, then its libraries.
+pub fn known() -> Vec<Known> {
+    let loaded = LOADED.get();
+    let mut all: Vec<&Module> = loaded.modules.iter().collect();
+    all.sort_by_key(|m| m.image.library);
+    let name = |path: &str| String::from(path.rsplit('\\').next().unwrap_or(path));
+    all.into_iter().map(|m| Known { base: m.base, bytes: m.image.size as u32, name: name(&m.path), path: m.path.clone() }).collect()
 }
 
 /// Where a module's file is.
@@ -246,6 +261,25 @@ pub fn path(handle: Word) -> Option<String> {
 /// The module an address is in, our own libraries' functions left out.
 pub fn module_at(at: Word) -> Option<Word> {
     image_at(at).map(|(base, ..)| base)
+}
+
+/// Folders `AddDllDirectory` named: libraries are looked for there last.
+static FOLDERS: Global<Vec<(Word, String)>> = Global::new(Vec::new());
+pub extern "win64" fn add_folder(path: *const u16) -> Word {
+    let path = files::full(&crate::text::wide(path));
+    if let Err(why) = files::info(&path) {
+        thread::set_error(why);
+        return 0;
+    }
+    let mut folders = FOLDERS.get();
+    let cookie = folders.last().map_or(1, |last| last.0 + 1);
+    folders.push((cookie, path));
+    cookie
+}
+pub extern "win64" fn remove_folder(cookie: Word) -> u32 {
+    let mut folders = FOLDERS.get();
+    let at = folders.iter().position(|folder| folder.0 == cookie);
+    crate::io::answer(at.map(|at| drop(folders.remove(at))).ok_or(files::error::INVALID_PARAMETER))
 }
 
 /// Load a library and what it needs, once: its handle. A file is looked for in
@@ -269,7 +303,12 @@ pub fn load(name: &str, beside: Option<&str>) -> Result<Word, Problem> {
         let program = path(0).unwrap_or_default();
         let folder = beside.or(program.rsplit_once('\\').map(|(folder, _)| folder)).unwrap_or("C:");
         let here = alloc::format!("{folder}\\{short}");
-        if files::exists(&here) { here } else { files::full(&short) }
+        let given = |here: &String| files::exists(here);
+        Some(here)
+            .filter(given)
+            .or_else(|| Some(files::full(&short)).filter(given))
+            .or_else(|| FOLDERS.get().iter().map(|(_, folder)| alloc::format!("{folder}\\{short}")).find(given))
+            .unwrap_or_else(|| files::full(&short))
     };
     if let Some(own) = own.filter(|_| !files::exists(&path)) {
         return Ok(own);
@@ -416,8 +455,8 @@ fn stub(number: u32) -> [u8; STUB] {
 
 /// Pages for an image.
 #[cfg(target_pointer_width = "64")]
-fn room(_image: &Image, pages: u64) -> Result<*mut u8, u64> {
-    wolfos::map(pages, true)
+fn room(image: &Image, pages: u64) -> Result<*mut u8, u64> {
+    if image.is_fixed() { crate::memory::at_place(image.base, pages) } else { wolfos::map(pages, true) }
 }
 /// The same: many programs for x86 can only be where they say.
 #[cfg(target_pointer_width = "32")]
@@ -541,13 +580,33 @@ pub fn free(handle: Word) -> bool {
         if let Some(at) = loaded.modules.iter().position(|m| m.base == handle && m.users == 0) {
             let module = loaded.modules.remove(at);
             let _ = wolfos::unmap(module.base as *mut u8, (module.image.size / pe::PAGE) as u64);
+            crate::memory::forget(module.base, module.image.size as Word);
         }
     }
     true
 }
 
+/// What Windows' process block says of a program that is about to run: its
+/// base, its heap, its processors, and which Windows and kind of program.
+fn fill_peb(base: Word) {
+    let kind = LOADED.get().modules.iter().find(|m| m.base == base).map_or(3, |m| m.image.subsystem);
+    let at = peb();
+    let word = |place: usize, value: Word| crate::raw::put(at.wrapping_add(place).cast(), value);
+    word(either(0x10, 8), base);
+    word(either(0x30, 0x18), crate::memory::HEAP);
+    let half = |place: usize, value: u32| crate::raw::put(at.wrapping_add(place).cast(), value);
+    let [major, minor, build] = crate::kernel::VERSION;
+    half(either(0xb8, 0x64), crate::process::processors());
+    let version = either(0x118, 0xa4);
+    for (n, value) in [major, minor, build, 2, kind.into()].into_iter().enumerate() {
+        half(version + n * 4, value);
+    }
+}
+
 /// Start the program that was loaded at `base`, on its own stack.
 pub fn run(base: Word) -> ! {
+    fill_peb(base);
+    crate::memory::new_clock();
     let entry = {
         let loaded = LOADED.get();
         loaded.modules.iter().find(|m| m.base == base).map_or(0, |m| m.base + m.image.entry as Word)

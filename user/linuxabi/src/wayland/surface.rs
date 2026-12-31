@@ -521,13 +521,18 @@ impl<D: Desk> Server<D> {
     /// Everything in the window of a surface is to be drawn again.
     pub(super) fn mark(&mut self, id: u32) {
         if let Some(top) = self.root(id) {
-            self.mark_place(top, Place::new(0, 0, super::SCREEN.0, super::SCREEN.1));
+            self.mark_place(top, Place::new(0, 0, self.screen.0, self.screen.1));
         }
     }
     fn mark_place(&mut self, top: u32, place: Place) {
         if let Some(Role::Toplevel(top)) = self.surfaces.get_mut(&top).map(|s| &mut s.role) {
             top.changed = top.changed.around(&place);
         }
+    }
+
+    /// A window has to be painted.
+    pub(super) fn is_changed(&self) -> bool {
+        self.surfaces.values().any(|s| s.window().is_some() && matches!(&s.role, Role::Toplevel(top) if !top.changed.is_empty()))
     }
 
     pub(super) fn paint(&mut self) {

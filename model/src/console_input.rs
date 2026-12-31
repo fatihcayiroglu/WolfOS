@@ -106,6 +106,8 @@ pub struct Console {
     typed: usize,
     made: usize,
     stops: u8,
+    /// How often keys came.
+    news: u64,
     /// Since when a Ctrl-C is not heard.
     unheard: Option<u64>,
 }
@@ -127,7 +129,7 @@ impl Console {
     pub const fn new() -> Self {
         Self {
             owner: None, mode: LINES | ECHO, waiting: [0; WAITING], first: 0, count: 0, line: [0; LINE], len: 0,
-            escape: Escape::No, ahead: [0; AHEAD], typed: 0, made: 0, stops: 0, unheard: None,
+            escape: Escape::No, ahead: [0; AHEAD], typed: 0, made: 0, stops: 0, news: 0, unheard: None,
         }
     }
 
@@ -194,8 +196,14 @@ impl Console {
         WAITING - self.count
     }
 
+    /// It changes when there is something new in the terminal (`rest.rs`).
+    pub fn news(&self, screen: &impl Screen) -> u64 {
+        self.news << 24 | (screen.place().2 << 12 | screen.rows()) as u64
+    }
+
     /// Keys the person pressed, as the terminal's bytes, at tick `now`.
     pub fn typed(&mut self, bytes: &[u8], now: u64, screen: &mut impl Screen) -> Typed {
+        self.news += 1;
         for &byte in bytes {
             if byte == 3 && self.mode & KEY == 0 {
                 if self.mode & NOTICE == 0 || self.unheard.is_some_and(|since| now.saturating_sub(since) > DEAF) {
@@ -519,6 +527,17 @@ mod tests {
                 Answer::Wait => panic!(),
             }
         }
+    }
+
+    #[test]
+    fn a_key_is_news_and_reading_is_none() {
+        let mut desk = Desk::new();
+        let before = desk.0.news(&desk.1);
+        desk.type_("a\r");
+        let told = desk.0.news(&desk.1);
+        assert_ne!(told, before);
+        desk.read(9).unwrap();
+        assert_eq!(desk.0.news(&desk.1), told);
     }
 
     #[test]

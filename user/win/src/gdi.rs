@@ -7,9 +7,12 @@
 //! can be asked what it is like, but drawing with it is refused.
 
 use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
-use core::mem;
+use core::{
+    mem,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
 
-use crate::{Long, Unread, Word, either};
+use crate::{Long, Unread, WORD, Word, either};
 use crate::font::{self, Look};
 use crate::global::Global;
 use crate::raw::{bytes, get, maybe, put, room};
@@ -17,7 +20,18 @@ use crate::{memory, text};
 use wolfos_winpe::dib::{self, Layout};
 use wolfos_winpe::draw::{self, Brush, COPY_PATTERN, COPY_SOURCE, Painter, Picture, Pixels, Place, Point, Region};
 
-pub const SCREEN: (i32, i32) = (1024, 768);
+/// The whole screen, as programs see it: the largest window there can be.
+pub fn screen() -> (i32, i32) {
+    static SIZE: AtomicU32 = AtomicU32::new(0);
+    let mut size = SIZE.load(Relaxed);
+    if size == 0 {
+        // It stays so: programs ask at their start.
+        let (width, height) = wolfos::Window::most();
+        size = width << 16 | height;
+        SIZE.store(size, Relaxed);
+    }
+    ((size >> 16) as i32, (size & 0xffff) as i32)
+}
 
 /// A colour as programs write it, 0x00BBGGRR, and the other way around.
 pub fn colour(from: u32) -> u32 {
@@ -455,6 +469,10 @@ pub fn set_surface(window: Word, width: i32, height: i32) -> bool {
 pub fn drop_surface(window: Word) {
     GDI.get().surfaces.remove(&window);
 }
+/// Something was drawn there that is not shown.
+pub fn is_changed(window: Word) -> bool {
+    with_surface(window, |surface| !surface.changed.is_empty()).unwrap_or(false)
+}
 pub fn with_surface<R>(window: Word, f: impl FnOnce(&mut Surface) -> R) -> Option<R> {
     GDI.get().surfaces.get_mut(&window).map(f)
 }
@@ -854,10 +872,10 @@ pub extern "win64" fn device_caps(hdc: Word, what: i32) -> i32 {
         // Version, a raster display, its size in millimetres and pixels.
         0 => 0x4000,
         2 => 1,
-        4 => SCREEN.0 * 254 / 960,
-        6 => SCREEN.1 * 254 / 960,
-        8 | 118 => SCREEN.0,
-        10 | 117 => SCREEN.1,
+        4 => screen().0 * 254 / 960,
+        6 => screen().1 * 254 / 960,
+        8 | 118 => screen().0,
+        10 | 117 => screen().1,
         12 => 32,
         14 => 1,
         // Pens, brushes and colours: any.
@@ -1219,7 +1237,7 @@ fn free_part(hdc: Word) -> Option<(Region, Map)> {
     let mut gdi = GDI.get();
     let dc = gdi.dc(hdc)?.clone();
     if dc.target == Target::Screen {
-        return Some((Region::of(Place::new(0, 0, SCREEN.0, SCREEN.1)), dc.map));
+        return Some((Region::of(Place::new(0, 0, screen().0, screen().1)), dc.map));
     }
     Some((gdi.free(&dc).moved(-dc.origin.0, -dc.origin.1), dc.map))
 }
@@ -2093,6 +2111,12 @@ pub extern "win64" fn palette_entries(palette: Word, first: u32, count: u32, to:
     colours.iter().skip(first as usize).take(count as usize).enumerate().map(|(n, &c)| put(to.wrapping_add(n), c)).count() as u32
 }
 
+pub extern "win64" fn set_palette_entries(palette: Word, first: u32, count: u32, from: *const u32) -> u32 {
+    let mut gdi = GDI.get();
+    let Some(Object::Palette(colours)) = gdi.objects.get_mut(&palette) else { return 0 };
+    colours.iter_mut().skip(first as usize).take(count as usize).enumerate().map(|(n, to)| *to = get(from.wrapping_add(n)) & 0xff_ffff).count() as u32
+}
+
 // Text.
 
 pub fn characters(from: &[u16]) -> impl Iterator<Item = (char, usize)> + '_ {
@@ -2388,4 +2412,35 @@ pub extern "win64" fn no_batch(_count: u32) -> u32 {
 }
 pub extern "win64" fn system_palette(_hdc: Word, first: u32, count: u32, to: *mut u32) -> u32 {
     palette_entries(STOCK_PALETTE, first, count, to)
+}
+/// `GetCharacterPlacementW`, of a text that is written from left to right in
+/// the order it is stored. The number of a glyph is its letter here.
+pub extern "win64" fn placement(hdc: Word, from: *const u16, count: i32, _most: i32, results: *mut u8, _flags: u32) -> u32 {
+    let from = units_of(from, count);
+    if results.is_null() {
+        return 0;
+    }
+    // GCP_RESULTS: a size, six lists that may be none, how many and how many fit.
+    let list = |n: usize| get(results.wrapping_add((1 + n) * WORD).cast::<Word>());
+    let numbers = results.wrapping_add(7 * WORD).cast::<u32>();
+    let room_ = from.len().min(get(numbers) as usize);
+    let mut sums = vec![0; from.len()];
+    let mut size = (0, 0);
+    if extent_ex(hdc, &from, i32::MAX, core::ptr::null_mut(), sums.as_mut_ptr(), &mut size) == 0 {
+        return 0;
+    }
+    for n in 0..room_ {
+        let before = if n == 0 { 0 } else { sums[n - 1] };
+        let to = |of: usize, each: usize| if list(of) == 0 { 0 } else { list(of) + (n * each) as Word };
+        maybe(to(0, 2) as *mut u16, from[n]);
+        maybe(to(1, 4) as *mut u32, n as u32);
+        maybe(to(2, 4) as *mut i32, sums[n] - before);
+        maybe(to(3, 4) as *mut i32, before);
+        // GCPCLASS_LATIN
+        maybe(to(4, 1) as *mut u8, 1);
+        maybe(to(5, 2) as *mut u16, from[n]);
+    }
+    put(numbers, room_ as u32);
+    put(numbers.wrapping_add(1), room_ as u32);
+    (size.0 as u32 & 0xffff) | (size.1 as u32) << 16
 }

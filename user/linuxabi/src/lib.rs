@@ -8,13 +8,19 @@ extern crate alloc;
 pub mod elf;
 pub mod errno;
 pub mod family;
+pub mod install;
+pub mod menu;
 pub mod net;
+pub mod notes;
+pub mod package;
 pub mod path;
+pub mod proc;
 pub mod record;
 pub mod signal;
 pub mod space;
 pub mod start;
 pub mod tty;
+pub mod unpack;
 pub mod wayland;
 
 /// The page of the processor, and of Linux on it.

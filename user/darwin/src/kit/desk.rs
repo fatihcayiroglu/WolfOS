@@ -2,6 +2,7 @@
 //! (ADR-0558): what is asked of it, and what it tells.
 
 use alloc::{string::String, vec, vec::Vec};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use wolfos_cocoa::{
     keys::{self, Map, held},
@@ -27,14 +28,28 @@ const SHM: u32 = 4;
 const SEAT: u32 = 5;
 const BASE: u32 = 6;
 const CLIPS: u32 = 7;
-const GLOBALS: [(&str, u32); 5] = [("wl_compositor", 4), ("wl_shm", 1), ("wl_seat", 5), ("xdg_wm_base", 1), ("wl_data_device_manager", 3)];
-const POINTER: u32 = 8;
-const BOARD: u32 = 9;
-const DEVICE: u32 = 10;
-const FIRST_FREE: u32 = 11;
+const GLOBALS: [(&str, u32); 6] = [("wl_compositor", 4), ("wl_shm", 1), ("wl_seat", 5), ("xdg_wm_base", 1), ("wl_data_device_manager", 3), ("wl_output", 1)];
+const OUTPUT: u32 = 8;
+const POINTER: u32 = 9;
+const BOARD: u32 = 10;
+const DEVICE: u32 = 11;
+const FIRST_FREE: u32 = 12;
 
-/// The largest and smallest a window can be here.
-pub const MOST: (i32, i32) = (1024, 768);
+/// How large the screen is, once the server said so: the width is the upper half.
+static SCREEN: AtomicU32 = AtomicU32::new(0);
+
+/// The largest a window can be here: the whole screen, as the server tells it.
+pub fn most() -> (i32, i32) {
+    if SCREEN.load(Relaxed) == 0 {
+        // It is told when the program calls it.
+        with(|_| ());
+    }
+    match SCREEN.load(Relaxed) {
+        0 => (1024, 768),
+        size => ((size >> 16) as i32, (size & 0xffff) as i32),
+    }
+}
+/// The smallest.
 pub const LEAST: (i32, i32) = (64, 48);
 
 struct Buffer {
@@ -63,6 +78,8 @@ struct Window {
 struct Desk {
     file: i32,
     hears: In,
+    /// Files that came, whose messages may not be here whole yet.
+    files: Vec<i32>,
     out: Out,
     next: u32,
     free: Vec<u32>,
@@ -167,7 +184,7 @@ impl Desk {
                 Err(wolfos_macho::abi::errno::EAGAIN) => return true,
                 Err(_) => return false,
             };
-            let mut files = Vec::new();
+            let mut files = core::mem::take(&mut self.files);
             if message[5] >= 16 && control[1] == 1 | 1 << 32 {
                 let many = (control[0] as usize).saturating_sub(16) / 4;
                 files.extend((0..many.min(60)).map(|n| (control[2 + n / 2] >> (32 * (n % 2))) as i32));
@@ -184,9 +201,12 @@ impl Desk {
                     Err(()) => return false,
                 }
             }
-            for file in files {
+            // No message has so many: these are left over.
+            let over = files.len().saturating_sub(16);
+            for file in files.drain(..over) {
                 let _ = sys!(3, file);
             }
+            self.files = files;
             waits = false;
         }
     }
@@ -222,6 +242,11 @@ impl Desk {
                 }
             }
             (BASE, 0) => drop(self.out.ask(BASE, 3).number(told.number(0))),
+            // The mode it has now.
+            (OUTPUT, 1) if told.number(0) & 1 != 0 => {
+                let [width, height] = [told.signed(1), told.signed(2)].map(|size| size.clamp(64, 0xffff) as u32);
+                SCREEN.store(width << 16 | height, Relaxed);
+            }
             (POINTER, code) => self.pointer_told(code, told),
             (BOARD, code) => self.board_told(code, told, files),
             (DEVICE, 0) => {}
@@ -447,7 +472,7 @@ pub fn holds() -> u32 {
 }
 
 pub fn fits((width, height): (i32, i32)) -> (i32, i32) {
-    (width.clamp(LEAST.0, MOST.0), height.clamp(LEAST.1, MOST.1))
+    (width.clamp(LEAST.0, most().0), height.clamp(LEAST.1, most().1))
 }
 /// A window; false if there can be none.
 pub fn open(of: Id, title: &str, size: (i32, i32)) -> bool {

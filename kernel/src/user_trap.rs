@@ -2,9 +2,8 @@
 //! (ADR-0514).
 //!
 //! The entries below are in the IDTs of all processors for the exceptions code
-//! in Ring 3 can cause. One from Ring 3 ends the program's slice, with its
-//! registers saved, and the program is ended or handed the fault if it asked
-//! for that. One from the kernel goes to the handler it always went to, as if
+//! in Ring 3 can cause. One from Ring 3 is handed to the program there and then
+//! if it asked for that (ADR-0565), or ends its slice, and the program. One from the kernel goes to the handler it always went to, as if
 //! this entry were not there.
 //!
 //! Before this, a debug trap (a program only has to set the trap flag), a
@@ -40,13 +39,18 @@ macro_rules! entry {
             "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
             "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
             "mov rdi, rsp",
+            // Its value is on the stack: it keeps the place across the call.
+            "mov rbx, rsp",
             "mov rsi, rax",
             concat!("mov edx, ", $vector),
             concat!("mov ecx, ", $ap),
             "and rsp, -16",
             "cld",
             "call wolfos_user_trap",
-            "ud2",
+            "mov rsp, rbx",
+            "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+            "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+            "iretq",
             concat!(".size ", stringify!($name), ", .-", stringify!($name)),
             kernel = sym $kernel,
         );
@@ -60,13 +64,18 @@ macro_rules! entry {
             "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
             "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
             "mov rdi, rsp",
+            // Its value is on the stack: it keeps the place across the call.
+            "mov rbx, rsp",
             "mov rsi, rax",
             concat!("mov edx, ", $vector),
             concat!("mov ecx, ", $ap),
             "and rsp, -16",
             "cld",
             "call wolfos_user_trap",
-            "ud2",
+            "mov rsp, rbx",
+            "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+            "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+            "iretq",
             concat!(".size ", stringify!($name), ", .-", stringify!($name)),
             kernel = sym $kernel,
         );
@@ -136,17 +145,16 @@ pub fn install(idt: &mut InterruptDescriptorTable, ap: bool) {
     }
 }
 
-/// The entries' Rust half: a fault taken in Ring 3.
+/// The entries' Rust half: a fault taken in Ring 3. It returns if the program
+/// goes on, with the frame as it now is.
 #[unsafe(no_mangle)]
-extern "C" fn wolfos_user_trap(raw: *mut UserSyscallFrame, error: u64, vector: u64, ap: u64) -> ! {
+extern "C" fn wolfos_user_trap(raw: *mut UserSyscallFrame, error: u64, vector: u64, ap: u64) {
     let address = if vector == 14 { Cr2::read_raw() } else { 0 };
     let fault = Fault { vector: vector as u8, error, address };
     // SAFETY: the entry passes the frame it pushed on this CPU's RSP0 stack.
     let frame = unsafe { &mut *raw };
-    if ap != 0 {
-        ap_desktop::user_fault(frame, fault);
-    } else {
-        user_app::user_fault(frame, fault);
+    if if ap != 0 { ap_desktop::user_fault(frame, fault) } else { user_app::user_fault(frame, fault) } {
+        return;
     }
     serial::write_line("WOLFOS_APP_TRAP_ERROR reason=fault_without_a_program");
     crate::halt_forever()

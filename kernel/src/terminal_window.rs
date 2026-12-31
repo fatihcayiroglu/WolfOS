@@ -898,8 +898,8 @@ pub mod desk {
     /// reader, the keyboard on the screen, an outline, the task view and a
     /// program's question.
     const WINDOWS: usize = 2 * APPS.len() + 9 + SNAP_IDS.len();
-    /// A program window's largest content, and its frame's.
-    pub const PROGRAM_PIXELS: usize = (app_windows::MAX_W * app_windows::MAX_H) as usize;
+    /// The pixels each program window has at least.
+    pub const PROGRAM_PIXELS: usize = (app_windows::SURE_W * app_windows::SURE_H) as usize;
     /// A program window's pixels as a WolfGPU surface: the whole buffer,
     /// whatever size and detail the window shows.
     const fn surface(pixels: usize) -> wolfgpu::Kind {
@@ -2502,6 +2502,14 @@ pub mod desk {
         ) -> console_input::Answer {
             self.console.belongs_to(self.shell.foreground());
             self.console.call(may, number, args, ticks, &OnTerminal { window: &mut self.term, desktop: &mut self.desktop }, memory)
+        }
+
+        /// It changes when there is something new for `pid` in its windows or in
+        /// WolfTerminal, if it `may` have its keys (ADR-0567).
+        pub fn news(&mut self, pid: u64, may: bool) -> [u64; 2] {
+            self.console.belongs_to(self.shell.foreground());
+            let keys = if may { self.console.news(&OnTerminal { window: &mut self.term, desktop: &mut self.desktop }) } else { 0 };
+            [self.windows.news(pid), keys]
         }
 
         /// Keys for the program WolfTerminal waits for. Whether it is to end.
@@ -6301,12 +6309,17 @@ pub mod desk {
             let menu = &mut self.helper.menu;
             menu.open();
             for (name, _) in self.shell.programs() {
-                menu.add(name, false);
+                menu.add(name, launcher::From::Own);
             }
             // Without a volume, or without that folder, there are no others.
             let _ = self.files.folder("apps", &mut |entry| {
                 if let Some(name) = entry.name().strip_suffix(".elf").filter(|_| !entry.is_dir()) {
-                    menu.add(name, true);
+                    menu.add(name, launcher::From::File);
+                }
+            });
+            let _ = self.files.folder(launcher::LINUX, &mut |entry| {
+                if !entry.is_dir() {
+                    menu.add(entry.name(), launcher::From::Linux);
                 }
             });
         }
@@ -6316,13 +6329,13 @@ pub mod desk {
         #[inline(never)]
         fn launch_program(&mut self, n: usize) -> Result<(), DeskError> {
             self.launch(TERMINAL_ID)?;
-            let Some((name, file)) = self.helper.menu.program(n) else { return Ok(()) };
+            let Some((name, from)) = self.helper.menu.program(n) else { return Ok(()) };
             let mut none = NoProcesses;
             let procs: &mut dyn Processes = match self.procs.as_deref_mut() {
                 Some(procs) => procs,
                 None => &mut none,
             };
-            let reply = self.shell.launch(name, file, &mut ShellVolume(&mut *self.files, &mut self.spare), procs);
+            let reply = self.shell.launch(name, from, &mut ShellVolume(&mut *self.files, &mut self.spare), procs);
             self.term.write(&mut self.desktop, reply.as_bytes())?;
             let text = reply.as_bytes();
             self.hint(text.strip_prefix(b"\r\n").unwrap_or(text))
@@ -7996,15 +8009,28 @@ pub mod desk {
             [finest, 300, 200, 100].into_iter().find(|&percent| percent <= finest && fits(percent)).unwrap_or(100)
         }
 
+        /// A program window's size on screen `on` if it asks for `width` x `height`:
+        /// within the work area, and as there is memory for its pixels.
+        fn program_fit(&self, on: u8, width: u32, height: u32) -> (u32, u32) {
+            let (_, _, work_w, work_h) = self.work(on);
+            let (fit_w, fit_h) = window_frame::inner_resizable(work_w, work_h);
+            let (w, h) = (width.min(fit_w).min(app_windows::MAX_W), height.min(fit_h).min(app_windows::MAX_H));
+            if (w * h) as usize <= self.program_depth.len() { (w, h) } else { (w.min(app_windows::SURE_W), h.min(app_windows::SURE_H)) }
+        }
+
+        /// The largest window a program can have on the main screen (ADR-0563).
+        pub fn program_most(&self) -> (u32, u32) {
+            self.program_fit(self.main, app_windows::MAX_W, app_windows::MAX_H)
+        }
+
         /// Give a program window `width` x `height` units, kept within its
-        /// limits and the work area of screen `on`; it is cleared, its frame redrawn, and
-        /// the program told the size it now has. It has the pixels the
+        /// limits and the work area of screen `on`. What it shows stays until the
+        /// program draws again, its frame is redrawn, and the program told the size
+        /// it now has. It has the pixels the
         /// screens show it with, and is told of that too.
         fn program_resize(&mut self, slot: usize, on: u8, width: u32, height: u32) -> Result<(), DeskError> {
             let app = PROGRAM_IDS[slot];
-            let (_, _, work_w, work_h) = self.work(on);
-            let (fit_w, fit_h) = window_frame::inner_resizable(work_w, work_h);
-            let (w, h) = (width.min(fit_w), height.min(fit_h));
+            let (w, h) = self.program_fit(on, width, height);
             let Some((w, h)) = self.windows.set_size(slot, w, h) else {
                 return Ok(());
             };
@@ -8022,7 +8048,7 @@ pub mod desk {
             }
             let (fw, fh) = window_frame::outer_resizable(w, h);
             self.desktop.resize_painted(app + FRAME, fw, fh)?;
-            self.desktop.resize_detailed(app, (w, h), detail, |pixels, _| pixels.fill(PROGRAM_BACKGROUND))?;
+            self.desktop.resize_kept(app, (w, h), detail, PROGRAM_BACKGROUND)?;
             self.windows.push(slot, app_windows::Event::resize(w, h));
             Ok(())
         }
@@ -8043,11 +8069,13 @@ pub mod desk {
             self.unsnap(PROGRAM_IDS[slot]);
             // Whatever the last window in this slot was, this one starts
             // at its own size with its own title and a fresh keymap state.
-            let (fw, fh) = window_frame::outer_resizable(width, height);
+            // One there is no room for begins as large as any can be, and is told so.
+            let (w, h) = if (width * height) as usize <= self.program_depth.len() { (width, height) } else { (app_windows::MIN_W, app_windows::MIN_H) };
+            let (fw, fh) = window_frame::outer_resizable(w, h);
             let made = self
                 .desktop
                 .resize_painted(app + FRAME, fw, fh)
-                .and_then(|()| self.desktop.resize_detailed(app, (width, height), 100, |pixels, _| pixels.fill(PROGRAM_BACKGROUND)));
+                .and_then(|()| self.desktop.resize_detailed(app, (w, h), 100, |pixels, _| pixels.fill(PROGRAM_BACKGROUND)));
             if made.is_err() {
                 self.release_surface(slot, pid);
                 self.windows.destroy(slot);
@@ -11138,6 +11166,35 @@ pub mod desk {
         }
 
         #[test]
+        fn a_programs_window_fills_the_screen_if_there_is_memory_for_it() {
+            let mut b = bufs();
+            // Without it, what is always there: more is asked for than fits.
+            let mut desk = open!(1920, 1080, b).unwrap();
+            assert_eq!(desk.program_most(), (1024, 768));
+            let window = desk.program_create(6, 1920, 1080, b"Large").unwrap();
+            assert_eq!(desk.windows.size(0), Some((1024, 768)));
+            let told: Vec<_> = core::iter::from_fn(|| desk.program_event(6, window).unwrap()).collect();
+            assert!(told.iter().any(|event| event.bytes[..8] == app_windows::Event::resize(1024, 768).bytes[..8]), "{told:?}");
+            desk.program_size(6, window, 1000, 1080).unwrap();
+            assert_eq!(desk.windows.size(0), Some((1000, 768)));
+            // Room for all the pixels of one that fills the work area.
+            let mut b = bufs();
+            for pixels in &mut b.programs {
+                pixels.resize(4 * PROGRAM_PIXELS, 0);
+            }
+            b.program_depth.resize(4 * PROGRAM_PIXELS, 0);
+            let mut desk = open!(1920, 1080, b).unwrap();
+            let (width, height) = desk.program_most();
+            assert!(width > 1900 && width < 1920 && height > 980 && height < 1080, "{width}x{height}");
+            let window = desk.program_create(6, 1920, 1080, b"Large").unwrap();
+            assert_eq!(desk.windows.size(0), Some((width, height)));
+            desk.program_size(6, window, 1920, 100).unwrap();
+            assert_eq!(desk.windows.size(0), Some((width, 100)));
+            assert_eq!(desk.program_size(6, window, 1921, 100), Err(ProgramError::Window(app_windows::Fail::Size)));
+            desk.compose(&mut b.screen).unwrap();
+        }
+
+        #[test]
         fn the_interface_scale_changes_the_canvas_and_keeps_every_window_in_reach() {
             let mut b = bufs();
             let mut desk = open!(1280, 720, b).unwrap();
@@ -11166,10 +11223,10 @@ pub mod desk {
             run(&mut desk, b"screens text 100\r", &mut b.screen);
             // Maximised, the terminal fills whatever canvas there is.
             desk.toggle_maximize(TERMINAL_ID).unwrap();
-            // So does a program's window, up to its own limit.
+            // So does a program's window, as far as there is memory for it.
             let window = desk.program_create(6, 100, 80, b"One").unwrap();
             desk.toggle_maximize(PROGRAM_IDS[0]).unwrap();
-            assert_eq!(desk.windows.size(0), Some((app_windows::MAX_W, app_windows::MAX_H)));
+            assert_eq!(desk.windows.size(0), Some((app_windows::SURE_W, app_windows::SURE_H)));
             desk.focus_app(TERMINAL_ID).unwrap();
             assert_eq!(desk.grid(), (319, 100));
             desk.compose(&mut b.screen).unwrap();
@@ -12761,12 +12818,18 @@ pub mod desk {
             b.wolf_files.make_folder("apps").unwrap();
             b.wolf_files.write_file("apps/viewer2.elf", b"ELF").unwrap();
             b.wolf_files.write_file("apps/view.txt", b"no program").unwrap();
+            let mut folder = String::new();
+            for part in launcher::LINUX.split('/') {
+                folder += part;
+                b.wolf_files.make_folder(&folder).unwrap();
+                folder += "/";
+            }
+            b.wolf_files.write_file(&(folder + "Poem Reader"), b"poem\n--read").unwrap();
             let started = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             struct Starter(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
             impl Processes for Starter {
                 fn spawn(&mut self, name: &str, args: &[u8]) -> Result<u64, &'static str> {
-                    assert!(args.is_empty());
-                    self.0.borrow_mut().push(name.into());
+                    self.0.borrow_mut().push(name.to_string() + core::str::from_utf8(args).unwrap());
                     Ok(5)
                 }
                 fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn super::super::desktop_shell::Volume, _: &[u8]) -> Result<u64, &'static str> {
@@ -12799,7 +12862,13 @@ pub mod desk {
             press(&mut desk, 0x51, &mut b.screen);
             press(&mut desk, ENTER, &mut b.screen);
             assert!(desk.notice.as_ref().is_some_and(|(line, _)| line.bytes.starts_with(b"viewer2: no process slot is free")));
-            assert_eq!(*started.borrow(), ["view", "viewer2 apps/viewer2.elf"]);
+            // WolfLinux says itself what is behind a name of its programs.
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            press_all(&mut desk, &letters("poem"), &mut b.screen);
+            assert!(launcher_row(&desk, 1).ends_with(">   Poem Reader"), "{}", launcher_row(&desk, 1));
+            press(&mut desk, ENTER, &mut b.screen);
+            assert!(desk.notice.as_ref().is_some_and(|(line, _)| line.bytes.starts_with(b"[5] Poem Reader started")));
+            assert_eq!(*started.borrow(), ["view", "viewer2 apps/viewer2.elf", "linux--menu\0Poem Reader\0"]);
             // Escape takes back what was typed, then closes.
             press(&mut desk, LEFT_GUI, &mut b.screen);
             press_all(&mut desk, &letters("zz"), &mut b.screen);
@@ -14172,6 +14241,10 @@ pub mod desk {
             }
             fn name(&self, _parent: u16, name: &mut [u8; 32], _seal: bool) {
                 name.iter_mut().for_each(|byte| *byte ^= 0xa5);
+            }
+            fn mix_text(&self, parent: u16, place: u8, text: &[u8], into: &mut [u8; 16]) {
+                let sum = text.iter().fold(u64::from(parent) + u64::from(place), |sum, &byte| sum.wrapping_mul(31).wrapping_add(byte.into()));
+                into.iter_mut().zip(sum.to_le_bytes().iter().cycle()).for_each(|(byte, own)| *byte ^= own);
             }
         }
 

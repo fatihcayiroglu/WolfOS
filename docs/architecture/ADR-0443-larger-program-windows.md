@@ -8,7 +8,8 @@ document on a 1920x1080 desktop.
 
 ## Decision
 
-- A program window may have up to 1024x768 pixels, and four may be open at
+- A program window may have up to 1024x768 pixels (since ADR-0563 up to 1920x1080, if
+  there is memory for it), and four may be open at
   once. Each still has a buffer and a surface of its own that no other process
   can reach.
 - WolfGPU's picture pool takes sixteen of the largest pictures (256x256), 4 MiB,

@@ -3,9 +3,10 @@
 //! No normalization of dot segments, empty components or characters: a
 //! component is what a WolfFS name may be (`unicode_text::may_name`).
 
-pub const WOLF_NAME_BYTES: usize = 32;
-pub const WOLF_DEPTH: usize = 8;
-pub const WOLF_PATH_BYTES: usize = WOLF_DEPTH * (WOLF_NAME_BYTES + 1) - 1;
+pub const WOLF_NAME_BYTES: usize = 255;
+pub const WOLF_DEPTH: usize = 32;
+/// The longest path: less than so many of the longest names (ADR-0564).
+pub const WOLF_PATH_BYTES: usize = 1023;
 
 pub fn wolf_relative(path: &str) -> Option<&str> {
     if path.is_empty() || path.len() > WOLF_PATH_BYTES { return None; }
@@ -51,14 +52,17 @@ mod tests {
 
     #[test]
     fn ambiguous_names_and_limit_violations_are_refused_before_lookup() {
-        for path in ["", ".", "..", "a/../b", "a//b", "a/", "a/b/c/d/e/f/g/h/i",
-            "a\0b", "a\nb", "e\u{301}", "a/\u{202e}txt", "a/.", "/a", "日本語日本語日本語日本"] {
+        for path in ["", ".", "..", "a/../b", "a//b", "a/", "a/b/c/d/e/f/g/h/i/a/b/c/d/e/f/g/h/i/a/b/c/d/e/f/g/h/i/a/b/c/d/e/f",
+            "a\0b", "a\nb", "e\u{301}", "a/\u{202e}txt", "a/.", "/a", &"日本語".repeat(29)] {
             assert_eq!(wolf_relative(path), None, "{path:?}");
             assert_eq!(wolf_mounted_path(&std::format!("/data/{path}"), "/data/"), None);
         }
-        let max = std::vec!["x".repeat(WOLF_NAME_BYTES); WOLF_DEPTH].join("/");
+        let max = std::vec!["x".repeat(WOLF_NAME_BYTES); 4].join("/");
         assert_eq!(max.len(), WOLF_PATH_BYTES);
         assert_eq!(wolf_relative(&max), Some(max.as_str()));
+        assert_eq!(wolf_relative(&max.replacen('x', "x/", 1)), None);
+        let deep = std::vec!["d"; WOLF_DEPTH].join("/");
+        assert_eq!((wolf_relative(&deep), wolf_relative(&std::format!("{deep}/d"))), (Some(deep.as_str()), None));
         assert_eq!(wolf_relative(&"x".repeat(WOLF_NAME_BYTES+1)), None);
         assert_eq!(wolf_desktop_path("//data/a"), None);
     }

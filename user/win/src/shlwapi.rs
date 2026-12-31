@@ -283,6 +283,9 @@ pub extern "win64" fn remove_backslash_w(at: *mut u16) -> *mut u16 {
 pub extern "win64" fn is_relative_w(at: *const u16) -> u32 {
     path::is_relative(&wide(at)).into()
 }
+pub extern "win64" fn is_relative_a(at: *const u8) -> u32 {
+    path::is_relative(&crate::text::narrow(at)).into()
+}
 pub extern "win64" fn is_root_w(at: *const u16) -> u32 {
     path::is_root(&wide(at)).into()
 }

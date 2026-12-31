@@ -204,11 +204,20 @@ pub fn set_variable(name: &str, value: Option<&str>) {
     }
 }
 
-/// Whether something may happen that no thread of ours does.
-pub fn outside() -> bool {
+/// After how many ticks what no thread of ours does is looked at, though nothing was told.
+pub fn looks() -> Option<u64> {
     let family = FAMILY.get();
-    !family.children.is_empty() || !family.rings.is_empty() || window::any_shown()
+    if !family.rings.is_empty() || family.children.iter().any(|c| !c.streams.borrow().is_empty()) {
+        // Nobody tells what goes through memory.
+        Some(1)
+    } else if window::any_shown() {
+        Some(window::shows().min(SOON))
+    } else {
+        (!family.children.is_empty()).then_some(SOON)
+    }
 }
+/// The rest mostly tells.
+pub const SOON: u64 = 10;
 
 fn rings(part: *mut u8) -> [Ring; 3] {
     RINGS.map(|(at, bytes)| Ring { at: part.wrapping_add(at).cast(), size: bytes - RING_HEAD as u32 })
@@ -434,13 +443,14 @@ pub fn start(start: Start<'_>) -> Result<Rc<Child>, u32> {
 /// What is wrong with a file that is neither, that one says.
 pub fn runner(path: &str) -> Option<&'static str> {
     let (data, _) = files::open(path, files::How::There, false).ok()?;
-    let bytes = data.bytes.borrow();
-    if !bytes.starts_with(b"MZ") {
+    let mut start = [0; 0x40];
+    if data.read(0, &mut start).ok()? < start.len() || !start.starts_with(b"MZ") {
         return None;
     }
-    let header = bytes.get(0x3c..0x40).map(|at| u32::from_le_bytes([at[0], at[1], at[2], at[3]]) as usize);
-    let machine = header.and_then(|at| bytes.get(at.checked_add(4)?..at.checked_add(6)?));
-    Some(if machine == Some(&wolfos_winpe::pe::X86.to_le_bytes()[..]) { "win32" } else { "win" })
+    let header = u32::from_le_bytes([start[0x3c], start[0x3d], start[0x3e], start[0x3f]]);
+    let mut machine = [0; 2];
+    let there = data.read(u64::from(header) + 4, &mut machine).ok()?;
+    Some(if there == 2 && machine == wolfos_winpe::pe::X86.to_le_bytes() { "win32" } else { "win" })
 }
 
 fn region() -> Result<(u64, *mut u8), u32> {
