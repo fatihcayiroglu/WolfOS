@@ -42,6 +42,11 @@ PUBLISHED = [
      "4155822bbf5ea90f5c79cf254665975eb4274d426d0709770c21774de5407443", None),
     ("ninja", "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip",
      "89a287444b5b3e98f88a945afa50ce937b8ffd1dcc59c555ad9b1baf855298c9", "ninja"),
+    # Two in Swift, which have the whole of Swift's library in them (ADR-0584).
+    ("swiftformat", "https://raw.githubusercontent.com/nicklockwood/SwiftFormat/0.35.0/CommandLineTool/swiftformat",
+     "4687f865503bc1e9ed9b3612f776c9e64c55e81bbde06690dce69afbb507582e", None),
+    ("swiftlint", "https://github.com/realm/SwiftLint/releases/download/0.25.0/portable_swiftlint.zip",
+     "2bec6421b336fbb22308ee48e21eedb785167a64632f977b2fff556ba82b82b3", "swiftlint"),
 ]
 # Those with windows: libui's own examples, with libui in them.
 LIBUI = ("https://github.com/andlabs/libui/releases/download/alpha4.1/examples-alpha4.1-darwin-amd64-static.tgz",
