@@ -66,6 +66,7 @@ not signed by a key the firmware knows, and no key is added to make it so.
 | Firmware that hands over with the local APIC in x2APIC mode (many newer UEFI PCs) | the desktop runs, its processors through MSRs; devices stay off (ADR-0601) | host, QEMU 9.2 built here |
 | PCIe through ECAM | in QEMU q35 | QEMU |
 | PS/2 keyboard and mouse, also firmware USB legacy emulation | in QEMU; the emulation case is untested | QEMU |
+| The 8259's interrupts (PS/2 keyboard, mouse, the desktop's clock) through the boot CPU's LINT0 | only as the firmware left LINT0; `hw` says `lint0: external`, `masked` or `other` and the log has `WOLFOS_LAPIC_LINT`. With `masked` the firmware routes the 8259 through the I/O APIC, which WolfOS does not set up, and the keyboard and clock stay silent | QEMU (external) |
 | USB keyboard and mouse (xHCI) | only behind one usable DMA remapping unit | QEMU with VT-d |
 | NVMe and AHCI disks | only behind one usable DMA remapping unit | QEMU with VT-d and AMD-Vi |
 | A VT-d or AMD-Vi unit of any maker | used when its own registers show what the driver needs, read before anything is written (ADR-0607) | host, QEMU with another OEM ID |
