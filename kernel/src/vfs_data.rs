@@ -574,7 +574,7 @@ mod tests {
             assert_eq!(mount.descriptor_path(0, fd), Err(DataError::InvalidPid));
             let mut out = [0u8; 64];
             let n = mount.read(2, fd, &mut out).unwrap();
-            assert_eq!(&out[..n], name.as_bytes());
+            assert_eq!(&out[..n], &name.as_bytes()[..name.len().min(64)]);
             mount.close(&mut dev, 2, fd).unwrap();
             assert_eq!(mount.descriptor_path(2, fd), Err(DataError::StaleDescriptor));
         }
@@ -680,12 +680,12 @@ mod tests {
     fn paths_must_be_canonical_under_data() {
         let mut dev = Mem::formatted(512, 40);
         let mut mount = mounted(&mut dev);
-        let long = format!("/data/{}", "x".repeat(33));
+        let long = format!("/data/{}", "x".repeat(256));
         for path in ["/data/", "/data", "data/a", "/tmp/a", "/data/a//b", "/data/../a", "/data/a/.", "/data/a/", &long, "/data/a\n", "/DATA/a"] {
             assert_eq!(mount.open(&mut dev, 1, path, Mode::Create), Err(DataError::InvalidPath), "{path:?}");
             assert_eq!(mount.unlink(&mut dev, path), Err(DataError::InvalidPath), "{path:?}");
         }
-        let ok = format!("/data/{}", "x".repeat(32));
+        let ok = format!("/data/{}", "x".repeat(255));
         mount.open(&mut dev, 1, &ok, Mode::Create).unwrap();
         assert_eq!(mount.open(&mut dev, 1, "/data/missing", Mode::Read), Err(DataError::Fs(wolffs::Error::NotFound)));
         assert_eq!(mount.open(&mut dev, 1, "/data/missing", Mode::ReadWrite), Err(DataError::Fs(wolffs::Error::NotFound)));

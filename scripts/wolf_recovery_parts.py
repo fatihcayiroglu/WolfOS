@@ -18,7 +18,7 @@ BEGIN = re.compile(
     r"size=([0-9]{1,20}) crc=([0-9a-f]{8}) part=([0-9]{1,20}) "
     r"offset=([0-9]{1,20}) length=([0-9]{1,5})"
 )
-PATH = re.compile(r"WOLF_PART_PATH hex=([0-9a-f]{2,526})")
+PATH = re.compile(r"WOLF_PART_PATH hex=([0-9a-f]{2,2046})")
 DATA = re.compile(r"WOLF_PART_DATA offset=([0-9]{1,20}) hex=([0-9a-f]{2,64})")
 END = re.compile(r"WOLF_PART_END part=([0-9]{1,20}) end=([0-9]{1,20}) crc=([0-9a-f]{8})")
 
@@ -34,7 +34,7 @@ class Identity:
 
 def valid_path(path: bytes) -> bool:
     names = path.split(b"/")
-    return (1 <= len(names) <= 8 and all(1 <= len(n) <= 32 for n in names)
+    return (1 <= len(names) <= 32 and len(path) <= 1023 and all(1 <= len(n) <= 255 for n in names)
             and all(32 <= b <= 126 for b in path))
 
 

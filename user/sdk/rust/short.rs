@@ -10,7 +10,7 @@ use crate::sys;
 
 /// The window (ADR-0541), in pages.
 const LOW: usize = 0x40_0000 / PAGE;
-const PAGES: usize = 0x400_0000 / PAGE;
+const PAGES: usize = 0x2000_0000 / PAGE;
 const PAGE: usize = 4096;
 
 /// Ring 3's two kinds of code, as the kernel has them.
@@ -97,6 +97,19 @@ impl Window {
         }
         None
     }
+    /// The same at a multiple of `step`, for what has to begin there.
+    fn room_at_step(&self, count: usize, step: usize) -> Option<usize> {
+        let mut first = (LOW + PAGES).checked_sub(count + 1)? / step * step;
+        while first > LOW {
+            let from = first - LOW;
+            // The highest that is in the way says where to look next.
+            match (from - 1..from + count + 1).find(|&page| self.has(page)) {
+                None => return Some(from),
+                Some(taken) => first = (LOW + taken).checked_sub(count + 1)? / step * step,
+            }
+        }
+        None
+    }
 }
 
 fn place(at: *const u8) -> Option<usize> {
@@ -119,9 +132,39 @@ pub fn map(pages: u64, writable: bool) -> Result<*mut u8, u64> {
 pub fn map_at(at: *mut u8, pages: u64, writable: bool) -> Result<*mut u8, u64> {
     let first = place(at).ok_or(INVALID)?;
     let end = usize::try_from(pages).ok().and_then(|pages| first.checked_add(pages)).filter(|end| *end <= PAGES).ok_or(INVALID)?;
-    crate::check(call(sys::MEM_MAP, pages, if writable { 3 } else { 1 }, at as u64))?;
+    // In parts: all of them or none.
+    for done in (0..pages).step_by(crate::AT_ONCE as usize) {
+        let (from, count) = (at as u64 + done * PAGE as u64, (pages - done).min(crate::AT_ONCE));
+        if let Err(errno) = crate::check(call(sys::MEM_MAP, count, if writable { 3 } else { 1 }, from)) {
+            if done != 0 {
+                let _ = call(sys::MEM_UNMAP, at as u64, done, 0);
+            }
+            return Err(errno);
+        }
+    }
     WINDOW.set(first..end, true);
     Ok(at)
+}
+/// Set addresses aside, with no pages yet: at `at`, or at a multiple of `step`
+/// pages. `map_at` is for some of them, then; `release` for all.
+pub fn reserve(at: Option<usize>, pages: usize, step: usize) -> Result<*mut u8, u64> {
+    let first = match at {
+        Some(at) => {
+            let first = place(at as *const u8).ok_or(INVALID)?;
+            let end = first.checked_add(pages).filter(|end| *end <= PAGES).ok_or(NO_MEMORY)?;
+            Some(first).filter(|_| !(first..end).any(|page| WINDOW.has(page)))
+        }
+        None => WINDOW.room_at_step(pages, step),
+    };
+    let first = first.ok_or(NO_MEMORY)?;
+    WINDOW.set(first..first + pages, true);
+    Ok(((LOW + first) * PAGE) as *mut u8)
+}
+/// Addresses that have no pages any more are free again.
+pub fn release(at: *mut u8, pages: usize) {
+    if let Some(first) = place(at) {
+        WINDOW.set(first..first + pages, false);
+    }
 }
 pub fn unmap(at: *mut u8, pages: u64) -> Result<(), u64> {
     crate::check(call(sys::MEM_UNMAP, at as u64, pages, 0))?;

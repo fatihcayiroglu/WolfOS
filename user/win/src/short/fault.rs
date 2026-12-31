@@ -11,10 +11,11 @@ use crate::Word;
 use crate::global::Global;
 use crate::machine::{self, FLAGS, State, Trap};
 use crate::raw::{get, put};
-use crate::{load, thread};
+use crate::{load, memory, thread};
 
 pub const ACCESS_VIOLATION: u32 = 0xc000_0005;
 const BREAKPOINT: u32 = 0x8000_0003;
+const GUARD_PAGE: u32 = 0x8000_0001;
 const STACK_OVERFLOW: u32 = 0xc000_00fd;
 const FAST_FAIL: u32 = 0xc000_0409;
 pub const UNWIND: u32 = 0xc000_0027;
@@ -104,6 +105,30 @@ impl Context {
             state.r[n] = value.into();
         }
         state
+    }
+
+    /// The parts `what` names, of another.
+    fn take(&mut self, from: &Self, what: u32) {
+        if what & 1 != 0 {
+            (self.ebp, self.eip, self.flags, self.esp) = (from.ebp, from.eip, from.flags, from.esp);
+            (self.cs, self.ss) = (from.cs, from.ss);
+        }
+        if what & 2 != 0 {
+            (self.eax, self.ebx, self.ecx, self.edx) = (from.eax, from.ebx, from.ecx, from.edx);
+            (self.esi, self.edi) = (from.esi, from.edi);
+        }
+        if what & 4 != 0 {
+            self.segments = from.segments;
+        }
+        if what & 8 != 0 {
+            self.old_float = from.old_float;
+        }
+        if what & 16 != 0 {
+            self.debug = from.debug;
+        }
+        if what & 32 != 0 {
+            self.float = from.float;
+        }
     }
 
     /// `_CxxThrowException`'s two arguments, and who called it.
@@ -320,6 +345,20 @@ pub fn raise(trap: &Trap, vectors: *const u8) -> State {
     let state = &trap.state;
     let address = state.rip as Word;
     let how = trap.error as u32;
+    let mut is_full = false;
+    if trap.vector == 14 {
+        let to_run = trap.error & 16 != 0;
+        if (to_run || trap.error & 2 != 0) && memory::turn(trap.address as Word, to_run) {
+            return *state;
+        }
+        is_full = thread::stack_is_full(trap.address as Word);
+        // Ours goes on, on what there is now; the program hears of it when it
+        // comes there itself.
+        if is_full && load::own_code(address) {
+            return *state;
+        }
+    }
+    let is_guard = trap.vector == 14 && !is_full && memory::is_guard(trap.address as Word);
     let (code, information): (u32, &[Word]) = match (trap.vector, trap.error) {
         (0, _) => (0xc000_0094, &[]),
         (1, _) => (0x8000_0004, &[]),
@@ -330,7 +369,7 @@ pub fn raise(trap: &Trap, vectors: *const u8) -> State {
         (5, _) => (0xc000_008c, &[]),
         (13, 0x14a) => (FAST_FAIL, &[]),
         (6, _) => (0xc000_001d, &[]),
-        (14, _) => (ACCESS_VIOLATION, &[if how & 16 != 0 { 8 } else { how >> 1 & 1 }, trap.address as Word]),
+        (14, _) => (if is_full { STACK_OVERFLOW } else if is_guard { GUARD_PAGE } else { ACCESS_VIOLATION }, &[if how & 16 != 0 { 8 } else { how >> 1 & 1 }, trap.address as Word]),
         (16 | 19, _) => (float_error(trap.vector, vectors), &[]),
         (17, _) => (0x8000_0002, &[]),
         _ => (ACCESS_VIOLATION, &[0, Word::MAX]),
@@ -650,6 +689,51 @@ pub extern "C" fn local_unwind4(cookie: *const Word, at: Word, until: Word) {
 pub extern "C" fn global_unwind2(at: Word) {
     let mut context = Context::of(&machine::fresh(global_unwind2 as *const () as Word, 0), [0u8; 512].as_ptr());
     leave(at, core::ptr::null_mut(), &mut context);
+}
+
+/// `GetThreadContext`: as much of it as is asked for.
+pub extern "win64" fn get_context(thread: Word, to: *mut Context) -> u32 {
+    let Some(id) = crate::kernel::thread_of(thread) else { return 0 };
+    crate::io::answer(
+        thread::registers(id, |state, vectors| {
+            let mut told = crate::raw::get(to);
+            let what = told.what;
+            told.take(&Context::of(state, vectors), what);
+            crate::raw::put(to, told);
+            false
+        })
+        .then_some(())
+        .ok_or(crate::files::error::INVALID_PARAMETER),
+    )
+}
+/// `SetThreadContext`: the thread goes on there.
+pub extern "win64" fn set_context(thread: Word, from: *const Context) -> u32 {
+    let Some(id) = crate::kernel::thread_of(thread) else { return 0 };
+    let from = crate::raw::get(from);
+    crate::io::answer(
+        thread::registers(id, |state, vectors| {
+            let mut whole = Context::of(state, vectors);
+            whole.take(&from, from.what);
+            *state = whole.state();
+            crate::raw::room(vectors, 416).copy_from_slice(&whole.float[..416]);
+            // Bits that are none would be a fault; and in XSAVE's header, that
+            // both are there.
+            let control = vectors.wrapping_add(24).cast::<u32>();
+            crate::raw::put(control, crate::raw::get(control) & 0xffff);
+            let header = vectors.wrapping_add(512).cast::<u64>();
+            crate::raw::put(header, crate::raw::get(header) | 3);
+            true
+        })
+        .then_some(())
+        .ok_or(crate::files::error::INVALID_PARAMETER),
+    )
+}
+
+/// `RaiseFailFastException`: nobody is asked.
+pub extern "win64" fn fail_fast(record: *const Record, _context: Word, _flags: u32) {
+    let code = if record.is_null() { FAST_FAIL } else { crate::raw::get(record).code };
+    println!("win: the program gave up: exception {code:#x}");
+    crate::process::end(code)
 }
 
 pub extern "win64" fn add_vectored(first: u32, handler: Word) -> Word {

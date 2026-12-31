@@ -146,6 +146,7 @@ pub extern "C" fn cxa_finalize(_: *const u8) {
 pub extern "C" fn exit(status: i32) -> ! {
     thread::run_ends();
     run_ends();
+    crate::found::table::keep_chosen();
     stdio::flush_all();
     sys::leave(status)
 }

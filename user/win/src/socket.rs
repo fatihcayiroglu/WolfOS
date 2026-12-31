@@ -1307,6 +1307,10 @@ pub extern "win64" fn other_address(handle: Word, to: *mut u8, length: *mut i32)
 
 // Names.
 
+/// Whether the machine has an address in a network.
+pub fn has_network() -> bool {
+    wolfos::net::status() & wolfos::net::ONLINE != 0
+}
 /// Every address of a name, the best first.
 fn addresses(name: &str) -> Result<Vec<IpAddr>, u32> {
     if STARTED.get().users == 0 {
@@ -1358,6 +1362,70 @@ const SERVICES: [(&str, u16); 14] = [
 fn service(name: &str) -> Option<u16> {
     name.parse().ok().or_else(|| SERVICES.iter().find(|s| s.0.eq_ignore_ascii_case(name)).map(|s| s.1))
 }
+/// What `getservbyname` and its like answer with; the library keeps one.
+#[repr(C)]
+struct Known {
+    name: Word,
+    aliases: Word,
+    // The protocol and the number; 32-bit programs have the number first.
+    first: Word,
+    second: Word,
+    none: Word,
+    text: CString,
+    protocol: CString,
+}
+static KNOWN: Global<Option<Box<Known>>> = Global::new(None);
+fn known(name: &str, answer: impl FnOnce(&Known) -> [Word; 2], protocol: &str) -> Word {
+    let new = |text: &str| CString::new(text).unwrap_or_default();
+    let mut one = Box::new(Known { name: 0, aliases: 0, first: 0, second: 0, none: 0, text: new(name), protocol: new(protocol) });
+    (one.name, one.aliases) = (one.text.as_ptr() as Word, &raw const one.none as Word);
+    [one.first, one.second] = answer(&one);
+    let at = &raw const *one as Word;
+    *KNOWN.get() = Some(one);
+    at
+}
+fn service_known(found: Option<&(&str, u16)>, protocol: *const u8) -> Word {
+    let Some((name, port)) = found else {
+        set_error(11004);
+        return 0;
+    };
+    let protocol = maybe_narrow(protocol).unwrap_or_else(|| String::from("tcp"));
+    let port = Word::from(port.to_be());
+    known(name, |k| either([k.protocol.as_ptr() as Word, port], [port, k.protocol.as_ptr() as Word]), &protocol)
+}
+pub extern "win64" fn service_by_name(name: *const u8, protocol: *const u8) -> Word {
+    let name = maybe_narrow(name).unwrap_or_default();
+    service_known(SERVICES.iter().find(|s| s.0.eq_ignore_ascii_case(&name)), protocol)
+}
+/// The number is as the net has it.
+pub extern "win64" fn service_by_port(port: i32, protocol: *const u8) -> Word {
+    service_known(SERVICES.iter().find(|s| s.1 == u16::from_be(port as u16)), protocol)
+}
+const PROTOCOLS: [(&str, i32); 5] = [("ip", 0), ("icmp", 1), ("tcp", 6), ("udp", 17), ("ipv6", 41)];
+fn protocol_known(found: Option<&(&str, i32)>) -> Word {
+    let Some((name, number)) = found else {
+        set_error(11004);
+        return 0;
+    };
+    known(name, |_| [*number as Word, 0], "")
+}
+pub extern "win64" fn protocol_by_name(name: *const u8) -> Word {
+    let name = maybe_narrow(name).unwrap_or_default();
+    protocol_known(PROTOCOLS.iter().find(|p| p.0.eq_ignore_ascii_case(&name)))
+}
+pub extern "win64" fn protocol_by_number(number: i32) -> Word {
+    protocol_known(PROTOCOLS.iter().find(|p| p.1 == number))
+}
+/// `gethostbyaddr`: only this machine is known by its number; nobody asks for
+/// the names of others here.
+pub extern "win64" fn host_by_address(address: *const [u8; 4], length: i32, family: i32) -> Word {
+    if family != V4 || length != 4 || get(address)[0] != 127 {
+        set_error(11004);
+        return 0;
+    }
+    host_by_name(c"localhost".as_ptr().cast())
+}
+
 fn look_up(node: Option<String>, wanted: Option<String>, hints: *const Info, to: *mut Word, is_wide: bool) -> i32 {
     put(to, 0);
     let hint = |n: usize| if hints.is_null() { 0 } else { get(hints.cast::<i32>().wrapping_add(n)) };
@@ -1614,4 +1682,9 @@ pub extern "win64" fn swap_short(value: u16) -> u16 {
 }
 pub extern "win64" fn swap_long(value: u32) -> u32 {
     value.swap_bytes()
+}
+/// `WSADuplicateSocket`: WSAEOPNOTSUPP, a socket stays with its program.
+pub extern "win64" fn not_shared(_socket: Word, _process: u32, _to: Word) -> i32 {
+    set_error(10045);
+    -1
 }

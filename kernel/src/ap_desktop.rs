@@ -7,7 +7,8 @@
 //! the program makes a system call, faults, or its local APIC timer ends
 //! the slice. It then loads the boot root again and hands the program's
 //! registers back. The BSP alone serves the call, keeps the process's
-//! owner ledger, and frees anything.
+//! owner ledger, and frees anything. What needs nothing but the program's
+//! own registers and memory the AP answers by itself (ADR-0565).
 //!
 //! - A process is placed on one CPU at spawn and may move between its
 //!   slices (ADR-0361). Every slice on an AP ends with a write of the boot
@@ -40,12 +41,15 @@ use x86_64::{
     structures::paging::{FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB, Translate},
 };
 
+use wolfos_model::program_trap::{Own, State, VECTOR_CLOCK};
+
 use crate::{
     core_rest::Rest,
     ipi_layout, lapic_layout, lapic_mmio, lapic_probe, pmm, x2apic_layout,
     smp::MAX_BOOT_CPUS,
     tlb_shootdown::{Round, ShootdownBarrier},
-    user_app::{Bases, SHORT_CODE, set_bases, user_segments},
+    user_app::{Bases, SHORT_CODE, answered, go_on, set_bases, state_of, user_segments},
+    user_copy,
     user_syscall_abi::UserSyscallFrame,
 };
 
@@ -160,9 +164,8 @@ struct Mailbox {
     slices: AtomicU64,
     lapic_id: AtomicU32,
     root: AtomicU64,
-    /// The program's GS base (ADR-0514).
-    fs: AtomicU64,
-    gs: AtomicU64,
+    /// What the AP answers by itself (ADR-0565), handed over like `frame`.
+    own: UnsafeCell<Own>,
     /// Whether the program may have 32-bit code (ADR-0545).
     loader: AtomicBool,
     /// The CR3 the AP read after loading the ordered root, then after
@@ -216,8 +219,7 @@ static MAILBOXES: [Mailbox; MAX_APS] = [const {
         slices: AtomicU64::new(0),
         lapic_id: AtomicU32::new(u32::MAX),
         root: AtomicU64::new(0),
-        fs: AtomicU64::new(0),
-        gs: AtomicU64::new(0),
+        own: UnsafeCell::new(Own::NONE),
         loader: AtomicBool::new(false),
         cr3: AtomicU64::new(0),
         kind: AtomicU8::new(0),
@@ -252,6 +254,8 @@ static X2APIC: AtomicBool = AtomicBool::new(false);
 static BSP_ID: AtomicU32 = AtomicU32::new(0);
 static BSP_REST: Rest = Rest::new();
 static BOOT_CR3: AtomicU64 = AtomicU64::new(0);
+/// Where all memory is mapped.
+static HHDM: AtomicU64 = AtomicU64::new(0);
 static PRESENT: AtomicUsize = AtomicUsize::new(0);
 static BSP_BUSY_TICKS: AtomicU64 = AtomicU64::new(0);
 static ALL_TICKS: AtomicU64 = AtomicU64::new(0);
@@ -362,6 +366,7 @@ pub fn prepare_bsp(hhdm: u64, bsp_id: u32, entries: &[&Entry], cpus: &[&MpInfo])
         SLOT_OF[index].store(next + 1, Ordering::Relaxed);
         next += 1;
     }
+    HHDM.store(hhdm, Ordering::Relaxed);
     BOOT_CR3.store(Cr3::read().0.start_address().as_u64(), Ordering::Relaxed);
     PRESENT.store(cpus.len(), Ordering::Relaxed);
     PREPARED.store(true, Ordering::Release);
@@ -563,7 +568,8 @@ fn slice(mailbox: &Mailbox) {
     let frame = unsafe { (*mailbox.frame.get()).assume_init() };
     // SAFETY: as the frame: the BSP wrote it before ORDERED.
     crate::fpu_state::restore(unsafe { &*mailbox.fpu.get() });
-    let bases = Bases { fs: mailbox.fs.load(Ordering::Relaxed), gs: mailbox.gs.load(Ordering::Relaxed) };
+    // SAFETY: as the frame.
+    let bases = Bases::of(unsafe { &*mailbox.own.get() });
     set_bases(Bases::NONE, bases);
     let loader = mailbox.loader.load(Ordering::Relaxed);
     if loader {
@@ -576,7 +582,8 @@ fn slice(mailbox: &Mailbox) {
     // SAFETY: the frame passed the BSP's checks; every way back loads the
     // boot root and resumes here through wolfos_app_resume.
     unsafe { crate::user_app::enter(&frame, mailbox.resume.get()) };
-    set_bases(bases, Bases::NONE);
+    // SAFETY: the AP owns it until it says done.
+    set_bases(Bases::of(unsafe { &*mailbox.own.get() }), Bases::NONE);
     // The kernel is soft-float: the registers are still the program's.
     // SAFETY: the AP owns the area until it says done.
     crate::fpu_state::save(unsafe { &mut *mailbox.fpu.get() });
@@ -647,7 +654,8 @@ fn back(mailbox: &Mailbox, kind: u8) -> ! {
 
 /// The trap entries' Rust half: INT 0x80, the timer or the recall IPI
 /// from CPL3. It returns, and the stub resumes what was interrupted, for a
-/// timer interrupt in a slice the BSP lets go on, and for a timer
+/// call the AP answers by itself, a timer interrupt in a slice the BSP lets
+/// go on, and for a timer
 /// interrupt or a recall that comes only after its slice ended, while this
 /// AP sleeps.
 #[unsafe(no_mangle)]
@@ -683,6 +691,22 @@ extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) {
         // Otherwise only CPL3 code runs with interrupts on here.
         crate::halt_forever();
     }
+    let state = mailbox.state.load(Ordering::Acquire);
+    if entry == ENTRY_INT80 && state == GO && fits(mailbox, frame) {
+        let registers = &frame.registers;
+        // SAFETY: the AP owns it until it says done.
+        let own = unsafe { &mut *mailbox.own.get() };
+        let before = Bases::of(own);
+        let args = [registers.rdi, registers.rsi, registers.rdx];
+        if let Some(answer) = own.answer(registers.rax, args, crate::user_app::ticks(), |at, bytes| copy(at, bytes.len(), user_copy::Access::Read, |n, byte| {
+            // SAFETY: `copy` found the byte in the program's memory.
+            bytes[n] = unsafe { byte.read_volatile() };
+        })) {
+            answered(frame, user_cs, answer);
+            goes_on(own, before, frame);
+            return;
+        }
+    }
     // Only the hardware timer/recall frames may contain transient RF.
     // Normalize it before either the direct IRET or the BSP's saved-frame
     // validation. An otherwise invalid frame must go back for refusal.
@@ -703,7 +727,12 @@ extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) {
     // back: the same program goes on with a fresh slice, on the same root
     // and ticket. The BSP clears `keep` before it needs the AP between
     // slices, and a recall still ends this slice.
-    if entry == ENTRY_TIMER && irq_valid && mailbox.keep.load(Ordering::Acquire) && mailbox.state.load(Ordering::Acquire) == GO {
+    // One that shares its time out itself is told so instead.
+    // SAFETY: the AP owns it until it says done.
+    let own = unsafe { &mut *mailbox.own.get() };
+    if entry == ENTRY_TIMER && irq_valid && mailbox.keep.load(Ordering::Acquire) && state == GO
+        && (own.traps.takes(VECTOR_CLOCK).is_none() || hand(own, frame, user_cs, (VECTOR_CLOCK, 0, 0)))
+    {
         // SAFETY: AP-only field, set once before this AP went online.
         let per_tick = unsafe { *mailbox.per_tick.get() };
         write(INITIAL_COUNT, per_tick.saturating_mul(SLICE_TICKS as u32));
@@ -719,18 +748,84 @@ extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) {
     back(mailbox, kind)
 }
 
+/// Whether a program may go on with `frame`: what the BSP asks of one that comes
+/// back to it.
+fn fits(mailbox: &Mailbox, frame: &UserSyscallFrame) -> bool {
+    let hardware = &frame.hardware;
+    let loader = mailbox.loader.load(Ordering::Relaxed);
+    let user_cs = mailbox.user_cs.load(Ordering::Relaxed);
+    (hardware.cs == user_cs || loader && hardware.cs == user_cs + SHORT_CODE)
+        && hardware.ss == mailbox.user_ss.load(Ordering::Relaxed)
+        && (crate::user_ring_entry::USER_MIN..crate::user_ring_entry::USER_END).contains(&hardware.rip)
+        && crate::user_syscall_abi::program_rflags(hardware.rflags, loader)
+        && hardware.rflags & 0x200 != 0
+}
+
+/// `each` byte, by its number, of the running program's memory from `at` on, if
+/// it all is there and the program may do that with it. The tables are the ones
+/// this processor translates the program's own accesses with, and nobody
+/// changes them or frees a page before its slice has ended.
+fn copy(at: u64, len: usize, access: user_copy::Access, mut each: impl FnMut(usize, *mut u8)) -> bool {
+    let hhdm = HHDM.load(Ordering::Relaxed);
+    let root = Cr3::read().0.start_address().as_u64();
+    // SAFETY: an entry of a table in use, mapped by the HHDM.
+    let entry = |physical: u64| Some(unsafe { ((hhdm + physical) as *const u64).read_volatile() });
+    let Ok(parts) = user_copy::locate(root, at, len, access, entry, |physical| Some((hhdm + physical) as *mut u8)) else { return false };
+    let mut n = 0;
+    for (from, len) in parts.into_iter().flatten() {
+        for byte in 0..len {
+            each(n, from.wrapping_add(byte));
+            n += 1;
+        }
+    }
+    true
+}
+
+/// Hand the running program a trap, if it handles that.
+fn hand(own: &mut Own, frame: &mut UserSyscallFrame, user_cs: u64, trap: (u64, u64, u64)) -> bool {
+    let state: Option<State> = own.hand(&state_of(frame, user_cs), trap, |at, record| {
+        copy(at, record.len(), user_copy::Access::Write, |n, byte| {
+            // SAFETY: `copy` found the byte in memory the program may write.
+            unsafe { byte.write_volatile(record[n]) };
+        })
+    });
+    if let Some(state) = &state {
+        go_on(frame, user_cs, state);
+        goes_on(own, Bases::of(own), frame);
+    }
+    state.is_some()
+}
+
+/// Its segments and bases, which were `before`, are those it goes on with.
+fn goes_on(own: &Own, before: Bases, frame: &UserSyscallFrame) {
+    let bases = Bases::of(own);
+    if own.short {
+        user_segments(frame.hardware.ss, bases);
+    } else {
+        set_bases(before, bases);
+    }
+}
+
 /// Which stub called `wolfos_ap_desktop_trap` (its second argument).
 const ENTRY_INT80: u64 = 0;
 const ENTRY_TIMER: u64 = 1;
 const ENTRY_RECALL: u64 = 2;
 
-/// An exception on an AP: a fault at CPL3 in a desktop program ends its
-/// slice; anything else returns and the caller halts.
-pub fn user_fault(frame: &UserSyscallFrame, fault: crate::user_trap::Fault) {
-    let Some(slot) = this_slot() else { return };
+/// An exception on an AP: a desktop program with a fault at CPL3 goes on at once
+/// if it handles that, or its slice ends. False for anything else.
+pub fn user_fault(frame: &mut UserSyscallFrame, fault: crate::user_trap::Fault) -> bool {
+    let Some(slot) = this_slot() else { return false };
     let mailbox = &MAILBOXES[slot];
     if frame.hardware.cs & 3 != 3 || !mailbox.busy.load(Ordering::Relaxed) {
-        return;
+        return false;
+    }
+    if mailbox.state.load(Ordering::Acquire) == GO && frame.hardware.ss == mailbox.user_ss.load(Ordering::Relaxed) {
+        mailbox.beat.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the AP owns it until it says done.
+        let own = unsafe { &mut *mailbox.own.get() };
+        if hand(own, frame, mailbox.user_cs.load(Ordering::Relaxed), (fault.vector.into(), fault.error, fault.address)) {
+            return true;
+        }
     }
     mailbox.fault_vector.store(fault.vector, Ordering::Relaxed);
     mailbox.fault_error.store(fault.error, Ordering::Relaxed);
@@ -768,10 +863,15 @@ global_asm!(
     "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
     "mov rdi, rsp",
     "xor esi, esi",
+    // As in the timer stub.
+    "mov rbx, rsp",
     "and rsp, -16",
     "cld",
     "call wolfos_ap_desktop_trap",
-    "ud2",
+    "mov rsp, rbx",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "iretq",
     ".size wolfos_ap_desktop_int80, .-wolfos_ap_desktop_int80",
     ".global wolfos_ap_desktop_timer",
     ".type wolfos_ap_desktop_timer, @function",
@@ -861,7 +961,7 @@ pub fn state(cpu: usize) -> u8 {
 
 /// Order a slice of the process with `root` and registers `frame` on `cpu`.
 /// The mailbox must be idle.
-pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame, fpu: &crate::fpu_state::Area, bases: Bases, loader: bool) -> bool {
+pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame, fpu: &crate::fpu_state::Area, own: &Own) -> bool {
     let Some(m) = mailbox(cpu) else { return false };
     if m.state.load(Ordering::Acquire) != IDLE {
         return false;
@@ -870,11 +970,10 @@ pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame, fpu: &crate::fpu_s
     unsafe {
         (*m.frame.get()).write(*frame);
         *m.fpu.get() = *fpu;
+        *m.own.get() = *own;
     }
     m.root.store(root, Ordering::Relaxed);
-    m.fs.store(bases.fs, Ordering::Relaxed);
-    m.loader.store(loader, Ordering::Relaxed);
-    m.gs.store(bases.gs, Ordering::Relaxed);
+    m.loader.store(own.short, Ordering::Relaxed);
     m.kind.store(0, Ordering::Relaxed);
     publish(m, ORDERED);
     true
@@ -1012,9 +1111,9 @@ pub fn release(cpu: usize, run: bool) {
 }
 
 /// A done slice: why it ended and the program's registers, with its
-/// x87, SSE and AVX registers copied into `fpu`; the mailbox is idle
-/// again.
-pub fn collect(cpu: usize, fpu: &mut crate::fpu_state::Area) -> Option<(Trap, UserSyscallFrame)> {
+/// x87, SSE and AVX registers copied into `fpu`, and what the AP answered
+/// by itself; the mailbox is idle again.
+pub fn collect(cpu: usize, fpu: &mut crate::fpu_state::Area) -> Option<(Trap, UserSyscallFrame, Own)> {
     let m = mailbox(cpu)?;
     if m.state.load(Ordering::Acquire) != DONE {
         return None;
@@ -1024,7 +1123,7 @@ pub fn collect(cpu: usize, fpu: &mut crate::fpu_state::Area) -> Option<(Trap, Us
     *fpu = unsafe { *m.fpu.get() };
     // SAFETY: the AP said done: the BSP owns the frame again.
     // A zeroed frame is a valid one: it holds only integers.
-    let frame = unsafe { (*m.frame.get()).assume_init() };
+    let (frame, own) = unsafe { ((*m.frame.get()).assume_init(), *m.own.get()) };
     let trap = match m.kind.load(Ordering::Relaxed) {
         KIND_SYSCALL => Trap::Syscall,
         KIND_TIMER => Trap::Timer,
@@ -1037,7 +1136,7 @@ pub fn collect(cpu: usize, fpu: &mut crate::fpu_state::Area) -> Option<(Trap, Us
         _ => Trap::Refused,
     };
     m.state.store(IDLE, Ordering::Release);
-    Some((trap, frame))
+    Some((trap, frame, own))
 }
 
 /// Whether an AP has something for the BSP.

@@ -1038,15 +1038,15 @@ mod tests {
             let mut setup = Setup(&mut mem, DATA);
             wolffs::format(&mut setup, &mut scratch).unwrap();
             let mut volume = Volume::mount(&mut setup, &mut scratch).unwrap();
-            let segment = "\\\"".repeat(16);
+            let segment = "\\\"".repeat(127) + "x";
             let mut path = String::new();
-            for _ in 0..7 {
+            for _ in 0..3 {
                 if !path.is_empty() { path.push('/'); }
                 path.push_str(&segment);
                 volume.mkdir(&mut setup, &mut scratch, &path).unwrap();
             }
             path.push('/');
-            path.push_str(&format!(" {} ", "\\\"".repeat(15)));
+            path.push_str(&format!(" {}  ", "\\\"".repeat(126)));
             assert_eq!(path.len(), wolffs::PATH_BYTES);
             volume.write(&mut setup, &mut scratch, &path, b"abc\n").unwrap();
             let previous = volume.generation();

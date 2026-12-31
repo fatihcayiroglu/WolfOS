@@ -6,7 +6,7 @@ use crate::object::Overlapped;
 use crate::{io, kernel, thread};
 
 /// Windows' errors and the native numbers for them.
-const BOTH: [(u32, u32); 16] = [
+const BOTH: [(u32, u32); 28] = [
     (0, 0),
     (HANDLE_EOF, 0xc000_0011),
     (INVALID_HANDLE, 0xc000_0008),
@@ -23,9 +23,22 @@ const BOTH: [(u32, u32); 16] = [
     (NOT_SUPPORTED, 0xc000_00bb),
     (IO_PENDING, 0x103),
     (IO_DEVICE, 0xc000_0185),
+    (ALREADY_EXISTS, 0xc000_0035),
+    (NO_MORE_FILES, 0x8000_0006),
+    (DIR_NOT_EMPTY, 0xc000_0101),
+    (INVALID_NAME, 0xc000_0033),
+    (NAME_TOO_LONG, 0xc000_0106),
+    (INSUFFICIENT_BUFFER, 0xc000_0023),
+    (WAIT_TIMEOUT, 0x102),
+    (MOD_NOT_FOUND, 0xc000_0135),
+    (PROC_NOT_FOUND, 0xc000_0139),
+    (TOO_MANY_OPEN, 0xc000_011f),
+    // An address that is not what it should be, and a privilege.
+    (487, 0xc000_0018),
+    (1314, 0xc000_0061),
 ];
 
-fn status(code: u32) -> u32 {
+pub fn status(code: u32) -> u32 {
     BOTH.iter().find(|(error, _)| *error == code).map_or(0xc000_0001, |&(_, status)| status)
 }
 pub extern "win64" fn error(status: u32) -> u32 {

@@ -113,6 +113,7 @@ pub mod wm {
     pub const PASTE: u32 = 0x302;
     pub const CLEAR: u32 = 0x303;
     pub const UNDO: u32 = 0x304;
+    pub const PRINT: u32 = 0x317;
     pub const PRINTCLIENT: u32 = 0x318;
 }
 pub mod ws {
@@ -220,6 +221,8 @@ pub struct Window {
     pub icons: [Word; 2],
     still: bool,
     before: Option<Place>,
+    /// Told how large it is. An outermost window is when it is first shown.
+    sized: bool,
     going: bool,
 }
 
@@ -795,6 +798,12 @@ pub fn show() {
         show_window(window);
     }
 }
+/// In how many ticks there is something to show, or `u64::MAX`.
+pub fn shows() -> u64 {
+    let windows = WINDOWS.get();
+    let changed = windows.all.iter().any(|(&id, w)| w.shown.is_some() && gdi::is_changed(id));
+    if changed { (windows.shown_at + 2).saturating_sub(wolfos::ticks()).max(1) } else { u64::MAX }
+}
 /// The same, but not more often than people see.
 pub fn show_soon() {
     let due = {
@@ -1160,6 +1169,7 @@ fn make_with(class: usize, new: New<'_>, name: Word, class_at: Word) -> Word {
             icons: [0; 2],
             still: false,
             before: None,
+            sized: child,
             going: false,
         });
         let list = match windows.all.get_mut(&parent) {
@@ -1209,10 +1219,9 @@ fn make_with(class: usize, new: New<'_>, name: Word, class_at: Word) -> Word {
     if with(window, |_| ()).is_none() {
         return 0;
     }
-    let client = client_size(window);
-    send(window, wm::SIZE, 0, pair(client.0, client.1));
-    let (left, top) = with(window, |w| if child { (w.place.left + w.client.left, w.place.top + w.client.top) } else { (w.place.left + w.client.left, w.place.top + w.client.top) }).unwrap_or((0, 0));
-    send(window, wm::MOVE, 0, pair(left, top));
+    if child {
+        tell_size(window);
+    }
     if child && ex & ws::EX_NOPARENTNOTIFY == 0 {
         tell_parent(window, wm::CREATE);
     }
@@ -1251,7 +1260,7 @@ pub const fn unpair(l: Long) -> Point {
     (l as i16 as i32, (l >> 16) as i16 as i32)
 }
 fn limits() -> [Point; 5] {
-    let whole = gdi::SCREEN;
+    let whole = gdi::screen();
     [(0, 0), whole, (0, 0), (120, 38), whole]
 }
 
@@ -1583,6 +1592,12 @@ pub fn hide(window: Word) {
         set_place(window, 0, 0, 0, 0, 0, HIDE | NOSIZE | NOMOVE | NOZORDER | NOACTIVATE);
     }
 }
+fn tell_size(window: Word) {
+    let client = client_size(window);
+    send(window, wm::SIZE, 0, pair(client.0, client.1));
+    let (left, top) = with(window, |w| (w.place.left + w.client.left, w.place.top + w.client.top)).unwrap_or((0, 0));
+    send(window, wm::MOVE, 0, pair(left, top));
+}
 /// SW_*; whether it was seen before.
 pub fn show_window_as(window: Word, how: i32) -> bool {
     let Some((was, child)) = asked(window, |w| (w.seen(), w.child())) else { return false };
@@ -1597,6 +1612,9 @@ pub fn show_window_as(window: Word, how: i32) -> bool {
         send(window, wm::SHOWWINDOW, 1, 0);
         let quiet = child || matches!(how, 4 | 7 | 8);
         set_place(window, 0, 0, 0, 0, 0, SHOW | NOSIZE | NOMOVE | if quiet { NOACTIVATE | NOZORDER } else { 0 });
+        if with(window, |w| mem::replace(&mut w.sized, true)) == Some(false) {
+            tell_size(window);
+        }
     }
     // SW_MAXIMIZE: as large as the desktop lets it be; back with SW_RESTORE.
     if how == 3 && !child {
@@ -1606,7 +1624,7 @@ pub fn show_window_as(window: Word, how: i32) -> bool {
             w.before.get_or_insert(place);
         });
         let _ = place;
-        set_place(window, 0, 0, 0, gdi::SCREEN.0, gdi::SCREEN.1, NOZORDER | NOACTIVATE | FRAMECHANGED);
+        set_place(window, 0, 0, 0, gdi::screen().0, gdi::screen().1, NOZORDER | NOACTIVATE | FRAMECHANGED);
     } else if how == 9 || how == 1 {
         let before = with(window, |w| {
             w.style &= !(ws::MAXIMIZE | ws::MINIMIZE);
@@ -2067,7 +2085,7 @@ pub extern "win64" fn enable_window(window: Word, on: u32) -> u32 {
 }
 pub extern "win64" fn get_window_rect(window: Word, to: *mut Place) -> u32 {
     if window == DESKTOP {
-        put(to, Place::new(0, 0, gdi::SCREEN.0, gdi::SCREEN.1));
+        put(to, Place::new(0, 0, gdi::screen().0, gdi::screen().1));
         return 1;
     }
     if asked(window, |_| ()).is_none() {
@@ -2387,6 +2405,10 @@ pub extern "win64" fn set_long_ptr_w(window: Word, at: i32, to: Word) -> Word {
 pub extern "win64" fn set_text_a(window: Word, text: *const u8) -> u32 {
     message::send_a(window, wm::SETTEXT, 0, text as Long) as u32
 }
+pub fn set_text(window: Word, to: &str) {
+    let units: alloc::vec::Vec<u16> = to.encode_utf16().chain([0]).collect();
+    set_text_w(window, units.as_ptr());
+}
 pub extern "win64" fn set_text_w(window: Word, text: *const u16) -> u32 {
     send(window, wm::SETTEXT, 0, text as Long) as u32
 }
@@ -2502,9 +2524,8 @@ fn hit(window: Word, at: Point) -> Long {
         18
     }
 }
-fn paint_edges(window: Word) {
+fn paint_edges(window: Word, dc: Word) {
     let Some(edges) = edges(window) else { return };
-    let dc = get_window_dc(window);
     let Some((style, ex, own, whole, drawn, menu, bars)) = with(window, |w| (w.style, w.ex, w.own(), w.whole(), w.drawn(), w.menu, w.scrolls)) else { return };
     let shade = |n: usize| gdi::SYSTEM[n];
     let ring = |place: Place, light: u32, dark: u32| {
@@ -2555,7 +2576,51 @@ fn paint_edges(window: Word) {
     if let Some(corner) = edges.corner {
         gdi::fill(dc, corner, gdi::system_brush(15));
     }
-    release(window, dc);
+}
+/// WM_PRINT: a window drawn where the program says, as it is without anything
+/// before it. The flags: only if it is seen 1, edges 2, inside 4, background 8,
+/// windows in it 16.
+fn print(window: Word, dc: Word, flags: Long) {
+    let Some((client, children)) = with(window, |w| (w.client, w.children.clone())) else { return };
+    if flags & 1 != 0 && is_visible(window) == 0 {
+        return;
+    }
+    if flags & 2 != 0 {
+        paint_edges(window, dc);
+    }
+    let kept = gdi::save_dc(dc);
+    gdi::move_view_origin(dc, client.left, client.top, core::ptr::null_mut());
+    gdi::clip_to(dc, 0, 0, client.width(), client.height());
+    if flags & 8 != 0 {
+        send(window, wm::ERASEBKGND, dc, 0);
+    }
+    if flags & 4 != 0 {
+        send(window, wm::PRINTCLIENT, dc, flags);
+    }
+    if flags & 16 != 0 {
+        // The first is before the others.
+        for &child in children.iter().rev() {
+            let Some(at) = with(child, |w| w.style & ws::VISIBLE != 0).filter(|seen| *seen).and_then(|_| with(child, |w| w.place)) else { continue };
+            let kept = gdi::save_dc(dc);
+            gdi::move_view_origin(dc, at.left, at.top, core::ptr::null_mut());
+            gdi::clip_to(dc, 0, 0, at.width(), at.height());
+            send(child, wm::PRINT, dc, flags);
+            gdi::restore_dc(dc, kept);
+        }
+    }
+    gdi::restore_dc(dc, kept);
+}
+/// `PrintWindow`: all of it, or only what is inside (1).
+pub extern "win64" fn print_window(window: Word, dc: Word, flags: u32) -> u32 {
+    let Some(client) = asked(window, |w| w.client) else { return 0 };
+    let kept = gdi::save_dc(dc);
+    if flags & 1 != 0 {
+        gdi::move_view_origin(dc, -client.left, -client.top, core::ptr::null_mut());
+        gdi::clip_to(dc, client.left, client.top, client.right, client.bottom);
+    }
+    send(window, wm::PRINT, dc, if flags & 1 != 0 { 4 | 8 | 16 } else { 2 | 4 | 8 | 16 });
+    gdi::restore_dc(dc, kept);
+    (kept != 0).into()
 }
 pub fn redraw_frame(window: Word) {
     if is_visible(window) != 0 {
@@ -2603,7 +2668,13 @@ pub extern "win64" fn default_w(window: Word, what: u32, w: Word, l: Long) -> Lo
             0
         }
         wm::NCPAINT => {
-            paint_edges(window);
+            let dc = get_window_dc(window);
+            paint_edges(window, dc);
+            release(window, dc);
+            0
+        }
+        wm::PRINT => {
+            print(window, w, l);
             0
         }
         wm::NCACTIVATE => {
@@ -2854,5 +2925,16 @@ pub extern "win64" fn each_prop_w(window: Word, call: Word, with_: Long) -> i32 
 /// are whole.
 pub extern "win64" fn update_layered<const N: usize>(_: Unread<N>) -> u32 {
     crate::thread::set_error(crate::files::error::NOT_SUPPORTED);
+    0
+}
+/// `GlobalAddAtom`: the number of a text for as long as the program runs, so
+/// that a number once given never means another text.
+pub extern "win64" fn new_atom_w(name: *const u16) -> u16 {
+    if name as Word >> 16 == 0 { name as u16 } else { all().atom(&wide(name)) }
+}
+pub extern "win64" fn new_atom_a(name: *const u8) -> u16 {
+    if name as Word >> 16 == 0 { name as u16 } else { all().atom(&text::narrow(name)) }
+}
+pub extern "win64" fn end_atom(_atom: u16) -> u16 {
     0
 }

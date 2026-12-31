@@ -1,0 +1,353 @@
+//! An application's folder (`NSBundle`), the property lists in it, and what the person
+//! chose, which is kept in one (ADR-0569).
+
+use alloc::{format, string::String, vec::Vec};
+use core::{ptr::null_mut, sync::atomic::{AtomicBool, Ordering::Relaxed}};
+
+use super::{Held, dates, files, list, number, one_for_all, put_error, table, text};
+use crate::{
+    objc::{self, Id, Own, Sel, does, keeping, keeps, kept, send},
+    raw::maybe,
+};
+use wolfos_macho::plist::{self, Value};
+
+#[derive(Default)]
+struct Bundle {
+    /// Its folder, and what `Info.plist` in it says.
+    folder: Held,
+    info: Held,
+}
+keeps!(Bundle);
+
+pub const CLASSES: &[Own] = &[
+    Own { name: "NSBundle", parent: "NSObject", keeps: keeping::<Bundle>(), does: does! {
+        "initWithPath:" init; "initWithURL:" init_url; "bundlePath" folder; "bundleURL" folder_url; "executablePath" program; "executableURL" program_url; "bundleIdentifier" identifier;
+        "infoDictionary" info; "localizedInfoDictionary" info; "objectForInfoDictionaryKey:" said; "resourcePath" resources; "resourceURL" resources_url; "isLoaded" yes; "load" yes;
+        "pathForResource:ofType:" resource; "pathForResource:ofType:inDirectory:" resource_in; "URLForResource:withExtension:" resource_url; "URLForResource:withExtension:subdirectory:" resource_url_in;
+        "localizedStringForKey:value:table:" localized; "localizations" languages; "preferredLocalizations" languages; "developmentLocalization" development;
+    }, class_does: does! {
+        "mainBundle" main; "bundleForClass:" main_for; "bundleWithPath:" new; "bundleWithURL:" new_url; "bundleWithIdentifier:" named;
+    } },
+    Own { name: "NSPropertyListSerialization", parent: "NSObject", keeps: None, does: &[], class_does: does! {
+        "propertyListWithData:options:format:error:" from_data; "dataWithPropertyList:format:options:error:" to_data; "propertyList:isValidForFormat:" is_fit;
+    } },
+];
+
+extern "C" fn yes(_: Id, _: Sel) -> bool {
+    true
+}
+
+// Property lists as objects.
+
+fn object(value: &Value) -> Id {
+    match value {
+        Value::Text(value) => text::make(value),
+        Value::Whole(value) => number::whole(*value),
+        Value::Real(value) => number::real(*value),
+        Value::Is(value) => number::truth(*value),
+        Value::Date(value) => dates::make(*value),
+        Value::Data(value) => list::data(value.clone()),
+        Value::List(all) => list::make(&all.iter().map(object).collect::<Vec<_>>()),
+        Value::Table(all) => table::make(&all.iter().map(|(key, value)| (text::make(key), object(value))).collect::<Vec<_>>()),
+    }
+}
+/// None if it is, or has in it, what no property list can have.
+fn value(object: Id, depth: usize) -> Option<Value> {
+    let is = |class: &str| objc::is_kind(object, objc::class(class));
+    if object.is_null() || depth == 64 {
+        return None;
+    }
+    Some(if is("NSString") {
+        Value::Text(text::shown(object))
+    } else if is("NSNumber") {
+        match number::number(object) {
+            number::Number::Truth(value) => Value::Is(value),
+            number::Number::Whole(value, _) => Value::Whole(value),
+            number::Number::Unsigned(value) => Value::Whole(value as i64),
+            number::Number::Real(value, _) => Value::Real(value),
+        }
+    } else if is("NSDate") {
+        Value::Date(dates::seconds(object))
+    } else if is("NSData") {
+        Value::Data(list::bytes_of(object))
+    } else if is("NSArray") {
+        Value::List(list::items(object).into_iter().map(|one| value(one, depth + 1)).collect::<Option<_>>()?)
+    } else if is("NSDictionary") {
+        let mut all = Vec::new();
+        for (key, one) in table::pairs(object) {
+            let Some(Value::Text(key)) = value(key, depth + 1) else { return None };
+            all.push((key, value(one, depth + 1)?));
+        }
+        // Whoever compares two files finds the same in the same order.
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        Value::Table(all)
+    } else {
+        return None;
+    })
+}
+
+/// The list in a file, if it is of that class.
+pub fn from_file(path: &str, class: &str) -> Id {
+    let found = list::read_file(path).and_then(|bytes| plist::read(&bytes)).map_or(null_mut(), |value| object(&value));
+    if !found.is_null() && objc::is_kind(found, objc::class(class)) { found } else { null_mut() }
+}
+pub fn to_file(object: Id, path: &str) -> bool {
+    value(object, 0).is_some_and(|value| {
+        // Whole or not at all.
+        let new = format!("{path}.new");
+        list::write_file(&new, plist::write(&value).as_bytes()) && files::put_in_place(&new, path)
+    })
+}
+
+const WRONG: i64 = 3840;
+extern "C" fn from_data(_: Id, _: Sel, data: Id, _: usize, format: *mut usize, error: *mut Id) -> Id {
+    let bytes = if data.is_null() { Vec::new() } else { list::bytes_of(data) };
+    let Some(value) = plist::read(&bytes) else {
+        put_error(error, "NSCocoaErrorDomain", WRONG);
+        return null_mut();
+    };
+    // NSPropertyListBinaryFormat_v1_0, NSPropertyListXMLFormat_v1_0
+    maybe(format, if bytes.starts_with(b"bplist0") { 200 } else { 100 });
+    object(&value)
+}
+/// As XML, whatever is asked for: whoever reads the one reads the other.
+extern "C" fn to_data(_: Id, _: Sel, object: Id, _: usize, _: usize, error: *mut Id) -> Id {
+    match value(object, 0) {
+        Some(value) => list::data(plist::write(&value).into_bytes()),
+        None => {
+            put_error(error, "NSCocoaErrorDomain", 3851);
+            null_mut()
+        }
+    }
+}
+extern "C" fn is_fit(_: Id, _: Sel, object: Id, _: usize) -> bool {
+    value(object, 0).is_some()
+}
+
+// The folder.
+
+fn bundle(object: Id) -> &'static Bundle {
+    kept::<Bundle>(object)
+}
+/// The folder of the application that has the program at `path`, or the program's own.
+fn of_program(path: &str) -> &str {
+    let folder = path.rsplit_once('/').map_or("", |two| two.0);
+    match folder.strip_suffix("/Contents/MacOS") {
+        Some(application) => application,
+        None if folder.is_empty() => "/",
+        None => folder,
+    }
+}
+fn is_whole(folder: &str) -> bool {
+    files::kind(&format!("{}/Contents", folder.trim_end_matches('/'))) == Some(true)
+}
+fn place(object: Id) -> String {
+    let folder = text::shown(folder(object, core::ptr::null()));
+    String::from(folder.trim_end_matches('/'))
+}
+extern "C" fn main(_: Id, _: Sel) -> Id {
+    one_for_all!("NSBundle")
+}
+extern "C" fn main_for(_: Id, _: Sel, _: Id) -> Id {
+    one_for_all!("NSBundle")
+}
+fn set(object: Id, path: &str) -> Id {
+    if files::kind(path) != Some(true) {
+        objc::release(object);
+        return null_mut();
+    }
+    bundle(object).folder.set(text::make(if path.len() > 1 { path.trim_end_matches('/') } else { path }));
+    object
+}
+extern "C" fn init(object: Id, _: Sel, path: Id) -> Id {
+    set(object, &text::shown(path))
+}
+extern "C" fn init_url(object: Id, _: Sel, url: Id) -> Id {
+    set(object, &files::path_of(url))
+}
+extern "C" fn new(_: Id, name: Sel, path: Id) -> Id {
+    let new = init(objc::create(objc::class("NSBundle"), 0), name, path);
+    if new.is_null() { new } else { objc::autorelease(new) }
+}
+extern "C" fn new_url(class: Id, name: Sel, url: Id) -> Id {
+    new(class, name, text::make(&files::path_of(url)))
+}
+extern "C" fn named(_: Id, name: Sel, wanted: Id) -> Id {
+    let main = main(null_mut(), name);
+    let own = identifier(main, name);
+    if !own.is_null() && !wanted.is_null() && text::shown(own) == text::shown(wanted) { main } else { null_mut() }
+}
+extern "C" fn folder(object: Id, _: Sel) -> Id {
+    let known = bundle(object).folder.get();
+    if known.is_null() {
+        bundle(object).folder.set(text::make(of_program(&super::path())));
+    }
+    bundle(object).folder.get()
+}
+extern "C" fn folder_url(object: Id, name: Sel) -> Id {
+    files::make(&text::shown(folder(object, name)))
+}
+extern "C" fn info(object: Id, _: Sel) -> Id {
+    if bundle(object).info.get().is_null() {
+        let found = from_file(&format!("{}/Contents/Info.plist", place(object)), "NSDictionary");
+        bundle(object).info.set(if found.is_null() { table::make(&[]) } else { found });
+    }
+    bundle(object).info.get()
+}
+fn says(object: Id, key: &str) -> Id {
+    table::get_value(info(object, core::ptr::null()), key)
+}
+extern "C" fn said(object: Id, _: Sel, key: Id) -> Id {
+    says(object, &text::shown(key))
+}
+extern "C" fn identifier(object: Id, _: Sel) -> Id {
+    says(object, "CFBundleIdentifier")
+}
+extern "C" fn program(object: Id, name: Sel) -> Id {
+    if object == main(null_mut(), name) {
+        return text::make(&super::path());
+    }
+    let program = says(object, "CFBundleExecutable");
+    if program.is_null() { program } else { text::make(&format!("{}/Contents/MacOS/{}", place(object), text::shown(program))) }
+}
+extern "C" fn program_url(object: Id, name: Sel) -> Id {
+    let path = program(object, name);
+    if path.is_null() { path } else { files::make(&text::shown(path)) }
+}
+extern "C" fn resources(object: Id, name: Sel) -> Id {
+    let folder = folder(object, name);
+    if is_whole(&text::shown(folder)) { text::make(&format!("{}/Contents/Resources", place(object))) } else { folder }
+}
+extern "C" fn resources_url(object: Id, name: Sel) -> Id {
+    files::make(&text::shown(resources(object, name)))
+}
+
+/// The folders of a language, the one the person reads first. WolfDarwin says to
+/// programs that this is English.
+const LANGUAGES: [&str; 5] = ["en.lproj/", "en_US.lproj/", "en-US.lproj/", "English.lproj/", "Base.lproj/"];
+extern "C" fn languages(_: Id, _: Sel) -> Id {
+    list::make(&[text::make("en")])
+}
+extern "C" fn development(object: Id, _: Sel) -> Id {
+    let said = says(object, "CFBundleDevelopmentRegion");
+    if said.is_null() { text::make("en") } else { said }
+}
+/// A file among an application's own, in no language or in the person's.
+fn find(object: Id, wanted: Id, kind: Id, within: Id) -> Option<String> {
+    let shown = |text: Id| if text.is_null() { String::new() } else { text::shown(text) };
+    let (name, kind, within) = (shown(wanted), shown(kind), shown(within));
+    if name.is_empty() {
+        return None;
+    }
+    let kind = kind.trim_start_matches('.');
+    let point = if kind.is_empty() { "" } else { "." };
+    let mut start = shown(resources(object, core::ptr::null()));
+    start.truncate(start.trim_end_matches('/').len());
+    if !within.is_empty() {
+        start += &format!("/{}", within.trim_matches('/'));
+    }
+    [""].iter().chain(&LANGUAGES).map(|language| format!("{start}/{language}{name}{point}{kind}")).find(|path| files::kind(path).is_some())
+}
+extern "C" fn resource_in(object: Id, _: Sel, wanted: Id, kind: Id, within: Id) -> Id {
+    find(object, wanted, kind, within).map_or(null_mut(), |path| text::make(&path))
+}
+extern "C" fn resource(object: Id, name: Sel, wanted: Id, kind: Id) -> Id {
+    resource_in(object, name, wanted, kind, null_mut())
+}
+extern "C" fn resource_url_in(object: Id, _: Sel, wanted: Id, kind: Id, within: Id) -> Id {
+    find(object, wanted, kind, within).map_or(null_mut(), |path| files::make(&path))
+}
+extern "C" fn resource_url(object: Id, name: Sel, wanted: Id, kind: Id) -> Id {
+    resource_url_in(object, name, wanted, kind, null_mut())
+}
+extern "C" fn localized(object: Id, _: Sel, key: Id, value: Id, within: Id) -> Id {
+    let named = if within.is_null() || text::units(within).is_empty() { text::make("Localizable") } else { within };
+    let path = find(object, named, text::make("strings"), null_mut());
+    let wanted = if key.is_null() { String::new() } else { text::shown(key) };
+    let all = path.and_then(|path| list::read_file(&path)).and_then(|bytes| plist::strings(&bytes));
+    if let Some((_, found)) = all.and_then(|all| all.into_iter().find(|(key, _)| *key == wanted)) {
+        return text::make(&found);
+    }
+    if value.is_null() || text::units(value).is_empty() { key } else { value }
+}
+
+// What the person chose: `NSUserDefaults` is in `table.rs`.
+
+static CHANGED: AtomicBool = AtomicBool::new(false);
+pub fn changed() {
+    CHANGED.store(true, Relaxed);
+}
+/// The file an application's choices are in: by its identifier, or a plain program's name.
+fn chosen_file() -> String {
+    let name = identifier(main(null_mut(), core::ptr::null()), core::ptr::null());
+    let name = if name.is_null() { super::program_name() } else { text::shown(name).replace('/', "_") };
+    format!("{}/Library/Preferences/{name}.plist", text::home())
+}
+pub fn chosen() -> Id {
+    from_file(&chosen_file(), "NSDictionary")
+}
+/// Whether all is on the disk now.
+pub fn keep(all: Id) -> bool {
+    if !CHANGED.swap(false, Relaxed) {
+        return true;
+    }
+    let file = chosen_file();
+    let folder = file.rsplit_once('/').map_or("/", |two| two.0);
+    let manager = send!(objc::class("NSFileManager").cast(), "defaultManager");
+    let there = send!(manager, "createDirectoryAtPath:withIntermediateDirectories:attributes:error:", text::make(folder), true, null_mut::<u8>(), null_mut::<Id>(); bool);
+    let done = there && to_file(all, &file);
+    if !done {
+        changed();
+    }
+    done
+}
+
+// Core Foundation.
+
+extern "C" fn cf_main() -> Id {
+    main(null_mut(), core::ptr::null())
+}
+extern "C" fn cf_named(name: Id) -> Id {
+    named(null_mut(), core::ptr::null(), name)
+}
+extern "C" fn cf_said(object: Id, key: Id) -> Id {
+    said(object, core::ptr::null(), key)
+}
+extern "C" fn cf_info(object: Id) -> Id {
+    info(object, core::ptr::null())
+}
+extern "C" fn cf_identifier(object: Id) -> Id {
+    identifier(object, core::ptr::null())
+}
+// Those with Copy in their name give one that the program lets go.
+extern "C" fn cf_folder(object: Id) -> Id {
+    objc::retain(folder_url(object, core::ptr::null()))
+}
+extern "C" fn cf_program(object: Id) -> Id {
+    objc::retain(program_url(object, core::ptr::null()))
+}
+extern "C" fn cf_resources(object: Id) -> Id {
+    objc::retain(resources_url(object, core::ptr::null()))
+}
+extern "C" fn cf_resource(object: Id, wanted: Id, kind: Id, within: Id) -> Id {
+    objc::retain(resource_url_in(object, core::ptr::null(), wanted, kind, within))
+}
+extern "C" fn cf_localized(object: Id, key: Id, value: Id, within: Id) -> Id {
+    objc::retain(localized(object, core::ptr::null(), key, value, within))
+}
+
+pub fn find_name(name: &str) -> Option<*const ()> {
+    Some(match name {
+        "_CFBundleGetMainBundle" => cf_main as *const (),
+        "_CFBundleGetBundleWithIdentifier" => cf_named as *const (),
+        "_CFBundleGetValueForInfoDictionaryKey" => cf_said as *const (),
+        "_CFBundleGetInfoDictionary" => cf_info as *const (),
+        "_CFBundleGetIdentifier" => cf_identifier as *const (),
+        "_CFBundleCopyBundleURL" => cf_folder as *const (),
+        "_CFBundleCopyExecutableURL" => cf_program as *const (),
+        "_CFBundleCopyResourcesDirectoryURL" => cf_resources as *const (),
+        "_CFBundleCopyResourceURL" => cf_resource as *const (),
+        "_CFBundleCopyLocalizedString" => cf_localized as *const (),
+        _ => return None,
+    })
+}

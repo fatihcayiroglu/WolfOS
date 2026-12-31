@@ -10,6 +10,8 @@
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -153,6 +155,11 @@ static void signals(void)
     double kept = 1.5;
     __asm__ volatile("ud2" : "=a"(answer), "+x"(kept));
     ASK(came == SIGILL && answer == 7 && kept == 1.5);
+    /* A breakpoint is told once, and the program goes on behind it. */
+    signal(SIGTRAP, count);
+    came = 0;
+    __asm__ volatile("int3");
+    ASK(came == SIGTRAP);
     /* Blocked, it waits; the same twice comes once. */
     sigset_t set, was;
     signal(SIGUSR1, count);
@@ -218,6 +225,115 @@ static void *spin(void *arg)
     while (!stop) {}
     return NULL;
 }
+/* Signals that come all the time neither lose who was woken nor make a wait longer. */
+static pthread_mutex_t told_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t told = PTHREAD_COND_INITIALIZER;
+static sem_t to, fro;
+static atomic_int calm, rings;
+static void ring(int number) { (void)number; rings++; }
+static void *answers(void *arg)
+{
+    for (int i = 0; i < 300; i++) {
+        while (sem_wait(&to) != 0) {}
+        sem_post(&fro);
+    }
+    return arg;
+}
+static void *shakes(void *who)
+{
+    while (!calm) {
+        pthread_kill(*(pthread_t *)who, SIGUSR2);
+        sched_yield();
+    }
+    return NULL;
+}
+static void shaken(void)
+{
+    struct sigaction act = {.sa_handler = ring, .sa_flags = SA_RESTART};
+    pthread_t other, shaker, me = pthread_self();
+    struct timespec from, now, until;
+    sigaction(SIGUSR2, &act, NULL);
+    sem_init(&to, 0, 0);
+    sem_init(&fro, 0, 0);
+    pthread_create(&other, NULL, answers, NULL);
+    pthread_create(&shaker, NULL, shakes, &other);
+    int rounds = 0;
+    while (rings == 0) sched_yield();
+    for (; rounds < 300; rounds++) {
+        sem_post(&to);
+        while (sem_wait(&fro) != 0) {}
+    }
+    calm = 1;
+    pthread_join(shaker, NULL);
+    pthread_join(other, NULL);
+    ASK(rounds == 300);
+    calm = 0;
+    pthread_create(&shaker, NULL, shakes, &me);
+    clock_gettime(CLOCK_REALTIME, &from);
+    until = from;
+    until.tv_nsec += 200000000;
+    if (until.tv_nsec >= 1000000000) until.tv_sec++, until.tv_nsec -= 1000000000;
+    pthread_mutex_lock(&told_lock);
+    ASK(pthread_cond_timedwait(&told, &told_lock, &until) == ETIMEDOUT);
+    pthread_mutex_unlock(&told_lock);
+    clock_gettime(CLOCK_REALTIME, &now);
+    calm = 1;
+    pthread_join(shaker, NULL);
+    long took = (now.tv_sec - from.tv_sec) * 1000 + (now.tv_nsec - from.tv_nsec) / 1000000;
+    ASK(took >= 190 && took < 2000);
+}
+
+/* Locks that outlive who has them, and such that the kernel gives on. */
+static pthread_mutex_t left, given;
+static void *leaves(void *arg)
+{
+    pthread_mutex_lock(&left);
+    pthread_mutex_lock(&given);
+    usleep(100000);
+    return arg;
+}
+static int turns[4], next_turn;
+static void *in_turn(void *arg)
+{
+    pthread_mutex_lock(&given);
+    turns[next_turn++] = (int)(size_t)arg;
+    pthread_mutex_unlock(&given);
+    return NULL;
+}
+static void locks(void)
+{
+    pthread_mutexattr_t kind;
+    pthread_t one, all[4];
+    struct timespec soon;
+    pthread_mutexattr_init(&kind);
+    ASK(pthread_mutexattr_setrobust(&kind, PTHREAD_MUTEX_ROBUST) == 0 && pthread_mutex_init(&left, &kind) == 0);
+    ASK(pthread_mutexattr_setprotocol(&kind, PTHREAD_PRIO_INHERIT) == 0 && pthread_mutex_init(&given, &kind) == 0);
+    pthread_create(&one, NULL, leaves, NULL);
+    usleep(30000);
+    ASK(pthread_mutex_trylock(&given) == EBUSY && pthread_mutex_trylock(&left) == EBUSY);
+    clock_gettime(CLOCK_REALTIME, &soon);
+    soon.tv_nsec += 10000000;
+    if (soon.tv_nsec >= 1000000000) soon.tv_sec++, soon.tv_nsec -= 1000000000;
+    ASK(pthread_mutex_timedlock(&given, &soon) == ETIMEDOUT);
+    /* Its owner ends while this one waits, and before. */
+    ASK(pthread_mutex_lock(&left) == EOWNERDEAD && pthread_mutex_consistent(&left) == 0);
+    pthread_join(one, NULL);
+    ASK(pthread_mutex_lock(&given) == EOWNERDEAD && pthread_mutex_consistent(&given) == 0);
+    ASK(pthread_mutex_unlock(&left) == 0 && pthread_mutex_lock(&left) == 0 && pthread_mutex_unlock(&left) == 0);
+    /* Who waits longest is next. */
+    for (int i = 0; i < 4; i++) {
+        pthread_create(&all[i], NULL, in_turn, (void *)(size_t)(i + 1));
+        usleep(30000);
+    }
+    ASK(next_turn == 0 && pthread_mutex_unlock(&given) == 0);
+    for (int i = 0; i < 4; i++) pthread_join(all[i], NULL);
+    ASK(turns[0] == 1 && turns[1] == 2 && turns[2] == 3 && turns[3] == 4);
+    ASK(pthread_mutex_lock(&given) == 0 && pthread_mutex_unlock(&given) == 0 && pthread_mutex_unlock(&given) == EPERM);
+    pthread_mutexattr_settype(&kind, PTHREAD_MUTEX_ERRORCHECK);
+    pthread_mutex_init(&given, &kind);
+    ASK(pthread_mutex_lock(&given) == 0 && pthread_mutex_lock(&given) == EDEADLK && pthread_mutex_unlock(&given) == 0);
+}
+
 static void *sleeper(void *arg)
 {
     usleep(20000);
@@ -235,6 +351,19 @@ static void threads(void)
         fine &= pthread_join(all[n], &answer) == 0 && answer == (void *)1;
     }
     ASK(fine && shared == 8000 && turn == 4 && mine == 11);
+    ASK(sched_get_priority_min(SCHED_OTHER) == 0 && sched_get_priority_max(SCHED_OTHER) == 0);
+    ASK(sched_get_priority_min(SCHED_FIFO) == 1 && sched_get_priority_max(SCHED_RR) == 99);
+    errno = 0;
+    ASK(sched_get_priority_min(77) == -1 && errno == EINVAL);
+    struct sched_param common = { 0 }, first = { 10 };
+    ASK(sched_getscheduler(0) == SCHED_OTHER && sched_getparam(0, &first) == 0 && first.sched_priority == 0);
+    ASK(sched_setscheduler(0, SCHED_OTHER, &common) == 0 && sched_setparam(0, &common) == 0);
+    pthread_attr_t kind;
+    pthread_attr_init(&kind);
+    pthread_attr_setschedpolicy(&kind, SCHED_OTHER);
+    pthread_attr_setschedparam(&kind, &common);
+    pthread_attr_setinheritsched(&kind, PTHREAD_EXPLICIT_SCHED);
+    ASK(pthread_create(&all[0], &kind, sleeper, &fine) == 0 && pthread_join(all[0], NULL) == 0);
     /* One that never waits does not keep the others from running. */
     pthread_t one;
     pthread_create(&one, NULL, spin, NULL);
@@ -388,6 +517,22 @@ static void files(void)
         fine &= unlinkat(at, path, 0) == 0;
     }
     ASK(fine && close(at) == 0 && rmdir("in") == 0);
+    /* The longest name, one that is no name any more, and folders in folders. */
+    char name[257] = "";
+    memset(name, 'n', 255);
+    ASK(close(open(name, O_CREAT | O_WRONLY, 0644)) == 0 && stat(name, &about) == 0 && pathconf(".", _PC_NAME_MAX) == 255);
+    folder = opendir(".");
+    seen = 0;
+    while ((entry = readdir(folder))) seen += !strcmp(entry->d_name, name);
+    ASK(seen == 1 && closedir(folder) == 0);
+    name[255] = 'n';
+    ASK(FAILS(open(name, O_CREAT | O_WRONLY, 0644), ENAMETOOLONG));
+    name[255] = 0;
+    ASK(rename(name, "short") == 0 && unlink("short") == 0 && FAILS(stat(name, &about), ENOENT));
+    for (n = 0; n < 20; n++) fine &= mkdir("down", 0755) == 0 && chdir("down") == 0;
+    ASK(fine && close(open("end", O_CREAT | O_WRONLY, 0644)) == 0 && getcwd(path, sizeof path) && strlen(path) > 100 && unlink("end") == 0);
+    for (n = 0; n < 20; n++) fine &= chdir("..") == 0 && rmdir("down") == 0;
+    ASK(fine);
     ASK(realpath("../work/./", path) && !strcmp(path + strlen(path) - 5, "/work"));
     ASK(readlink("/proc/self/exe", path, sizeof path) > 5);
     at = open("/dev/null", O_RDWR);
@@ -396,6 +541,51 @@ static void files(void)
     memset(text, 1, 9);
     ASK(read(at, text, 9) == 9 && text[8] == 0 && close(at) == 0);
     ASK(chdir("..") == 0 && rmdir("work") == 0);
+}
+
+static void links(void)
+{
+    struct stat about, other;
+    char path[4096], text[200];
+    struct dirent *entry;
+    ASK(mkdir("work", 0755) == 0 && chdir("work") == 0 && mkdir("in", 0755) == 0 && mkdir("in/deep", 0755) == 0);
+    int file = open("in/file", O_CREAT | O_WRONLY, 0644);
+    ASK(write(file, "wolf", 4) == 4 && close(file) == 0);
+    /* To a file, a folder, up, nowhere, and round and round. */
+    ASK(symlink("in/file", "to") == 0 && symlink("in/deep", "far") == 0 && symlink("../file", "in/deep/up") == 0);
+    ASK(symlink("none", "lost") == 0 && symlink("round", "round") == 0 && FAILS(symlink("x", "to"), EEXIST) && FAILS(symlink("x", "in"), EEXIST));
+    ASK(FAILS(symlink("", "empty"), ENOENT) && FAILS(symlink("x", "none/x"), ENOENT));
+    ASK(readlink("to", path, sizeof path) == 7 && !memcmp(path, "in/file", 7) && readlink("to", path, 3) == 3 && FAILS(readlink("in/file", path, 9), EINVAL));
+    ASK(stat("to", &about) == 0 && stat("in/file", &other) == 0 && about.st_ino == other.st_ino && S_ISREG(about.st_mode) && about.st_size == 4);
+    ASK(lstat("to", &about) == 0 && S_ISLNK(about.st_mode) && about.st_size == 7 && about.st_ino != other.st_ino);
+    ASK(FAILS(stat("lost", &about), ENOENT) && lstat("lost", &about) == 0 && FAILS(stat("round", &about), ELOOP) && FAILS(open("round", O_RDONLY), ELOOP));
+    ASK(stat("far/up", &about) == 0 && about.st_ino == other.st_ino && stat("far/", &about) == 0 && S_ISDIR(about.st_mode) && lstat("far/", &about) == 0 && S_ISDIR(about.st_mode));
+    /* `..` is out of where the link goes. */
+    ASK(stat("far/../file", &about) == 0 && about.st_ino == other.st_ino && FAILS(stat("far/../to", &about), ENOENT));
+    file = open("to", O_RDWR | O_APPEND);
+    ASK(write(file, "es", 2) == 2 && close(file) == 0 && stat("in/file", &about) == 0 && about.st_size == 6);
+    ASK(FAILS(open("to", O_RDONLY | O_NOFOLLOW), ELOOP) && FAILS(open("to", O_CREAT | O_EXCL | O_RDWR, 0644), EEXIST) && FAILS(open("lost", O_CREAT | O_EXCL | O_RDWR, 0644), EEXIST));
+    /* What is made through a link is where the link goes. */
+    ASK(close(open("lost", O_CREAT | O_WRONLY, 0644)) == 0 && stat("none", &about) == 0 && about.st_size == 0 && unlink("none") == 0);
+    ASK(close(open("far/new", O_CREAT | O_WRONLY, 0644)) == 0 && access("in/deep/new", F_OK) == 0 && mkdir("far/more", 0755) == 0 && rmdir("in/deep/more") == 0);
+    ASK(FAILS(mkdir("lost", 0755), EEXIST) && FAILS(rmdir("far"), ENOTDIR) && access("to", R_OK) == 0 && FAILS(access("lost", F_OK), ENOENT));
+    ASK(chdir("far") == 0 && getcwd(path, sizeof path) && !strcmp(path + strlen(path) - 13, "/work/in/deep") && chdir("../..") == 0);
+    ASK(realpath("far/up", path) && !strcmp(path + strlen(path) - 13, "/work/in/file"));
+    /* A folder says which are links, by their names. */
+    DIR *folder = opendir(".");
+    int count = 0, others = 0;
+    while ((entry = readdir(folder)))
+        if (entry->d_type == DT_LNK) count += !strcmp(entry->d_name, "to") || !strcmp(entry->d_name, "far") || !strcmp(entry->d_name, "lost") || !strcmp(entry->d_name, "round");
+        else others++;
+    ASK(count == 4 && others == 3 && closedir(folder) == 0);
+    /* Moved and removed is the link, not what it goes to. */
+    ASK(rename("to", "in/to") == 0 && FAILS(lstat("to", &about), ENOENT) && FAILS(stat("in/to", &about), ENOENT) && rename("in/to", "to") == 0 && stat("to", &about) == 0);
+    file = open("plain", O_CREAT | O_WRONLY, 0644);
+    ASK(write(file, "p", 1) == 1 && close(file) == 0 && rename("plain", "to") == 0 && lstat("to", &about) == 0 && S_ISREG(about.st_mode) && about.st_size == 1);
+    ASK(FAILS(rename("in", "lost"), ENOTDIR) && FAILS(rename("lost", "in"), EISDIR));
+    ASK(rename("lost", "to") == 0 && lstat("to", &about) == 0 && S_ISLNK(about.st_mode) && readlink("to", text, 9) == 4 && FAILS(lstat("lost", &about), ENOENT));
+    ASK(unlink("to") == 0 && unlink("far") == 0 && unlink("round") == 0 && access("in/deep/up", F_OK) == 0 && unlink("in/deep/up") == 0 && stat("in/file", &about) == 0);
+    ASK(unlink("in/deep/new") == 0 && unlink("in/file") == 0 && rmdir("in/deep") == 0 && rmdir("in") == 0 && chdir("..") == 0 && rmdir("work") == 0);
 }
 
 static void rest(void)
@@ -481,8 +671,11 @@ int main(int count, char **words)
     shared_memory();
     signals();
     threads();
+    locks();
+    shaken();
     pipes();
     files();
+    links();
     rest();
     printf("check: %d questions, %d wrong\n", asked, wrong);
     if (wrong) return 1;

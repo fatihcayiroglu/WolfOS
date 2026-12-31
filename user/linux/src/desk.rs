@@ -54,6 +54,10 @@ impl Desk for Screen {
     type Window = Window;
     type Reader = Reader;
 
+    fn screen(&self) -> (i32, i32) {
+        let (width, height) = Window::most();
+        (width as i32, height as i32)
+    }
     fn size_of(&self, file: &Rc<Open>) -> u64 {
         if let Kind::File(body) = &file.kind { body.size() } else { 0 }
     }
@@ -175,6 +179,10 @@ impl Called {
             any = true;
         }
         core::mem::take(&mut self.server.desk.stirred) || any
+    }
+    /// It has something to do at the next tick, though nothing happens.
+    pub fn is_busy(&self) -> bool {
+        self.server.is_busy() || !self.server.output.is_empty()
     }
     fn is_over(&self) -> bool {
         // Whoever is told what it did wrong can still read that.

@@ -33,7 +33,7 @@ jobs:
             --signal=TERM --kill-after=15s 720s apt-get \
             -o Acquire::Retries=3 -o Acquire::http::Timeout=40 \
             -o Acquire::https::Timeout=40 install -y --no-install-recommends \
-            xorriso qemu-system-x86 qemu-system-modules-spice seabios make git binutils swtpm ovmf 7zip clang lld
+            xorriso qemu-system-x86 qemu-system-modules-spice seabios make git binutils swtpm ovmf 7zip clang lld zstd
           # Package mirrors occasionally take 7+ minutes fetching QEMU 11MB.
           # Bounded 12-minute install timeout preserves fail-closed behavior;
           # 30-minute job still has headroom for EVERY mandatory QEMU smoke.
@@ -535,8 +535,18 @@ jobs:
         run: make desktop-windows-smoke
       - name: Linux programs on the desktop, on one processor and on two, with the C library in them and beside them
         run: make desktop-linux-smoke
+      - name: GTK programs on the desktop, on one processor and on two, as Ubuntu published them; a text is typed and saved
+        run: make desktop-gtk-smoke
+      - name: Qt programs on the desktop, on one processor and on two, as Ubuntu published them; a text is typed and saved, a sum is found
+        run: make desktop-qt-smoke
       - name: Programs for macOS on the desktop, on one processor and on two; ripgrep, fd and jq as they were published
         run: make desktop-mac-smoke
+      - name: Two clicks open programs for Linux, Windows and macOS, a macOS application's folder and a package (QEMU)
+        run: make desktop-open-smoke
+      - name: Linux programs from Ubuntu's own packages, installed, upgraded and removed, and an AppImage (QEMU)
+        run: make desktop-apps-smoke
+      - name: What programs for Linux, Windows and macOS use of the processor and of memory to open, and while nobody uses them (QEMU)
+        run: make desktop-cost-smoke
       - name: Programs, windows and files again and again on the desktop give back all memory and disk space, and the last round is as quick (QEMU)
         run: make desktop-soak-smoke
       - name: The desktop hibernates on its disk and another QEMU goes on with it, with devices and 1, 2, 4, 8 and 16 CPUs; damaged, foreign and outdated states are refused (QEMU)

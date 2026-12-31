@@ -50,13 +50,17 @@ pub const SYS_WIN_ACCESS: u64 = 81;
 /// `WIN_TITLE(handle, title, len)`: another title (ADR-0517). 0.
 pub const SYS_WIN_TITLE: u64 = 93;
 /// `WIN_SIZE(handle, width << 16 | height)`: another size, as when the person
-/// drags the window's corner: it becomes as large as there is room for, is
-/// cleared, and a RESIZE event says how large (ADR-0517). 0.
+/// drags the window's corner: it becomes as large as there is room for, shows
+/// what it did until it is drawn again, and a RESIZE event says how large
+/// (ADR-0517, ADR-0563). 0.
 pub const SYS_WIN_SIZE: u64 = 94;
+/// `WIN_MOST(0, 0, 0)`: the largest a window can be now, `width << 16 | height`
+/// (ADR-0563): as the screen and the memory for windows have room.
+pub const SYS_WIN_MOST: u64 = 104;
 
 /// Whether `number` is one of these calls.
 pub const fn is_window_call(number: u64) -> bool {
-    matches!(number, SYS_WIN_CREATE..=SYS_WIN_NOTICE | SYS_WIN_ACCESS | SYS_WIN_TITLE | SYS_WIN_SIZE | SYS_CLIP_SET | SYS_CLIP_GET)
+    matches!(number, SYS_WIN_CREATE..=SYS_WIN_NOTICE | SYS_WIN_ACCESS | SYS_WIN_TITLE | SYS_WIN_SIZE | SYS_WIN_MOST | SYS_CLIP_SET | SYS_CLIP_GET)
 }
 
 /// The longest wait one `WIN_EVENT` may ask for, in ticks.
@@ -115,6 +119,8 @@ pub trait Windows {
     fn title(&mut self, pid: u64, handle: u64, title: &[u8]) -> Result<(), Refused>;
     /// Another size.
     fn size(&mut self, pid: u64, handle: u64, width: u32, height: u32) -> Result<(), Refused>;
+    /// The largest a window can be.
+    fn most(&self) -> (u32, u32);
     /// The next waiting event, if any.
     fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; EVENT_BYTES]>, Refused>;
     fn destroy(&mut self, pid: u64, handle: u64) -> Result<(), Refused>;
@@ -159,6 +165,10 @@ pub fn call(
         SYS_WIN_TITLE => title(pid, args, memory, windows),
         SYS_WIN_SIZE if args[1] >> 32 == 0 && args[2] == 0 => {
             windows.size(pid, args[0], (args[1] >> 16) as u32, (args[1] & 0xffff) as u32).map(|()| 0)
+        }
+        SYS_WIN_MOST if args == [0; 3] => {
+            let (width, height) = windows.most();
+            Ok(u64::from(width) << 16 | u64::from(height))
         }
         SYS_WIN_EVENT => return event(pid, args, since, now, memory, windows),
         SYS_WIN_DESTROY if args[1] == 0 && args[2] == 0 => windows.destroy(pid, args[0]).map(|()| 0),
@@ -435,6 +445,9 @@ mod tests {
             self.drawn.push(vec![width as u8, height as u8]);
             Ok(())
         }
+        fn most(&self) -> (u32, u32) {
+            (1920, 1080)
+        }
         fn clip_set(&mut self, pid: u64, handle: u64, at: usize, part: &[u8]) -> Result<u64, Refused> {
             self.mine(pid, handle)?;
             if self.drawn.is_empty() { return Err(Refused::Denied); }
@@ -679,6 +692,8 @@ mod tests {
         for args in [[handle, 1 << 32 | 100 << 16 | 70, 0], [handle, 100 << 16 | 70, 1], [handle, 9 << 16 | 70, 0]] {
             assert_eq!(now(5, SYS_WIN_SIZE, args), EINVAL);
         }
+        assert_eq!((now(5, SYS_WIN_MOST, [0; 3]), now(5, SYS_WIN_MOST, [handle, 0, 0])), (1920 << 16 | 1080, EINVAL));
+        assert!(is_window_call(SYS_WIN_MOST) && !is_window_call(SYS_WIN_MOST - 1) && !is_window_call(SYS_WIN_MOST + 1));
         assert_eq!(now(6, SYS_WIN_TITLE, [handle, 0x1000, 4]), EBADF);
         assert_eq!(now(6, SYS_WIN_SIZE, [handle, 100 << 16 | 70, 0]), EBADF);
         assert_eq!(desk.drawn, [vec![b'x'; 32], vec![100, 70]]);

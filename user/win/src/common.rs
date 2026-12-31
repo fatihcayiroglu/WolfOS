@@ -108,6 +108,7 @@ pub fn classes(windows: &mut Windows) {
     add("msctls_progress32", progress, 3);
     add("tooltips_class32", tips, 0);
     things::classes(windows);
+    crate::boxes::classes(windows);
     crate::pages::classes(windows);
 }
 /// The classes are there from the beginning.

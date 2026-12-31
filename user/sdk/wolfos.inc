@@ -64,8 +64,11 @@
 # there. At most 4096 bytes at once; -EACCES if they did not.
 .equ SYS_CLIP_SET, 101     # (window, text, at << 32 | length) -> how much is there
 .equ SYS_CLIP_GET, 102     # (window, buffer, at << 32 | room) -> length, 0 at the end
-.equ SYS_MEM_LIMIT, 103    # (0, 0, 0) -> pages this program may have mapped at once
                            # (window, 0, 0) -> 1 if there is a text
+.equ SYS_MEM_LIMIT, 103    # (0, 0, 0) -> pages this program may have mapped at once
+.equ SYS_WIN_MOST, 104     # (0, 0, 0) -> the largest a window can be now, width << 16 | height
+.equ SYS_VOLUME_ROOM, 105  # (0 for all or 1 for what is free, 0, 0) -> KiB of the volume programs write on
+.equ SYS_REST, 106         # (ticks, known, 0) -> a number, once it is not `known` or the ticks are over
 .equ SYS_FONTS, 95         # (offset, buffer, length) -> length; (0, 0, 0) -> the size
 
 # Ask the person, in a window of the desktop's own (ADR-0536): 1 the network,
@@ -166,11 +169,12 @@
 .equ MSG_DATA, 16          # the message
 .equ MSG_RECORD, 80        # a record's size
 
-// Window sizes: 64x48 to 1024x768 pixels, titles of 1 to 32 bytes.
+// Window sizes: 64x48 to 1920x1080 pixels (SYS_WIN_MOST says what there is room
+// for), titles of 1 to 32 bytes.
 .equ WIN_MIN_W, 64
 .equ WIN_MIN_H, 48
-.equ WIN_MAX_W, 1024
-.equ WIN_MAX_H, 768
+.equ WIN_MAX_W, 1920
+.equ WIN_MAX_H, 1080
 
 // A 16-byte event record (WIN_EVENT): offsets and kinds.
 .equ EV_KIND, 0            # byte: one of EV_* below

@@ -96,17 +96,25 @@ struct Child {
 /// process there can be, so a parent within its own limit finds room.
 pub struct Children<const SLOTS: usize> {
     slots: [Option<Child>; SLOTS],
+    /// How many ended.
+    news: u64,
 }
 
 impl<const SLOTS: usize> Children<SLOTS> {
     pub const fn new() -> Self {
-        Self { slots: [None; SLOTS] }
+        Self { slots: [None; SLOTS], news: 0 }
+    }
+
+    /// It changes when one of `pid`'s has ended (`rest.rs`).
+    pub fn news(&self, pid: u64) -> u64 {
+        if self.slots.iter().flatten().any(|c| c.parent == pid && c.ended.is_some()) { self.news } else { 0 }
     }
 
     /// Process `pid` ended with `status`: its parent can wait for it, and
     /// its own children go on without one. Whether there is a parent to hear it.
     pub fn ended(&mut self, pid: u64, status: i32) -> bool {
         let mut heard = false;
+        self.news += 1;
         for slot in &mut self.slots {
             if slot.is_some_and(|c| c.parent == pid) {
                 *slot = None;
@@ -323,6 +331,19 @@ mod tests {
                 Answer::Wait => panic!("waits"),
             }
         }
+    }
+
+    #[test]
+    fn an_end_is_news_for_the_parent_only() {
+        let mut w = world();
+        let [first, second] = [b"a\0", b"b\0"].map(|name| w.spawn(1, name).unwrap());
+        w.spawn(2, b"c\0").unwrap();
+        let before = [w.children.news(1), w.children.news(2)];
+        w.children.ended(first, 0);
+        let told = w.children.news(1);
+        assert!(told != before[0] && w.children.news(2) == before[1]);
+        w.children.ended(second, 0);
+        assert_ne!(w.children.news(1), told);
     }
 
     #[test]

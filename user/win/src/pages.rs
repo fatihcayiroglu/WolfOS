@@ -57,8 +57,8 @@ fn place_tabs(window: Word) {
         common::list_size(images, &mut picture, &mut _high);
     }
     let words = |text: &[u16]| if text.is_empty() { 0 } else { common::measure(font, text).0 };
-    // TCS_FIXEDWIDTH, OWNERDRAWFIXED, MULTILINE, BOTTOM
-    let fixed = style & 0x2400 != 0 && size.0 > 0;
+    // TCS_FIXEDWIDTH; one that the program draws is still as wide as its text.
+    let fixed = style & 0x400 != 0 && size.0 > 0;
     let widths: Vec<i32> = texts.iter().map(|(text, image)| if fixed { size.0 } else { (words(text) + 2 * padding.0 + if *image >= 0 && images != 0 { picture + 4 } else { 0 }).max(least) }).collect();
     let tall = if size.1 > 0 { size.1 } else { (common::line(font) + 2 * padding.1).max(_high + 4) };
     with_tabs(window, |t| {

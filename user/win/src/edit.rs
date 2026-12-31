@@ -763,7 +763,7 @@ pub extern "win64" fn proc(window: Word, what: u32, w: Word, l: Long) -> Long {
             return 0;
         }
         wm::KEYDOWN => {
-            if key(window, w as u16) {
+            if crate::control::field_key(window, w) || key(window, w as u16) {
                 return 0;
             }
         }
@@ -777,6 +777,10 @@ pub extern "win64" fn proc(window: Word, what: u32, w: Word, l: Long) -> Long {
             if style & MULTILINE != 0 {
                 code |= 2 | if l != 0 && style & WANTRETURN != 0 { let m = get(l as *const message::Message); if m.what == wm::KEYDOWN && m.w == 13 { 4 } else { 0 } } else { 0 };
                 code &= !2;
+            }
+            if l != 0 && crate::control::field_open(window) {
+                let m = get(l as *const message::Message);
+                code |= if m.what == wm::KEYDOWN && matches!(m.w, 13 | 27) { 4 } else { 0 };
             }
             return code;
         }

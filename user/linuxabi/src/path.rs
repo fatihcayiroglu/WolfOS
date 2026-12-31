@@ -2,13 +2,23 @@
 
 use alloc::{format, string::String, vec::Vec};
 
+use crate::{errno::ELOOP, proc};
+
 /// The longest path, with its zero.
 pub const MOST: usize = 4096;
-/// The longest name WolfOS has room for.
-pub const NAME: usize = 32;
+/// The longest name WolfOS has room for, the longest path on its volume, and the
+/// most names in one (ADR-0564).
+pub const NAME: usize = 255;
+pub const WHOLE: usize = 1023;
+pub const PARTS: usize = 32;
 
-/// `path` from the root on, seen from the folder `here`: no `.`, `..` or `//`.
-/// There are no links, so what is before `..` need not be looked at.
+/// Whether the volume has room for what is called so there.
+pub fn fits(native: &str) -> bool {
+    native.len() <= WHOLE && native.split('/').count() <= PARTS && native.split('/').all(|name| name.len() <= NAME)
+}
+
+/// `path` from the root on, seen from the folder `here`: no `.`, `..` or `//`. Links are
+/// not looked for, so before a `..` there may be none: `follow` is for those.
 pub fn full(here: &str, path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     let from = if path.starts_with('/') { "" } else { here };
@@ -22,6 +32,68 @@ pub fn full(here: &str, path: &str) -> String {
         }
     }
     format!("/{}", parts.join("/"))
+}
+
+/// A link by its path is a small file on the volume, with this after its name and where
+/// it goes in it (ADR-0570). What has its plain name goes before it.
+pub const LINK: &str = ".@link";
+/// How many links one path may go through, as on Linux.
+const LINKS: usize = 40;
+
+/// What is at a path that no link is in.
+pub enum Seen {
+    /// Something, or it is of no interest: no link.
+    There,
+    Link(String),
+    Nothing,
+}
+
+/// `text` from the root on, seen from `here`, with what links say in their place; the
+/// `last` one stays if it is not to be followed.
+pub fn follow(here: &str, text: &str, last: bool, look: &mut dyn FnMut(&str) -> Result<Seen, u64>) -> Result<String, u64> {
+    let mut done = String::from(if text.starts_with('/') { "" } else { here.trim_end_matches('/') });
+    let mut left: Vec<String> = text.split('/').rev().map(String::from).collect();
+    let is_plain = |part: &String| part.is_empty() || part == ".";
+    // Most often the folder is there by this very name: only the last can be a link.
+    if !left.iter().any(|part| part == "..") {
+        let whole = full(here, text);
+        let (folder, name) = split(&whole);
+        if folder == "/" || matches!(look(folder)?, Seen::There) {
+            done = String::from(folder.trim_end_matches('/'));
+            left = alloc::vec![name.into()];
+        }
+    }
+    let (mut links, mut is_lost) = (0, false);
+    while let Some(part) = left.pop() {
+        if is_plain(&part) {
+            continue;
+        }
+        if part == ".." {
+            done.truncate(done.rfind('/').unwrap_or(0));
+            is_lost = false;
+            continue;
+        }
+        let next = format!("{done}/{part}");
+        let is_last = left.iter().all(is_plain);
+        // Nothing is in what is not there.
+        match if is_lost || is_last && !last { Seen::There } else { look(&next)? } {
+            Seen::Link(to) => {
+                links += 1;
+                if links > LINKS || done.len() + to.len() > MOST {
+                    return Err(ELOOP);
+                }
+                if to.starts_with('/') {
+                    done.clear();
+                }
+                left.extend(to.split('/').rev().map(String::from));
+            }
+            seen => {
+                is_lost |= matches!(seen, Seen::Nothing);
+                done = next;
+            }
+        }
+    }
+    Ok(if done.is_empty() { "/".into() } else { done })
 }
 
 /// The folder and the name in it.
@@ -44,6 +116,9 @@ pub enum Place {
     Devices,
     /// `/proc/self/exe`
     Program,
+    /// The other files of `/proc`, and its folders with what is in them.
+    Told(proc::Told),
+    Proc(Vec<(String, bool)>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,7 +154,7 @@ pub fn place(full: &str) -> Option<Place> {
         };
     }
     if let Some(name) = under("proc") {
-        return (name == "self/exe").then_some(Place::Program);
+        return if name == proc::PROGRAM { Some(Place::Program) } else { proc::file(name).map(Place::Told).or_else(|| proc::folder(name).map(Place::Proc)) };
     }
     if let Some(rest) = under("wolfos") {
         return Some(Place::Whole(rest.into()));
@@ -122,6 +197,39 @@ mod tests {
     }
 
     #[test]
+    fn links_are_followed() {
+        let links = [("/lib", "usr/lib"), ("/usr/lib/x.so", "x.so.1"), ("/a", "/b"), ("/b", "a"), ("/home/up", ".."), ("/usr/bin/tool", "../lib/tool"), ("/gone", "/none/x")];
+        let there = ["/usr", "/usr/lib", "/usr/lib/x.so.1", "/usr/lib/tool", "/usr/bin", "/home", "/usr/share"];
+        let mut looks = 0;
+        let mut follow = |here: &str, text: &str, last| {
+            super::follow(here, text, last, &mut |full| {
+                looks += 1;
+                Ok(if there.contains(&full) { Seen::There } else { links.iter().find(|link| link.0 == full).map_or(Seen::Nothing, |link| Seen::Link(link.1.into())) })
+            })
+        };
+        for (here, text, last, want) in [
+            ("/", "lib/x.so", true, "/usr/lib/x.so.1"),
+            ("/", "lib/x.so", false, "/usr/lib/x.so"),
+            ("/", "lib", false, "/lib"),
+            // Out of where the link goes, not out of where it is.
+            ("/", "/lib/../share", true, "/usr/share"),
+            ("/home", "up/usr/bin/./tool", true, "/usr/lib/tool"),
+            ("/usr", "../../lib//", true, "/usr/lib"),
+            ("/", "/gone/more", true, "/none/x/more"),
+            ("/", "/none/a/../b", true, "/none/b"),
+            ("/", "/usr/lib/new", true, "/usr/lib/new"),
+            ("/", "/", true, "/"),
+            ("/", "..", true, "/"),
+        ] {
+            assert_eq!(follow(here, text, last).as_deref(), Ok(want), "{here} {text}");
+        }
+        assert_eq!((follow("/", "a", true), follow("/", "a", false)), (Err(ELOOP), Ok("/a".into())));
+        looks = 0;
+        assert_eq!(super::follow("/", "/usr/share/a/b/c", true, &mut |_| { looks += 1; Ok(Seen::There) }).as_deref(), Ok("/usr/share/a/b/c"));
+        assert_eq!(looks, 2);
+    }
+
+    #[test]
     fn places_are_found() {
         assert_eq!(place("/"), Some(Place::Own("".into())));
         assert_eq!(place("/device/x"), Some(Place::Own("device/x".into())));
@@ -131,6 +239,8 @@ mod tests {
         assert_eq!(place("/dev/sda"), None);
         assert_eq!(place("/proc/self/exe"), Some(Place::Program));
         assert_eq!(place("/proc/1/mem"), None);
+        assert_eq!(place("/proc/self/maps"), Some(Place::Told(proc::Told::Regions)));
+        assert!(matches!(place("/proc"), Some(Place::Proc(all)) if all.contains(&("self".into(), true))));
         assert_eq!(place("/wolfos/documents/a.txt"), Some(Place::Whole("documents/a.txt".into())));
         assert_eq!(from_native("data/linux/bin/rg", "data/linux/"), "/bin/rg");
         assert_eq!(from_native("/documents/a", "data/linux/"), "/wolfos/documents/a");

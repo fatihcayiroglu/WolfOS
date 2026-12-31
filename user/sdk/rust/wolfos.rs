@@ -27,7 +27,7 @@ mod heap;
 #[cfg(target_arch = "x86")]
 mod short;
 #[cfg(target_arch = "x86")]
-pub use short::{SHORT_CODE, attach, call, detach, map, map_at, taken, unmap};
+pub use short::{SHORT_CODE, attach, call, detach, map, map_at, release, reserve, taken, unmap};
 
 struct Mapped;
 
@@ -116,6 +116,9 @@ pub mod sys {
     pub const CLIP_SET: u64 = 101;
     pub const CLIP_GET: u64 = 102;
     pub const MEM_LIMIT: u64 = 103;
+    pub const WIN_MOST: u64 = 104;
+    pub const VOLUME_ROOM: u64 = 105;
+    pub const REST: u64 = 106;
     pub const FONTS: u64 = 95;
     pub const ASK: u64 = 96;
     pub const AUDIO_STATUS: u64 = 63;
@@ -185,6 +188,12 @@ pub fn random(bytes: &mut [u8]) -> Result<(), u64> {
 }
 
 pub fn sleep(ticks: u64) { call(sys::SLEEP, ticks.clamp(1, 1000), 0, 0); }
+
+/// Rest until something happens: input for a window or the terminal, a message, the
+/// end of a program this one started, something from the network; or for so many ticks.
+/// Gives a number, which is `known` for the next call, 0 for the first. Look at everything
+/// after each: what happened since then ends the next one at once.
+pub fn rest(ticks: u64, known: u64) -> u64 { call(sys::REST, ticks.min(1000), known, 0) as u64 }
 
 /// The CPUs this program may run on, bit per CPU, bit 0 the boot processor
 /// (ADR-0365).
@@ -717,12 +726,19 @@ pub fn sync(ticks: u64) -> Result<(), u64> {
     check(call(sys::SYNC, ticks, 0, 0)).map(|_| ())
 }
 
+/// KiB of the volume programs write on: all, and free.
+pub fn volume_room() -> Result<(u64, u64), u64> {
+    Ok((check(call(sys::VOLUME_ROOM, 0, 0, 0))?, check(call(sys::VOLUME_ROOM, 1, 0, 0))?))
+}
+
 /// Each entry of a folder: its name and whether it is a folder.
 pub fn each_entry(path: &str, mut each: impl FnMut(&str, bool)) -> Result<usize, u64> {
-    let mut buf = [0u8; 256];
+    /// The buffer has room for any name (ADR-0564).
+    const WIDE: u64 = 1 << 32;
+    let mut buf = [0u8; 1024];
     let mut count = 0usize;
     loop {
-        let n = check(call(sys::LIST, path.as_ptr() as u64, path.len() as u64 | ((count as u64) << 16), buf.as_mut_ptr() as u64))? as usize;
+        let n = check(call(sys::LIST, path.as_ptr() as u64, path.len() as u64 | ((count as u64) << 16) | WIDE, buf.as_mut_ptr() as u64))? as usize;
         if n == 0 {
             return Ok(count);
         }
@@ -739,13 +755,48 @@ pub fn each_entry(path: &str, mut each: impl FnMut(&str, bool)) -> Result<usize,
 /// memory decides, and it does not change while the program runs.
 pub fn most_memory() -> u64 { call(sys::MEM_LIMIT, 0, 0, 0).max(0) as u64 * 4096 }
 
+/// The kernel maps at most so many pages at once.
+pub const AT_ONCE: u64 = 4096;
+
+/// Where more than `AT_ONCE` pages come from and go to, for a program that has
+/// a place for them (ADR-0574): `map` then has no limit but the program's.
+#[cfg(not(target_arch = "x86"))]
+#[derive(Clone, Copy)]
+pub struct Large {
+    pub map: fn(u64) -> Option<*mut u8>,
+    pub unmap: fn(*mut u8, u64),
+}
+#[cfg(not(target_arch = "x86"))]
+struct Place(core::cell::Cell<Option<Large>>);
+// SAFETY: a program of WolfOS runs on one processor at a time, and a `Cell` is
+// read and set in one step.
+#[cfg(not(target_arch = "x86"))]
+unsafe impl Sync for Place {}
+#[cfg(not(target_arch = "x86"))]
+static LARGE: Place = Place(core::cell::Cell::new(None));
+#[cfg(not(target_arch = "x86"))]
+pub fn set_large(large: Large) {
+    LARGE.0.set(Some(large));
+}
+
 /// Pages from MEM_MAP: never executable, freed when the program ends.
 #[cfg(not(target_arch = "x86"))]
 pub fn map(pages: u64, writable: bool) -> Result<*mut u8, u64> {
+    if let Some(large) = LARGE.0.get().filter(|_| pages > AT_ONCE) {
+        let at = (large.map)(pages).ok_or(12u64)?;
+        if !writable {
+            check(call(sys::MEM_PROTECT, at as u64, pages, 1))?;
+        }
+        return Ok(at);
+    }
     check(call(sys::MEM_MAP, pages, if writable { 3 } else { 1 }, 0)).map(|a| a as *mut u8)
 }
 #[cfg(not(target_arch = "x86"))]
 pub fn unmap(at: *mut u8, pages: u64) -> Result<(), u64> {
+    if let Some(large) = LARGE.0.get().filter(|_| pages > AT_ONCE) {
+        (large.unmap)(at, pages);
+        return Ok(());
+    }
     check(call(sys::MEM_UNMAP, at as u64, pages, 0)).map(|_| ())
 }
 
@@ -923,10 +974,16 @@ impl Window {
     pub fn title(&self, title: &str) -> Result<(), u64> {
         check(call(sys::WIN_TITLE, self.0, title.as_ptr() as u64, title.len() as u64)).map(|_| ())
     }
-    /// Another size, as when the person drags its corner: it is cleared, and
-    /// an EV_RESIZE says how large it became (ADR-0517).
+    /// Another size, as when the person drags its corner: it shows what it
+    /// did until it is drawn again, and an EV_RESIZE says how large it became
+    /// (ADR-0517).
     pub fn size(&self, width: u32, height: u32) -> Result<(), u64> {
         check(call(sys::WIN_SIZE, self.0, ((width as u64) << 16) | height as u64, 0)).map(|_| ())
+    }
+    /// The largest a window can be now, as wide and high (ADR-0563).
+    pub fn most() -> (u32, u32) {
+        let most = check(call(sys::WIN_MOST, 0, 0, 0)).unwrap_or((1024 << 16) | 768);
+        ((most >> 16) as u32, (most & 0xffff) as u32)
     }
     /// Put `text` on the desktop's clipboard, at most 32 KiB, after the person
     /// did something in this window; EACCES (13) if they did not (ADR-0553).

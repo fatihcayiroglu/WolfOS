@@ -1,4 +1,4 @@
-//! `epoll` and `timerfd` (ADR-0543).
+//! `epoll` and `timerfd` (ADR-0543), and `inotify` (ADR-0563).
 
 use alloc::{
     rc::{Rc, Weak},
@@ -7,13 +7,19 @@ use alloc::{
 use core::cell::{Cell, RefCell};
 
 use crate::{
+    files,
     linux::{Answer, Linux},
     open::{ERR, HUP, Kind, OUT, Open, flag},
     process::{Out, Way},
     thread::FOREVER,
     time::{self, SECOND, TICK},
 };
-use wolfos_linuxabi::errno::*;
+use wolfos_linuxabi::{
+    errno::*,
+    notes::Notes,
+    path::{self, Place},
+    proc::Told,
+};
 
 /// Once only; and only when there is news.
 const ONCE: u32 = 1 << 30;
@@ -59,8 +65,9 @@ impl Watched {
 pub struct Watch(RefCell<Vec<Watched>>);
 
 impl Watch {
-    pub fn is_outside(&self) -> bool {
-        self.0.borrow().iter().filter_map(|w| w.open.upgrade()).any(|open| open.is_outside())
+    /// When it is looked at again (`Wait`).
+    pub fn looks(&self) -> u64 {
+        self.0.borrow().iter().filter_map(|w| w.open.upgrade()).map(|open| open.looks()).min().unwrap_or(FOREVER)
     }
     pub fn is_ready(&self) -> bool {
         self.0.borrow().iter().any(|w| w.news().is_some())
@@ -117,6 +124,16 @@ impl Timer {
         let (now, next, every) = (time::running(), self.next.get(), self.every.get());
         if next == 0 || now < next { 0 } else { 1 + (now - next).checked_div(every).unwrap_or(0) }
     }
+    /// The tick it rings next.
+    pub fn rings(&self) -> u64 {
+        let (now, next, every) = (time::running(), self.next.get(), self.every.get());
+        match self.rung() {
+            _ if next == 0 => FOREVER,
+            0 => time::after(next - now),
+            _ if every == 0 => FOREVER,
+            count => time::after((next + count * every).saturating_sub(now)),
+        }
+    }
     pub fn take(&self) -> u64 {
         let count = self.rung();
         if count != 0 {
@@ -126,7 +143,89 @@ impl Timer {
     }
 }
 
+/// `inotify`: what is there is looked at so often, in ticks.
+const LOOKS: u64 = 50;
+
+#[derive(Default)]
+pub struct Noted {
+    notes: RefCell<Notes>,
+    /// When it is looked at next, and how often it was.
+    next: Cell<u64>,
+    turn: Cell<usize>,
+}
+
+impl Noted {
+    fn is_watching(&self) -> bool {
+        self.notes.borrow().is_watching()
+    }
+    /// When it is looked at again (`Wait`).
+    pub fn looks(&self) -> u64 {
+        if self.is_watching() { self.next.get() } else { FOREVER }
+    }
+    fn look(&self) {
+        let now = wolfos::ticks();
+        if self.is_watching() && now >= self.next.get() {
+            self.turn.set(self.turn.get().wrapping_add(1));
+            self.notes.borrow_mut().look(|full, before| files::there(full, before, self.turn.get()));
+            // From when it was done: it may take a while.
+            self.next.set(wolfos::ticks() + LOOKS);
+        }
+    }
+    pub fn came(&self) -> u64 {
+        self.look();
+        self.notes.borrow().count
+    }
+    /// How many bytes there are to read.
+    pub fn held(&self) -> usize {
+        self.look();
+        self.notes.borrow().held()
+    }
+    pub fn read(&self, to: &mut [u8]) -> Result<usize, u64> {
+        self.look();
+        self.notes.borrow_mut().read(to)
+    }
+    pub fn show(&self, out: &mut Out<'_>) -> Result<(), u64> {
+        let notes = self.notes.borrow();
+        out.number(notes.list().count() as u64)?;
+        for (number, path, wants) in notes.list() {
+            out.number(number as u64)?;
+            out.text(path)?;
+            out.number(wants.into())?;
+        }
+        Ok(())
+    }
+    pub fn shown(&self, way: &mut impl Way) -> Result<(), u64> {
+        for _ in 0..way.number(0)? {
+            let (number, path, wants) = (way.number(0)?, way.text("")?, way.number(0)?);
+            let there = files::there(&path, &Default::default(), 0);
+            self.notes.borrow_mut().copied(number as i32, &path, wants as u32, there);
+        }
+        Ok(())
+    }
+}
+
 impl Linux {
+    /// `inotify_init1`
+    pub fn notes(&mut self, flags: u64) -> Answer {
+        if flags & !(flag::CLOEXEC | flag::NONBLOCK) != 0 {
+            return Err(EINVAL.into());
+        }
+        Ok(self.table.add(Open::new(Kind::Notes(Noted::default()), "", flags & flag::NONBLOCK), flags & flag::CLOEXEC != 0, 0)?)
+    }
+    /// `inotify_add_watch`; with no `path` it is `inotify_rm_watch` for that number
+    pub fn note(&mut self, number: u64, path: Option<&str>, value: u64) -> Answer {
+        let open = self.table.get(number)?;
+        let Kind::Notes(noted) = &open.kind else { return Err(EINVAL.into()) };
+        match path {
+            Some(full) => Ok(noted.notes.borrow_mut().add(full, value as u32, |before| files::there(full, before, 0))? as u64),
+            None => {
+                noted.notes.borrow_mut().remove(value as i32)?;
+                self.news();
+                Ok(0)
+            }
+        }
+    }
+
     pub fn watch(&mut self, flags: u64) -> Answer {
         if flags & !flag::CLOEXEC != 0 {
             return Err(EINVAL.into());
@@ -140,6 +239,8 @@ impl Linux {
         let (wants, data) = if what == 2 { (0, 0) } else { (self.get::<u32>(at)?, self.get::<u64>(at + 4)?) };
         let Kind::Watch(watch) = &own.kind else { return Err(EINVAL.into()) };
         match &open.kind {
+            // Linux tells there of new mounts. There are none.
+            Kind::File(_) if matches!(path::place(&open.full), Some(Place::Told(Told::Mounts | Told::MountInfo))) => {}
             // They are always ready: nobody has to wait for them.
             Kind::File(_) | Kind::Folder(_) => return Err(EPERM.into()),
             Kind::Watch(other) if core::ptr::eq(watch, other) => return Err(EINVAL.into()),
@@ -202,8 +303,8 @@ impl Linux {
         }
         drop(list);
         if found.is_empty() {
-            let outside = watch.is_outside();
-            return self.waits_for_files(span, outside);
+            let looks = watch.looks();
+            return self.waits_for_files(span, looks);
         }
         for (n, (is, data)) in (0u64..).zip(&found) {
             self.put(at + n * 12, *is)?;

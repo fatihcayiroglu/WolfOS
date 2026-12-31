@@ -114,6 +114,8 @@ unsafe extern "system" {
     fn GetEnvironmentVariableW(name: *const u16, to: *mut u16, room: u32) -> u32;
     fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     fn GetExitCodeThread(thread: Handle, code: *mut u32) -> i32;
+    fn GetDiskFreeSpaceExW(path: *const u16, mine: *mut u64, all: *mut u64, free: *mut u64) -> i32;
+    fn GetDiskFreeSpaceW(path: *const u16, sectors: *mut u32, bytes: *mut u32, free: *mut u32, all: *mut u32) -> i32;
     fn GetFileAttributesW(path: *const u16) -> u32;
     fn GetFileSizeEx(file: Handle, size: *mut u64) -> i32;
     fn GetLastError() -> u32;
@@ -743,6 +745,14 @@ unsafe fn files() {
         check("and back", FileTimeToDosDateTime(&time, &mut date, &mut clock) != 0 && (date, clock) == (44 << 9 | 2 << 5 | 29, 12 << 11 | 34 << 5 | 29));
         let folder = wide("made");
         check("a folder", CreateDirectoryW(folder.at(), 0) != 0 && CreateDirectoryW(folder.at(), 0) == 0 && GetLastError() == 183);
+        let (mut mine, mut all, mut free) = (0, 0, 0);
+        check("room on the disk", GetDiskFreeSpaceExW(folder.at(), &mut mine, &mut all, &mut free) != 0 && 0 < mine && mine <= free && free < all);
+        check("only what is asked for", GetDiskFreeSpaceExW(null(), null_mut(), &mut free, null_mut()) != 0 && free == all);
+        check("of what is there", GetDiskFreeSpaceExW(wide("none").at(), &mut mine, null_mut(), null_mut()) == 0 && GetLastError() != 0);
+        let mut parts = [0u32; 4];
+        let [sectors, sector, left, most] = &mut parts;
+        check("in clusters", GetDiskFreeSpaceW(null(), sectors, sector, left, most) != 0);
+        check("as large as the bytes", u64::from(parts[0]) * u64::from(parts[1]) * u64::from(parts[3]) == all && 0 < parts[2] && parts[2] < parts[3]);
         let name = wide("made\\one.txt");
         let file = CreateFileW(name.at(), READ | WRITE, 0, 0, 1, 0x80, 0);
         check("a new file", file != INVALID && write(file, b"first line\r\nsecond"));
@@ -776,6 +786,20 @@ unsafe fn files() {
         write(file, b"x");
         CloseHandle(file);
         check("deleted when closed", GetFileAttributesW(wide("made\\gone").at()) == u32::MAX);
+        // "made\" and 200 letters.
+        let mut long = [b'n' as u16; 210];
+        for (to, letter) in long.iter_mut().zip("made\\".encode_utf16()) {
+            *to = letter;
+        }
+        for (to, letter) in long[205..].iter_mut().zip(".log\0".encode_utf16()) {
+            *to = letter;
+        }
+        let file = CreateFileW(long.as_ptr(), WRITE, 0, 0, 1, 0x80, 0);
+        check("a name of 204 letters", file != INVALID && CloseHandle(file) != 0);
+        let find = FindFirstFileW(wide("made\\*.log").at(), &mut found);
+        let name = core::slice::from_raw_parts(found.as_ptr().cast::<u16>().add(22), 205);
+        check("found whole", find != INVALID && FindClose(find) != 0 && name == &long[5..]);
+        check("and deleted", DeleteFileW(long.as_ptr()) != 0 && GetFileAttributesW(long.as_ptr()) == u32::MAX);
         check("nothing outside its folder", CreateFileW(wide("Z:\\etc\\x").at(), WRITE, 0, 0, 2, 0, 0) == INVALID);
     }
 }
