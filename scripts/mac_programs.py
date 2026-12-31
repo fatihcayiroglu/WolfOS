@@ -197,6 +197,7 @@ def main() -> int:
         build(out, "reads", "reads.m", "10.15")
         build(out, "own", "own.m", "10.15")
         build(out, "windows", "windows.m", "10.15")
+        build(out, "drags", "drags.m", "10.15")
         build_old(out)
         build_brought(out)
         build_hut(out)

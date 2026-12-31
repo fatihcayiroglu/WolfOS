@@ -101,6 +101,58 @@ struct Desk {
     /// The server's answer to this comes after all that a person did before: a
     /// key may be up by now. 0 if nothing is asked.
     asks: u32,
+    /// What others offer, and in which kinds.
+    offers: Vec<(u32, Vec<String>)>,
+    /// What is dragged over a window: its offer, the number it came with, and where.
+    guest: Option<(u32, u32, Id)>,
+    guest_at: (f64, f64),
+    /// What this program gives, and what others get of it.
+    drag: Option<Gift>,
+}
+struct Gift {
+    source: u32,
+    text: Option<String>,
+}
+impl Desk {
+    /// Whether what is over a window is files; nothing if it is neither they nor a text.
+    fn guest_files(&self) -> Option<bool> {
+        let kinds = &self.offers.iter().find(|one| Some(one.0) == self.guest.map(|guest| guest.0))?.1;
+        let has = |kind: &str| kinds.iter().any(|one| one == kind);
+        if has(ADDRESSES) { Some(true) } else { (has(PLAIN) || has(OWN)).then_some(false) }
+    }
+    fn drop_offer(&mut self, offer: u32) {
+        self.offers.retain(|one| one.0 != offer);
+        self.out.ask(offer, 2);
+    }
+    /// What is dragged, for the program's windows.
+    fn dragged(&mut self, code: u16, told: &Told) {
+        let tell = |news| NEWS.take().push(news);
+        match code {
+            1 => {
+                let (serial, surface, offer) = (told.number(0), told.number(1), told.number(4));
+                self.guest_at = (told.fixed(2), told.fixed(3));
+                self.guest = self.of_surface(surface).filter(|_| offer != 0).map(|window| (offer, serial, window));
+            }
+            3 => self.guest_at = (told.fixed(1), told.fixed(2)),
+            _ => {}
+        }
+        let Some((offer, _, window)) = self.guest else { return };
+        let (at, files) = (self.guest_at, self.guest_files());
+        match (code, files) {
+            (1 | 3, Some(files)) => tell(News::Over { window, at, files }),
+            (4, Some(files)) => tell(News::Given { window, at, files }),
+            (2, _) => {
+                self.guest = None;
+                self.drop_offer(offer);
+                tell(News::Away { window });
+            }
+            (4, None) => {
+                self.guest = None;
+                self.drop_offer(offer);
+            }
+            _ => {}
+        }
+    }
 }
 // SAFETY: only the first thread draws windows; the lock keeps others out.
 unsafe impl Send for Desk {}
@@ -118,6 +170,12 @@ pub enum News {
     Focus { window: Id, on: bool },
     Size { window: Id, size: (i32, i32) },
     Close { window: Id },
+    /// Something is dragged over a window, away from it, or was let go there: files or text.
+    Over { window: Id, at: (f64, f64), files: bool },
+    Away { window: Id },
+    Given { window: Id, at: (f64, f64), files: bool },
+    /// What this program gave was let go, and taken or not.
+    Ended { given: bool },
 }
 static NEWS: Shared<Vec<News>> = Shared::new(Vec::new());
 // SAFETY: the windows in it are only looked at in the first thread.
@@ -249,11 +307,37 @@ impl Desk {
             }
             (POINTER, code) => self.pointer_told(code, told),
             (BOARD, code) => self.board_told(code, told, files),
-            (DEVICE, 0) => {}
+            (DEVICE, 0) => self.offers.push((told.number(0), Vec::new())),
+            (DEVICE, 1..=4) => self.dragged(told.code, told),
             (DEVICE, 5) => {
+                if let Some(old) = self.offer.take() {
+                    self.drop_offer(old);
+                }
                 self.offer = Some(told.number(0)).filter(|&id| id != 0);
                 self.changes += 1;
             }
+            (id, code) if self.offers.iter().any(|one| one.0 == id) => {
+                if code == 0
+                    && let Some(one) = self.offers.iter_mut().find(|one| one.0 == id)
+                {
+                    one.1.push(told.text(0).0);
+                }
+            }
+            // What this program gives is asked for, or was let go: taken or not.
+            (id, code) if self.drag.as_ref().is_some_and(|drag| drag.source == id) => match code {
+                1 if !files.is_empty() => {
+                    let file = files.remove(0);
+                    let text = self.drag.as_ref().and_then(|drag| drag.text.clone()).unwrap_or_default();
+                    let _ = crate::sys::write_all(file, text.as_bytes());
+                    let _ = sys!(3, file);
+                }
+                2 | 4 => {
+                    self.out.ask(id, 1);
+                    self.drag = None;
+                    tell(News::Ended { given: code == 4 });
+                }
+                _ => {}
+            },
             // Somebody wants what was copied; or it is no longer what is there.
             (id, code) if self.source.as_ref().is_some_and(|source| source.0 == id) => {
                 if code == 1 && !files.is_empty() {
@@ -503,20 +587,26 @@ pub fn close(of: Id) {
         if desk.board == Some(of) {
             desk.again = None;
         }
+        if let Some((offer, ..)) = desk.guest.take_if(|guest| guest.2 == of) {
+            desk.drop_offer(offer);
+        }
         for held in [&mut desk.pointer, &mut desk.board] {
             if *held == Some(of) {
                 *held = None;
             }
         }
-        NEWS.take().retain(|news| news.window() != of);
+        NEWS.take().retain(|news| news.window() != Some(of));
     });
 }
 impl News {
-    pub fn window(&self) -> Id {
-        match self {
+    /// Which window it is about.
+    pub fn window(&self) -> Option<Id> {
+        Some(match self {
             Self::Moved { window, .. } | Self::Left { window } | Self::Button { window, .. } | Self::Wheel { window, .. } | Self::Key { window, .. } | Self::Held { window, .. }
-            | Self::Focus { window, .. } | Self::Size { window, .. } | Self::Close { window } => *window,
-        }
+            | Self::Focus { window, .. } | Self::Size { window, .. } | Self::Close { window }
+            | Self::Over { window, .. } | Self::Away { window } | Self::Given { window, .. } => *window,
+            Self::Ended { .. } => return None,
+        })
     }
 }
 pub fn title(of: Id, title: &str) {
@@ -606,6 +696,9 @@ impl Desk {
 // The clipboard.
 
 const PLAIN: &str = "text/plain;charset=utf-8";
+const ADDRESSES: &str = "text/uri-list";
+/// What only this program's own windows know what to do with.
+const OWN: &str = "application/x-wolfdarwin-drag";
 pub fn copy(text: &str) {
     with(|desk| {
         if let Some((old, _)) = desk.source.take() {
@@ -652,11 +745,16 @@ pub fn paste() -> Option<String> {
         desk.out.ask(offer, 1).text(PLAIN).file(ends[1]);
         Ok(ends[0])
     })?;
-    let file = match file {
-        Err(own) => return Some(own),
-        Ok(file) if file < 0 => return None,
-        Ok(file) => file,
-    };
+    match file {
+        Err(own) => Some(own),
+        Ok(file) => read_all(file),
+    }
+}
+/// What somebody writes in a pipe.
+fn read_all(file: i32) -> Option<String> {
+    if file < 0 {
+        return None;
+    }
     let mut all = Vec::new();
     let mut part = [0u8; 4096];
     loop {
@@ -669,6 +767,67 @@ pub fn paste() -> Option<String> {
     }
     let _ = sys!(3, file);
     String::from_utf8(all).ok()
+}
+
+// What is dragged (ADR-0585).
+
+/// Give what the person holds in a window: `text` to whoever takes it, addresses of files or
+/// a text, or to this program's own windows alone. False if they hold nothing there.
+pub fn drag(from: Id, files: bool, text: Option<String>) -> bool {
+    with(|desk| {
+        let Some(surface) = desk.window(from).map(|window| window.surface) else { return false };
+        if desk.pointer != Some(from) || desk.drag.is_some() {
+            return false;
+        }
+        let source = desk.new_id();
+        desk.out.ask(CLIPS, 0).number(source);
+        desk.out.ask(source, 0).text(OWN);
+        if text.is_some() {
+            for kind in if files { &[ADDRESSES][..] } else { &[PLAIN, "text/plain", "UTF8_STRING"] } {
+                desk.out.ask(source, 0).text(kind);
+            }
+        }
+        desk.out.ask(source, 2).number(1);
+        desk.out.ask(DEVICE, 0).number(source).number(surface).number(0).number(desk.serial);
+        desk.drag = Some(Gift { source, text });
+        true
+    })
+    .unwrap_or(false)
+}
+/// Whether what is dragged is this program's.
+pub fn is_dragging() -> bool {
+    DESK.take().as_ref().is_some_and(|desk| desk.drag.is_some())
+}
+/// Say whether what is over a window would be taken there.
+pub fn accept(would: bool) {
+    with(|desk| {
+        let Some((offer, serial, _)) = desk.guest else { return };
+        let kind = if desk.guest_files() == Some(true) { ADDRESSES } else if desk.drag.is_some() { OWN } else { PLAIN };
+        let ask = desk.out.ask(offer, 0).number(serial);
+        if would { ask.text(kind) } else { ask.number(0) };
+        desk.out.ask(offer, 4).number(u32::from(would)).number(u32::from(would));
+    });
+}
+/// What was let go: another program's text, or its files as addresses.
+pub fn dropped() -> Option<String> {
+    let file = with(|desk| {
+        let kind = if desk.guest_files()? { ADDRESSES } else { PLAIN };
+        let mut ends = [0i32; 2];
+        sys!(293, ends.as_mut_ptr(), 0x8_0000).ok()?;
+        desk.out.ask(desk.guest?.0, 1).text(kind).file(ends[1]);
+        Some(ends[0])
+    })??;
+    read_all(file)
+}
+/// It is over.
+pub fn finish(taken: bool) {
+    with(|desk| {
+        let Some((offer, ..)) = desk.guest.take() else { return };
+        if taken {
+            desk.out.ask(offer, 3);
+        }
+        desk.drop_offer(offer);
+    });
 }
 /// A key's number as a Mac has it.
 pub fn number_of(key: u16) -> u16 {

@@ -16,7 +16,7 @@ use wolfos_cocoa::{
 use super::{
     Known, app,
     colour::{self, look},
-    control, desk,
+    control, desk, drag,
     event,
     field, menu,
     view::{self, redraw, view},
@@ -573,6 +573,7 @@ pub const CLASSES: &[Own] = &[
         "isRichText" rich; "setRichText:" set_rich; "font" font; "setFont:" set_font; "setFont:range:" set_font_in; "textColor" ink; "setTextColor:" set_ink; "setTextColor:range:" set_ink_in; "backgroundColor" behind;
         "setBackgroundColor:" set_behind; "drawsBackground" draws_behind; "setDrawsBackground:" set_draws_behind; "selectedRange" chosen; "setSelectedRange:" choose; "selectedRanges" all_chosen; "setSelectedRanges:" choose_first;
         "delegate" delegate; "setDelegate:" set_delegate; "acceptsFirstResponder" can_write; "becomeFirstResponder" begin; "resignFirstResponder" finish; "keyDown:" key_down; "mouseDown:" pressed; "menuForEvent:" menu_for;
+        "draggingEntered:" drop_over; "draggingUpdated:" drop_over; "draggingExited:" drop_off; "performDragOperation:" drop_here;
         "drawRect:" draw_all; "insertText:" insert; "insertText:replacementRange:" insert_in; "replaceCharactersInRange:withString:" replace; "alignment" align; "setAlignment:" set_align; "isFieldEditor" as_field;
         "setFieldEditor:" set_as_field; "minSize" least; "setMinSize:" set_least; "maxSize" most; "setMaxSize:" set_most; "isVerticallyResizable" grows_down; "setVerticallyResizable:" set_grows_down;
         "isHorizontallyResizable" grows_right; "setHorizontallyResizable:" set_grows_right; "sizeToFit" fit; "scrollRangeToVisible:" show_range; "setFrameSize:" set_size; "viewDidMoveToWindow" placed; "viewDidMoveToSuperview" placed;
@@ -654,7 +655,41 @@ extern "C" fn init_with(object: Id, name: Sel, r: Rect, container: Id) -> Id {
     own.most.set(Size { width: 1e7, height: 1e7 });
     own.align.set(4);
     own.writer.edit.borrow_mut().set(styled::units(storage));
+    view::view(object).takes.set(crate::found::list::make(&[text::make(app::PLAIN), text::make(drag::FILES)]));
     object
+}
+/// Where in the text a drag is (ADR-0585): there its text would go.
+fn drop_at(object: Id, info: Id) -> usize {
+    let at = view::from_window(object).of(send!(info, "draggingLocation"; Point));
+    let from = room(object).0;
+    laid(object).near(at.x - from.x, at.y - from.y)
+}
+extern "C" fn drop_over(object: Id, _: Sel, info: Id) -> usize {
+    let it = writer(object);
+    if !it.writes.get() {
+        return 0;
+    }
+    let at = drop_at(object, info);
+    if it.edit.borrow().chosen() != (at..at) {
+        it.edit.borrow_mut().choose(at, at);
+        moved(object);
+    }
+    // A copy.
+    send!(info, "draggingSourceOperationMask"; usize) & 1
+}
+extern "C" fn drop_off(_: Id, _: Sel, _: Id) {}
+extern "C" fn drop_here(object: Id, _: Sel, info: Id) -> bool {
+    let files = drag::paths(info);
+    let new = if files.is_empty() {
+        send!(send!(info, "draggingPasteboard"), "stringForType:", text::make(app::PLAIN))
+    } else {
+        text::make(&files.into_iter().map(text::shown).collect::<Vec<_>>().join("\n"))
+    };
+    if new.is_null() || !writer(object).writes.get() {
+        return false;
+    }
+    let at = drop_at(object, info);
+    write(object, at..at, &units_of(new), true)
 }
 extern "C" fn end(object: Id, name: Sel) {
     let own = it(object);

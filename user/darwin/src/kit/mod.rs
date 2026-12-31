@@ -9,6 +9,7 @@ pub mod colour;
 pub mod control;
 pub mod desk;
 pub mod document;
+pub mod drag;
 pub mod dates;
 pub mod event;
 pub mod field;
@@ -26,7 +27,7 @@ pub mod segments;
 
 pub const CLASSES: &[&[Own]] = &[
     colour::CLASSES, event::CLASSES, view::CLASSES, app::CLASSES, window::CLASSES, layout::CLASSES, menu::CLASSES, control::CLASSES, field::CLASSES, writing::CLASSES, bars::CLASSES, boxes::CLASSES, dates::CLASSES,
-    table::CLASSES, panel::CLASSES, nib::CLASSES, bind::CLASSES, segments::CLASSES, holders::CLASSES, document::CLASSES,
+    table::CLASSES, panel::CLASSES, nib::CLASSES, bind::CLASSES, segments::CLASSES, holders::CLASSES, document::CLASSES, drag::CLASSES,
 ];
 
 pub fn find_name(name: &str) -> Option<*const ()> {

@@ -120,6 +120,8 @@ pub mod sys {
     pub const VOLUME_ROOM: u64 = 105;
     pub const REST: u64 = 106;
     pub const PART: u64 = 107;
+    pub const DRAG: u64 = 108;
+    pub const DROPPED: u64 = 109;
     pub const FONTS: u64 = 95;
     pub const ASK: u64 = 96;
     pub const AUDIO_STATUS: u64 = 63;
@@ -520,6 +522,10 @@ pub mod net {
                 }
             }
             Ok(())
+        }
+        /// Send what there is room for, or None if there is none now.
+        pub fn try_write(&mut self, data: &[u8]) -> Result<Option<usize>, u64> {
+            maybe(call(sys::NET_SEND, self.0, data.as_ptr() as u64, data.len().min(1024) as u64)).map(|n| n.map(|n| n as usize))
         }
         /// What has come, sleeping until something has; 0 at the end.
         pub fn read(&mut self, data: &mut [u8]) -> Result<usize, u64> {
@@ -941,11 +947,37 @@ pub const EV_SCALE: u8 = 7;
 pub const EV_WHEEL: u8 = 8;
 /// The desktop looks as [`Event::look`] says now (ADR-0505); dark until told.
 pub const EV_LOOK: u8 = 9;
+/// Something is dragged from one window to another (ADR-0585): see [`Event::dragged`].
+pub const EV_DRAG: u8 = 10;
+
+/// What becomes of what the person drags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dragged {
+    /// It is over this window, at the event's place; whether it is files.
+    Over { files: bool },
+    /// It was let go there: [`Window::dropped`] reads it.
+    Given { files: bool },
+    /// It is not over this window any more.
+    Left,
+    /// What was dragged out of this window is not dragged any more; whether another has it.
+    Ended { given: bool },
+}
 
 impl Event {
     /// Its steps, positive towards the user; 0 for any other event.
     pub const fn wheel(&self) -> i16 {
         if self.kind == EV_WHEEL { self.code as i16 } else { 0 }
+    }
+    /// How it is with what is dragged, if that is what it tells.
+    pub const fn dragged(&self) -> Option<Dragged> {
+        let (how, what) = (self.code & 0xff, self.code >> 8 != 0);
+        Some(match how {
+            _ if self.kind != EV_DRAG => return None,
+            0 => Dragged::Over { files: what },
+            1 => Dragged::Given { files: what },
+            2 => Dragged::Left,
+            _ => Dragged::Ended { given: what },
+        })
     }
     /// How the desktop looks, if that is what it tells.
     pub const fn look(&self) -> Option<look::Look> {
@@ -1029,6 +1061,25 @@ impl Window {
     /// Whether there is a text to paste.
     pub fn can_paste(&self) -> bool {
         call(sys::CLIP_GET, self.0, 0, 0) == 1
+    }
+    /// The person drags `text` out of this window, or files, by their paths on the volume,
+    /// one a line: at most 4 KiB, and only while they hold a button that they pressed here;
+    /// EACCES (13) if they do not. With no text: not any more (ADR-0585).
+    pub fn drag(&self, files: bool, text: &str) -> Result<(), u64> {
+        check(call(sys::DRAG, self.0, text.as_ptr() as u64, u64::from(files) << 32 | text.len() as u64)).map(|_| ())
+    }
+    /// What the person let go over this window, for `take`, a part at a time that may end
+    /// within a letter; EACCES (13) if there is nothing.
+    pub fn dropped(&self, mut take: impl FnMut(&[u8])) -> Result<(), u64> {
+        let (mut part, mut at) = ([0u8; 1024], 0u64);
+        loop {
+            let len = check(call(sys::DROPPED, self.0, part.as_mut_ptr() as u64, at << 32 | part.len() as u64))?;
+            if len == 0 {
+                return Ok(());
+            }
+            take(&part[..(len as usize).min(part.len())]);
+            at += len;
+        }
     }
     /// The next event, waiting up to `timeout` ticks; None if none came.
     pub fn event(&self, timeout: u64) -> Result<Option<Event>, u64> {

@@ -76,7 +76,7 @@ fn folder_of(name: ProcName, loader: bool) -> ProcName {
 }
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 39] = [
+pub static PROGRAMS: [(&str, &str); 40] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -103,6 +103,7 @@ pub static PROGRAMS: [(&str, &str); 39] = [
     ("get", "gets a page by HTTPS or HTTP: get ADDRESS (Rust)"),
     ("store", "programs from publishers you trust: store (Rust)"),
     ("browse", "WolfBrowser, pages of the web: browse ADDRESS (Rust)"),
+    ("print", "prints a PDF on a printer of the network: print FILE | print add NAME ADDRESS (Rust)"),
     ("ask", "sends a line and prints the answer: ask [-u] HOST PORT WORDS (Rust)"),
     ("serve", "is called by others: serve PORT FILE | serve -u PORT (Rust)"),
     ("today", "says the day and the time here: today [FILE to save it in] (C)"),
@@ -146,6 +147,7 @@ static PACKED: [&[u8]; PROGRAMS.len()] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-get.packed")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-store.packed")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-browse.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-print.packed")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ask.packed")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-serve.packed")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-today.packed")),
@@ -2891,6 +2893,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE
         | win_calls::SYS_WIN_TITLE..=win_calls::SYS_WIN_SIZE
         | win_calls::SYS_WIN_MOST
+        | win_calls::SYS_DRAG..=win_calls::SYS_DROPPED
         | wolfos_model::rest::SYS_REST
         | wolfos_model::random_service::SYS_RANDOM
         | wolfos_model::font_service::SYS_FONTS

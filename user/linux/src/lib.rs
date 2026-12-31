@@ -38,6 +38,7 @@ mod load;
 mod memory;
 mod open;
 mod pipe;
+mod print;
 mod process;
 mod shared;
 mod signals;

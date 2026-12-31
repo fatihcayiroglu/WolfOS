@@ -20,6 +20,7 @@ use crate::{
     linux::{Answer, Linux, Stop},
     open::{ERR, HUP, IN, Kind, OUT, Open, PART, RDHUP, flag},
     pipe::{Pipe, Reader, WHOLE, Writer},
+    print,
     thread::{FOREVER, Wait, soon},
     time,
 };
@@ -55,13 +56,17 @@ const PARTNERS: usize = 3;
 const ANSWER: u64 = 60 * time::SECOND;
 
 /// One of WolfOS's handles; closed when it is let go.
-struct Line(u64);
+pub struct Line(u64);
 impl Drop for Line {
     fn drop(&mut self) {
         wolfos::call(sys::NET_CLOSE, self.0, 0, 0);
     }
 }
 impl Line {
+    /// The connection is on its way.
+    pub fn connect(host: &str, port: u16) -> Result<Self, u64> {
+        Self::to(sys::NET_CONNECT, host, port)
+    }
     fn to(number: u64, host: &str, port: u16) -> Result<Self, u64> {
         // EBUSY: WolfOS has no more for this program.
         check(wolfos::call(number, host.as_ptr() as u64, host.len() as u64, port.into())).map(Self).map_err(|errno| if errno == EBUSY { ENOBUFS } else { errno })
@@ -70,7 +75,7 @@ impl Line {
         check(wolfos::call(sys::NET_LISTEN, letters.into(), port.into(), 0)).map(Self).map_err(|errno| if errno == EBUSY { EADDRINUSE } else { errno })
     }
     /// 0 on the way, 1 open, 2 the other side has sent everything.
-    fn state(&self) -> Result<u64, u64> {
+    pub fn state(&self) -> Result<u64, u64> {
         check(wolfos::call(sys::NET_STATUS, 1, self.0, 0))
     }
     /// 3 the other side, 4 this one.
@@ -78,10 +83,10 @@ impl Line {
         let mut who = wolfos::net::Address::new(NOWHERE);
         check(wolfos::call(sys::NET_STATUS, what, self.0, (&raw mut who) as u64)).map(|_| who.get())
     }
-    fn receive(&self, to: &mut [u8]) -> Result<usize, u64> {
+    pub fn receive(&self, to: &mut [u8]) -> Result<usize, u64> {
         check(wolfos::call(sys::NET_RECEIVE, self.0, to.as_mut_ptr() as u64, to.len() as u64)).map(|n| n as usize)
     }
-    fn send(&self, from: &[u8]) -> Result<usize, u64> {
+    pub fn send(&self, from: &[u8]) -> Result<usize, u64> {
         check(wolfos::call(sys::NET_SEND, self.0, from.as_ptr() as u64, from.len() as u64)).map(|n| n as usize)
     }
     fn room(&self) -> bool {
@@ -808,6 +813,23 @@ impl Linux {
         if found.is_none() && matches!(to, Address::Unix(name) if name == desk::SOCKET) {
             let [one, State::Near(Some(reads), Some(writes))] = ends() else { return Err(ECONNREFUSED.into()) };
             if !self.called(reads, writes) {
+                return Err(ECONNREFUSED.into());
+            }
+            *socket.other.borrow_mut() = to.clone();
+            *socket.state.borrow_mut() = one;
+            return Ok(State::New);
+        }
+        let prints = match to {
+            Address::Net(at) => at.port() == print::PORT,
+            Address::Unix(name) => print::is_socket(name),
+            _ => false,
+        };
+        let printers = if found.is_none() && prints { print::printers() } else { Vec::new() };
+        if !printers.is_empty() {
+            // They are reached over the network.
+            self.permitted(false)?;
+            let [one, State::Near(Some(reads), Some(writes))] = ends() else { return Err(ECONNREFUSED.into()) };
+            if !self.asked_to_print(printers, reads, writes) {
                 return Err(ECONNREFUSED.into());
             }
             *socket.other.borrow_mut() = to.clone();

@@ -809,6 +809,7 @@ pub mod desk {
     use super::wolf_settings::{self, Change, Guard, NetNow, Settings};
     use wolfos_model::file_seal::Kind as Seals;
     use wolfos_model::net_policy::{self, Name, Policy};
+    use wolfos_model::carried::{self, Whose};
     use wolfos_model::overview::{self, Grid};
     use wolfos_model::power_sensors::Flow;
     use super::app_windows::{self, AppWindows};
@@ -1001,6 +1002,8 @@ pub mod desk {
     /// Left GUI: held while dragging moves a window by its content.
     const MOVE_KEY: u32 = 0xe3;
     const FIRST_MODIFIER: u8 = 0xe0;
+    /// No row of any window.
+    const OUTSIDE: i32 = -1;
     const LEFT_ALT: u16 = 0xe2;
     const LEFT_SHIFT: u16 = 0xe1;
     const RIGHT_SHIFT: u16 = 0xe5;
@@ -4330,6 +4333,16 @@ pub mod desk {
             if self.input_key(usage, down)? {
                 return quiet(self, screen);
             }
+            // The person does not want to drag it after all.
+            if usage == ESCAPE && down && self.editor.carried.from().is_some() {
+                let own = self.editor.carried.from() == Some(Whose::Own(FILES_ID));
+                self.carry_stop()?;
+                if own {
+                    let event = self.files.carry_not();
+                    self.files_event(event)?;
+                    return quiet(self, screen);
+                }
+            }
             let delivery = self.router.handle(
                 &mut self.desktop,
                 Event::Key { code: u32::from(usage), down },
@@ -4567,7 +4580,11 @@ pub mod desk {
                 FILES_ID if button == 0 => {
                     self.files.col = at.1;
                     let pick = if self.ctrl { Pick::Also } else if self.shift { Pick::To } else { Pick::One };
-                    let event = if down { self.files.press_row(at.0, twice, pick) } else { self.files.let_go(at.0) };
+                    let event = if down {
+                        self.files.press_row(at.0, twice, pick)
+                    } else {
+                        self.files.let_go(if self.over_files() { at.0 } else { OUTSIDE })
+                    };
                     self.files_event(event)?;
                 }
                 EDITOR_ID if button == 0 && down => {
@@ -4616,7 +4633,15 @@ pub mod desk {
             match id {
                 FILES_ID => {
                     self.files.col = at.1;
-                    let event = self.files.drag_row(at.0);
+                    // Rows are only as wide as the window.
+                    let row = if self.over_files() { at.0 } else { OUTSIDE };
+                    let event = self.files.drag_row(row);
+                    if row == OUTSIDE && self.editor.carried.from().is_none() {
+                        let mut paths = [0u8; carried::MOST];
+                        if let Some(len) = self.files.carried_out(&mut paths) {
+                            let _ = self.editor.carried.begin(Whose::Own(FILES_ID), carried::Kind::Files, &paths[..len]);
+                        }
+                    }
                     self.files_event(event)
                 }
                 EDITOR_ID => {
@@ -4632,6 +4657,96 @@ pub mod desk {
                     Ok(())
                 }
                 _ => Ok(()),
+            }
+        }
+
+        /// Whether WolfFiles is what the pointer is over.
+        fn over_files(&self) -> bool {
+            let (x, y) = self.router.pointer();
+            self.desktop.hit(x, y) == Some(FILES_ID)
+        }
+
+        /// Where the pointer is in `whose` window, for a program or a row and column.
+        fn tell_carried(&mut self, whose: Whose, how: u8) -> Result<(), DeskError> {
+            let Whose::Program(slot) = whose else { return Ok(()) };
+            let Some(&id) = PROGRAM_IDS.get(slot as usize) else { return Ok(()) };
+            let ((px, py), (x, y, ..)) = (self.router.pointer(), self.desktop.bounds(id)?);
+            let event = app_windows::Event::drag(how, self.editor.carried.kind() as u8, px - x, py - y, self.router.buttons());
+            self.windows.push_motion(slot as usize, event);
+            Ok(())
+        }
+
+        /// What is dragged out of a window is over another now, or over none (ADR-0585).
+        #[inline(never)]
+        fn carry_over(&mut self) -> Result<(), DeskError> {
+            if self.editor.carried.from().is_none() {
+                return Ok(());
+            }
+            let (x, y) = self.router.pointer();
+            let over = self.desktop.hit(x, y).and_then(|id| match program(id) {
+                Some(slot) => Some(Whose::Program(slot as u32)),
+                None => (id == EDITOR_ID).then_some(Whose::Own(id)),
+            });
+            let moved = self.editor.carried.moves(over);
+            if let Some(left) = moved.left {
+                self.tell_carried(left, app_windows::LEFT)?;
+            }
+            moved.over.map_or(Ok(()), |over| self.tell_carried(over, app_windows::OVER))
+        }
+
+        /// The button is up: the window under the pointer has what was dragged. It.
+        #[inline(never)]
+        fn carry_drop(&mut self) -> Result<Option<u32>, DeskError> {
+            let Some(from) = self.editor.carried.from() else { return Ok(None) };
+            self.carry_over()?;
+            let given = self.editor.carried.let_go();
+            self.carry_ended(from, given.is_some());
+            match given {
+                Some(Whose::Program(slot)) => {
+                    self.tell_carried(Whose::Program(slot), app_windows::GIVEN)?;
+                    Ok(PROGRAM_IDS.get(slot as usize).copied())
+                }
+                Some(Whose::Own(id)) => {
+                    self.editor_takes()?;
+                    Ok(Some(id))
+                }
+                None => Ok(None),
+            }
+        }
+
+        /// Nothing is dragged any more, and nobody got it.
+        fn carry_stop(&mut self) -> Result<(), DeskError> {
+            let Some(from) = self.editor.carried.from() else { return Ok(()) };
+            if let Some(over) = self.editor.carried.stop() {
+                self.tell_carried(over, app_windows::LEFT)?;
+            }
+            self.carry_ended(from, false);
+            Ok(())
+        }
+        fn carry_ended(&mut self, from: Whose, given: bool) {
+            if let Whose::Program(slot) = from {
+                self.windows.push(slot as usize, app_windows::Event::drag(app_windows::ENDED, given.into(), 0, 0, self.router.buttons()));
+            }
+        }
+
+        /// WolfEditor opens the first file that was let go over it, or puts the text
+        /// where the pointer is.
+        #[inline(never)]
+        fn editor_takes(&mut self) -> Result<(), DeskError> {
+            let mut held = [0u8; carried::MOST];
+            let Ok(bytes) = self.editor.carried.take_bytes(Whose::Own(EDITOR_ID), 0) else { return Ok(()) };
+            held[..bytes.len()].copy_from_slice(bytes);
+            let text = core::str::from_utf8(&held[..bytes.len()]).unwrap_or("");
+            match self.editor.carried.kind() {
+                carried::Kind::Files => match text.lines().next().filter(|path| self.files.exists(path)) {
+                    Some(path) => self.edit_path(Some(path)),
+                    None => Ok(()),
+                },
+                carried::Kind::Text => {
+                    let ((px, py), (x, y, ..)) = (self.router.pointer(), self.desktop.bounds(EDITOR_ID)?);
+                    self.editor.drop_text(self.cell_at(EDITOR_ID, px - x, py - y), text);
+                    self.show_editor()
+                }
             }
         }
 
@@ -5006,6 +5121,8 @@ pub mod desk {
             self.end_input()?;
             self.outline(None)?;
             (self.drag, self.helper.bar) = (None, None);
+            self.carry_stop()?;
+            let _ = self.files.carry_not();
             self.router.let_go();
             self.speaker.borrow_mut().stop();
             self.helper.letters = Keymap::new(self.layout.into());
@@ -5958,15 +6075,22 @@ pub mod desk {
         /// empty, and saving creates it. With unsaved changes in WolfEditor,
         /// it stays as it is and says so.
         fn edit_file(&mut self, from_shell: bool) -> Result<(), DeskError> {
-            let running = self.running[slot(EDITOR_ID)];
+            let mut held = [0u8; wolf_files::PATH_BYTES];
             let path = if from_shell { Some(self.shell.edit_path()) } else { self.files.edit_path() };
+            let path = path.map(|path| {
+                let n = path.len().min(held.len());
+                held[..n].copy_from_slice(&path.as_bytes()[..n]);
+                n
+            });
+            self.edit_path(path.map(|n| core::str::from_utf8(&held[..n]).unwrap_or("")))
+        }
+
+        /// The same for a path, or for nothing.
+        fn edit_path(&mut self, path: Option<&str>) -> Result<(), DeskError> {
+            let running = self.running[slot(EDITOR_ID)];
             if running && self.editor.dirty() {
                 self.editor.busy();
             } else if let Some(path) = path {
-                let mut held = [0u8; wolf_files::PATH_BYTES];
-                let n = path.len().min(held.len());
-                held[..n].copy_from_slice(&path.as_bytes()[..n]);
-                let path = core::str::from_utf8(&held[..n]).unwrap_or("");
                 self.saving = None;
                 if self.files.exists(path) {
                     let files = &mut *self.files;
@@ -7722,6 +7846,7 @@ pub mod desk {
                         None => {}
                     }
                 }
+                self.carry_over()?;
                 match self.drag {
                     Some(drag) if drag.resize => self.drag_resize(drag)?,
                     Some(drag) => self.drag_move(drag)?,
@@ -7733,6 +7858,7 @@ pub mod desk {
             }
             let changed = *held ^ buttons;
             let mut pressed = false;
+            let mut given = None;
             for button in 0..3u8 {
                 if changed & (1 << button) == 0 {
                     continue;
@@ -7742,6 +7868,9 @@ pub mod desk {
                     self.gui_tap = false;
                     self.helper.bar = None;
                     self.helper.listen = self.now + LISTEN_TICKS;
+                }
+                if button == 0 && !down {
+                    given = self.carry_drop()?;
                 }
                 if button == 0 && !down && self.helper.board.release() {
                     self.show_board(true)?;
@@ -7773,6 +7902,10 @@ pub mod desk {
                 }
             }
             *held = buttons;
+            // Who got something is who the person goes on with.
+            if let Some(app) = given {
+                self.focus_app(app)?;
+            }
             if pressed {
                 // The router raised the window pressed; its frame comes along.
                 if let Some(app) = self.focused().and_then(app_of) {
@@ -8165,6 +8298,35 @@ pub mod desk {
             Ok((self.editor.clip(), slot as u32))
         }
 
+        /// The person drags `bytes` out of `pid`'s window `handle` (ADR-0585): only while
+        /// they hold a button that they pressed in it. Nothing: not any more.
+        #[inline(never)]
+        pub fn program_drag(&mut self, pid: u64, handle: u64, kind: carried::Kind, bytes: &[u8]) -> Result<Result<(), carried::No>, ProgramError> {
+            let slot = self.windows.find(pid, handle).map_err(ProgramError::Window)?;
+            let from = Whose::Program(slot as u32);
+            if bytes.is_empty() {
+                if self.editor.carried.from() == Some(from) {
+                    self.carry_stop().map_err(|_| ProgramError::Desk)?;
+                }
+                return Ok(Ok(()));
+            }
+            if self.router.captured() != Some(PROGRAM_IDS[slot]) || self.router.buttons() & 1 == 0 || self.helper.asking.is_some() {
+                return Ok(Err(carried::No::Denied));
+            }
+            self.carry_stop().map_err(|_| ProgramError::Desk)?;
+            if let Err(no) = self.editor.carried.begin(from, kind, bytes) {
+                return Ok(Err(no));
+            }
+            // The pointer may have left the window by now.
+            self.carry_over().map(Ok).map_err(|_| ProgramError::Desk)
+        }
+
+        /// What was let go over a window, and which that is to it.
+        pub fn program_dropped(&mut self, pid: u64, handle: u64) -> Result<(&carried::Carried, Whose), ProgramError> {
+            let slot = self.windows.find(pid, handle).map_err(ProgramError::Window)?;
+            Ok((&self.editor.carried, Whose::Program(slot as u32)))
+        }
+
         /// Give `pid`'s window `handle` another size (ADR-0517), as large as
         /// there is room for on its screen; it fills no part of that any more.
         #[inline(never)]
@@ -8536,6 +8698,10 @@ pub mod desk {
             }
             self.windows.destroy(slot);
             self.editor.clip().closed(slot as u32);
+            // One that is dragged out of it goes with it.
+            if let Some(over) = self.editor.carried.closed(Whose::Program(slot as u32)) {
+                self.tell_carried(over, app_windows::LEFT)?;
+            }
             self.unsnap(PROGRAM_IDS[slot]);
             if self.drag.is_some_and(|drag| drag.app == app) {
                 self.drag = None;
@@ -10638,6 +10804,100 @@ pub mod desk {
             assert!(desk.program_restore[0].is_some());
             desk.program_size(6, handle, 200, 120).unwrap();
             assert!(desk.program_restore[0].is_none());
+        }
+
+        #[test]
+        fn what_is_dragged_goes_to_the_window_it_is_let_go_over() {
+            use app_windows::{ENDED, Event, GIVEN, LEFT, OVER};
+            use carried::{Kind, No};
+            let mut b = bufs();
+            b.wolf_files.write_file("a.txt", b"one\ntwo\n").unwrap();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let one = desk.program_create(6, 200, 120, b"One").unwrap();
+            let two = desk.program_create(7, 200, 120, b"Two").unwrap();
+            desk.place(PROGRAM_IDS[0], 20, 60).unwrap();
+            desk.place(PROGRAM_IDS[1], 300, 60).unwrap();
+            let place = |desk: &Desk<'_>, id: u32| {
+                let (x, y, ..) = desk.window(id).unwrap();
+                (x + 30, y + 40)
+            };
+            let (from, to_two) = (place(&desk, PROGRAM_IDS[0]), place(&desk, PROGRAM_IDS[1]));
+            let drags = |desk: &mut Desk<'_>, pid, handle| -> Vec<Event> { events(desk, pid, handle).into_iter().filter(|event| event.bytes[0] == app_windows::DRAG).collect() };
+            let mut held = 0;
+            to(&mut desk, from.0, from.1, &mut held, &mut b.screen);
+            assert_eq!(desk.program_drag(6, one, Kind::Text, b"x"), Ok(Err(No::Denied)), "nothing is held");
+            desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+            assert_eq!(desk.program_drag(7, two, Kind::Text, b"x"), Ok(Err(No::Denied)), "not there");
+            assert_eq!(desk.program_drag(7, one, Kind::Text, b"x"), Err(ProgramError::Window(app_windows::Fail::Handle)));
+            assert_eq!(desk.program_drag(6, one, Kind::Text, "söz".as_bytes()), Ok(Ok(())));
+            to(&mut desk, to_two.0, to_two.1, &mut held, &mut b.screen);
+            to(&mut desk, to_two.0 + 5, to_two.1, &mut held, &mut b.screen);
+            assert_eq!(drags(&mut desk, 7, two), [Event::drag(OVER, 0, 35, 40, 1)]);
+            let read = |desk: &mut Desk<'_>, pid, handle| {
+                let (carried, window) = desk.program_dropped(pid, handle).unwrap();
+                carried.take(window, 0).map(str::to_string)
+            };
+            assert_eq!(read(&mut desk, 7, two), Err(No::Denied));
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!(drags(&mut desk, 7, two), [Event::drag(OVER, 0, 35, 40, 1), Event::drag(GIVEN, 0, 35, 40, 1)]);
+            assert_eq!(drags(&mut desk, 6, one), [Event::drag(ENDED, 1, 0, 0, 1)]);
+            assert_eq!((read(&mut desk, 7, two), read(&mut desk, 6, one)), (Ok("söz".into()), Err(No::Denied)));
+            assert_eq!(desk.focused(), Some(PROGRAM_IDS[1]));
+
+            // Esc ends it, and so does the end of its window.
+            for ends in 0..3 {
+                to(&mut desk, from.0, from.1, &mut held, &mut b.screen);
+                desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+                assert_eq!(desk.program_drag(6, one, Kind::Text, b"again"), Ok(Ok(())));
+                to(&mut desk, to_two.0, to_two.1, &mut held, &mut b.screen);
+                match ends {
+                    0 => drop(press(&mut desk, ESCAPE, &mut b.screen)),
+                    1 => assert_eq!(desk.program_drag(6, one, Kind::Text, b""), Ok(Ok(()))),
+                    _ => desk.program_destroy(6, one).unwrap(),
+                }
+                assert_eq!(drags(&mut desk, 7, two).last(), Some(&Event::drag(LEFT, 0, 30, 40, 1)));
+                desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+                assert_eq!((drags(&mut desk, 7, two), read(&mut desk, 7, two)), (vec![], Err(No::Denied)));
+            }
+
+            // A file of WolfFiles, to a program and to WolfEditor.
+            desk.show(FILES_ID).unwrap();
+            let (x, _, w, _) = desk.window(FILES_ID + FRAME).unwrap();
+            assert!(x + w as i32 <= 1280);
+            desk.place(PROGRAM_IDS[1], if x > 240 { 10 } else { 1040 }, 60).unwrap();
+            while desk.files.shown_path(&mut [0; wolf_files::PATH_BYTES]) != Some("a.txt") {
+                press(&mut desk, 0x51, &mut b.screen);
+            }
+            let (rows, cell) = (desk.files_window.grid().1 as i32, desk.files_window.cell().1 as i32);
+            let row = (0..rows).find(|&row| {
+                let mut out = Line::<256>::new();
+                read_row(desk.files_window, row as usize, 0, &mut out);
+                out.as_str().contains("a.txt")
+            }).unwrap();
+            let (left, top, ..) = desk.window(FILES_ID).unwrap();
+            let file = (left + 40, top + row * cell + cell / 2);
+            let carry = |desk: &mut Desk<'_>, at: (i32, i32), screen: &mut Vec<u32>| {
+                let mut held = 0;
+                to(desk, file.0, file.1, &mut held, screen);
+                desk.pointer(0, 0, 1, &mut held, screen).unwrap();
+                to(desk, at.0, at.1, &mut held, screen);
+                to(desk, at.0 + 1, at.1, &mut held, screen);
+                desk.pointer(0, 0, 0, &mut held, screen).unwrap();
+            };
+            let at = place(&desk, PROGRAM_IDS[1]);
+            carry(&mut desk, at, &mut b.screen);
+            assert_eq!(drags(&mut desk, 7, two), [Event::drag(OVER, 1, 31, 40, 1), Event::drag(GIVEN, 1, 31, 40, 1)]);
+            assert_eq!(read(&mut desk, 7, two), Ok("a.txt\n".into()));
+            assert!(desk.files.exists("a.txt"), "it stays where it is");
+            desk.show(EDITOR_ID).unwrap();
+            desk.show(FILES_ID).unwrap();
+            let (ex, ey, ew, eh) = desk.window(EDITOR_ID).unwrap();
+            let (fx, fy, fw, fh) = desk.window(FILES_ID + FRAME).unwrap();
+            let free = (0..ew as i32 * eh as i32).map(|n| (ex + n % ew as i32, ey + n / ew as i32))
+                .find(|&(x, y)| desk.desktop.hit(x, y) == Some(EDITOR_ID) && !(x >= fx && x < fx + fw as i32 && y >= fy && y < fy + fh as i32)).unwrap();
+            carry(&mut desk, free, &mut b.screen);
+            assert_eq!((desk.editor.text(), desk.focused()), (&b"one\ntwo\n"[..], Some(EDITOR_ID)));
         }
 
         #[test]

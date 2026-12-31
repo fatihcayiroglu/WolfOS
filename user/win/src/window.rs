@@ -136,6 +136,7 @@ pub mod ws {
     pub const CHILD: u32 = 0x4000_0000;
     pub const POPUP: u32 = 0x8000_0000;
     // Of the extended ones.
+    pub const EX_ACCEPTFILES: u32 = 0x10;
     pub const EX_DLGMODALFRAME: u32 = 1;
     pub const EX_NOPARENTNOTIFY: u32 = 4;
     pub const EX_TRANSPARENT: u32 = 0x20;
@@ -1046,6 +1047,16 @@ pub fn copy(window: Word, text: &str) -> bool {
 pub fn paste(window: Word) -> Option<Vec<u8>> {
     let mut text = Vec::new();
     with(window, |w| w.shown.as_ref().is_some_and(|shown| shown.window.paste(|part| text.extend_from_slice(part)).is_ok())).filter(|&done| done).map(|_| text)
+}
+/// The person drags this out of the desktop's window `window` (ADR-0585).
+pub fn drag(window: Word, files: bool, text: &str) -> bool {
+    with(window, |w| w.shown.as_ref().is_some_and(|shown| shown.window.drag(files, text).is_ok())).unwrap_or(false)
+}
+/// What they let go over it.
+pub fn dropped(window: Word) -> Option<String> {
+    let mut text = Vec::new();
+    with(window, |w| w.shown.as_ref().is_some_and(|shown| shown.window.dropped(|part| text.extend_from_slice(part)).is_ok())).filter(|&done| done)?;
+    String::from_utf8(text).ok()
 }
 /// The desktop's window that a window is seen in.
 pub fn shown_in(window: Word) -> Word {

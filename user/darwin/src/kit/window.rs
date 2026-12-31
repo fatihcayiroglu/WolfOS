@@ -13,7 +13,7 @@ use wolfos_cocoa::{
 };
 
 use super::{
-    Known, app, colour, desk, document,
+    Known, app, colour, desk, document, drag,
     event,
     holds, layout, menu, props, view,
 };
@@ -53,6 +53,8 @@ pub struct Window {
     begins: Known,
     /// Which view has the mouse while a button is held.
     pressed: Held,
+    /// The kinds of what may be let go over it.
+    takes: Held,
     moves: Cell<bool>,
     canvas: RefCell<Rc<RefCell<Canvas>>>,
     context: Held,
@@ -103,6 +105,7 @@ impl Default for Window {
             first: Held::default(),
             begins: Known::default(),
             pressed: Held::default(),
+            takes: Held::default(),
             moves: Cell::default(),
             canvas: RefCell::default(),
             context: Held::default(),
@@ -134,7 +137,9 @@ const TITLE: f64 = 22.;
 pub const CLASSES: &[Own] = &[
     Own { name: "NSWindow", parent: "NSResponder", keeps: keeping::<Window>(), does: does! {
         "initWithContentRect:styleMask:backing:defer:" init; "initWithContentRect:styleMask:backing:defer:screen:" init; "dealloc" dealloc; "contentView" content; "setContentView:" set_content; "title" title;
-        "registerForDraggedTypes:" view::say_no; "unregisterDraggedTypes" crate::block::nothing;
+        "registerForDraggedTypes:" take_kinds; "unregisterDraggedTypes" take_no_kinds;
+        "draggingEntered:" drag::entered; "draggingUpdated:" drag::updated; "draggingExited:" drag::exited; "prepareForDragOperation:" drag::prepare; "performDragOperation:" drag::perform;
+        "concludeDragOperation:" drag::conclude; "draggingEnded:" drag::over_now; "dragImage:at:offset:event:pasteboard:source:slideBack:" drag::drag_image;
         "setTitle:" set_title; "delegate" delegate; "setDelegate:" set_delegate; "styleMask" style; "setStyleMask:" set_style; "frame" frame; "setFrame:display:" set_frame; "setFrame:display:animate:" set_frame;
         "setFrameOrigin:" set_place; "setFrameTopLeftPoint:" set_top_left; "cascadeTopLeftFromPoint:" cascade; "center" center; "setContentSize:" set_size; "contentRectForFrameRect:" inner; "frameRectForContentRect:" outer;
         "contentLayoutRect" layout_rect; "minSize" least; "setMinSize:" set_least; "maxSize" most; "setMaxSize:" set_most; "contentMinSize" least; "setContentMinSize:" set_least; "contentMaxSize" most;
@@ -949,6 +954,19 @@ fn mouse_event(object: Id, event: Id, kind: usize) {
         }
         _ => {}
     }
+}
+/// What was pressed in it hears no more of the mouse: something is dragged now.
+pub fn let_go(object: Id) {
+    it(object).pressed.set(null_mut());
+}
+extern "C" fn take_kinds(object: Id, _: Sel, kinds: Id) {
+    it(object).takes.set_copy(kinds);
+}
+extern "C" fn take_no_kinds(object: Id, _: Sel) {
+    it(object).takes.set(null_mut());
+}
+pub fn takes(object: Id) -> Id {
+    it(object).takes.get()
 }
 /// The pointer is not over it any more.
 pub fn left(object: Id) {
