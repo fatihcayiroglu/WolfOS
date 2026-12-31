@@ -922,6 +922,8 @@ impl Linux {
         const PRIVATE: u64 = 2;
         const FIXED: u64 = 0x10;
         const ANONYMOUS: u64 = 0x20;
+        const LOW: u64 = 0x40;
+        const NORESERVE: u64 = 0x4000;
         const NOREPLACE: u64 = 0x10_0000;
         if !matches!(flags & 15, 1..=3) || prot > 7 && prot & 0xff > 7 {
             return Err(EINVAL.into());
@@ -955,8 +957,19 @@ impl Linux {
         }
         if fixed {
             self.let_go(at, length)?;
+        } else if flags & NORESERVE == 0 && prot & 2 != 0 && length > wolfos::most_memory() {
+            // More than it can ever have, to be written: Linux says so at once, too.
+            return Err(ENOMEM.into());
         }
-        Ok(self.space.map(fixed.then_some(at), length, prot as u8, source)?)
+        let place = if fixed {
+            Some(at)
+        } else if flags & LOW != 0 {
+            Some(self.space.room(length, 1 << 31).ok_or(ENOMEM)?)
+        } else {
+            // Where it would like it, if nothing is there.
+            Some(at & !(PAGE - 1)).filter(|&at| at != 0 && self.space.is_free(at, length))
+        };
+        Ok(self.space.map(place, length, prot as u8, source)?)
     }
 
     /// `brk`: the end of the first part of memory, which grows.

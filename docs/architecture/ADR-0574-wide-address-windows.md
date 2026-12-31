@@ -32,5 +32,5 @@ thread's stack, and reads a file of 5 MiB across its parts.
 ## Limits
 
 - What is kept is not shared between processes. A map of a file is a copy that is written back.
-- WolfLinux and WolfDarwin do not use the wide window yet.
+- WolfLinux and WolfDarwin use it since ADR-0578.
 - QEMU evidence only.
