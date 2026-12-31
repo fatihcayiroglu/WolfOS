@@ -349,8 +349,8 @@ pub extern "win64" fn frame_control(dc: Word, at: *mut Place, kind: u32, state: 
     let (gray, pushed) = (state & 0x100 != 0, state & 0x200 != 0);
     let ink = if gray { 0xa0a0a0 } else { 0x202020 };
     let face = |place: Place| {
-        gdi::fill_colour(dc, place, 0xadadad);
-        gdi::fill_colour(dc, place.grown(-1, -1), if pushed { 0xcce4f7 } else { 0xe1e1e1 });
+        gdi::fill_dressed(dc, place, 0xadadad);
+        gdi::fill_dressed(dc, place.grown(-1, -1), if pushed { 0xcce4f7 } else { 0xe1e1e1 });
     };
     match (kind, state & 0xff) {
         (4, n) if n & 0x10 != 0 => face(place),
@@ -384,7 +384,7 @@ pub extern "win64" fn frame_control(dc: Word, at: *mut Place, kind: u32, state: 
             gdi::save_dc(dc);
             gdi::select_object(dc, gdi::GUI_FONT);
             gdi::set_back_mode(dc, 1);
-            gdi::set_text_colour(dc, gdi::colour(ink));
+            gdi::set_text_colour(dc, gdi::colour(gdi::dressed(ink)));
             draw_text(dc, &[sign], &mut place.clone(), 0x925);
             gdi::restore_dc(dc, -1);
         }
@@ -493,7 +493,7 @@ pub extern "win64" fn system_metrics_dpi(which: i32, _dpi: u32) -> i32 {
     system_metrics(which)
 }
 pub extern "win64" fn system_colour(which: i32) -> u32 {
-    usize::try_from(which).ok().and_then(|n| gdi::SYSTEM.get(n)).copied().unwrap_or(0)
+    usize::try_from(which).ok().and_then(|n| (n < 31).then(|| gdi::system(n))).unwrap_or(0)
 }
 pub extern "win64" fn system_brush(which: i32) -> Word {
     if (0..31).contains(&which) { gdi::system_brush(which as usize) } else { 0 }
@@ -559,14 +559,16 @@ fn parameters(what: u32, _given: u32, to: *mut u8, wide_text: bool) -> u32 {
         0x26 | 0x4a => number(1),
         0x200a => number(2),
         // No screen saver, reader, animation, shadows, tracking or cues.
-        0x10 | 0x46 | 0x1000 | 0x1002 | 0x1004 | 0x1006 | 0x1008 | 0x100a | 0x100e | 0x1012 | 0x1016 | 0x1018 | 0x101a | 0x1024 | 0x1042 | 0x1b | 0x72 | 0x44 => number(0),
+        0x10 | 0x46 | 0x1000 | 0x1002 | 0x1004 | 0x1006 | 0x1008 | 0x100a | 0x100e | 0x1012 | 0x1016 | 0x1018 | 0x101a | 0x1024 | 0x1b | 0x72 | 0x44 => number(0),
         0x48 => {
             put(to.wrapping_add(4).cast(), 0u32);
             1
         }
-        // HIGHCONTRAST: off, no scheme.
+        // Whether what a program moves by itself may move.
+        0x1042 => number((!wolfos::Window::look().still).into()),
+        // HIGHCONTRAST: there, and whether it is on; no scheme.
         0x42 => {
-            put(to.wrapping_add(4).cast(), 0u32);
+            put(to.wrapping_add(4).cast(), if gdi::dress().strong { 3u32 } else { 0 });
             put(to.wrapping_add(8).cast(), 0 as Word);
             1
         }

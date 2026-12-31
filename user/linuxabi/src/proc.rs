@@ -3,7 +3,7 @@
 
 use alloc::{format, string::String, vec::Vec};
 
-use crate::{PAGE, record};
+use crate::{PAGE, record, theme};
 
 /// One of the files there.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +25,8 @@ pub enum Told {
     /// `/etc/passwd` and `/etc/group`, where a volume has none.
     People,
     Groups,
+    /// How the desktop looks, for GTK and Qt (ADR-0629), where a volume has none.
+    Theme(theme::File),
 }
 
 const FILES: [(&str, Told); 15] = [
@@ -104,6 +106,7 @@ pub struct Facts<'a> {
     pub used: u64,
     /// Where each region begins and ends, and what for: 1 read, 2 write, 4 run.
     pub regions: &'a [(u64, u64, u8)],
+    pub look: theme::Look,
 }
 
 /// Where a volume is, what it is, and whether it can be written.
@@ -181,6 +184,7 @@ impl Facts<'_> {
             Told::Pages => out += &format!("{} {} 0 0 0 {} 0\n", self.wide(), self.used, self.wide()),
             Told::People => out += &format!("wolf:x:{0}:{0}:wolf:/home:/bin/sh\n", record::PERSON),
             Told::Groups => out += &format!("wolf:x:{}:\n", record::PERSON),
+            Told::Theme(file) => out += &file.text(self.look),
             Told::Regions => {
                 for &(from, to, what) in self.regions {
                     let can = |bit: u8, name: char| if what & bit != 0 { name } else { '-' };
@@ -201,7 +205,7 @@ mod tests {
         let facts = Facts {
             processor: Processor { maker: "GenuineWolf".into(), name: "A wolf".into(), family: 6, model: 158, stepping: 9, can: [1 | 1 << 26, 1 << 20, 1 << 5] },
             running: 12_345, process: 7, parent: 3, threads: 2, program: "/bin/a-long-program-name", words: &words,
-            most: 1000, used: 250, regions: &[(0x40_0000, 0x40_3000, 5), (0x50_0000, 0x50_1000, 3)],
+            most: 1000, used: 250, regions: &[(0x40_0000, 0x40_3000, 5), (0x50_0000, 0x50_1000, 3)], look: theme::Look::default(),
         };
         String::from_utf8(facts.text(told)).unwrap()
     }

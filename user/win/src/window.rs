@@ -2590,7 +2590,7 @@ fn hit(window: Word, at: Point) -> Long {
 fn paint_edges(window: Word, dc: Word) {
     let Some(edges) = edges(window) else { return };
     let Some((style, ex, own, whole, drawn, menu, bars)) = with(window, |w| (w.style, w.ex, w.own(), w.whole(), w.drawn(), w.menu, w.scrolls)) else { return };
-    let shade = |n: usize| gdi::SYSTEM[n];
+    let shade = |n: usize| gdi::system(n);
     let ring = |place: Place, light: u32, dark: u32| {
         let brushes = [gdi::solid_brush(light), gdi::solid_brush(dark)];
         gdi::fill(dc, Place { bottom: place.top + 1, ..place }, brushes[0]);
@@ -2707,8 +2707,8 @@ pub extern "win64" fn set_menu(window: Word, menu: Word) -> u32 {
 /// The default brush of a control's parent.
 fn control_colour(dc: Word, kind: u32) -> Long {
     let field = matches!(kind, wm::CTLCOLOREDIT | wm::CTLCOLORLISTBOX);
-    gdi::set_text_colour(dc, gdi::SYSTEM[if field { 8 } else { 18 }]);
-    gdi::set_back_colour(dc, gdi::SYSTEM[if field { 5 } else { 15 }]);
+    gdi::set_text_colour(dc, gdi::system(if field { 8 } else { 18 }));
+    gdi::set_back_colour(dc, gdi::system(if field { 5 } else { 15 }));
     gdi::system_brush(if field { 5 } else { 15 }) as Long
 }
 pub extern "win64" fn default_a(window: Word, what: u32, w: Word, l: Long) -> Long {

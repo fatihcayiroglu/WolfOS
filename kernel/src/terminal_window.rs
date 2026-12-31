@@ -6760,6 +6760,35 @@ pub mod desk {
             self.raise(app)
         }
 
+        /// The same by its button or its name: windows that share the screen with
+        /// it come along, and nothing is left over half of what was arranged.
+        #[inline(never)]
+        fn focus_group(&mut self, app: u32) -> Result<(), DeskError> {
+            if let Some((zone, _)) = self.snapped(app) {
+                let on = self.home(app)?;
+                // The uppermost in each part, and below it what is under that.
+                let (mut group, mut count) = ([(0, zone); 3], 0);
+                let mut order = [0; WINDOWS];
+                let mut stood = 0;
+                for id in self.desktop.order() {
+                    order[stood] = id;
+                    stood += 1;
+                }
+                for other in order[..stood].iter().rev().copied().filter(|id| APPS.contains(id) && *id != app) {
+                    let Some((part, _)) = self.snapped(other) else { continue };
+                    let free = part.beside(zone) && group[..count].iter().all(|(_, taken)| part.beside(*taken));
+                    if count < group.len() && free && self.state(other) == State::Open && self.home(other)? == on {
+                        group[count] = (other, part);
+                        count += 1;
+                    }
+                }
+                for (other, _) in group[..count].iter().rev() {
+                    self.raise(*other)?;
+                }
+            }
+            self.focus_app(app)
+        }
+
         /// Bring an application to the top with its frame right below it;
         /// the taskbar stays above every window.
         fn raise(&mut self, app: u32) -> Result<(), DeskError> {
@@ -7191,7 +7220,7 @@ pub mod desk {
         fn activate(&mut self, app: u32) -> Result<(), DeskError> {
             match self.state(app) {
                 State::Closed | State::Minimized | State::Away => self.launch(app),
-                State::Open => self.focus_app(app),
+                State::Open => self.focus_group(app),
                 State::Focused => self.hide(app),
             }
         }
@@ -10023,16 +10052,24 @@ pub mod desk {
                 .map_err(|_| ProgramError::Desk)
         }
 
-        /// Tell each program's window how the desktop looks, if it was told
-        /// otherwise last.
-        fn tell_looks(&mut self) {
+        /// How the desktop looks, as programs are told: the theme, whether all
+        /// keeps still, the language, the accent, and whether programs of other
+        /// systems keep their own colours (ADR-0629); and how large text is.
+        pub fn look(&self) -> (u16, u16) {
             let ease = self.setup.ease;
             let theme = match ease.theme() {
                 Theme::Dark => 0,
                 Theme::Light => 1,
                 Theme::Strong => 2,
             };
-            let look = (theme | u16::from(ease.calm) << 2 | (self.setup.words as u16) << 3, self.text_size());
+            let code = theme | u16::from(ease.calm) << 2 | (self.setup.words as u16) << 3 | (ease.accent as u16) << 7 | u16::from(self.setup.habits.apart) << 10;
+            (code, self.text_size())
+        }
+
+        /// Tell each program's window how the desktop looks, if it was told
+        /// otherwise last.
+        fn tell_looks(&mut self) {
+            let look = self.look();
             for slot in 0..app_windows::SLOTS {
                 let plain = (0, 100);
                 if self.windows.owner(slot).is_none() {
@@ -12618,6 +12655,15 @@ pub mod desk {
             assert!(events(&mut desk, 6, first).contains(&Event::look(2 | 4, 100)));
             look(&mut desk, Ease::PLAIN, 100);
             assert!(events(&mut desk, 7, second).ends_with(&[Event::look(0, 100)]));
+            // Of the accent, and whether programs of other systems keep their colours.
+            look(&mut desk, Ease { accent: wolfos_model::theme::Accent::Pine, ..Ease::PLAIN }, 100);
+            assert!(events(&mut desk, 7, second).ends_with(&[Event::look(2 << 7, 100)]));
+            desk.change_setup(Setup { habits: Habits { apart: true, ..desk.setup.habits }, ..desk.setup }).unwrap();
+            desk.after().unwrap();
+            assert!(events(&mut desk, 7, second).ends_with(&[Event::look(2 << 7 | 1 << 10, 100)]));
+            desk.change_setup(Setup { ease: Ease::PLAIN, habits: Habits { apart: false, ..desk.setup.habits }, ..desk.setup }).unwrap();
+            desk.after().unwrap();
+            assert!(events(&mut desk, 7, second).ends_with(&[Event::look(0, 100)]));
             // And of the language it is to write.
             desk.change_setup(Setup { words: Language::Turkish, ..desk.setup }).unwrap();
             desk.after().unwrap();
@@ -13984,6 +14030,17 @@ pub mod desk {
             carry(&mut desk, TERMINAL_ID, (half.0 + half.2 as i32 / 3 + 5, half.1 + 9), &mut held, &mut b.screen);
             desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
             assert_eq!(desk.window(TERMINAL_ID + FRAME).unwrap(), half);
+            // By its button what shares the screen with it comes along, over what covered it.
+            let monitor = |desk: &Desk<'_>| desk.desktop.order().position(|id| id == MONITOR_ID).unwrap();
+            let terminal = |desk: &Desk<'_>| desk.desktop.order().position(|id| id == TERMINAL_ID).unwrap();
+            taskbar_button(&mut desk, 1, &mut b.screen);
+            chord(&mut desk, &[GUI], 0x4f, &mut b.screen);
+            taskbar_button(&mut desk, 2, &mut b.screen);
+            let settings = |desk: &Desk<'_>| desk.desktop.order().position(|id| id == SETTINGS_ID).unwrap();
+            assert!(settings(&desk) > monitor(&desk).max(terminal(&desk)));
+            taskbar_button(&mut desk, 0, &mut b.screen);
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            assert!(terminal(&desk) > monitor(&desk) && monitor(&desk) > settings(&desk));
             // Resized it fills no part, and has nothing to go back to.
             chord(&mut desk, &[GUI, LEFT_ALT, SHIFT], 0x50, &mut b.screen);
             assert_eq!(desk.snapped(TERMINAL_ID), None);

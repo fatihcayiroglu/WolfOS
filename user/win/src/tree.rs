@@ -258,8 +258,8 @@ fn show(window: Word, n: Word) {
 fn draw(window: Word, dc: Word, all: Place) {
     let Some(s) = shape(window) else { return };
     let Some((colours, rows)) = with(window, |t| (t.colours, t.rows())) else { return };
-    let field = if colours[0] == NO_COLOUR { 0xff_ffff } else { gdi::colour(colours[0]) };
-    let usual_ink = if colours[1] == NO_COLOUR { 0 } else { colours[1] };
+    let field = if colours[0] == NO_COLOUR { gdi::dressed(0xff_ffff) } else { gdi::colour(colours[0]) };
+    let usual_ink = if colours[1] == NO_COLOUR { gdi::system(8) } else { colours[1] };
     gdi::fill_colour(dc, all, field);
     use_font(dc, s.font);
     let keys = focused() == window;
@@ -274,7 +274,7 @@ fn draw(window: Word, dc: Word, all: Place) {
     let bold = gdi::new_font(gdi::Font { weight: 700, ..gdi::font_of(if s.font != 0 { s.font } else { gdi::GUI_FONT }) });
     let dots = |x: i32, from: i32, to: i32, down: bool| {
         for k in (from..to).filter(|k| k & 1 == 0) {
-            gdi::fill_colour(dc, if down { Place::sized(x, k, 1, 1) } else { Place::sized(k, x, 1, 1) }, 0xa0a0a0);
+            gdi::fill_dressed(dc, if down { Place::sized(x, k, 1, 1) } else { Place::sized(k, x, 1, 1) }, 0xa0a0a0);
         }
     };
     for (row, &(n, deep)) in rows.iter().enumerate().skip(s.top.max(0) as usize).take(s.page() as usize + 1) {
@@ -294,8 +294,8 @@ fn draw(window: Word, dc: Word, all: Place) {
         // TVS_FULLROWSELECT, which is not for trees with lines
         let mark = if s.style & 0x1002 == 0x1000 { whole } else { words };
         if marked {
-            gdi::fill_colour(dc, mark, if keys { 0x99d1ff } else { 0xd9d9d9 });
-            gdi::fill_colour(dc, mark.grown(-1, -1), if keys { 0xcce8ff } else { 0xd9d9d9 });
+            gdi::fill_dressed(dc, mark, if keys { 0x99d1ff } else { 0xd9d9d9 });
+            gdi::fill_dressed(dc, mark.grown(-1, -1), if keys { 0xcce8ff } else { 0xd9d9d9 });
         } else if gdi::colour(back) != field {
             gdi::fill_colour(dc, mark, gdi::colour(back));
         }
@@ -319,11 +319,11 @@ fn draw(window: Word, dc: Word, all: Place) {
         }
         if s.style & 1 != 0 && shown && has_children(window, n) {
             let b = Place::sized(center - 4, middle - 4, 9, 9);
-            gdi::fill_colour(dc, b, 0x808080);
-            gdi::fill_colour(dc, b.grown(-1, -1), 0xffffff);
-            gdi::fill_colour(dc, Place::sized(center - 2, middle, 5, 1), 0x202020);
+            gdi::fill_dressed(dc, b, 0x808080);
+            gdi::fill_dressed(dc, b.grown(-1, -1), 0xffffff);
+            gdi::fill_dressed(dc, Place::sized(center - 2, middle, 5, 1), 0x202020);
             if leaf.state & OPEN == 0 {
-                gdi::fill_colour(dc, Place::sized(center, middle - 2, 1, 5), 0x202020);
+                gdi::fill_dressed(dc, Place::sized(center, middle - 2, 1, 5), 0x202020);
             }
         }
         if s.images[1] != 0 {

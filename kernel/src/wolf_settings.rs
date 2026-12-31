@@ -158,6 +158,8 @@ pub enum Row {
     Zone,
     Clock,
     Opens(usize),
+    /// The colours of programs of other systems (ADR-0629).
+    Foreign,
     Key(usize),
     /// What a command of WolfTerminal does, there for all to see.
     Do(Task),
@@ -332,6 +334,7 @@ impl Row {
             Self::Zone => "Time zone",
             Self::Clock => "Clock",
             Self::Opens(kind) => ["Pictures", "Sounds", "Texts", "Web pages"][kind],
+            Self::Foreign => "Other systems",
             Self::Key(key) => ["Notices", "What was copied", "The taskbar", "Lock", "Read it all", "To a question", "Reader waits"][key],
             Self::Do(Task::Store) => "WolfStore",
             Self::Do(Task::Packages) => "Installed",
@@ -425,6 +428,7 @@ impl Row {
             Self::Zone => "How far the clock here is from UTC.",
             Self::Clock => "How the bar's clock counts the hours.",
             Self::Opens(_) => "What opens these files. A right click on one offers the others.",
+            Self::Foreign => "Programs for Linux, Windows and macOS, from their next start.",
             Self::Key(_) => "Enter, then the letter that does it with Left GUI. Another's letter is exchanged.",
             Self::Do(Task::Store) => "Gets, updates and removes programs from publishers you trust.",
             Self::Do(Task::Packages) => "Lists what was installed; pkg remove NAME takes it away.",
@@ -469,7 +473,7 @@ pub enum NetNow {
     Connected,
 }
 
-const ROWS: [Row; 100] = [
+const ROWS: [Row; 101] = [
     Row::Layout, Row::Speed, Row::Other, Row::Pointer, Row::Ink, Row::Left, Row::Paper, Row::Pair,
     Row::Key(0), Row::Key(1), Row::Key(2), Row::Key(3), Row::Key(4), Row::Key(5), Row::Key(6),
     Row::Scale, Row::Screen, Row::Turn(0), Row::Bright, Row::Second, Row::SecondScale, Row::Turn(1), Row::Place, Row::Primary, Row::Apart, Row::About(About::Rate),
@@ -477,7 +481,7 @@ const ROWS: [Row; 100] = [
     Row::Network, Row::App(0), Row::App(1), Row::App(2), Row::App(3), Row::Rules, Row::About(About::Wifi), Row::Radio,
     Row::Colours, Row::Accent, Row::Wall, Row::Effects, Row::Motion, Row::Letters, Row::Type, Row::Shade, Row::Edges, Row::Quiet, Row::Keep,
     Row::Contrast, Row::Filter, Row::Magnifier, Row::Look, Row::Reader, Row::Voice, Row::Rate, Row::Loud, Row::Alert, Row::Sticky, Row::Slow, Row::Bounce, Row::Keys, Row::Board,
-    Row::Opens(0), Row::Opens(1), Row::Opens(2), Row::Opens(3), Row::Do(Task::Store), Row::Do(Task::Packages),
+    Row::Opens(0), Row::Opens(1), Row::Opens(2), Row::Opens(3), Row::Foreign, Row::Do(Task::Store), Row::Do(Task::Packages),
     Row::About(About::Place), Row::About(About::Room), Row::About(About::Disk), Row::About(About::Part(0)), Row::About(About::Part(1)), Row::Plugged, Row::Vault(Guard::Files),
     Row::Do(Task::People), Row::Do(Task::SignOut),
     Row::Vault(Guard::Passphrase), Row::Vault(Guard::Recovery), Row::Vault(Guard::Chip), Row::Vault(Guard::Locks),
@@ -490,7 +494,7 @@ const ROWS: [Row; 100] = [
 /// What settings are about, in the order of `ROWS`, with how many there are.
 pub const KINDS: [(&str, Icon, usize); 15] = [
     ("Input devices", Icon::Keyboard, 8), ("Shortcuts", Icon::Terminal, 7), ("Display", Icon::Screen, 11), ("Sound", Icon::Sound, 4), ("Network", Icon::Network, 8), ("Personalisation", Icon::Colours, 11),
-    ("Accessibility", Icon::Search, 14), ("Applications", Icon::Program, 6), ("Storage", Icon::Archive, 7), ("Users", Icon::Person, 2), ("Security", Icon::Shield, 4), ("Power", Icon::Power, 4), ("Date and region", Icon::Bell, 4), ("Recovery", Icon::Restart, 5), ("System", Icon::Monitor, 5),
+    ("Accessibility", Icon::Search, 14), ("Applications", Icon::Program, 7), ("Storage", Icon::Archive, 7), ("Users", Icon::Person, 2), ("Security", Icon::Shield, 4), ("Power", Icon::Power, 4), ("Date and region", Icon::Bell, 4), ("Recovery", Icon::Restart, 5), ("System", Icon::Monitor, 5),
 ];
 
 /// The first setting of a kind, and the one after its last.
@@ -876,6 +880,7 @@ impl Settings {
             Row::Left => Change::Habits(Habits { left: !habits.left, ..habits }),
             Row::Paper => Change::Habits(Habits { paper: !habits.paper, ..habits }),
             Row::Pair => Change::Habits(Habits { pair: habits.pair(step as i8), ..habits }),
+            Row::Foreign => Change::Habits(Habits { apart: !habits.apart, ..habits }),
             Row::Shade => Change::Habits(Habits { shade: habits.shade.step(step as i8), ..habits }),
             Row::Clock => Change::Habits(Habits { half: !habits.half, ..habits }),
             // By quarters of an hour, from one end to the other.
@@ -1214,7 +1219,7 @@ impl Settings {
             Row::About(About::System | About::Before) => Icon::Wolf,
             Row::Quiet | Row::Alert => Icon::Bell,
             Row::Letters | Row::Type | Row::Shade | Row::Edges => Icon::Text,
-            Row::Colours | Row::Accent | Row::Effects | Row::Contrast | Row::Filter | Row::Ink => Icon::Colours,
+            Row::Colours | Row::Accent | Row::Foreign | Row::Effects | Row::Contrast | Row::Filter | Row::Ink => Icon::Colours,
             Row::Network | Row::App(_) | Row::Rules | Row::Radio | Row::About(About::Wifi) => Icon::Network,
             Row::Plugged => Icon::Monitor,
             Row::Vault(_) => Icon::Shield,
@@ -1351,6 +1356,7 @@ impl Settings {
             }
             Row::Left => out(if setup.habits.left { b"Right" } else { b"Left" }),
             Row::Paper => out(if setup.habits.paper { b"Moves the page" } else { b"Moves the bar" }),
+            Row::Foreign => out(if setup.habits.apart { b"Their own" } else { b"Like WolfOS" }),
             Row::Shade => out(setup.habits.shade.name().as_bytes()),
             Row::Plugged => out(b"WolfMonitor shows them"),
             Row::Pair => {
@@ -1954,11 +1960,11 @@ mod audio_tests {
     #[test]
     fn a_time_zone_is_kept_and_the_longest_file_fits() {
         let app = |name| Opener::new(name, true).unwrap();
-        let habits = Habits { left: true, paper: true, pair: 900, half: true, shade: Shade::Green, opens: [app("a-program-of-24-letters1"), app("a-program-of-24-letters2"), app("a-program-of-24-letters3"), app("a-program-of-24-letters4")], keys: *b"abcdefg" };
+        let habits = Habits { left: true, paper: true, pair: 900, half: true, apart: true, shade: Shade::Green, opens: [app("a-program-of-24-letters1"), app("a-program-of-24-letters2"), app("a-program-of-24-letters3"), app("a-program-of-24-letters4")], keys: *b"abcdefg" };
         let all = Setup { habits, words: Language::English, scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, apart: true, keep: true, quiet: true, letters: 200, typed: 250, device: Some(Profile::Workstation), power: wolfos_model::power_policy::Profile::Performance, lid: wolfos_model::power_policy::Lid::Nothing, bright: 100, exposed: true, vault: Some(wolfos_model::vault::Record { cost: wolfos_model::argon2id::Cost { blocks: 65536, passes: 3 }, salt: [255; 16], public: [255; 32], chip: false, spare: true }), patient: true, off_bar: 31, known: true, ease: Ease { light: true, wall: Wall::Forest, accent: Accent::Berry, plain: true, contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 900, ink: wolfos_model::comfort::Ink::Yellow, filter: Filter::Green, alert: Alert::Flash, calm: true, edges: Edges::Bgr, board: Show::Auto.next(-1) } };
         let mut out = [0u8; FILE_BYTES];
         let n = store((KeyLayout::TurkishQ, KeyLayout::find(b"us-intl").unwrap()), 3, Controls::new(), all, -570, [Some(Some((7680, 4320))); 2], &mut out);
-        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntype=250\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\neffects=0\nknown=1\noffbar=031\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=900\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nletteredges=bgr\nalerts=flash\nscreenkeys=off\naccent=berry\nwallpaper=forest\nbuttons=left\nwheel=paper\nclock=12\ndoubleclick=900\nopen-picture=apps/a-program-of-24-letters1\nopen-sound=apps/a-program-of-24-letters2\nopen-text=apps/a-program-of-24-letters3\nopen-page=apps/a-program-of-24-letters4\nterminal=green\nguikeys=abcdefg\nbrightness=100\ndevice=workstation\nvault=030000010003ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\nautolock=0\nlanguage=en\npower=performance\nlid=nothing\nhibernation=unprotected\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
+        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntype=250\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\neffects=0\nknown=1\noffbar=031\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=900\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nletteredges=bgr\nalerts=flash\nscreenkeys=off\naccent=berry\nwallpaper=forest\nbuttons=left\nwheel=paper\nclock=12\nprograms=own\ndoubleclick=900\nopen-picture=apps/a-program-of-24-letters1\nopen-sound=apps/a-program-of-24-letters2\nopen-text=apps/a-program-of-24-letters3\nopen-page=apps/a-program-of-24-letters4\nterminal=green\nguikeys=abcdefg\nbrightness=100\ndevice=workstation\nvault=030000010003ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\nautolock=0\nlanguage=en\npower=performance\nlid=nothing\nhibernation=unprotected\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
         assert_eq!((load(&out[..n]).zone, load(&out[..n]).setup), (Some(-570), Some(all)));
         assert_eq!(load(b"zone=+3\nzone=+15:00\n").zone, None);
     }

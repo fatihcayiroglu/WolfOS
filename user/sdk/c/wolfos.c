@@ -734,16 +734,22 @@ int wolf_access_key(struct wolf_access *a, u32 usage, int down) {
     return ACCESS_MOVED;
 }
 
+/* The accents (ADR-0629), in the dark theme and in the light one. */
+static const u32 accents[6][2] = {
+    { 0xfff5a742, 0xff965200 }, { 0xff6fb4ff, 0xff1f5fb8 }, { 0xff57cf98, 0xff117048 },
+    { 0xffb59cff, 0xff6544c2 }, { 0xffff8aa8, 0xffb32a57 }, { 0xffa9b8cc, 0xff4a5a70 },
+};
+
 struct wolf_look wolf_look(const struct wolf_event *event) {
     struct wolf_look look = {
         THEME_DARK, 0, 100,
-        0xff1e2430, 0xff11151d, 0xff333d50, 0xff3f4f6e, 0xffd9904a, 0xfff0f0f0, 0xff93a0b8, 0xff11151d, LANGUAGE_ENGLISH,
+        0xff181f2c, 0xff10151f, 0xff242d3e, 0xff344056, 0xfff5a742, 0xffebf0f7, 0xffa9b5c8, 0xff121722, LANGUAGE_ENGLISH,
     };
     if (!event || event->kind != EV_LOOK) return look;
     if ((event->code & 3) == THEME_LIGHT) {
         look = (struct wolf_look){
             THEME_LIGHT, 0, 100,
-            0xffe9edf2, 0xffffffff, 0xffd3dae4, 0xffb9c6d8, 0xff1b4f8c, 0xff1d222a, 0xff4e5663, 0xffffffff, LANGUAGE_ENGLISH,
+            0xfff8fafc, 0xffeef2f7, 0xffe6ebf2, 0xffcfd9e6, 0xff965200, 0xff171f2c, 0xff4b576a, 0xffffffff, LANGUAGE_ENGLISH,
         };
     } else if ((event->code & 3) == THEME_STRONG) {
         look = (struct wolf_look){
@@ -751,6 +757,8 @@ struct wolf_look wolf_look(const struct wolf_event *event) {
             0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xffffff00, 0xffffffff, 0xffffffff, 0xff000000, LANGUAGE_ENGLISH,
         };
     }
+    if (look.theme != THEME_STRONG && (event->code >> 7 & 7) < 6)
+        look.accent = accents[event->code >> 7 & 7][look.theme == THEME_LIGHT];
     if ((event->code >> 3 & 15) == LANGUAGE_TURKISH) look.language = LANGUAGE_TURKISH;
     look.still = (event->code & 4) != 0;
     if (event->x > 0) look.text = event->x;

@@ -227,6 +227,8 @@ const TURKISH: &[(&str, &str)] = &[
     ("Shown: folders and", "Görünen: klasörler ve"), ("Show one kind only", "Tek türü göster"), ("Show the next kind", "Sonraki türü göster"),
     ("%. Escape stops.", "%. Escape durdurur."), ("Opens with", "Açan:"),
     ("Programs read it only", "Programlar yalnız siz"), ("when you let them.", "izin verince okur."),
+    ("Other systems", "Başka sistemler"), ("Like WolfOS", "WolfOS gibi"), ("Their own", "Kendi renkleri"),
+    ("Programs for Linux, Windows and macOS, from their next start.", "Linux, Windows ve macOS programları için, bir sonraki açılışlarında."),
     ("USB devices", "USB aygıtları"), ("WolfMonitor shows them", "WolfMonitor gösterir"),
     ("Opens WolfMonitor's page of devices, with what each is and what drives it.", "WolfMonitor'ün aygıt sayfasını açar: her birinin ne olduğu ve sürücüsü."),
     ("Microphone", "Mikrofon"), ("Only when allowed", "İzin verilince"), ("Wi-Fi", "Wi-Fi"), ("No driver yet", "Henüz sürücüsü yok"),

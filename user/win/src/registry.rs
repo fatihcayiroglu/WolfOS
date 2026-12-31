@@ -53,6 +53,16 @@ fn ours(all: &mut Registry) {
     }
     all.set(version, "CurrentMajorVersionNumber", DWORD, &major.to_le_bytes());
     all.set(version, "CurrentMinorVersionNumber", DWORD, &minor.to_le_bytes());
+    // How the desktop looks (ADR-0629), for programs that follow it by themselves.
+    let look = wolfos::Window::look();
+    let light = u32::from(look.apart || look.theme == wolfos::look::Theme::Light);
+    let accent = 0xff00_0000 | crate::gdi::colour(crate::gdi::dress().accent);
+    let windows = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows";
+    for (key, name, value) in [("CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme", light), ("CurrentVersion\\Themes\\Personalize", "SystemUsesLightTheme", light), ("DWM", "AccentColor", accent)] {
+        let key = alloc::format!("{windows}\\{key}");
+        all.create(&key);
+        all.set(&key, name, DWORD, &value.to_le_bytes());
+    }
     for (name, place) in crate::shell::FOLDERS {
         all.set(folders, name, TEXT, &text(place));
     }

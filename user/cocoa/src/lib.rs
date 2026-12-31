@@ -10,6 +10,7 @@ pub mod edit;
 pub mod keys;
 pub mod letters;
 pub mod lines;
+pub mod look;
 pub mod paint;
 pub mod path;
 pub mod picture;

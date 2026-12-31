@@ -66,7 +66,8 @@
 .equ SYS_CLIP_GET, 102     # (window, buffer, at << 32 | room) -> length, 0 at the end
                            # (window, 0, 0) -> 1 if there is a text
 .equ SYS_MEM_LIMIT, 103    # (0, 0, 0) -> pages this program may have mapped at once
-.equ SYS_WIN_MOST, 104     # (0, 0, 0) -> the largest a window can be now, width << 16 | height
+.equ SYS_WIN_MOST, 104     # (0, 0, 0) -> the largest a window can be now, width << 16 | height;
+                           # (1, 0, 0) -> what an EV_LOOK would say now, code << 16 | text
 .equ SYS_VOLUME_ROOM, 105  # (0 for all or 1 for what is free, 0, 0) -> KiB of the volume programs write on
 .equ SYS_REST, 106         # (ticks, known, 0) -> a number, once it is not `known` or the ticks are over
 .equ SYS_PART, 107         # (number << 32 | offset, buffer, length) -> length; (number << 32, 0, 0) -> the size

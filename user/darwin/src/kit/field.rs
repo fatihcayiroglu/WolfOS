@@ -7,7 +7,6 @@ use core::{
 };
 
 use wolfos_cocoa::{
-    paint::Colour,
     shape::{Point, Rect, Size},
 };
 
@@ -393,9 +392,9 @@ extern "C" fn draw(object: Id, name: Sel, _: Rect) {
         let shape = colour::round(r.within(0.5, 0.5), round);
         let face = if it.clear.get() && !it.bezeled.get() { None } else { Some(colour::colour(behind(object, name))) };
         if let Some(face) = face {
-            colour::fill(&shape, if good { face } else { Colour::of(look::WINDOW) });
+            colour::fill(&shape, if good { face } else { colour::ink(look::WINDOW) });
         }
-        colour::line(&shape, Colour::of(look::EDGE), 1.);
+        colour::line(&shape, colour::ink(look::EDGE), 1.);
         control::ring(object, r, round);
     } else if !it.clear.get() {
         colour::fill(&colour::rect(r), colour::colour(behind(object, name)));
@@ -408,13 +407,13 @@ extern "C" fn draw(object: Id, name: Sel, _: Rect) {
         if it.writer.edit.borrow().text().is_empty() && !it.hint.get().is_null() {
             let hint = it.hint.get();
             let units = if objc::is_kind(hint, objc::class("NSAttributedString")) { styled::units(hint) } else { text::units(hint) };
-            control::draw_units(&units, control::font_of(object, name), Colour::of(look::FAINT), Rect::new(area.at.x, from.y, area.size.width, line_high(object)), control(object).align.get(), 4);
+            control::draw_units(&units, control::font_of(object, name), colour::ink(look::FAINT), Rect::new(area.at.x, from.y, area.size.width, line_high(object)), control(object).align.get(), 4);
         }
         let ink = colour::colour(ink(object, name));
-        writing::draw_text(object, from, if good { ink } else { Colour::of(look::FAINT) });
+        writing::draw_text(object, from, if good { ink } else { colour::ink(look::FAINT) });
         context.restore();
     }
-    let ink = Colour::of(look::QUIET);
+    let ink = colour::ink(look::QUIET);
     let y = r.size.height / 2.;
     if is_search(object) {
         colour::line(&colour::oval(Rect::new(8., y - 5., 8., 8.)), ink, 1.4);
@@ -427,8 +426,8 @@ extern "C" fn draw(object: Id, name: Sel, _: Rect) {
     }
     if is_combo(object) {
         let x = r.size.width - 12.;
-        colour::fill(&colour::rect(Rect::new(r.size.width - 23., 4., 1., r.size.height - 8.)), Colour::of(look::GRID));
-        colour::line(&colour::lines(&[(x - 3.5, y - 1.5), (x, y + 2.), (x + 3.5, y - 1.5)]), Colour::of(if good { look::TEXT } else { look::FAINT }), 1.5);
+        colour::fill(&colour::rect(Rect::new(r.size.width - 23., 4., 1., r.size.height - 8.)), colour::ink(look::GRID));
+        colour::line(&colour::lines(&[(x - 3.5, y - 1.5), (x, y + 2.), (x + 3.5, y - 1.5)]), colour::ink(if good { look::TEXT } else { look::FAINT }), 1.5);
     }
 }
 

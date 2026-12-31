@@ -97,17 +97,17 @@ fn tell_title(window: Word, code: i32, n: usize) -> Long {
     tell(window, &mut AboutTitle { head: head(window, code), item: n as i32, button: 0, about: about.as_mut_ptr() })
 }
 fn draw_titles(window: Word, dc: Word, all: Place) {
-    gdi::fill_colour(dc, all, 0xffffff);
-    gdi::fill_colour(dc, Place { top: all.bottom - 1, ..all }, 0xe0e0e0);
+    gdi::fill_dressed(dc, all, 0xffffff);
+    gdi::fill_dressed(dc, Place { top: all.bottom - 1, ..all }, 0xe0e0e0);
     let Some((titles, font, images, pressed)) = with_titles(window, |t| {
         (t.order.iter().map(|&n| (t.all[n].clone(), title_place(t, n, all.bottom), n)).collect::<Vec<_>>(), t.font, t.images, t.pressed)
     }) else { return };
     use_font(dc, font);
     for (title, place, n) in titles {
         if pressed == Some(n) {
-            gdi::fill_colour(dc, place, 0xdcebf7);
+            gdi::fill_dressed(dc, place, 0xdcebf7);
         }
-        gdi::fill_colour(dc, Place { left: place.right - 1, bottom: place.bottom - 1, ..place }, 0xe0e0e0);
+        gdi::fill_dressed(dc, Place { left: place.right - 1, bottom: place.bottom - 1, ..place }, 0xe0e0e0);
         let mut inner = Place { left: place.left + 6, right: place.right - 6, ..place };
         if title.format & 0x800 != 0 && images != 0 {
             common::draw_from(images, title.image, dc, (inner.left, (all.bottom - 16) / 2), Look::Plain);
@@ -117,7 +117,7 @@ fn draw_titles(window: Word, dc: Word, all: Place) {
             let x = inner.right - 7;
             for k in 0..4 {
                 let y = all.bottom / 2 - 2 + if title.format & 0x400 != 0 { k } else { 3 - k };
-                gdi::fill_colour(dc, Place::new(x + 3 - k, y, x + 4 + k, y + 1), 0x606060);
+                gdi::fill_dressed(dc, Place::new(x + 3 - k, y, x + 4 + k, y + 1), 0x606060);
             }
             inner.right -= 12;
         }
@@ -667,7 +667,7 @@ fn draw(window: Word, dc: Word, all: Place) {
                 use_font(dc, font);
             }
         }
-        let (field, frame) = if selected { if keys { (0xcce8ff, 0x99d1ff) } else { (0xd9d9d9, 0xd9d9d9) } } else { (gdi::colour(back), 0) };
+        let (field, frame) = if selected { if keys { (gdi::dressed(0xcce8ff), gdi::dressed(0x99d1ff)) } else { (gdi::dressed(0xd9d9d9), gdi::dressed(0xd9d9d9)) } } else { (gdi::colour(back), 0) };
         let (boxed, picture, words) = parts(window, &s, n);
         if s.view == COLUMNS && s.top > whole.top {
             continue;
@@ -720,9 +720,9 @@ fn draw(window: Word, dc: Word, all: Place) {
             gdi::dotted_frame(dc, marked);
         }
         if ex & GRID != 0 && s.view == COLUMNS {
-            gdi::fill_colour(dc, Place { top: whole.bottom - 1, ..whole }, 0xe5e5e5);
+            gdi::fill_dressed(dc, Place { top: whole.bottom - 1, ..whole }, 0xe5e5e5);
             for column in &s.columns {
-                gdi::fill_colour(dc, Place::new(column.2 - s.left - 1, whole.top, column.2 - s.left, whole.bottom), 0xe5e5e5);
+                gdi::fill_dressed(dc, Place::new(column.2 - s.left - 1, whole.top, column.2 - s.left, whole.bottom), 0xe5e5e5);
             }
         }
     }
@@ -1289,7 +1289,7 @@ pub extern "win64" fn proc(window: Word, what: u32, w: Word, l: Long) -> Long {
                     font: 0,
                     images: [0; 3],
                     ex: 0,
-                    colours: [0xff_ffff, NO_COLOUR, 0],
+                    colours: [gdi::system(5), NO_COLOUR, gdi::system(8)],
                     spacing: (0, 0),
                     top: 0,
                     left: 0,

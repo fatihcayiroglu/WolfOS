@@ -71,7 +71,9 @@ def carry(window: Window, seen: tuple[int, int, int, int], line: int, by: int) -
     with window.changes("what is chosen", first):
         for _ in TYPED.split(" ")[0] + " ":
             window.press("shift", "right")
-    still("the word chosen", lambda: window.part((0, line - 8, window.wide, line + 8)), lambda _: True, 1)
+    # Qt's cursor blinks at its end, so only what has the colour of the choice counts.
+    ground = window.part(first)[0][:3].hex()
+    still("the word chosen", lambda: window.count((0, line - 8, window.wide, line + 8), ground), bool, 1)
     person = window.person
     with window.changes("what is dragged", seen):
         person.move(window.left + 17, window.top + line)
@@ -79,8 +81,8 @@ def carry(window: Window, seen: tuple[int, int, int, int], line: int, by: int) -
         person.move(window.left + by, window.top + line + 9)
     person.move(window.left + 200, window.top + line)
     # Only what the program has said it takes is dropped: until it has, letting go
-    # ends the drag.
-    still("the place to drop it", lambda: window.part((0, line - 8, window.wide, line + 24)), lambda _: True, 1)
+    # ends the drag. Nothing on the screen tells.
+    time.sleep(1)
     # Where it came from is free once it was moved.
     with window.changes("what was dropped", first):
         person.send(("btn", {"button": "left", "down": False}))
@@ -109,6 +111,9 @@ def edit(desktop, start: str, name: str) -> None:
         # GTK offers names for a moment, and Enter then only puts them away.
         still("the files again", lambda: dialog.part(rows), lambda _: True)
         dialog.press("ret")
+        # On a slow machine they can come after that moment, and take this one too.
+        saved = f"path=data/linux/note bytes={len(TEXT)}\r\n".encode()
+        until("the file saved, or the names put away", lambda: saved in desktop.output[at:] or dialog.part(rows) != offered)
         desktop.wait(f"WOLFOS_APP_SAVED pid={editor} path=data/linux/note bytes={len(TEXT)}\r\n", at)
         window.in_front()
         window.press("ctrl", "q")
@@ -163,6 +168,8 @@ def work(iso: Path, files: Path, cpus: int, kind: str, tasks: dict, kept: tuple[
             disk.truncate(size)
         volume = Volume(image, Path(tmp))
         volume.format()
+        # Their own colours (ADR-0629): scripts/qemu_desktop_look_smoke.py has the others.
+        volume.put("settings.conf", b"programs=own\n")
         for folder in ("data", "data/linux"):
             volume.mkdir(folder)
         for path in sorted(files.rglob("*")):

@@ -66,7 +66,7 @@ const TILE: u32 = 256;
 /// Three 8K screens: a small file can claim many more, and they would all be
 /// read for each size.
 const MOST_PIXELS: u64 = 100_000_000;
-const BACKGROUND: u32 = 0xff11_151d;
+const BACKGROUND: u32 = 0xff10_151f;
 /// What is around a picture is dark in every look; the bar is as the desktop.
 const TEXT: u32 = 0xfff0_f0f0;
 /// A letter's width and height.

@@ -103,6 +103,7 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 88 | SYNC | ticks 0 to 1000 | 0 once every file saved before is on the disk; -EAGAIN if it takes longer, -EIO if the disk failed, -ENODEV if files are only in memory (ADR-0482). CLOSE alone promises only that a reader finds the old file or the new one |
 | 30 | WIN_CREATE | width << 16 \| height, title, length | a window handle; 64x48 to 1024x768 (ADR-0443), titles of 1 to 32 UTF-8 bytes |
 | 31 | WIN_DRAW | handle, list, length | commands drawn; a WolfGFX list of at most 4096 bytes |
+| 104 | WIN_MOST | 0, 0, 0 or 1, 0, 0 | the largest a window can be now, `width << 16 \| height`; with 1 what an EV_LOOK would say now, `code << 16 \| text` (ADR-0629) |
 | 32 | WIN_EVENT | handle, record, timeout | 1 with a 16-byte record written, 0 if none came; timeout 0 (poll) to 1000 ticks |
 | 33 | WIN_DESTROY | handle | 0 |
 | 83 | NET_DATAGRAM | host, length 1 to 253, port | a handle for datagrams with that host; NET_SEND and NET_RECEIVE move one whole datagram of up to 1232 bytes, and the buffer to receive one holds that many (ADR-0463) |

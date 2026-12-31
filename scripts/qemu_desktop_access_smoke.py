@@ -38,7 +38,7 @@ MONITOR, SETTINGS, FILES, EDITOR, PROGRAM = 3, 4, 7, 8, 9
 CALC = (232, 346)
 CALC_KEYS = "C()/789*456-123+0.%="
 CALC_TOP, CALC_GAP = 92, 6
-EQUALS = b"\xd9\x90\x4a"
+EQUALS = b"\xf5\xa7\x42"
 BAR = look.TASKBAR_H
 # The screen reader's line: two rows of letters twice as large as others.
 CELL = look.TIGHT

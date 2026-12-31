@@ -109,6 +109,8 @@ pub struct Habits {
     /// A small letter each, or 0 for none.
     pub keys: [u8; KEYS.len()],
     pub shade: Shade,
+    /// Programs of other systems keep the colours of those.
+    pub apart: bool,
 }
 
 impl Default for Habits {
@@ -118,7 +120,7 @@ impl Default for Habits {
 }
 
 impl Habits {
-    pub const PLAIN: Self = Self { left: false, paper: false, pair: PAIRS[0], half: false, opens: [Opener::OWN; OPENS.len()], keys: KEYS, shade: Shade::Own };
+    pub const PLAIN: Self = Self { left: false, paper: false, pair: PAIRS[0], half: false, opens: [Opener::OWN; OPENS.len()], keys: KEYS, shade: Shade::Own, apart: false };
 
     /// What opens the file `name`, if that was chosen.
     pub fn opener(&self, name: &str) -> Option<Opener> {
@@ -163,7 +165,7 @@ impl Habits {
     }
 
     pub fn store(&self, out: &mut impl FnMut(&[u8])) {
-        for (on, line) in [(self.left, &b"buttons=left\n"[..]), (self.paper, b"wheel=paper\n"), (self.half, b"clock=12\n")] {
+        for (on, line) in [(self.left, &b"buttons=left\n"[..]), (self.paper, b"wheel=paper\n"), (self.half, b"clock=12\n"), (self.apart, b"programs=own\n")] {
             if on {
                 out(line);
             }
@@ -196,6 +198,7 @@ impl Habits {
             (b"buttons", b"left") => self.left = true,
             (b"wheel", b"paper") => self.paper = true,
             (b"clock", b"12") => self.half = true,
+            (b"programs", b"own") => self.apart = true,
             (b"doubleclick", _) => self.pair = PAIRS.into_iter().find(|&own| value == [b'0' + (own / 100) as u8, b'0', b'0'])?,
             (b"terminal", _) => self.shade = Shade::ALL.into_iter().find(|own| own.word().as_bytes() == value)?,
             (b"guikeys", _) => {
@@ -236,9 +239,9 @@ mod tests {
         let mut all = Habits { left: true, paper: true, pair: 900, half: true, ..Habits::PLAIN };
         all.opens = [Opener::new("draw", true), Opener::new("media", false), Opener::new(EDITOR, false), Opener::new(FILES, false)].map(Option::unwrap);
         all.keys = *b"\0abcdef";
-        all.shade = Shade::Amber;
+        (all.shade, all.apart) = (Shade::Amber, true);
         let kept = text(&all);
-        assert_eq!(kept, "buttons=left\nwheel=paper\nclock=12\ndoubleclick=900\nopen-picture=apps/draw\nopen-sound=media\nopen-text=WolfEditor\nopen-page=WolfFiles\nterminal=amber\nguikeys=-abcdef\n");
+        assert_eq!(kept, "buttons=left\nwheel=paper\nclock=12\nprograms=own\ndoubleclick=900\nopen-picture=apps/draw\nopen-sound=media\nopen-text=WolfEditor\nopen-page=WolfFiles\nterminal=amber\nguikeys=-abcdef\n");
         let mut read = Habits::PLAIN;
         for line in kept.lines() {
             let (name, value) = line.split_once('=').unwrap();

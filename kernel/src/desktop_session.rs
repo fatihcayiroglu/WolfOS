@@ -575,6 +575,9 @@ impl win_calls::Windows for DeskWindows<'_, '_> {
     fn most(&self) -> (u32, u32) {
         self.0.program_most()
     }
+    fn look(&self) -> (u16, u16) {
+        self.0.look()
+    }
     fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; win_calls::EVENT_BYTES]>, win_calls::Refused> {
         Ok(self.0.program_event(pid, handle).map_err(refused)?.map(|event| event.bytes))
     }

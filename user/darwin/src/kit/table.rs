@@ -7,7 +7,6 @@ use core::{
 };
 
 use wolfos_cocoa::{
-    paint::Colour,
     shape::{Point, Rect, Size},
 };
 
@@ -1071,7 +1070,7 @@ extern "C" fn draw_all(object: Id, name: Sel, r: Rect) {
             }
             let next = if n < count { top_of(object, n + 1) } else { top + high };
             if n % 2 == 1 {
-                colour::fill(&colour::rect(Rect::new(r.at.x, top, r.size.width, next - top)), Colour::of(look::STRIPE));
+                colour::fill(&colour::rect(Rect::new(r.at.x, top, r.size.width, next - top)), colour::ink(look::STRIPE));
             }
             n += 1;
         }
@@ -1084,7 +1083,7 @@ extern "C" fn draw_all(object: Id, name: Sel, r: Rect) {
             let row = row_rect(object, name, n as isize);
             let is = own.chosen.borrow().contains(&n);
             if is {
-                colour::fill(&colour::rect(row), Colour::of(if strong { look::ACCENT } else { 0xd3d7de }));
+                colour::fill(&colour::rect(row), colour::ink(if strong { look::ACCENT } else { look::RESTING }));
             }
             for (at, column) in all_columns(object).into_iter().enumerate() {
                 let r = cell_rect(object, name, at as isize, n as isize);
@@ -1093,12 +1092,12 @@ extern "C" fn draw_all(object: Id, name: Sel, r: Rect) {
                 }
                 let one = ready(object, column, n);
                 if !one.is_null() {
-                    control::draw_in(one, r, (is && strong).then_some(Colour::of(0xffffff)));
+                    control::draw_in(one, r, (is && strong).then_some(colour::ink(look::ON)));
                 }
             }
         }
     }
-    let line = Colour::of(look::GRID);
+    let line = colour::ink(look::GRID);
     if own.grid.get() & 1 != 0 {
         for (x, wide) in places {
             if wide > 0. {
@@ -1133,8 +1132,8 @@ extern "C" fn head_column(object: Id, _: Sel, at: Point) -> isize {
 }
 extern "C" fn head_draw(object: Id, _: Sel, _: Rect) {
     let r = view::area(object);
-    colour::fill(&colour::rect(r), Colour::of(0xf5f6f9));
-    colour::fill(&colour::rect(Rect::new(0., r.size.height - 1., r.size.width, 1.)), Colour::of(look::EDGE));
+    colour::fill(&colour::rect(r), colour::ink(look::BAR));
+    colour::fill(&colour::rect(Rect::new(0., r.size.height - 1., r.size.width, 1.)), colour::ink(look::EDGE));
     let of = kept::<Head>(object).of.get();
     if of.is_null() {
         return;
@@ -1145,16 +1144,16 @@ extern "C" fn head_draw(object: Id, _: Sel, _: Rect) {
             continue;
         }
         if kept::<Head>(object).down.get() == Some(n) {
-            colour::fill(&colour::rect(Rect::new(x, 0., wide, r.size.height - 1.)), Colour::of(0xe3e6ec));
+            colour::fill(&colour::rect(Rect::new(x, 0., wide, r.size.height - 1.)), colour::ink(look::BAR_DOWN));
         }
-        control::draw_text(&text::shown(column_title(column, core::ptr::null())), control::font(11., false), Colour::of(look::TEXT), Rect::new(x + 5., 0., wide - 10., r.size.height - 1.), Align::Left);
-        colour::fill(&colour::rect(Rect::new(x + wide - 1., 5., 1., r.size.height - 11.)), Colour::of(look::EDGE));
+        control::draw_text(&text::shown(column_title(column, core::ptr::null())), control::font(11., false), colour::ink(look::TEXT), Rect::new(x + 5., 0., wide - 10., r.size.height - 1.), Align::Left);
+        colour::fill(&colour::rect(Rect::new(x + wide - 1., 5., 1., r.size.height - 11.)), colour::ink(look::EDGE));
         if let Some((key, up)) = &sorted
             && !kept::<Column>(column).sort.get().is_null()
             && found::alike(send!(kept::<Column>(column).sort.get(), "key"), *key)
         {
             let (x, y, to) = (x + wide - 12., r.size.height / 2., if *up { -1.5 } else { 1.5 });
-            colour::line(&colour::lines(&[(x - 3., y - to), (x, y + to), (x + 3., y - to)]), Colour::of(look::QUIET), 1.3);
+            colour::line(&colour::lines(&[(x - 3., y - to), (x, y + to), (x + 3., y - to)]), colour::ink(look::QUIET), 1.3);
         }
     }
 }
@@ -1254,7 +1253,7 @@ extern "C" fn row_draw_chosen(object: Id, name: Sel, r: Rect) {
     let table = table_of(object);
     // `NSTableViewSelectionHighlightStyleNone` shows nothing.
     if table.is_null() || it(table).style.get() != -1 {
-        colour::fill(&colour::rect(r), Colour::of(if row_strong(object, name) { look::CHOSEN } else { 0xdcdfe5 }));
+        colour::fill(&colour::rect(r), colour::ink(if row_strong(object, name) { look::CHOSEN } else { look::RESTING }));
     }
 }
 extern "C" fn row_draw_no(_: Id, _: Sel, _: Rect) {}

@@ -45,8 +45,8 @@ YELLOW = bytes((0xff, 0xe6, 0x00))
 #: WolfTerminal's text on a screen of 1280x800.
 TERMINAL_WIDTH = look.inside(look.terminal_grid(1280, 800))[0]
 #: `user/sdk/rust/look.rs`: the light theme's keys and written ground.
-LIGHT_KEYS = bytes((0xd3, 0xda, 0xe4))
-LIGHT_GROUND = bytes((0xff, 0xff, 0xff))
+LIGHT_KEYS = bytes((0xe6, 0xeb, 0xf2))
+LIGHT_GROUND = bytes((0xee, 0xf2, 0xf7))
 START = "layout=us\nwindows=kept\n"
 #: What is chosen before the machine is started again.
 KEPT = ("motion=0", "slowkeys=300", "bouncekeys=600", "pointercolour=yellow", "colourfilter=red", "letteredges=bgr", "alerts=both", "voice=tr")

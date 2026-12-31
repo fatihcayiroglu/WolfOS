@@ -58,6 +58,12 @@ impl Zone {
         }
     }
 
+    /// Whether windows in both parts leave each other alone.
+    pub fn beside(self, other: Self) -> bool {
+        let ((x, y, w, h), (ox, oy, ow, oh)) = (self.of((0, 0, 2, 2)), other.of((0, 0, 2, 2)));
+        x + w as i32 <= ox || ox + ow as i32 <= x || y + h as i32 <= oy || oy + oh as i32 <= y
+    }
+
     /// Where a window goes that is let go with the pointer at (`x`, `y`) of a
     /// screen: at its left and right edges to that half, near their ends to the
     /// quarter, and at the upper edge to all of it. The lower edge has the
@@ -117,6 +123,16 @@ pub const fn next(now: Option<Zone>, way: Way) -> Next {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_are_beside_each_other_or_not() {
+        use Zone::*;
+        for zone in Zone::ALL {
+            assert!(!zone.beside(zone) && !zone.beside(Whole) && !Whole.beside(zone));
+        }
+        assert!(Left.beside(Right) && Left.beside(BottomRight) && TopLeft.beside(BottomLeft) && TopLeft.beside(BottomRight));
+        assert!(!Left.beside(TopLeft) && !BottomRight.beside(Right));
+    }
 
     #[test]
     fn the_parts_make_up_the_whole() {

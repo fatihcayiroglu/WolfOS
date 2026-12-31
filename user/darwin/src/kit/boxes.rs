@@ -254,7 +254,7 @@ extern "C" fn draw(object: Id, name: Sel, _: Rect) {
     }
     if is_line(object) {
         let middle = if r.size.width >= r.size.height { Rect::new(0., libm::floor(r.size.height / 2.), r.size.width, 1.) } else { Rect::new(libm::floor(r.size.width / 2.), 0., 1., r.size.height) };
-        return colour::fill(&colour::rect(middle), Colour::of(look::EDGE));
+        return colour::fill(&colour::rect(middle), colour::ink(look::EDGE));
     }
     let high = title_high(object);
     let area = Rect::new(0., 0., r.size.width, r.size.height - high);
@@ -265,7 +265,7 @@ extern "C" fn draw(object: Id, name: Sel, _: Rect) {
             colour::fill(&shape, colour::colour(it.face.get()));
         }
         if it.border.get() != 0 && it.wide.get() > 0. {
-            let line = if it.line.get().is_null() { Colour::of(look::EDGE) } else { colour::colour(it.line.get()) };
+            let line = if it.line.get().is_null() { colour::ink(look::EDGE) } else { colour::colour(it.line.get()) };
             colour::line(&shape, line, it.wide.get());
         }
         return;
@@ -273,10 +273,10 @@ extern "C" fn draw(object: Id, name: Sel, _: Rect) {
     if it.border.get() != 0 {
         let shape = colour::round(area.within(0.5, 0.5), 5.);
         colour::fill(&shape, Colour::new(0., 0., 0., 0.03));
-        colour::line(&shape, Colour::of(look::GRID), 1.);
+        colour::line(&shape, colour::ink(look::GRID), 1.);
     }
     if high > 0. {
-        control::draw_text(&text::shown(it.title.get()), font(object, name), Colour::of(look::TEXT), Rect::new(6., r.size.height - high + 1., r.size.width - 12., high - 1.), Align::Left);
+        control::draw_text(&text::shown(it.title.get()), font(object, name), colour::ink(look::TEXT), Rect::new(6., r.size.height - high + 1., r.size.width - 12., high - 1.), Align::Left);
     }
 }
 
@@ -499,7 +499,7 @@ extern "C" fn tab_draw(object: Id, name: Sel, _: Rect) {
     let size = view::size(object);
     let body = colour::round(Rect::new(0.5, TABS / 2. + 0.5, size.width - 1., (size.height - TABS / 2. - 1.).max(0.)), 6.);
     colour::fill(&body, Colour::new(0., 0., 0., 0.025));
-    colour::line(&body, Colour::of(look::GRID), 1.);
+    colour::line(&body, colour::ink(look::GRID), 1.);
     let places = tab_places(object);
     let Some(all) = places.iter().map(|one| one.1).reduce(|a, b| a.both(&b)) else { return };
     control::plate(all, 5., false, true, false);
@@ -507,11 +507,11 @@ extern "C" fn tab_draw(object: Id, name: Sel, _: Rect) {
     for (n, (one, r)) in places.iter().enumerate() {
         let is = *one == now;
         if is {
-            colour::fill(&colour::round(r.within(1., 1.), 4.), Colour::of(look::ACCENT));
+            colour::fill(&colour::round(r.within(1., 1.), 4.), colour::ink(look::ACCENT));
         } else if n > 0 && places[n - 1].0 != now {
-            colour::fill(&colour::rect(Rect::new(r.at.x, r.at.y + 5., 1., r.size.height - 10.)), Colour::of(look::EDGE));
+            colour::fill(&colour::rect(Rect::new(r.at.x, r.at.y + 5., 1., r.size.height - 10.)), colour::ink(look::EDGE));
         }
-        control::draw_text(&text::shown(tab(*one).label.get()), font, Colour::of(if is { 0xffffff } else { look::TEXT }), r.within(4., 0.), Align::Middle);
+        control::draw_text(&text::shown(tab(*one).label.get()), font, colour::ink(if is { look::ON } else { look::TEXT }), r.within(4., 0.), Align::Middle);
     }
     control::ring(object, all.within(-1., -1.), 6.);
 }
@@ -723,7 +723,7 @@ extern "C" fn split_draw(object: Id, _: Sel, _: Rect) {
     for &one in all.iter().rev().skip(1) {
         let r = view(one).frame.get();
         let place = if down { Rect::new(r.right(), 0., wide, size.height) } else { Rect::new(0., r.top(), size.width, wide) };
-        colour::fill(&colour::rect(place), Colour::of(if wide > 1. { 0xe6e9ef } else { look::EDGE }));
+        colour::fill(&colour::rect(place), colour::ink(if wide > 1. { look::GRID } else { look::EDGE }));
     }
 }
 extern "C" fn split_pressed(object: Id, _: Sel, event: Id) {

@@ -499,7 +499,7 @@ pub fn draw_text(object: Id, from: Point, usual: Colour) {
     };
     let keys = window::has_keys(object);
     if !chosen.is_empty() && (keys || !is_field(object)) {
-        let behind = Colour::of(if keys { look::CHOSEN } else { 0xdcdfe5 });
+        let behind = colour::ink(if keys { look::CHOSEN } else { look::RESTING });
         for r in laid.areas(Range { at: chosen.start, count: chosen.len() }) {
             colour::fill(&colour::rect(r.moved(from.x, from.y)), behind);
         }
@@ -1314,7 +1314,7 @@ extern "C" fn range_box(object: Id, _: Sel, range: Range, container: Id) -> Rect
 extern "C" fn draw_letters(object: Id, _: Sel, _: Range, at: Point) {
     let (laid, pad) = laid_in(object, first_container(object));
     if let Some((context, flipped)) = draw::current() {
-        laid.draw(context, Point { x: at.x + pad, y: at.y }, flipped, Colour::of(0));
+        laid.draw(context, Point { x: at.x + pad, y: at.y }, flipped, colour::ink(0));
     }
 }
 extern "C" fn draw_no(_: Id, _: Sel, _: Range, _: Point) {}

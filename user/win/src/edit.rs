@@ -542,7 +542,7 @@ fn paint(window: Word, given: Word) {
         gdi::select_object(dc, font);
     }
     if style & ws::DISABLED != 0 {
-        gdi::set_text_colour(dc, gdi::SYSTEM[17]);
+        gdi::set_text_colour(dc, gdi::system(17));
     }
     let show = focused() == window || style & NOHIDE != 0;
     gdi::save_dc(dc);
@@ -567,7 +567,7 @@ fn paint(window: Word, given: Word) {
             let (x1, x2) = (x0 + wide(from), x0 + wide(to));
             let old = on.then(|| {
                 gdi::fill(dc, Place::new(x1, y, x2, y + line_height), gdi::system_brush(13));
-                gdi::set_text_colour(dc, gdi::SYSTEM[14])
+                gdi::set_text_colour(dc, gdi::system(14))
             });
             if secret {
                 gdi::write_text(dc, x1, y, &vec![hidden; to - from]);

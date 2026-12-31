@@ -7,6 +7,7 @@ use crate::{files, linux::Linux};
 use wolfos_linuxabi::{
     PAGE,
     proc::{Facts, Processor, Told},
+    theme::Look,
 };
 
 /// The letters in some registers.
@@ -32,6 +33,17 @@ fn processor() -> Processor {
     }
 }
 
+/// How the desktop looks now.
+fn look() -> Look {
+    let told = wolfos::Window::look();
+    let colours = told.colours();
+    let light = wolfos::look::Look { theme: wolfos::look::Theme::Light, ..told }.colours();
+    Look {
+        ground: colours.ground, field: colours.field, button: colours.button, other: colours.other, accent: colours.accent, on_accent: colours.on_accent,
+        text: colours.text, dim: colours.dim, light_accent: light.accent, dark: told.theme != wolfos::look::Theme::Light, strong: told.theme == wolfos::look::Theme::Strong, still: told.still, size: told.text,
+    }
+}
+
 impl Linux {
     pub fn told(&self, what: Told) -> Vec<u8> {
         let regions: Vec<_> = self.space.each().collect();
@@ -47,6 +59,7 @@ impl Linux {
             most: wolfos::most_memory() / PAGE,
             used: self.space.present().iter().map(|(_, count)| count).sum(),
             regions: &regions,
+            look: look(),
         }
         .text(what)
     }

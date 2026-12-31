@@ -135,6 +135,8 @@ pub struct Image {
     pub name: Option<String>,
     pub places: Vec<String>,
     pub fixes: Fixes,
+    /// The macOS it was made for, as `major << 16 | minor << 8`; 0 if it does not say.
+    pub made_for: u32,
 }
 
 /// The part of a file that is for x86-64 processors.
@@ -193,7 +195,7 @@ fn parse_one(file: &[u8], kinds: &[u32]) -> Result<Image, Wrong> {
     if count > COMMANDS {
         return Err(Wrong::Damaged);
     }
-    let mut image = Image { offset, length, segments: Vec::new(), begins: Vec::new(), base: 0, end: 0, entry: 0, starts_itself: false, sections: Vec::new(), libraries: Vec::new(), name: None, places: Vec::new(), fixes: Fixes::default() };
+    let mut image = Image { offset, length, segments: Vec::new(), begins: Vec::new(), base: 0, end: 0, entry: 0, starts_itself: false, sections: Vec::new(), libraries: Vec::new(), name: None, places: Vec::new(), fixes: Fixes::default(), made_for: 0 };
     let (mut at, mut entry) = (32, None);
     for _ in 0..count {
         let (command, size) = (word(at)?, word(at + 4)? as usize);
@@ -279,6 +281,9 @@ fn command_in(image: &mut Image, command: u32, body: &[u8], length: usize, entry
             (image.fixes.rebase, image.fixes.bind, image.fixes.shared) = (part(8)?, part(16)?, part(24)?);
             (image.fixes.lazy, image.fixes.names) = (part(32)?, part(40)?);
         }
+        // What it was made with: the older way, and the one that says for which system.
+        0x24 => image.made_for = word32(body, 12)?,
+        0x32 if word32(body, 8)? == 1 => image.made_for = word32(body, 16)?,
         0x8000_0033 => image.fixes.names = part(8)?,
         0x8000_0034 => image.fixes.chains = part(8)?,
         _ => {}

@@ -314,6 +314,8 @@ def run(iso: Path, programs: Path, cpus: int, short: bool) -> str:
             disk.truncate(32 << 20)
         volume = Volume(image, Path(tmp))
         volume.format()
+        # Their own colours (ADR-0629): scripts/qemu_desktop_look_smoke.py has the others.
+        volume.put("settings.conf", b"programs=own\n")
         volume.mkdir("apps")
         volume.put("apps/win.elf", stranger())
         volume.mkdir("data")

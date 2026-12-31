@@ -130,7 +130,7 @@ pub extern "win64" fn number_format_w(_language: u32, _flags: u32, value: *const
 /// `GrayString`: as a button says that it cannot be used.
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn grey_text_w(dc: Word, _brush: Word, call: Word, data: Word, count: i32, x: i32, y: i32, _width: i32, _height: i32) -> u32 {
-    let grey = gdi::set_text_colour(dc, gdi::SYSTEM[17]);
+    let grey = gdi::set_text_colour(dc, gdi::system(17));
     let done = if call == 0 {
         let units = if count == 0 { text::units(data as *const u16) } else { gdi::units_of(data as *const u16, count) };
         gdi::write_text(dc, x, y, &units).into()

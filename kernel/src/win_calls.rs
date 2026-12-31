@@ -56,6 +56,8 @@ pub const SYS_WIN_TITLE: u64 = 93;
 pub const SYS_WIN_SIZE: u64 = 94;
 /// `WIN_MOST(0, 0, 0)`: the largest a window can be now, `width << 16 | height`
 /// (ADR-0563): as the screen and the memory for windows have room.
+/// if the first number is 0, and with 1 what an `EV_LOOK` would say now,
+/// `code << 16 | text`, for who has to know before there is a window (ADR-0629).
 pub const SYS_WIN_MOST: u64 = 104;
 
 /// Whether `number` is one of these calls.
@@ -121,6 +123,8 @@ pub trait Windows {
     fn size(&mut self, pid: u64, handle: u64, width: u32, height: u32) -> Result<(), Refused>;
     /// The largest a window can be.
     fn most(&self) -> (u32, u32);
+    /// How the desktop looks, as `Event::look` has it.
+    fn look(&self) -> (u16, u16);
     /// The next waiting event, if any.
     fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; EVENT_BYTES]>, Refused>;
     fn destroy(&mut self, pid: u64, handle: u64) -> Result<(), Refused>;
@@ -169,6 +173,10 @@ pub fn call(
         SYS_WIN_MOST if args == [0; 3] => {
             let (width, height) = windows.most();
             Ok(u64::from(width) << 16 | u64::from(height))
+        }
+        SYS_WIN_MOST if args == [1, 0, 0] => {
+            let (code, text) = windows.look();
+            Ok(u64::from(code) << 16 | u64::from(text))
         }
         SYS_WIN_EVENT => return event(pid, args, since, now, memory, windows),
         SYS_WIN_DESTROY if args[1] == 0 && args[2] == 0 => windows.destroy(pid, args[0]).map(|()| 0),
@@ -445,6 +453,9 @@ mod tests {
             self.drawn.push(vec![width as u8, height as u8]);
             Ok(())
         }
+        fn look(&self) -> (u16, u16) {
+            (1 | 4, 150)
+        }
         fn most(&self) -> (u32, u32) {
             (1920, 1080)
         }
@@ -693,6 +704,7 @@ mod tests {
             assert_eq!(now(5, SYS_WIN_SIZE, args), EINVAL);
         }
         assert_eq!((now(5, SYS_WIN_MOST, [0; 3]), now(5, SYS_WIN_MOST, [handle, 0, 0])), (1920 << 16 | 1080, EINVAL));
+        assert_eq!((now(5, SYS_WIN_MOST, [1, 0, 0]), now(5, SYS_WIN_MOST, [2, 0, 0])), (5 << 16 | 150, EINVAL));
         assert!(is_window_call(SYS_WIN_MOST) && !is_window_call(SYS_WIN_MOST - 1) && !is_window_call(SYS_WIN_MOST + 1));
         assert_eq!(now(6, SYS_WIN_TITLE, [handle, 0x1000, 4]), EBADF);
         assert_eq!(now(6, SYS_WIN_SIZE, [handle, 100 << 16 | 70, 0]), EBADF);
