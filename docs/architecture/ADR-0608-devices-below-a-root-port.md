@@ -61,4 +61,7 @@ device.
   their devices out. Devices below a switch, behind a PCI bridge, or sharing a bus with
   another function are still out.
 - Two disks of one kind keep both out, where before one on bus 0 could be used.
-- The ACS controls stay on after shutdown; that only narrows what devices may do.
+- No port is written on a machine whose firmware tables already leave the unit unused.
+  A unit its own registers refuse later (ADR-0607) is found only after the write, so
+  there the controls are on with no device driven. They stay on after shutdown too;
+  either way they only narrow what devices may do.

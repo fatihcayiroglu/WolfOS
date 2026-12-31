@@ -274,6 +274,11 @@ pub(crate) fn record_endpoints(resolve: impl Fn(PciAddress) -> Option<Translated
 /// and the path audit then passes (ADR-0608). False only when an ECAM
 /// mapping could not be taken down, which must stop the boot.
 pub(crate) fn prove_paths(hhdm: u64, entries: &[&Entry], mcfg: Option<&McfgSummary>) -> bool {
+    // SAFETY: as in `record_unit`.
+    if unsafe { (*(&raw const FIRMWARE)).unit.is_err() } {
+        // No device is driven: no port is touched.
+        return true;
+    }
     for (index, (name, _)) in KINDS.into_iter().enumerate() {
         // SAFETY: as in `record_unit`.
         let recorded = unsafe { (*(&raw const FIRMWARE)).endpoints[index] };
