@@ -13,6 +13,7 @@ use wolfos_cocoa::{keys, shape::Point};
 use super::{
     Known,
     desk::{self, News},
+    drag,
     event::{self, event},
     window,
 };
@@ -64,8 +65,12 @@ pub const CLASSES: &[Own] = &[
         "clearContents" board_clear; "declareTypes:owner:" board_declare; "addTypes:owner:" board_promise; "name" board_name; "setData:forType:" board_set; "dataForType:" board_data;
         "setPropertyList:forType:" board_set; "propertyListForType:" board_value_of; "wolfGive:" board_give; "releaseGlobally" crate::block::nothing;
         "setString:forType:" board_set; "stringForType:" board_get; "writeObjects:" board_write; "types" board_types; "availableTypeFromArray:" board_which;
-        "changeCount" board_count; "canReadObjectForClasses:options:" board_can; "readObjectsForClasses:options:" board_read;
+        "changeCount" board_count; "canReadObjectForClasses:options:" board_can; "pasteboardItems" board_items; "canReadItemWithDataConformingToTypes:" board_has; "readObjectsForClasses:options:" board_read;
     }, class_does: does! { "generalPasteboard" board; "pasteboardWithName:" board_named; "pasteboardWithUniqueName" board_alone; } },
+    Own { name: "NSPasteboardItem", parent: "NSObject", keeps: keeping::<BoardItem>(), does: does! {
+        "types" item_kinds; "availableTypeFromArray:" item_which; "setString:forType:" item_set; "setData:forType:" item_set; "setPropertyList:forType:" item_set; "stringForType:" item_get; "dataForType:" item_data;
+        "propertyListForType:" item_list; "setDataProvider:forTypes:" item_promise; "writableTypesForPasteboard:" item_kinds_for; "pasteboardPropertyListForType:" item_value;
+    }, class_does: &[] },
 ];
 
 /// As programs have it: `NSApp`.
@@ -129,6 +134,10 @@ pub const TWICE: f64 = 0.5;
 pub fn pressed() -> usize {
     MOUSE.take().pressed
 }
+/// Its buttons are up, or another window has them: something is dragged.
+pub fn let_go() {
+    MOUSE.take().pressed = 0;
+}
 pub fn mouse() -> Point {
     MOUSE.take().at
 }
@@ -148,7 +157,7 @@ pub fn take_news() -> bool {
     objc::pooled(|| {
         for one in all {
             // The one before may have been what closed its window.
-            if !window::is_known(one.window()) {
+            if one.window().is_some_and(|window| !window::is_known(window)) {
                 continue;
             }
             take_one(one);
@@ -271,6 +280,16 @@ fn take_one(news: News) {
                 }
             }
         }
+        News::Over { window, at, files } => {
+            let at = place(window, at);
+            drag::over(window, at, files);
+        }
+        News::Away { .. } => drag::left(),
+        News::Given { window, at, files } => {
+            let at = place(window, at);
+            drag::given(window, at, files);
+        }
+        News::Ended { given } => drag::ended(given),
         News::Size { window, size } => window::sized(window, size),
         // What was typed before is still to be done.
         News::Close { window } => put(event::new(event::CLOSES, window, Point::default(), 0), false),
@@ -752,7 +771,8 @@ struct Board {
     owner: Held,
 }
 keeps!(Board);
-const PLAIN: &str = "public.utf8-plain-text";
+pub const PLAIN: &str = "public.utf8-plain-text";
+pub const DRAGGED: &str = "Apple CFPasteboard drag";
 const GENERAL: &str = "Apple CFPasteboard general";
 fn is_plain(kind: Id) -> bool {
     matches!(text::shown(kind).as_str(), PLAIN | "NSStringPboardType")
@@ -864,14 +884,18 @@ fn board_value(object: Id, kind: Id) -> Id {
     own.unwrap_or_else(|| if is_plain(kind) && it.has_others() { desk::paste().map_or(null_mut(), |text| text::make(&text)) } else { null_mut() })
 }
 extern "C" fn board_get(object: Id, _: Sel, kind: Id) -> Id {
-    let value = board_value(object, kind);
+    as_text(board_value(object, kind))
+}
+fn as_text(value: Id) -> Id {
     if !value.is_null() && objc::is_kind(value, objc::class("NSData")) {
-        return objc::autorelease(send!(send!(objc::class("NSString").cast(), "alloc"), "initWithData:encoding:", value, 4usize));
+        return text_of(value);
     }
     if value.is_null() || objc::is_kind(value, objc::class("NSString")) { value } else { null_mut() }
 }
 extern "C" fn board_data(object: Id, _: Sel, kind: Id) -> Id {
-    let value = board_value(object, kind);
+    as_data(board_value(object, kind))
+}
+fn as_data(value: Id) -> Id {
     if value.is_null() || objc::is_kind(value, objc::class("NSData")) {
         value
     } else if objc::is_kind(value, objc::class("NSString")) {
@@ -881,7 +905,9 @@ extern "C" fn board_data(object: Id, _: Sel, kind: Id) -> Id {
     }
 }
 extern "C" fn board_value_of(object: Id, _: Sel, kind: Id) -> Id {
-    let value = board_value(object, kind);
+    as_list(board_value(object, kind))
+}
+fn as_list(value: Id) -> Id {
     if !value.is_null() && objc::is_kind(value, objc::class("NSData")) {
         return send!(objc::class("NSPropertyListSerialization").cast(), "propertyListWithData:options:format:error:", value, 0usize, null_mut::<u8>(), null_mut::<u8>());
     }
@@ -892,9 +918,13 @@ extern "C" fn board_write(object: Id, name: Sel, all: Id) -> bool {
     for one in list::items(all) {
         if objc::is_kind(one, objc::class("NSString")) {
             done |= board_set(object, name, one, text::make(PLAIN));
+        } else if objc::is_kind(one, objc::class("NSURL")) {
+            done |= board_add_address(object, one);
         } else if send!(one, "respondsToSelector:", sel!("writableTypesForPasteboard:"); bool) {
             for kind in list::items(send!(one, "writableTypesForPasteboard:", object)) {
-                done |= board_set(object, name, send!(one, "pasteboardPropertyListForType:", kind), kind);
+                let value = send!(one, "pasteboardPropertyListForType:", kind);
+                let is_file = text::shown(kind) == drag::FILE && !value.is_null();
+                done |= if is_file { board_add_address(object, send!(objc::class("NSURL").cast(), "URLWithString:", if objc::is_kind(value, objc::class("NSData")) { text_of(value) } else { value })) } else { board_set(object, name, value, kind) };
             }
         }
     }
@@ -920,11 +950,132 @@ extern "C" fn board_count(object: Id, _: Sel) -> isize {
     it.count.get() + if it.is_general() { desk::copied() } else { 0 }
 }
 extern "C" fn board_can(object: Id, _: Sel, classes: Id, _: Id) -> bool {
-    board_kinds(object).into_iter().any(is_plain) && list::items(classes).contains(&objc::class("NSString").cast())
+    let (kinds, classes) = (board_kinds(object), list::items(classes));
+    let wants = |name| classes.contains(&objc::class(name).cast());
+    kinds.iter().any(|&one| is_plain(one)) && wants("NSString") || kinds.iter().any(|&one| is_address(one)) && wants("NSURL") || !kinds.is_empty() && wants("NSPasteboardItem")
+}
+fn is_address(kind: Id) -> bool {
+    matches!(text::shown(kind).as_str(), drag::FILE | drag::FILES | "public.url")
+}
+extern "C" fn board_has(object: Id, name: Sel, kinds: Id) -> bool {
+    !board_which(object, name, kinds).is_null()
+}
+fn text_of(data: Id) -> Id {
+    objc::autorelease(send!(send!(objc::class("NSString").cast(), "alloc"), "initWithData:encoding:", data, 4usize))
+}
+/// One more file, or an address of something else.
+fn board_add_address(object: Id, one: Id) -> bool {
+    if one.is_null() {
+        return false;
+    }
+    let written = send!(one, "absoluteString");
+    if !send!(one, "isFileURL"; bool) {
+        kept::<Board>(object).put(text::make("public.url"), written);
+        return true;
+    }
+    let it = kept::<Board>(object);
+    let mut files = list::items(board_value(object, text::make(drag::FILES)));
+    if files.is_empty() {
+        it.put(text::make(drag::FILE), written);
+    }
+    files.push(send!(one, "path"));
+    it.put(text::make(drag::FILES), list::make(&files));
+    true
+}
+/// The addresses there are: of files, or one of something else.
+fn board_addresses(object: Id) -> Vec<Id> {
+    let class = objc::class("NSURL").cast();
+    let files = list::items(board_value(object, text::make(drag::FILES)));
+    if !files.is_empty() {
+        return files.into_iter().map(|path| send!(class, "fileURLWithPath:", path)).collect();
+    }
+    [drag::FILE, "public.url"].into_iter().map(|kind| board_get(object, core::ptr::null(), text::make(kind))).filter(|one| !one.is_null()).take(1).map(|one| send!(class, "URLWithString:", one)).filter(|one| !one.is_null()).collect()
+}
+/// NSPasteboardItem: one thing in all its kinds.
+#[derive(Default)]
+struct BoardItem {
+    all: Held,
+    /// Who gives the others.
+    from: Held,
+}
+keeps!(BoardItem);
+fn item_all(object: Id) -> Vec<(Id, Id)> {
+    let all = kept::<BoardItem>(object).all.get();
+    if all.is_null() { Vec::new() } else { found::table::pairs(all) }
+}
+extern "C" fn item_kinds(object: Id, _: Sel) -> Id {
+    list::make(&item_all(object).into_iter().map(|one| one.0).collect::<Vec<_>>())
+}
+extern "C" fn item_kinds_for(object: Id, name: Sel, _: Id) -> Id {
+    item_kinds(object, name)
+}
+extern "C" fn item_which(object: Id, _: Sel, kinds: Id) -> Id {
+    let has = item_all(object);
+    list::items(kinds).into_iter().find(|&kind| has.iter().any(|one| found::alike(one.0, kind))).unwrap_or(null_mut())
+}
+extern "C" fn item_set(object: Id, _: Sel, value: Id, kind: Id) -> bool {
+    if value.is_null() || kind.is_null() {
+        return false;
+    }
+    let mut all = item_all(object);
+    all.retain(|one| !found::alike(one.0, kind));
+    all.push((kind, value));
+    kept::<BoardItem>(object).all.set(found::table::make(&all));
+    true
+}
+extern "C" fn item_promise(object: Id, name: Sel, who: Id, kinds: Id) -> bool {
+    kept::<BoardItem>(object).from.set(who);
+    list::items(kinds).into_iter().fold(false, |done, kind| item_set(object, name, number::nothing(), kind) || done)
+}
+fn item_find(object: Id, kind: Id) -> Id {
+    item_all(object).into_iter().find(|one| found::alike(one.0, kind)).map_or(null_mut(), |one| one.1)
+}
+extern "C" fn item_value(object: Id, _: Sel, kind: Id) -> Id {
+    let from = kept::<BoardItem>(object).from.get();
+    if item_find(object, kind) == number::nothing() && objc::responds(from, sel!("pasteboard:item:provideDataForType:")) {
+        send!(from, "pasteboard:item:provideDataForType:", null_mut::<u8>(), object, kind; ());
+    }
+    let value = item_find(object, kind);
+    if value == number::nothing() { null_mut() } else { value }
+}
+extern "C" fn item_get(object: Id, name: Sel, kind: Id) -> Id {
+    as_text(item_value(object, name, kind))
+}
+extern "C" fn item_data(object: Id, name: Sel, kind: Id) -> Id {
+    as_data(item_value(object, name, kind))
+}
+extern "C" fn item_list(object: Id, name: Sel, kind: Id) -> Id {
+    as_list(item_value(object, name, kind))
+}
+extern "C" fn board_items(object: Id, name: Sel) -> Id {
+    let files = list::items(board_value(object, text::make(drag::FILES)));
+    let new = |all: &[(Id, Id)]| {
+        let item = objc::autorelease(objc::new("NSPasteboardItem"));
+        for &(kind, value) in all {
+            item_set(item, name, value, kind);
+        }
+        item
+    };
+    if !files.is_empty() {
+        let kind = text::make(drag::FILE);
+        return list::make(&files.into_iter().map(|path| new(&[(kind, send!(found::address::make(&text::shown(path)), "absoluteString"))])).collect::<Vec<_>>());
+    }
+    let all: Vec<(Id, Id)> = board_kinds(object).into_iter().map(|kind| (kind, board_value(object, kind))).filter(|one| !one.1.is_null()).collect();
+    list::make(if all.is_empty() { Vec::new() } else { alloc::vec![new(&all)] }.as_slice())
 }
 extern "C" fn board_read(object: Id, name: Sel, classes: Id, options: Id) -> Id {
     if !board_can(object, name, classes, options) {
         return list::make(&[]);
+    }
+    let classes = list::items(classes);
+    if classes.contains(&objc::class("NSURL").cast()) {
+        let all = board_addresses(object);
+        if !all.is_empty() {
+            return list::make(&all);
+        }
+    }
+    if classes.contains(&objc::class("NSPasteboardItem").cast()) && !classes.contains(&objc::class("NSString").cast()) {
+        return board_items(object, name);
     }
     let text = board_get(object, name, text::make(PLAIN));
     list::make(if text.is_null() { &[] } else { core::slice::from_ref(&text) })
@@ -951,12 +1102,23 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         return Some(constant(name));
     }
     if name.starts_with("NSPasteboardType") || name.starts_with("NS") && name.ends_with("PboardType") {
-        return Some(constant(if matches!(name, "NSPasteboardTypeString" | "NSStringPboardType") { PLAIN } else { name }));
+        // Those that programs write out themselves, too.
+        return Some(constant(match name {
+            "NSPasteboardTypeString" | "NSStringPboardType" => PLAIN,
+            "NSPasteboardTypeFileURL" => drag::FILE,
+            "NSPasteboardTypeURL" => "public.url",
+            "NSPasteboardTypeRTF" => "public.rtf",
+            "NSPasteboardTypeHTML" => "public.html",
+            "NSPasteboardTypePDF" => "com.adobe.pdf",
+            "NSPasteboardTypePNG" => "public.png",
+            "NSPasteboardTypeTIFF" => "public.tiff",
+            _ => name,
+        }));
     }
     let board = match name.strip_prefix("NSPasteboardName").or_else(|| name.strip_prefix("NS")?.strip_suffix("Pboard")) {
         Some("General") => GENERAL,
         Some("Find") => "Apple CFPasteboard find",
-        Some("Drag") => "Apple CFPasteboard drag",
+        Some("Drag") => DRAGGED,
         Some("Font") => "Apple CFPasteboard font",
         Some("Ruler") => "Apple CFPasteboard ruler",
         _ => "",
