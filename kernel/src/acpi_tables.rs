@@ -925,6 +925,7 @@ pub enum TranslationClaim {
     /// translates it.
     DmarIncludeAll,
     /// A PCI sub-hierarchy scope names the bridge above it (ADR-0608).
+    #[cfg(any(test, protected_desktop))]
     DmarSubHierarchy,
     /// An IVHD select, range, alias or special entry names the
     /// requester ID.
@@ -1055,6 +1056,7 @@ pub fn dmar_translated_endpoint<'a>(
 /// function's bus, is [`TableError::AmbiguousDmarClaim`]; none is
 /// [`TableError::UnclaimedDevice`]. An endpoint scope naming the function
 /// itself is [`dmar_translated_endpoint`]'s, and wins over this.
+#[cfg(any(test, protected_desktop))]
 pub fn dmar_subhierarchy_endpoint<'a>(
     units: impl Iterator<Item = Result<DmarUnit<'a>, TableError>>,
     segment: u16,

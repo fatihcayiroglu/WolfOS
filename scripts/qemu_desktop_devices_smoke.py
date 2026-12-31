@@ -68,7 +68,7 @@ def check_used(output: str, devices: tuple[str, ...], last: str, amd: bool = Fal
     if [match[1] for _, match in attached] != list(devices) or [match[1] for _, match in closed] != list(reversed(devices)):
         return f"attached {[match[0] for _, match in attached]}, closed {[match[0] for _, match in closed]}"
     frames = [DEVICES[name][0] for name in devices]
-    if [int(match[5]) for _, match in attached] != list(range(1, len(devices) + 1)) or [int(match[7]) for _, match in attached] != frames:
+    if [int(match[6]) for _, match in attached] != list(range(1, len(devices) + 1)) or [int(match[8]) for _, match in attached] != frames:
         return "a device's domain or frames are not its own"
     if [int(match[3]) for _, match in closed] != frames[::-1] or (int(off[0][1][1]), int(off[0][1][2])) != (len(devices), 2 * sum(frames)):
         return "not every mapping was revoked"
