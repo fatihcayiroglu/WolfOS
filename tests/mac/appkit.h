@@ -227,4 +227,47 @@ extern NSApplication *NSApp;
 + (NSOpenPanel *)openPanel;
 - (NSArray *)URLs;
 @end
+/* What comes from files (ADR-0581) */
+@interface NSObject (Files)
+- (void)awakeFromNib;
+- (void)bind:(NSString *)name toObject:(id)to withKeyPath:(NSString *)path options:(NSDictionary *)how;
+- (void)unbind:(NSString *)name;
+- (NSDictionary *)infoForBinding:(NSString *)name;
+@end
+@interface NSNib : NSObject
+- (instancetype)initWithNibNamed:(NSString *)name bundle:(NSBundle *)bundle;
+- (BOOL)instantiateWithOwner:(id)owner topLevelObjects:(NSArray **)all;
+@end
+@interface NSWindowController : NSResponder
+- (instancetype)initWithWindow:(NSWindow *)window;
+- (instancetype)initWithWindowNibName:(NSString *)name;
+- (NSWindow *)window;
+- (BOOL)isWindowLoaded;
+- (void)windowDidLoad;
+- (void)showWindow:(id)from;
+- (void)close;
+@end
+@interface NSViewController : NSResponder
+- (instancetype)initWithNibName:(NSString *)name bundle:(NSBundle *)bundle;
+- (NSView *)view;
+- (void)viewDidLoad;
+@end
+@interface NSSegmentedControl : NSControl
+- (NSInteger)segmentCount;
+- (NSInteger)selectedSegment;
+- (void)setSelectedSegment:(NSInteger)at;
+- (NSString *)labelForSegment:(NSInteger)at;
+- (NSInteger)tagForSegment:(NSInteger)at;
+- (CGFloat)widthForSegment:(NSInteger)at;
+@end
+@interface NSUserDefaultsController : NSObject
++ (NSUserDefaultsController *)sharedUserDefaultsController;
+- (id)values;
+@end
+@interface NSValueTransformer : NSObject
++ (NSValueTransformer *)valueTransformerForName:(NSString *)name;
++ (void)setValueTransformer:(NSValueTransformer *)one forName:(NSString *)name;
+- (id)transformedValue:(id)value;
+@end
+int NSApplicationMain(int, const char *const *);
 #endif

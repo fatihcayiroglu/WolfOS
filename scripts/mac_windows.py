@@ -17,6 +17,7 @@ from qemu_desktop_windows_smoke import Person, colour, count, until
 from terminal_keys import finish
 
 END = 52
+HUT_END = 55
 # What the title of the window with the keys is painted with.
 FRONT = "2f6db5"
 
@@ -140,6 +141,16 @@ def use_window(window: Window) -> None:
     with window.changes("the words again", (224, 212, 424, 240)):
         window.press("ctrl", "v")
     window.press("alt", "f4")
+
+
+@use(452, 320, "Hut", HUT_END)
+def use_hut(window: Window) -> None:
+    """All of it is as its nib files say; it ends when it was told twice more."""
+    fire = (244, 194, 326, 296)
+    until("the fire", lambda: window.count(fire, "ff8000") > 7000)
+    with window.changes("the time", (18, 172, 188, 196)):
+        window.click(160, 184)
+    window.press("ret")
 
 
 @use(640, 504, "libui Control Gallery")

@@ -46,12 +46,13 @@ extern "C" fn no(_: Id, _: Sel) -> bool {
 
 // Property lists as objects.
 
-fn object(value: &Value) -> Id {
+pub fn object(value: &Value) -> Id {
     match value {
         Value::Text(value) => text::make(value),
         Value::Whole(value) => number::whole(*value),
         Value::Real(value) => number::real(*value),
         Value::Is(value) => number::truth(*value),
+        Value::Nth(value) => number::unsigned(*value),
         Value::Date(value) => dates::make(*value),
         Value::Data(value) => list::data(value.clone()),
         Value::List(all) => list::make(&all.iter().map(object).collect::<Vec<_>>()),
@@ -59,7 +60,7 @@ fn object(value: &Value) -> Id {
     }
 }
 /// None if it is, or has in it, what no property list can have.
-fn value(object: Id, depth: usize) -> Option<Value> {
+pub fn value(object: Id, depth: usize) -> Option<Value> {
     let is = |class: &str| objc::is_kind(object, objc::class(class));
     if object.is_null() || depth == 64 {
         return None;
@@ -107,20 +108,20 @@ pub fn to_file(object: Id, path: &str) -> bool {
 }
 
 const WRONG: i64 = 3840;
+/// NSPropertyListBinaryFormat_v1_0; the other is NSPropertyListXMLFormat_v1_0, 100.
+const BINARY: usize = 200;
 extern "C" fn from_data(_: Id, _: Sel, data: Id, _: usize, format: *mut usize, error: *mut Id) -> Id {
     let bytes = if data.is_null() { Vec::new() } else { list::bytes_of(data) };
     let Some(value) = plist::read(&bytes) else {
         put_error(error, "NSCocoaErrorDomain", WRONG);
         return null_mut();
     };
-    // NSPropertyListBinaryFormat_v1_0, NSPropertyListXMLFormat_v1_0
-    maybe(format, if bytes.starts_with(b"bplist0") { 200 } else { 100 });
+    maybe(format, if bytes.starts_with(b"bplist0") { BINARY } else { 100 });
     object(&value)
 }
-/// As XML, whatever is asked for: whoever reads the one reads the other.
-extern "C" fn to_data(_: Id, _: Sel, object: Id, _: usize, _: usize, error: *mut Id) -> Id {
+extern "C" fn to_data(_: Id, _: Sel, object: Id, format: usize, _: usize, error: *mut Id) -> Id {
     match value(object, 0) {
-        Some(value) => list::data(plist::write(&value).into_bytes()),
+        Some(value) => list::data(if format == BINARY { plist::write_binary(&value) } else { plist::write(&value).into_bytes() }),
         None => {
             put_error(error, "NSCocoaErrorDomain", 3851);
             null_mut()
@@ -406,6 +407,7 @@ extern "C" fn localized(object: Id, _: Sel, key: Id, value: Id, within: Id) -> I
 static CHANGED: AtomicBool = AtomicBool::new(false);
 pub fn changed() {
     CHANGED.store(true, Relaxed);
+    crate::kit::bind::chosen_changed();
 }
 /// The file an application's choices are in: by its identifier, or a plain program's name.
 fn chosen_file() -> String {

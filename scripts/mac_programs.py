@@ -26,6 +26,7 @@ import tarfile
 import tempfile
 
 from linux_programs import inside
+import mac_nibs
 from windows_programs import checked, fetch
 
 SOURCE = Path(__file__).resolve().parent.parent / "tests/mac"
@@ -104,6 +105,18 @@ def build_brought(out: Path) -> None:
     (fang / "Versions/A/Resources/fang.txt").write_text("sharp\n")
 
 
+def build_hut(out: Path) -> None:
+    """An application whose windows are in nib files (ADR-0581)."""
+    contents = out / "hut.app/Contents"
+    shutil.rmtree(contents.parent, ignore_errors=True)
+    for folder in ("MacOS", "Resources/Base.lproj"):
+        (contents / folder).mkdir(parents=True)
+    build(contents / "MacOS", "hut", "hut/hut.m", "10.15")
+    mac_nibs.write(contents / "Resources/Base.lproj")
+    (contents / "Info.plist").write_text('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>hut</string><key>CFBundleIdentifier</key>'
+                                         "<string>org.wolfos.hut</string><key>NSMainNibFile</key><string>MainMenu</string><key>NSPrincipalClass</key><string>NSApplication</string></dict></plist>\n")
+
+
 def build_kit(out: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="wolfos-mac-") as libraries:
         # Rust asks for these three by name; they are all one.
@@ -135,6 +148,7 @@ def main() -> int:
         build(out, "bundle", "bundle.m", "10.15")
         build(out, "windows", "windows.m", "10.15")
         build_brought(out)
+        build_hut(out)
         build_kit(out)
         url, sha256 = LIBUI
         examples = checked(fetch(url), sha256, None)
