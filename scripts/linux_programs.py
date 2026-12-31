@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Put the Linux programs WolfLinux is tested with into a folder (ADR-0541).
 
-`check`, `family`, `net`, `into`, `crash`, `call` and `window` are built here from tests/linux,
+`check`, `family`, `net`, `into`, `crash`, `call`, `window` and `drags` are built here from tests/linux,
 by GCC as every program for Linux is; the first three twice, with the C library inside them
 and beside them. They are also run here, on Linux itself, and so is `shell.sh`:
 what is expected of them is what Linux does. The shell, make, the assembler, the
@@ -69,7 +69,7 @@ def libraries(program: Path) -> list[str]:
 
 
 def build(out: Path) -> None:
-    for name in (*ENDS, "typed", "into", "crash", "window"):
+    for name in (*ENDS, "typed", "into", "crash", "window", "drags"):
         compile_(name, out / name, "-static-pie", "-fPIE", "-s")
     for name in ENDS:
         compile_(name, out / f"d{name}", "-pie", "-fPIE", "-s")

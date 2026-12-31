@@ -631,6 +631,14 @@ desktop-open-smoke: mac-programs
 	$(MAKE) iso FLAVOR=normal
 	python3 scripts/qemu_desktop_open_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/linux $(OUT)/windows $(OUT)/mac
 
+# What is dragged goes between windows of programs of all three systems (ADR-0585).
+.PHONY: desktop-drag-smoke
+desktop-drag-smoke: mac-programs
+	python3 scripts/linux_programs.py $(OUT)/linux
+	python3 scripts/windows_programs.py $(OUT)/windows
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_drag_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/linux $(OUT)/windows $(OUT)/mac
+
 # Linux programs from Ubuntu's packages, which WolfLinux installs, and from an AppImage
 # (ADR-0570, ADR-0571).
 .PHONY: desktop-apps-smoke
