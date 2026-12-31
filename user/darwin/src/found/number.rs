@@ -298,7 +298,7 @@ extern "C" fn as_two(object: Id, _: Sel) -> super::Range {
 extern "C" fn as_two_reals(object: Id, _: Sel) -> Point {
     Point { x: f64::from_bits(word(object, 0)), y: f64::from_bits(word(object, 1)) }
 }
-extern "C" fn as_four_reals(object: Id, _: Sel) -> Rect {
+pub extern "C" fn as_four_reals(object: Id, _: Sel) -> Rect {
     let [x, y, width, height] = [0, 1, 2, 3].map(|n| f64::from_bits(word(object, n)));
     Rect::new(x, y, width, height)
 }
@@ -484,6 +484,9 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_kCFBooleanTrue" => super::value(objc::retain(truth(true))),
         "_kCFBooleanFalse" => super::value(objc::retain(truth(false))),
         "_kCFNull" => super::value(nothing()),
+        // The empty ones of literals.
+        "___NSArray0__" => super::value(objc::retain(super::list::make(&[]))),
+        "___NSDictionary0__" => super::value(objc::retain(super::table::make(&[]))),
         _ => return None,
     })
 }

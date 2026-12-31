@@ -12,7 +12,8 @@ use core::{
 
 use crate::{
     lock::{Lock, Shared, wait, wake},
-    memory,
+    load::KEYS as PARTS,
+    memory, parts,
     raw::{get, maybe, put, room},
     signal,
     string::text_to,
@@ -32,8 +33,9 @@ const LEAST: usize = 16 * 1024;
 #[repr(C)]
 pub struct Thread {
     me: *const Thread,
-    /// Its copy of the program's variables for threads, once it used one.
-    values: Cell<*mut u8>,
+    /// Its copies of the variables for threads that the program and its libraries have,
+    /// each once it used one.
+    values: [Cell<*mut u8>; PARTS],
     pub errno: Cell<i32>,
     /// Linux sets it to 0 when the thread has ended.
     number: AtomicU32,
@@ -63,7 +65,7 @@ impl Thread {
     const fn new(me: *const Self, room: (*mut u8, usize), stack: (usize, usize)) -> Self {
         Self {
             me,
-            values: Cell::new(null_mut()),
+            values: [const { Cell::new(null_mut()) }; PARTS],
             errno: Cell::new(0),
             number: AtomicU32::new(0),
             start: None,
@@ -173,7 +175,7 @@ pub extern "C" fn pthread_exit(result: *mut u8) -> ! {
             break;
         }
     }
-    memory::free(me.values.replace(null_mut()));
+    me.values.iter().for_each(|values| memory::free(values.replace(null_mut())));
     drop(me.ends.take());
     drop(me.pool.take());
     if me.state.swap(1, AcqRel) == 2 && !me.room.0.is_null() {
@@ -634,21 +636,23 @@ pub fn run_ends() {
 #[unsafe(naked)]
 pub extern "C" fn _tlv_bootstrap() {
     naked_asm!(
-        "mov rax, fs:[{values}]", "test rax, rax", "jz 2f", "add rax, [rdi + 16]", "ret",
+        "mov rax, [rdi + 8]", "mov rax, fs:[rax * 8 + {values}]", "test rax, rax", "jz 2f", "add rax, [rdi + 16]", "ret",
         "2:", "push rbp", "mov rbp, rsp", "push rdi", "push rsi", "push rdx", "push rcx", "push r8", "push r9", "push r10", "push r11",
         "sub rsp, 512", "fxsave64 [rsp]", "call {make}", "fxrstor64 [rsp]", "add rsp, 512",
         "pop r11", "pop r10", "pop r9", "pop r8", "pop rcx", "pop rdx", "pop rsi", "pop rdi", "pop rbp", "add rax, [rdi + 16]", "ret",
         values = const offset_of!(Thread, values), make = sym make_values
     )
 }
-extern "C" fn make_values() -> *mut u8 {
-    let program = crate::load::PROGRAM.get();
-    let (first, zeros) = program.values;
+/// `of` is a variable, and whose it is stands behind its first word: `load` put it there.
+extern "C" fn make_values(of: *const usize) -> *mut u8 {
+    let key = get(of.wrapping_add(1));
+    let Some(part) = parts::all().find(|part| part.key == Some(key)) else { crate::stop("a variable for threads is nobody's") };
+    let (first, zeros) = part.values;
     let Some(block) = memory::aligned(64, first.len() + zeros) else { crate::stop("there is not enough memory") };
     let all = room(block, first.len() + zeros);
     all[..first.len()].copy_from_slice(first);
     all[first.len()..].fill(0);
-    me().values.set(block);
+    me().values[key].set(block);
     block
 }
 

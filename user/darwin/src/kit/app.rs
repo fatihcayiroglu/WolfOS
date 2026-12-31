@@ -710,11 +710,6 @@ extern "C" fn board_read(object: Id, name: Sel, classes: Id, options: Id) -> Id 
 // Plain functions.
 
 /// `main` of most programs: run by its first class, with what is in its folder.
-extern "C" fn main(_: i32, _: *const *const u8) -> i32 {
-    // Interface files of Xcode's are not read, and that is said.
-    crate::say(&alloc::format!("{}: a program that has its windows in files of Interface Builder can't be shown", found::program_name()));
-    1
-}
 extern "C" fn load() -> bool {
     true
 }
@@ -739,7 +734,7 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "NSApp" => (&raw const APP).cast(),
         "NSAppKitVersionNumber" => found::value(2022.0f64),
         _ => crate::draw::names! { name;
-            "NSApplicationMain" main; "NSApplicationLoad" load; "NSDisableScreenUpdates" | "NSEnableScreenUpdates" hint; "NSBeep" beep;
+            "NSApplicationMain" super::nib::main; "NSApplicationLoad" load; "NSDisableScreenUpdates" | "NSEnableScreenUpdates" hint; "NSBeep" beep;
             "NSCompareObjects" alike;
         },
     })

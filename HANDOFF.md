@@ -1,5 +1,16 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme (34) — 2026-12-31, 06.50 UTC: #717 birleşti; macOS paketleri ve nib dosyaları (ADR-0580, 0581)
+
+- **#717 main'de** (`f9065906`, ADR-0565 … 0574). Main P0 sürüyor; yeşil olmadan yeni birleştirme yapılmaz.
+- `rpm` dalı (bu yedeğin kaynağı), sonraki taslak PR: 0575 … 0581.
+  - 0580: macOS programlarının kendi kütüphaneleri, çerçeveleri, paketleri; mac sınaması 1 ve 2 işlemcide geçti.
+  - 0581: anahtarlı arşivler, nib dosyaları, bağlar, denetleyiciler (`found/archive.rs`, `kit/{nib,bind,holders,segments}.rs`), sınama `tests/mac/hut`,
+    nib üreteci `scripts/mac_nibs.py`. Geliştirme makinesinde geçti; QEMU sınaması sürüyor.
+- Eksik: 0575-0581 birlikte `make test`, bütün QEMU sınamaları, uyarı denetimi; sonra PR.
+- Sonra ADR-0582: NSDocument, NSOperationQueue ve Hex Fiend 2.6'nın eksik 167 adı.
+- Boş: ADR 0582, sistem çağrısı 108 (donanım oturumu ADR 0600-0606 kullanıyor).
+
 
 ## Güncelleme (33)
 - `rpm` dalı: ADR-0578 (Linux ve macOS programlarına geniş adresler) ve ADR-0579 (GTK 4, Qt 6, PDF, sürükle-bırak) kaydedildi.

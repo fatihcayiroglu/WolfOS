@@ -11,7 +11,8 @@ with the compiler doing it. `bundle` is an application's, with a folder of its o
 (ADR-0569). `windows` has a window. `kit` is in Rust, with Rust's own
 library for macOS. ripgrep, fd, jq and Ninja are the files their projects
 published for macOS, taken only if every byte is as it was when they were first
-looked at. So are two of libui's examples, which have windows.
+looked at. So are two of libui's examples, which have windows, once
+with libui in them and once beside it in `shared` (ADR-0580).
 They only ever run inside WolfOS.
 """
 from __future__ import annotations
@@ -25,6 +26,7 @@ import tarfile
 import tempfile
 
 from linux_programs import inside
+import mac_nibs
 from windows_programs import checked, fetch
 
 SOURCE = Path(__file__).resolve().parent.parent / "tests/mac"
@@ -43,6 +45,13 @@ PUBLISHED = [
 LIBUI = ("https://github.com/andlabs/libui/releases/download/alpha4.1/examples-alpha4.1-darwin-amd64-static.tgz",
          "3461d0bb560b89f9b88d3b0cbce2bd443f3fc36f9d1bdc1e465ad0395b175a3e")
 WINDOWS = ["controlgallery", "histogram"]
+# The same with libui beside them, as a library.
+SHARED = [
+    ("https://github.com/andlabs/libui/releases/download/alpha4.1/examples-alpha4.1-darwin-amd64-shared.tgz",
+     "3864f9a795c9108ea2937cf85815e5be93b1a7737079360d4bbf89e75cb80c20", WINDOWS),
+    ("https://github.com/andlabs/libui/releases/download/alpha4.1/libui-alpha4.1-darwin-amd64-shared.tgz",
+     "40c944b68cf3ab7b04d569663df3051f964b8d2bea5114aa9415015dc383b0d8", ["libui.A.dylib"]),
+]
 
 
 def tool(name: str) -> str:
@@ -61,6 +70,51 @@ def build(out: Path, name: str, source: str, system: str, *words: str, kind: lis
     subprocess.run([tool("ld64.lld"), "-arch", "x86_64", "-platform_version", "macos", system, system, "-undefined", "dynamic_lookup", *words,
                     "-o", str(out / name), str(thing), str(SOURCE / "libSystem.tbd")], check=True)
     thing.unlink()
+
+
+def build_brought(out: Path) -> None:
+    """An application with two libraries, a framework and a bundle of its own (ADR-0580)."""
+    contents = out / "brought.app/Contents"
+    frameworks, fang, plug = contents / "Frameworks", contents / "Frameworks/Fang.framework", contents / "PlugIns/Plug.bundle/Contents"
+    shutil.rmtree(contents.parent, ignore_errors=True)
+    for folder in (contents / "MacOS", fang / "Versions/A/Resources", plug / "MacOS"):
+        folder.mkdir(parents=True)
+    # As Apple's tools lay a framework out: each version, and links to the one that is used.
+    for link, to in (("Versions/Current", "A"), ("Fang", "Versions/Current/Fang"), ("Resources", "Versions/Current/Resources")):
+        (fang / link).symlink_to(to)
+
+    def part(place: Path, source: str, *words: str, name: str | None = None, chained: bool = False) -> None:
+        named = ["-dylib", "-install_name", name] if name else []
+        build(place.parent, place.name, f"brought/{source}", "11.0", *named, *words, *(["-fixup_chains"] if chained else []))
+
+    howl, pack = frameworks / "libhowl.dylib", frameworks / "libpack.dylib"
+    part(howl, "howl.c", name="@loader_path/libhowl.dylib")
+    part(pack, "pack.c", "-reexport_library", str(howl), name="@rpath/libpack.dylib")
+    framework = fang / "Versions/A/Fang"
+    part(framework, "fang.m", str(pack), "-rpath", "@loader_path/../../..", name="@rpath/Fang.framework/Versions/A/Fang", chained=True)
+    part(plug / "MacOS/Plug", "plug.m", "-bundle", str(framework), chained=True)
+    # One that will not be there.
+    with tempfile.TemporaryDirectory(prefix="wolfos-mac-") as elsewhere:
+        nobody = Path(elsewhere) / "libnobody.dylib"
+        (Path(elsewhere) / "nobody.c").write_text("int nobody(void) { return 0; }\n")
+        build(nobody.parent, nobody.name, str(nobody.parent / "nobody.c"), "11.0", "-dylib", "-install_name", "@rpath/libnobody.dylib")
+        part(contents / "MacOS/brought", "brought.m", str(framework), str(pack), "-weak_library", str(nobody), "-rpath", "@executable_path/../Frameworks")
+    for place, program, name in ((contents, "brought", "org.wolfos.brought"), (fang / "Versions/A/Resources", "Fang", "org.wolfos.fang"), (plug, "Plug", "org.wolfos.plug")):
+        (place / "Info.plist").write_text('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>'
+                                          f"<key>CFBundleExecutable</key><string>{program}</string><key>CFBundleIdentifier</key><string>{name}</string></dict></plist>\n")
+    (fang / "Versions/A/Resources/fang.txt").write_text("sharp\n")
+
+
+def build_hut(out: Path) -> None:
+    """An application whose windows are in nib files (ADR-0581)."""
+    contents = out / "hut.app/Contents"
+    shutil.rmtree(contents.parent, ignore_errors=True)
+    for folder in ("MacOS", "Resources/Base.lproj"):
+        (contents / folder).mkdir(parents=True)
+    build(contents / "MacOS", "hut", "hut/hut.m", "10.15")
+    mac_nibs.write(contents / "Resources/Base.lproj")
+    (contents / "Info.plist").write_text('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>hut</string><key>CFBundleIdentifier</key>'
+                                         "<string>org.wolfos.hut</string><key>NSMainNibFile</key><string>MainMenu</string><key>NSPrincipalClass</key><string>NSApplication</string></dict></plist>\n")
 
 
 def build_kit(out: Path) -> None:
@@ -93,11 +147,18 @@ def main() -> int:
         build(out, "counted", "objects.m", "11.0", "-fixup_chains", kind=["-fobjc-arc", "-fobjc-arc-exceptions", "-Wno-arc-performSelector-leaks"])
         build(out, "bundle", "bundle.m", "10.15")
         build(out, "windows", "windows.m", "10.15")
+        build_brought(out)
+        build_hut(out)
         build_kit(out)
         url, sha256 = LIBUI
         examples = checked(fetch(url), sha256, None)
         for name in WINDOWS:
             (out / name).write_bytes(inside(examples, f"./{name}"))
+        (out / "shared").mkdir(exist_ok=True)
+        for url, sha256, names in SHARED:
+            archive = checked(fetch(url), sha256, None)
+            for name in names:
+                (out / "shared" / name).write_bytes(inside(archive, f"./{name}"))
         for name, url, sha256, part in PUBLISHED:
             (out / name).write_bytes(inside(checked(fetch(url), sha256, None), part))
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as error:

@@ -9,6 +9,9 @@ const THIN: u32 = 0xfeed_facf;
 const FAT: [u8; 4] = [0xca, 0xfe, 0xba, 0xbe];
 const X86_64: u32 = 0x0100_0007;
 const PROGRAM: u32 = 2;
+/// A library, and what a program loads by itself later.
+const LIBRARY: u32 = 6;
+const BUNDLE: u32 = 8;
 const MOVABLE: u32 = 0x20_0000;
 const PAGE: u64 = 4096;
 /// No program has more; a damaged file might say so.
@@ -93,10 +96,21 @@ pub type Part = (usize, usize);
 pub struct Fixes {
     pub rebase: Part,
     pub bind: Part,
+    /// Names that the program and its libraries all have, and share the first of.
+    pub shared: Part,
     pub lazy: Part,
     pub chains: Part,
     /// The program's own names: see [`crate::fix::own`].
     pub names: Part,
+}
+
+/// A library that is asked for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Library {
+    pub name: String,
+    pub may_miss: bool,
+    /// What it has is had here too.
+    pub passed_on: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -105,13 +119,19 @@ pub struct Image {
     pub offset: usize,
     pub length: usize,
     pub segments: Vec<Segment>,
+    /// Where each begins as the file counts them, with one that nothing may touch.
+    pub begins: Vec<u64>,
     /// The first address, and the first behind it.
     pub base: u64,
     pub end: u64,
-    /// `main`
+    /// `main`; 0 in a library.
     pub entry: u64,
     pub sections: Vec<Section>,
-    pub libraries: Vec<String>,
+    /// They are known by their number in this list.
+    pub libraries: Vec<Library>,
+    /// What a library calls itself, and where libraries are looked for.
+    pub name: Option<String>,
+    pub places: Vec<String>,
     pub fixes: Fixes,
 }
 
@@ -141,7 +161,15 @@ pub fn is_one(head: &[u8]) -> bool {
     word32(head, 0) == Some(THIN) || head.get(..4) == Some(&FAT) && head.get(4..7) == Some(&[0; 3]) && head.get(7).is_some_and(|&n| n <= 30)
 }
 
+/// A program.
 pub fn parse(file: &[u8]) -> Result<Image, Wrong> {
+    parse_one(file, &[PROGRAM])
+}
+/// A library or a bundle, which is loaded into a program.
+pub fn parse_library(file: &[u8]) -> Result<Image, Wrong> {
+    parse_one(file, &[LIBRARY, BUNDLE])
+}
+fn parse_one(file: &[u8], kinds: &[u32]) -> Result<Image, Wrong> {
     let (offset, length) = slice(file)?;
     let file = &file[offset..offset + length];
     let word = |at: usize| word32(file, at).ok_or(Wrong::Damaged);
@@ -151,17 +179,19 @@ pub fn parse(file: &[u8]) -> Result<Image, Wrong> {
     if word(4)? != X86_64 {
         return Err(Wrong::Processor);
     }
-    if word(12)? != PROGRAM {
+    let kind = word(12)?;
+    if !kinds.contains(&kind) {
         return Err(Wrong::Kind);
     }
-    if word(24)? & MOVABLE == 0 {
+    // Libraries always can be.
+    if kind == PROGRAM && word(24)? & MOVABLE == 0 {
         return Err(Wrong::Fixed);
     }
     let count = word(16)?;
     if count > COMMANDS {
         return Err(Wrong::Damaged);
     }
-    let mut image = Image { offset, length, segments: Vec::new(), base: 0, end: 0, entry: 0, sections: Vec::new(), libraries: Vec::new(), fixes: Fixes::default() };
+    let mut image = Image { offset, length, segments: Vec::new(), begins: Vec::new(), base: 0, end: 0, entry: 0, sections: Vec::new(), libraries: Vec::new(), name: None, places: Vec::new(), fixes: Fixes::default() };
     let (mut at, mut entry) = (32, None);
     for _ in 0..count {
         let (command, size) = (word(at)?, word(at + 4)? as usize);
@@ -177,9 +207,11 @@ pub fn parse(file: &[u8]) -> Result<Image, Wrong> {
         return Err(Wrong::Damaged);
     }
     // Where `main` is, is said as a place in the file.
-    let entry = entry.ok_or(Wrong::Kind)?;
-    let holds = image.segments.iter().find(|s| s.prot & 4 != 0 && (s.offset..s.offset + s.stored).contains(&entry)).ok_or(Wrong::Damaged)?;
-    image.entry = holds.at + (entry - holds.offset);
+    if kind == PROGRAM {
+        let entry = entry.ok_or(Wrong::Kind)?;
+        let holds = image.segments.iter().find(|s| s.prot & 4 != 0 && (s.offset..s.offset + s.stored).contains(&entry)).ok_or(Wrong::Damaged)?;
+        image.entry = holds.at + (entry - holds.offset);
+    }
     if image.sections.iter().any(|s| !image.segments.iter().any(|g| s.at >= g.at && s.at.checked_add(s.size).is_some_and(|end| end <= g.at + g.size))) {
         return Err(Wrong::Damaged);
     }
@@ -198,6 +230,8 @@ fn command_in(image: &mut Image, command: u32, body: &[u8], length: usize, entry
             let (at, size, offset, stored) = (long(24)?, long(32)?, long(40)?, long(48)?);
             let prot = word32(body, 60)?;
             at.checked_add(size).filter(|&end| end < 1 << 47)?;
+            // An empty one counts too: others are named by their number.
+            image.begins.push(at);
             // What nothing may touch.
             if at == 0 && stored == 0 && prot == 0 {
                 return Some(());
@@ -205,7 +239,6 @@ fn command_in(image: &mut Image, command: u32, body: &[u8], length: usize, entry
             if stored > size || offset.checked_add(stored)? > length as u64 || !at.is_multiple_of(PAGE) || !offset.is_multiple_of(PAGE) && stored != 0 {
                 return None;
             }
-            // An empty one counts too: others are named by their number.
             image.segments.push(Segment { at, size: size.checked_next_multiple_of(PAGE)?, offset, stored, prot: prot as u8 & 7 });
             for n in 0..word32(body, 64)? as usize {
                 let section = 72 + n.checked_mul(80)?;
@@ -226,10 +259,17 @@ fn command_in(image: &mut Image, command: u32, body: &[u8], length: usize, entry
         }
         // Where it begins
         0x8000_0028 => *entry = Some(word64(body, 8)?),
-        // Libraries; one that may be missing is no library to ask for.
-        0xc | 0x8000_001f => image.libraries.push(text(body, word32(body, 8)? as usize)?.into()),
+        // Libraries: needed; one that may be missing; passed on; needed late; one that needs this.
+        0xc | 0x8000_0018 | 0x8000_001f | 0x20 | 0x8000_0023 => image.libraries.push(Library {
+            name: text(body, word32(body, 8)? as usize)?.into(),
+            may_miss: command == 0x8000_0018,
+            passed_on: command == 0x8000_001f,
+        }),
+        0xd => image.name = Some(text(body, word32(body, 8)? as usize)?.into()),
+        0x8000_001c => image.places.push(text(body, word32(body, 8)? as usize)?.into()),
         0x22 | 0x8000_0022 => {
-            (image.fixes.rebase, image.fixes.bind, image.fixes.lazy, image.fixes.names) = (part(8)?, part(16)?, part(32)?, part(40)?);
+            (image.fixes.rebase, image.fixes.bind, image.fixes.shared) = (part(8)?, part(16)?, part(24)?);
+            (image.fixes.lazy, image.fixes.names) = (part(32)?, part(40)?);
         }
         0x8000_0033 => image.fixes.names = part(8)?,
         0x8000_0034 => image.fixes.chains = part(8)?,
@@ -312,9 +352,28 @@ pub mod tests {
         let image = parse(&file).unwrap();
         assert_eq!((image.base, image.end, image.entry), (BASE, BASE + 16384, BASE + 3000));
         assert_eq!(image.segments.iter().map(|s| (s.at - BASE, s.size, s.stored, s.prot)).collect::<Vec<_>>(), [(0, 4096, 4096, 5), (4096, 8192, 4096, 3), (12288, 4096, 0, 1)]);
-        assert_eq!(image.libraries, ["/usr/lib/libSystem.B.dylib"]);
+        assert_eq!(image.libraries, [Library { name: "/usr/lib/libSystem.B.dylib".into(), may_miss: false, passed_on: false }]);
+        // It is no library.
+        assert_eq!(parse_library(&file), Err(Wrong::Kind));
         assert_eq!(image.sections, [Section { kind: Kind::ThreadNames, at: BASE + 4096, size: 24 }, Section { kind: Kind::ThreadZeros, at: BASE + 8192, size: 16 }]);
         assert!(is_one(&file) && !is_one(b"\x7fELF") && !is_one(b""));
+    }
+
+    #[test]
+    fn a_library_is_read() {
+        let mut file = program(Some([b"", b"", b""]), b"", b"");
+        file[12..16].copy_from_slice(&LIBRARY.to_le_bytes());
+        // Its place says what it is called instead of where `main` is, and its library may
+        // be missing.
+        let at = (32..1000).step_by(8).find(|&at| word32(&file, at) == Some(0x8000_0028)).unwrap();
+        file[at..at + 24].copy_from_slice(b"\x0d\0\0\0\x18\0\0\0\x10\0\0\0\0\0\0\0@a/b\0\0\0\0");
+        file[at + 24..at + 28].copy_from_slice(&0x8000_0018u32.to_le_bytes());
+        let image = parse_library(&file).unwrap();
+        assert_eq!(image.begins, [0, BASE, BASE + 4096, BASE + 12288]);
+        assert_eq!((image.entry, image.name.as_deref(), image.libraries[0].may_miss), (0, Some("@a/b"), true));
+        assert_eq!(parse(&file), Err(Wrong::Kind));
+        file[at..at + 4].copy_from_slice(&0x8000_001cu32.to_le_bytes());
+        assert_eq!(parse_library(&file).unwrap().places, ["@a/b"]);
     }
 
     #[test]
