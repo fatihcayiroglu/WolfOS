@@ -20,6 +20,8 @@ use wolfos_model::screen_modes::{self, Info, SCREENS};
 use wolfos_model::screen_setup::Setup;
 use wolfos_model::file_seal::Kind;
 use wolfos_model::theme::Accent;
+use wolfos_model::icons::Icon;
+use wolfos_model::marks::{self, Mark};
 
 /// HID usages the settings read.
 const RIGHT: u16 = 0x4f;
@@ -533,6 +535,52 @@ impl Settings {
     /// All of them, for whoever hears them.
     pub fn all(&self, names: (&[u8], &[u8]), speed: u8, audio: Controls, setup: Setup, screens: [Info; SCREENS], out: &mut impl FnMut(&[u8])) {
         self.rows(0..ROWS.len(), names, speed, audio, setup, screens, out);
+    }
+
+    /// The setting in row `n` of the text, if there is one.
+    pub fn seen(&self, n: usize) -> Option<Row> {
+        let n = n.checked_sub(2).filter(|&n| n < SHOWN)?;
+        ROWS.get(self.first + n).copied()
+    }
+
+    /// What a setting is drawn with besides its text (ADR-0620): a sign for
+    /// what it is about, and a switch or a slider for its value.
+    pub fn shown(&self, row: Row, audio: Controls, setup: Setup) -> marks::Row {
+        let ease = setup.ease;
+        let sign = match row {
+            Row::Words | Row::Layout | Row::Other | Row::Sticky | Row::Slow | Row::Bounce | Row::Board | Row::Keys => Icon::Keyboard,
+            Row::Volume | Row::Voice | Row::Rate | Row::Loud | Row::Reader => Icon::Sound,
+            Row::Mute => Icon::Silent,
+            Row::Scale | Row::SecondScale | Row::Turn(_) | Row::Place | Row::Primary | Row::Screen | Row::Second | Row::Bright => Icon::Screen,
+            Row::Quiet | Row::Alert => Icon::Bell,
+            Row::Letters | Row::Edges => Icon::Text,
+            Row::Colours | Row::Accent | Row::Effects | Row::Contrast | Row::Filter | Row::Ink => Icon::Colours,
+            Row::Network | Row::App(_) | Row::Rules | Row::Radio => Icon::Network,
+            Row::Vault(_) => Icon::Shield,
+            Row::Magnifier | Row::Look => Icon::Search,
+            Row::Power | Row::Lid => Icon::Power,
+            Row::Apart | Row::Keep => Icon::Program,
+            Row::Device => Icon::Monitor,
+            Row::Speed | Row::Pointer | Row::Motion => Icon::Settings,
+        };
+        let mark = match row {
+            Row::Volume => Mark::Slider(audio.volume()),
+            Row::Loud => Mark::Slider(ease.loud),
+            Row::Bright => self.panel.map_or(Mark::None, Mark::Slider),
+            Row::Accent => Mark::Accents(ease.accent),
+            Row::Mute => Mark::Switch(audio.muted()),
+            Row::Quiet => Mark::Switch(setup.quiet),
+            Row::Keep => Mark::Switch(setup.keep),
+            Row::Contrast => Mark::Switch(ease.contrast),
+            Row::Sticky => Mark::Switch(ease.sticky),
+            Row::Effects => Mark::Switch(!ease.plain),
+            Row::Motion => Mark::Switch(!ease.calm),
+            Row::Reader => Mark::Switch(ease.reader),
+            Row::Keys => Mark::Switch(ease.keys),
+            Row::Network if self.net.state != NetNow::NoDevice => Mark::Switch(!self.net.off),
+            _ => Mark::None,
+        };
+        marks::Row { sign: Some(sign), mark, bright: false }
     }
 
     fn rows(&self, which: core::ops::Range<usize>, names: (&[u8], &[u8]), speed: u8, audio: Controls, setup: Setup, screens: [Info; SCREENS], out: &mut impl FnMut(&[u8])) {

@@ -32,6 +32,9 @@ use gfx_raster::{Blend, Image, Surface};
 /// canvases side by side. [`Compositor::compose`] draws only on what the
 /// rasterizer takes, which is less; painted windows need no rasterizer.
 pub const MAX_SPAN: u32 = 1 << 15;
+/// No corner of a window with a margin is rounder than this.
+#[cfg(any(test, wolfos_desktop))]
+pub const CORNER: i64 = 10;
 /// Window positions stay within this many pixels of the screen origin, so
 /// that no corner overflows.
 pub const MAX_OFFSET: i32 = MAX_SPAN as i32;
@@ -112,6 +115,9 @@ struct Window<'a> {
     /// The image's pixels to a hundred units of the window (ADR-0457).
     #[cfg(any(test, wolfos_desktop))]
     detail: u16,
+    /// How far its shadow reaches past it.
+    #[cfg(any(test, wolfos_desktop))]
+    margin: u32,
     opaque: bool,
     /// A hidden window keeps its place in the stack and its image but is
     /// neither drawn nor hit.
@@ -135,6 +141,20 @@ impl Area {
             x1: window.x as i64 + window.width as i64,
             y1: window.y as i64 + window.height as i64,
         }
+    }
+
+    /// What a window that is there, comes or goes changes: with its shadow.
+    fn seen(window: &Window<'_>) -> Self {
+        #[cfg(any(test, wolfos_desktop))]
+        return Self::of(window).grown(window.margin.into());
+        #[cfg(not(any(test, wolfos_desktop)))]
+        Self::of(window)
+    }
+
+    /// This and as much around it.
+    #[cfg(any(test, wolfos_desktop))]
+    fn grown(self, by: i64) -> Self {
+        Self { x0: self.x0 - by, y0: self.y0 - by, x1: self.x1 + by, y1: self.y1 + by }
     }
 
     fn empty(self) -> bool {
@@ -467,10 +487,12 @@ impl<'a, const N: usize> Compositor<'a, N> {
             pixels,
             #[cfg(any(test, wolfos_desktop))]
             detail: 100,
+            #[cfg(any(test, wolfos_desktop))]
+            margin: 0,
             opaque,
             hidden: false,
         };
-        let area = Area::of(&window);
+        let area = Area::seen(&window);
         self.stack[self.count] = Some(window);
         self.count += 1;
         self.focus = Some(id);
@@ -481,7 +503,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
     #[cfg(test)]
     pub fn remove(&mut self, id: u32) -> Result<(), Error> {
         let index = self.find(id)?;
-        let area = Area::of(self.window(index));
+        let area = Area::seen(self.window(index));
         self.stack[index..self.count].rotate_left(1);
         self.count -= 1;
         self.stack[self.count] = None;
@@ -503,7 +525,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
             return Ok(());
         }
         window.hidden = hidden;
-        let area = Area::of(window);
+        let area = Area::seen(window);
         if hidden && self.focus == Some(id) {
             self.focus = None;
         }
@@ -520,10 +542,10 @@ impl<'a, const N: usize> Compositor<'a, N> {
         let index = self.find(id)?;
         check_position(x, y)?;
         let window = self.window_mut(index);
-        let old = Area::of(window);
+        let old = Area::seen(window);
         window.x = x;
         window.y = y;
-        let new = Area::of(window);
+        let new = Area::seen(window);
         // Where a hidden one stands nobody sees.
         #[cfg(any(test, wolfos_desktop))]
         if window.hidden {
@@ -581,7 +603,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
         };
         if whole || from.empty() || from.by(by).intersect(screen).empty() {
             for &id in core::iter::once(&id).chain(within) {
-                let area = Area::of(self.window(self.find(id)?));
+                let area = Area::seen(self.window(self.find(id)?));
                 self.damage(area.by((-step.0, -step.1)));
                 self.damage(area);
             }
@@ -601,9 +623,16 @@ impl<'a, const N: usize> Compositor<'a, N> {
             if window.hidden || within.contains(&window.id) {
                 continue;
             }
-            let over = Area::of(window);
+            let over = Area::seen(window);
             self.damage(over.intersect(from).by(by));
             self.damage(over.intersect(after));
+        }
+        // Its shadow, and what is behind its corners, does not go along.
+        let margin = i64::from(self.window(index).margin);
+        if margin != 0 {
+            for part in before.grown(margin).without(after).into_iter().chain(after.grown(margin).without(after.grown(-CORNER))) {
+                self.damage(part);
+            }
         }
         self.sliding = Some((id, after.x0 as i32, after.y0 as i32));
         self.changes.slide = Some(Slide { from: from.rect(), by: (by.0 as i32, by.1 as i32) });
@@ -704,6 +733,24 @@ impl<'a, const N: usize> Compositor<'a, N> {
         Ok(self.window(self.find(id)?).detail)
     }
 
+    /// A window's shadow reaches `margin` pixels past it, and its corners are
+    /// round: what is behind them shows (ADR-0620).
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn set_margin(&mut self, id: u32, margin: u32) -> Result<(), Error> {
+        let index = self.find(id)?;
+        let window = self.window_mut(index);
+        if window.margin == margin {
+            return Ok(());
+        }
+        let before = Area::seen(window);
+        window.margin = margin;
+        let (after, hidden) = (Area::seen(window), window.hidden);
+        if !hidden {
+            self.damage(before.union(after));
+        }
+        Ok(())
+    }
+
     /// Give a painted window a new size, keeping its top-left corner.
     #[cfg(any(test, wolfos_desktop))]
     pub fn resize_painted(&mut self, id: u32, width: u32, height: u32) -> Result<(), Error> {
@@ -715,9 +762,9 @@ impl<'a, const N: usize> Compositor<'a, N> {
         if width == 0 || height == 0 || width > MAX_SPAN / 2 || height > MAX_SPAN / 2 {
             return Err(Error::InvalidImage);
         }
-        let old = Area::of(window);
+        let old = Area::seen(window);
         (window.width, window.height) = (width, height);
-        let new = Area::of(window);
+        let new = Area::seen(window);
         if window.hidden {
             return Ok(());
         }
@@ -803,7 +850,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
     /// Bring a window to the top.
     pub fn raise(&mut self, id: u32) -> Result<(), Error> {
         let index = self.find(id)?;
-        let area = Area::of(self.window(index));
+        let area = Area::seen(self.window(index));
         self.stack[index..self.count].rotate_left(1);
         self.damage(area);
         Ok(())
@@ -825,6 +872,12 @@ impl<'a, const N: usize> Compositor<'a, N> {
             x1: window.x as i64 + part.x as i64 + part.width as i64,
             y1: window.y as i64 + part.y as i64 + part.height as i64,
         };
+        // One that is another altogether may have another shadow.
+        #[cfg(any(test, wolfos_desktop))]
+        if area == Area::of(window) {
+            self.damage(Area::seen(window));
+            return Ok(());
+        }
         self.damage(area.intersect(Area::of(window)));
         Ok(())
     }
@@ -1406,8 +1459,40 @@ mod tests {
         whole
     }
 
+    /// The same with a shadow around each window that has a margin, and what
+    /// is behind it seen at its corners.
+    fn dressed(c: &Compositor<'_, 6>) -> Vec<u32> {
+        let mut whole = vec![BG; (W * H) as usize];
+        for w in (0..c.count).map(|index| c.window(index)).filter(|w| !w.hidden) {
+            let own = Area::of(w);
+            let around = own.grown(w.margin.into());
+            for y in around.y0.max(0)..around.y1.min(H.into()) {
+                for x in around.x0.max(0)..around.x1.min(W.into()) {
+                    let pixel = &mut whole[(y * i64::from(W) + x) as usize];
+                    let (left, top) = (x - own.x0, y - own.y0);
+                    let near = |at: i64, all: u32| at < 0 || at >= i64::from(all);
+                    let cut = |at: i64, all: u32| at.min(i64::from(all) - 1 - at);
+                    let corner = w.margin != 0 && cut(left, w.width) + cut(top, w.height) < 4;
+                    if near(left, w.width) || near(top, w.height) || corner {
+                        *pixel = *pixel >> 1 & 0x7f7f_7f7f;
+                    } else {
+                        *pixel = w.pixels.get()[(top * i64::from(w.width) + left) as usize];
+                    }
+                }
+            }
+        }
+        whole
+    }
+
     #[test]
     fn moving_a_windows_pixels_and_repainting_the_rest_matches_repainting_everything() {
+        assert!(moved(0, fresh) > 100_000);
+        assert!(moved(3, dressed) > 100_000);
+    }
+
+    /// How many pixels were moved and not painted, when each repaint gives
+    /// what `fresh` says all of it is.
+    fn moved(margin: u32, fresh: fn(&Compositor<'_, 6>) -> Vec<u32>) -> u64 {
         let images: Vec<(Vec<u32>, u32, u32)> = (0..6)
             .map(|i| {
                 let (w, h) = (24 + 3 * i as u32, 30 - 2 * i as u32);
@@ -1427,6 +1512,9 @@ mod tests {
             let (x, y, ..) = c.bounds(1).unwrap();
             c.raise(1).unwrap();
             c.add(5, x + 2, y + 3, 10, 12, &other, true).unwrap();
+            for id in 1..=4 {
+                c.set_margin(id, margin).unwrap();
+            }
             let mut shown = fresh(&c);
             c.take_changes();
             for _ in 0..12 {
@@ -1465,7 +1553,8 @@ mod tests {
                 assert!(shown == whole);
             }
         }
-        assert!(slides > 1000 && spared > 100_000, "{slides} {spared}");
+        assert!(slides > 1000, "{slides}");
+        spared
     }
 
     #[test]

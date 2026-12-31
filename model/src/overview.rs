@@ -6,11 +6,13 @@
 /// Height of the strip with the desktops.
 pub const STRIP: u32 = 32;
 /// A desktop's box in it.
-pub const BOX: (u32, u32) = (96, 20);
+pub const BOX: (u32, u32) = (116, 22);
+/// Between two of them.
+const GAP: u32 = 6;
 /// Around a cell's name and picture.
-const PAD: u32 = 6;
+const PAD: u32 = 10;
 /// Height of the row with a window's name.
-pub const NAME: u32 = 14;
+pub const NAME: u32 = 20;
 
 pub type Place = (i32, i32, u32, u32);
 
@@ -21,9 +23,9 @@ pub fn within((x, y, w, h): Place, (px, py): (i32, i32)) -> bool {
 
 /// The box of desktop `n` of `count`, in the middle of a strip `width` wide.
 pub fn space(n: u8, count: u8, width: u32) -> Place {
-    let step = (BOX.0 + PAD).min(width / u32::from(count.max(1)));
+    let step = (BOX.0 + GAP).min(width / u32::from(count.max(1)));
     let left = (width - (step * u32::from(count)).min(width)) / 2;
-    ((left + step * u32::from(n)) as i32, ((STRIP - BOX.1) / 2) as i32, step.saturating_sub(PAD).max(1), BOX.1)
+    ((left + step * u32::from(n)) as i32, ((STRIP - BOX.1) / 2) as i32, step.saturating_sub(GAP).max(1), BOX.1)
 }
 
 pub fn space_at(at: (i32, i32), count: u8, width: u32) -> Option<u8> {
@@ -80,6 +82,12 @@ impl Grid {
         let across = (self.count - row * self.cols).min(self.cols) as u32;
         let left = (self.width - across * self.cell.0) / 2;
         ((left + col as u32 * self.cell.0) as i32, (STRIP + row as u32 * self.cell.1) as i32, self.cell.0, self.cell.1)
+    }
+
+    /// The card it stands on: a little apart from those beside it.
+    pub fn card(&self, n: usize) -> Place {
+        let (x, y, w, h) = self.cell(n);
+        (x + 4, y + 4, w.saturating_sub(8), h.saturating_sub(8))
     }
 
     /// Where its name goes: cells of text from here.
@@ -155,6 +163,7 @@ mod tests {
             for n in 0..sizes.len() {
                 let (cell, picture) = (grid.cell(n), grid.picture(n, sizes[n]));
                 assert!(inside(cell, (0, STRIP as i32, area.0, area.1 - STRIP)), "{area:?} {sizes:?}");
+                assert!(inside(grid.card(n), cell) && inside(picture, grid.card(n)) && inside(grid.name(n), grid.card(n)));
                 assert!(inside(picture, cell) && inside(grid.name(n), cell) && inside(grid.close(n), grid.name(n)));
                 assert!(apart(picture, grid.name(n)), "{area:?} {sizes:?} {n}");
                 assert!((0..n).all(|m| apart(cell, grid.cell(m))));

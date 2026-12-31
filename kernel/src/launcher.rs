@@ -5,7 +5,7 @@
 //! no devices, no allocation; the desk draws `text` into a terminal window.
 
 use wolfos_model::icons::Icon;
-use wolfos_model::paint::Painter;
+use wolfos_model::marks::Row;
 use wolfos_model::speech::Language;
 use wolfos_model::unicode_text;
 use wolfos_model::desk_words as words;
@@ -45,35 +45,29 @@ const INDENT: usize = 5;
 /// The first of the entries that act on the machine, apart from the rest.
 const MACHINE: usize = 5;
 
-/// Draw the entries' signs over the menu's text, in the window and at the
-/// zoom that was painted with; the chosen one is in inverse video, whose
-/// colour comes second. Under the heading is a line in the accent's colour, and
-/// another where the entries of the machine itself begin (ADR-0504).
-pub fn paint_icons(painter: &mut Painter<'_, '_>, menu: &Menu, (colour, inverse): (u32, u32), (accent, line): (u32, u32)) {
-    let wide = (COLS * 6) as u32;
-    painter.fill(0, 9, wide, 1, accent);
-    if menu.typed == 0 {
-        Icon::Wolf.paint(painter, 6, 0, accent);
-        // Below the letters of the row above, unless that one is lit.
-        if menu.selected + 1 != MACHINE {
-            painter.fill(0, (1 + MACHINE as i32) * 10 - 1, wide, 1, line);
-        }
+/// The row of the text above which they begin, 0 where they are not apart.
+pub fn rule(menu: &Menu) -> usize {
+    if menu.typed == 0 { 1 + MACHINE } else { 0 }
+}
+
+/// The sign of the entry in row `n` of the text (ADR-0620).
+pub fn sign(menu: &Menu, n: usize) -> Row {
+    if n == 0 {
+        return Row { sign: Some(if menu.typed == 0 { Icon::Wolf } else { Icon::Search }), bright: true, ..Row::default() };
     }
     let (entries, count) = menu.shown();
-    for (index, entry) in entries[..count].iter().enumerate() {
-        let icon = match entry {
-            Entry::App(0) => Icon::Terminal,
-            Entry::App(1) => Icon::Monitor,
-            Entry::App(2) => Icon::Settings,
-            Entry::App(3) => Icon::Files,
-            Entry::App(4) => Icon::Editor,
-            Entry::App(_) | Entry::Program(_) => Icon::Program,
-            Entry::SignOut => Icon::Leave,
-            Entry::Restart => Icon::Restart,
-            Entry::PowerOff => Icon::Power,
-        };
-        icon.paint(painter, 3 * 6, (1 + index as i32) * 10 + 1, if index == menu.selected { inverse } else { colour });
-    }
+    let sign = entries[..count].get(n - 1).map(|entry| match entry {
+        Entry::App(0) => Icon::Terminal,
+        Entry::App(1) => Icon::Monitor,
+        Entry::App(2) => Icon::Settings,
+        Entry::App(3) => Icon::Files,
+        Entry::App(4) => Icon::Editor,
+        Entry::App(_) | Entry::Program(_) => Icon::Program,
+        Entry::SignOut => Icon::Leave,
+        Entry::Restart => Icon::Restart,
+        Entry::PowerOff => Icon::Power,
+    });
+    Row { sign, ..Row::default() }
 }
 
 /// What a key did to the menu.

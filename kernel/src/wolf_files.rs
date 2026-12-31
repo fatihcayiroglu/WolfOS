@@ -45,6 +45,8 @@ const fn is_key(_path: &str) -> bool {
 }
 use core::cell::{Ref, RefCell};
 use core::mem::MaybeUninit;
+use wolfos_model::icons::Icon;
+use wolfos_model::marks::{Row, sign_of};
 use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
 use wolfos_model::speech::Language;
@@ -2425,6 +2427,23 @@ impl<'a> Files<'a> {
         }
     }
 
+    /// The sign of the entry in row `n` of the text (ADR-0620).
+    pub fn sign(&self, n: usize) -> Row {
+        let above = self.above();
+        if n == above {
+            return Row { sign: Some(if self.in_trash() { Icon::Archive } else { Icon::Files }), bright: true, ..Row::default() };
+        }
+        let Some(n) = n.checked_sub(2 + above).filter(|&n| n < self.grid.1.saturating_sub(3 + above)) else { return Row::default() };
+        if self.viewing.is_some() || self.summary().is_none() {
+            return Row::default();
+        }
+        let rows = self.listing();
+        let entry = rows.as_slice().get(self.first_row(self.grid.1, rows.len) + n).and_then(|&row| self.row(usize::from(row)));
+        let Some(entry) = entry else { return Row::default() };
+        let folder = entry.is_dir();
+        Row { sign: Some(sign_of(if folder { "folder" } else { kind(entry.name()) })), bright: folder, ..Row::default() }
+    }
+
     /// The window's text: a heading with the path and the volume's state,
     /// then the listing with the selection in inverse video, or the file
     /// shown. `cols` x `rows` is the window's grid. Returns the bytes
@@ -2741,7 +2760,7 @@ impl<'a> Files<'a> {
 
 /// Cells of the size column, and from how many of the window on there is one
 /// for the kind too.
-const SIZE: usize = 9;
+pub const SIZE: usize = 9;
 const WITH_KINDS: usize = 44;
 
 /// The rows `text` takes in a window `cols` cells wide. What is no text goes

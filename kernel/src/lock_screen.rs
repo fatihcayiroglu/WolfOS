@@ -5,11 +5,13 @@
 use wolfos_model::desk_words::own;
 use wolfos_model::paint::{Covers, Painter};
 use wolfos_model::speech::Language;
-use wolfos_model::theme::Theme;
+use wolfos_model::theme::Style;
 use wolfos_model::vault::{Asking, Purpose, Said, Stage};
 
-use super::taskbar;
-use super::terminal_render::{CELL_H, CELL_W, palette};
+use super::terminal_render::{CELL_H, CELL_W};
+use super::window_frame::{words, words_width};
+use wolfos_model::paint::shape::clear;
+use wolfos_model::typeset::Letters;
 
 /// What there is to show besides what is asked.
 pub struct Shown<'a> {
@@ -21,7 +23,7 @@ pub struct Shown<'a> {
     pub layout: &'a str,
     pub caps: bool,
     pub language: Language,
-    pub theme: Theme,
+    pub style: Style,
     /// Whose passphrase it is, if there are several people, and whether
     /// another one may be chosen (ADR-0531).
     pub person: Option<&'a str>,
@@ -70,89 +72,125 @@ const fn height(zoom: u16) -> i32 {
     (CELL_H * zoom as usize / 100) as i32
 }
 
+/// Letters for a size in percent of the cells', in tenths of a unit.
+const fn em(zoom: u16) -> u32 {
+    zoom as u32 * 5 / 4
+}
+
 /// Write `text` in the middle of `room` units from `left`, in as many lines
-/// as it takes, and say where the next line would be.
-fn write(painter: &mut Painter<'_, '_>, (left, room): (i32, u32), mut y: i32, text: &str, zoom: u16, colours: (u32, u32)) -> i32 {
-    let cells = (room as usize * 100 / (CELL_W * usize::from(zoom))).max(1);
+/// as it takes, and say where the next line would be. Nothing is drawn
+/// without a colour.
+fn write(painter: &mut Painter<'_, '_>, (left, room): (i32, u32), mut y: i32, text: &str, zoom: u16, ink: Option<u32>) -> i32 {
+    let fonts = painter.has_fonts();
+    let wide = |painter: &Painter<'_, '_>, text: &str| match fonts {
+        true => words_width(painter, text.as_bytes(), em(zoom)),
+        false => width(text.chars().count(), zoom) as u32,
+    };
     let mut rest = text;
     while !rest.is_empty() {
-        let count = rest.chars().count();
-        let end = if count <= cells {
-            rest.len()
-        } else {
-            let cut = rest.char_indices().nth(cells).map_or(rest.len(), |(at, _)| at);
-            rest[..cut].rfind(' ').filter(|&at| at != 0).unwrap_or(cut)
-        };
-        let line = &rest[..end];
-        let count = line.chars().count();
-        painter.start_at(left + (room as i32 - width(count, zoom)) / 2, y);
-        painter.zoom(zoom);
-        for (n, ch) in line.chars().enumerate() {
-            super::desk::paint_char(painter, (n * CELL_W) as i32, ch, colours);
+        let mut end = rest.len();
+        while wide(painter, &rest[..end]) > room {
+            // A word less, or a letter less of a word that is too long.
+            let less = rest[..end].trim_end().rfind(' ').filter(|&at| at != 0);
+            let Some(less) = less.or_else(|| rest[..end].char_indices().next_back().map(|(at, _)| at).filter(|&at| at != 0)) else { break };
+            end = less;
         }
-        y += height(zoom) + height(zoom) / 4;
+        let line = &rest[..end];
+        let own = wide(painter, line);
+        let x = left + (room as i32 - own as i32) / 2;
+        if let Some(ink) = ink {
+            if fonts {
+                words(painter, (x, y), height(zoom) as u32, own + 2, line.as_bytes(), Letters { em: em(zoom), colour: ink, bold: zoom == 200 });
+            } else {
+                painter.start_at(x, y);
+                painter.zoom(zoom);
+                for (n, ch) in line.chars().enumerate() {
+                    super::desk::paint_char(painter, (n * CELL_W) as i32, ch, (ink, 0));
+                }
+                painter.start_at(0, 0);
+                painter.zoom(100);
+            }
+        }
+        y += height(zoom) + height(zoom) / 4 + 2;
         rest = rest[end..].trim_start();
     }
-    painter.zoom(100);
     y
 }
 
-/// Draw it in the part of the canvas at (`left`, `top`).
+/// Draw it in the part of the canvas at (`left`, `top`), over what is there:
+/// the time, and below it a card with what is asked.
 pub fn paint(painter: &mut Painter<'_, '_>, (left, top): (i32, i32), (wide, high): (u32, u32), shown: &Shown<'_>) {
     if painter.covers(left, top, wide, high) == Covers::Nothing {
         return;
     }
-    let (ground, line) = taskbar::ground(shown.theme);
-    let (plain, white) = (palette(shown.theme)[7], palette(shown.theme)[15]);
     painter.enter(left, top, wide, high);
-    let all = (left, wide);
+    painter.start_at(0, 0);
+    let (style, t) = (shown.style, shown.style.tokens());
     let large = high >= 320;
     let clock = if large { 600 } else { 200 };
-    // The time, the date, the title, the box and what is said below it.
-    let needed = height(clock) + 24 + 170 + if shown.person.is_some() { 60 } else { 0 };
-    let mut y = top + ((high as i32 - needed) / 2).max(4);
-    if let Some(time) = shown.time.as_ref().and_then(|time| core::str::from_utf8(time).ok()) {
-        y = write(painter, all, y, &time[11..], clock, (white, ground));
-        y = write(painter, all, y, &time[..10], 100, (plain, ground)) + if large { 24 } else { 6 };
+    let time = shown.time.as_ref().and_then(|time| core::str::from_utf8(time).ok());
+    let above = if time.is_some() { height(clock) * 5 / 4 + height(100) + if large { 34 } else { 10 } } else { 0 };
+    let card = wide.saturating_sub(16).min(440);
+    let x = left + (wide - card) as i32 / 2;
+    let tall = ask(painter, (x, card), 0, shown, false);
+    let mut y = top + ((high as i32 - above - tall) / 2).max(4);
+    if let Some(time) = time {
+        let after = write(painter, (left, wide), y, &time[11..], clock, Some(t.ink));
+        write(painter, (left, wide), after, &time[..10], 100, Some(t.ink));
+        y += above;
     }
+    // Where it is higher than the screen its beginning is seen.
+    let ground = if style.rich() { clear(t.surface, 0xe8) } else { t.surface };
+    painter.round(x, y, card, tall as u32, style.corner() * 3 / 2, ground);
+    painter.round_edge(x, y, card, tall as u32, style.corner() * 3 / 2, t.line);
+    ask(painter, (x, card), y, shown, true);
+}
+
+/// The card, from `y` on: where it ends. Only told, if not `draw`.
+fn ask(painter: &mut Painter<'_, '_>, (left, wide): (i32, u32), y: i32, shown: &Shown<'_>, draw: bool) -> i32 {
+    let (style, t) = (shown.style, shown.style.tokens());
+    let ink = |colour: u32| draw.then_some(colour);
+    let all = (left + 12, wide - 24);
+    let mut y = y + 14;
     if let Some(person) = shown.person {
-        y = write(painter, all, y, person, 200, (taskbar::accent(shown.theme), ground));
+        y = write(painter, all, y, person, 200, ink(style.accent()));
     }
-    y = write(painter, all, y, own(title(shown.asking), shown.language), 200, (white, ground)) + 4;
+    y = write(painter, all, y, own(title(shown.asking), shown.language), 200, ink(t.ink)) + 4;
     if let Some(key) = shown.asking.key() {
-        y = write(painter, (left + 8, wide.saturating_sub(16)), y + 4, key, if large { 200 } else { 100 }, (white, ground)) + 8;
-        write(painter, (left + 8, wide.saturating_sub(16)), y, own(hint(shown.asking), shown.language), 100, (plain, ground));
-        return;
+        y = write(painter, all, y + 4, key, if wide >= 400 { 200 } else { 100 }, ink(t.ink)) + 8;
+        return write(painter, all, y, own(hint(shown.asking), shown.language), 100, ink(t.soft)) + 12;
     }
     // The box, with a dot for each letter as long as they fit.
-    const STEP: u32 = 10;
-    let (box_w, box_h) = (wide.saturating_sub(16).min(320), 26);
-    let x = left + (wide - box_w) as i32 / 2;
-    painter.start_at(x, y);
-    painter.fill(0, 0, box_w, box_h, palette(shown.theme)[0]);
-    painter.outline(0, 0, box_w, box_h, if shown.asking.busy() || shown.pause != 0 { line } else { taskbar::accent(shown.theme) });
-    let dots = (shown.asking.count() as u32).min((box_w - 16) / STEP);
-    for n in 0..dots {
-        painter.fill(8 + (n * STEP) as i32, 10, 6, 6, white);
+    const STEP: u32 = 12;
+    let (box_w, box_h) = (all.1.min(320), 32);
+    if draw {
+        let x = left + (wide - box_w) as i32 / 2;
+        painter.round(x, y, box_w, box_h, style.inner(), t.sunk);
+        let edge = if shown.asking.busy() || shown.pause != 0 { t.line } else { style.accent() };
+        painter.ring(x, y, box_w, box_h, style.inner(), (if edge == t.line { 1 } else { 2 }, edge));
+        let dots = (shown.asking.count() as u32).min((box_w - 20) / STEP);
+        for n in 0..dots {
+            painter.round(x + 10 + (n * STEP) as i32, y + 12, 8, 8, 4, t.ink);
+        }
     }
-    y += box_h as i32 + 8;
-    let text = (left + 8, wide.saturating_sub(16));
-    y = write(painter, text, y, own(hint(shown.asking), shown.language), 100, (plain, ground));
+    y += box_h as i32 + 10;
+    y = write(painter, all, y, own(hint(shown.asking), shown.language), 100, ink(t.soft));
     if shown.person.is_some() && shown.others {
-        y = write(painter, text, y, own(OTHERS, shown.language), 100, (plain, ground));
+        y = write(painter, all, y, own(OTHERS, shown.language), 100, ink(t.soft));
     }
     if shown.pause != 0 {
         let mut digits = *b"000";
         for (digit, place) in digits.iter_mut().zip([100, 10, 1]) {
             *digit = b'0' + (shown.pause.min(999) / place % 10) as u8;
         }
-        y = write(painter, text, y, own("Seconds until the next try", shown.language), 100, (plain, ground));
-        y = write(painter, text, y, core::str::from_utf8(&digits).unwrap_or(""), 100, (plain, ground));
+        y = write(painter, all, y, own("Seconds until the next try", shown.language), 100, ink(t.soft));
+        y = write(painter, all, y, core::str::from_utf8(&digits).unwrap_or(""), 100, ink(t.ink));
     }
-    y = write(painter, text, y + 4, shown.layout, 100, (line, ground));
+    y = write(painter, all, y + 4, shown.layout, 100, ink(t.soft));
     if shown.caps {
-        write(painter, text, y, own("Caps Lock is on", shown.language), 100, (white, ground));
+        y = write(painter, all, y, own("Caps Lock is on", shown.language), 100, ink(t.ink));
     }
+    y + 10
 }
 
 #[cfg(test)]

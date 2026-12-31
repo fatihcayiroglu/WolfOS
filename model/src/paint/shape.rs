@@ -303,13 +303,32 @@ impl Painter<'_, '_> {
             let light = top + tall * (300 + 120 * hill(x, 1700, 9) / 1024) / 1000;
             let part = Span { x0: column, x1: column + 1, ..clip };
             self.each(part, |px, py| {
+                // Behind the nearest ridge that hides all, nothing is worked
+                // out: most of the land is painted by itself.
+                let first = ridges.iter().rposition(|&ridge| py >= ridge + ONE).unwrap_or(0);
+                let hills = |mut colour: u32| {
+                    for (&ridge, ground) in ridges.iter().zip(land.ridges).skip(first) {
+                        if py + ONE <= ridge {
+                            continue;
+                        }
+                        // Its foot fades into the mist before the next one.
+                        let mist = ((py - ridge).max(0) * 255 / (tall / 3)).min(70) as u32;
+                        colour = between(colour, between(ground, land.sky.1, mist), cover(ridge - py));
+                    }
+                    (colour | 0xff00_0000, 255)
+                };
+                if py >= ridges[first] + ONE {
+                    return hills(land.sky.1);
+                }
                 let down = ((py - top) * 4 * 255 / tall / 3).clamp(0, 255) as u32;
                 let mut colour = between(land.sky.0, land.sky.1, down);
                 // A curtain of light, sharp below and soft above.
                 let from = py - light;
                 let reach = if from > 0 { tall / 9 } else { tall / 4 };
-                let near = (reach - from.abs()).max(0) * 255 / reach;
-                colour = between(colour, land.glow | 0xff00_0000, (near * near / 255) as u32 * (land.glow >> 24) / 255);
+                if from.abs() < reach {
+                    let near = (reach - from.abs()) * 255 / reach;
+                    colour = between(colour, land.glow | 0xff00_0000, (near * near / 255) as u32 * (land.glow >> 24) / 255);
+                }
                 if land.stars && py < light {
                     // One in some of the squares of the sky.
                     let side = tall / 40;
@@ -329,12 +348,7 @@ impl Painter<'_, '_> {
                     colour = between(colour, land.moon | 0xff00_0000, (halo * halo / 255) as u32 * 40 / 255);
                     colour = between(colour, land.moon | 0xff00_0000, cover(far) * (land.moon >> 24) / 255);
                 }
-                for (ridge, ground) in ridges.into_iter().zip(land.ridges) {
-                    // Its foot fades into the mist before the next one.
-                    let mist = ((py - ridge).max(0) * 255 / (tall / 3)).min(70) as u32;
-                    colour = between(colour, between(ground, land.sky.1, mist), cover(ridge - py));
-                }
-                (colour | 0xff00_0000, 255)
+                hills(colour)
             });
         }
     }

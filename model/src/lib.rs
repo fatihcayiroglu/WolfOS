@@ -127,6 +127,7 @@ pub mod tpm_seal;
 pub mod vault;
 pub mod icons;
 pub mod lens;
+pub mod marks;
 pub mod narrator;
 pub mod screen_keys;
 pub mod screen_modes;
