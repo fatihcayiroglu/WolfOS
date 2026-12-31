@@ -543,6 +543,51 @@ static void files(void)
     ASK(chdir("..") == 0 && rmdir("work") == 0);
 }
 
+static void links(void)
+{
+    struct stat about, other;
+    char path[4096], text[200];
+    struct dirent *entry;
+    ASK(mkdir("work", 0755) == 0 && chdir("work") == 0 && mkdir("in", 0755) == 0 && mkdir("in/deep", 0755) == 0);
+    int file = open("in/file", O_CREAT | O_WRONLY, 0644);
+    ASK(write(file, "wolf", 4) == 4 && close(file) == 0);
+    /* To a file, a folder, up, nowhere, and round and round. */
+    ASK(symlink("in/file", "to") == 0 && symlink("in/deep", "far") == 0 && symlink("../file", "in/deep/up") == 0);
+    ASK(symlink("none", "lost") == 0 && symlink("round", "round") == 0 && FAILS(symlink("x", "to"), EEXIST) && FAILS(symlink("x", "in"), EEXIST));
+    ASK(FAILS(symlink("", "empty"), ENOENT) && FAILS(symlink("x", "none/x"), ENOENT));
+    ASK(readlink("to", path, sizeof path) == 7 && !memcmp(path, "in/file", 7) && readlink("to", path, 3) == 3 && FAILS(readlink("in/file", path, 9), EINVAL));
+    ASK(stat("to", &about) == 0 && stat("in/file", &other) == 0 && about.st_ino == other.st_ino && S_ISREG(about.st_mode) && about.st_size == 4);
+    ASK(lstat("to", &about) == 0 && S_ISLNK(about.st_mode) && about.st_size == 7 && about.st_ino != other.st_ino);
+    ASK(FAILS(stat("lost", &about), ENOENT) && lstat("lost", &about) == 0 && FAILS(stat("round", &about), ELOOP) && FAILS(open("round", O_RDONLY), ELOOP));
+    ASK(stat("far/up", &about) == 0 && about.st_ino == other.st_ino && stat("far/", &about) == 0 && S_ISDIR(about.st_mode) && lstat("far/", &about) == 0 && S_ISDIR(about.st_mode));
+    /* `..` is out of where the link goes. */
+    ASK(stat("far/../file", &about) == 0 && about.st_ino == other.st_ino && FAILS(stat("far/../to", &about), ENOENT));
+    file = open("to", O_RDWR | O_APPEND);
+    ASK(write(file, "es", 2) == 2 && close(file) == 0 && stat("in/file", &about) == 0 && about.st_size == 6);
+    ASK(FAILS(open("to", O_RDONLY | O_NOFOLLOW), ELOOP) && FAILS(open("to", O_CREAT | O_EXCL | O_RDWR, 0644), EEXIST) && FAILS(open("lost", O_CREAT | O_EXCL | O_RDWR, 0644), EEXIST));
+    /* What is made through a link is where the link goes. */
+    ASK(close(open("lost", O_CREAT | O_WRONLY, 0644)) == 0 && stat("none", &about) == 0 && about.st_size == 0 && unlink("none") == 0);
+    ASK(close(open("far/new", O_CREAT | O_WRONLY, 0644)) == 0 && access("in/deep/new", F_OK) == 0 && mkdir("far/more", 0755) == 0 && rmdir("in/deep/more") == 0);
+    ASK(FAILS(mkdir("lost", 0755), EEXIST) && FAILS(rmdir("far"), ENOTDIR) && access("to", R_OK) == 0 && FAILS(access("lost", F_OK), ENOENT));
+    ASK(chdir("far") == 0 && getcwd(path, sizeof path) && !strcmp(path + strlen(path) - 13, "/work/in/deep") && chdir("../..") == 0);
+    ASK(realpath("far/up", path) && !strcmp(path + strlen(path) - 13, "/work/in/file"));
+    /* A folder says which are links, by their names. */
+    DIR *folder = opendir(".");
+    int count = 0, others = 0;
+    while ((entry = readdir(folder)))
+        if (entry->d_type == DT_LNK) count += !strcmp(entry->d_name, "to") || !strcmp(entry->d_name, "far") || !strcmp(entry->d_name, "lost") || !strcmp(entry->d_name, "round");
+        else others++;
+    ASK(count == 4 && others == 3 && closedir(folder) == 0);
+    /* Moved and removed is the link, not what it goes to. */
+    ASK(rename("to", "in/to") == 0 && FAILS(lstat("to", &about), ENOENT) && FAILS(stat("in/to", &about), ENOENT) && rename("in/to", "to") == 0 && stat("to", &about) == 0);
+    file = open("plain", O_CREAT | O_WRONLY, 0644);
+    ASK(write(file, "p", 1) == 1 && close(file) == 0 && rename("plain", "to") == 0 && lstat("to", &about) == 0 && S_ISREG(about.st_mode) && about.st_size == 1);
+    ASK(FAILS(rename("in", "lost"), ENOTDIR) && FAILS(rename("lost", "in"), EISDIR));
+    ASK(rename("lost", "to") == 0 && lstat("to", &about) == 0 && S_ISLNK(about.st_mode) && readlink("to", text, 9) == 4 && FAILS(lstat("lost", &about), ENOENT));
+    ASK(unlink("to") == 0 && unlink("far") == 0 && unlink("round") == 0 && access("in/deep/up", F_OK) == 0 && unlink("in/deep/up") == 0 && stat("in/file", &about) == 0);
+    ASK(unlink("in/deep/new") == 0 && unlink("in/file") == 0 && rmdir("in/deep") == 0 && rmdir("in") == 0 && chdir("..") == 0 && rmdir("work") == 0);
+}
+
 static void rest(void)
 {
     struct timespec a, b, nap = {0, 30000000};
@@ -630,6 +675,7 @@ int main(int count, char **words)
     shaken();
     pipes();
     files();
+    links();
     rest();
     printf("check: %d questions, %d wrong\n", asked, wrong);
     if (wrong) return 1;

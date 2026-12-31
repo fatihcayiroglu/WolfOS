@@ -21,6 +21,8 @@ else ifeq ($(FLAVOR),desktop-ap-stall)
 FEATURES := --features desktop-ap-stall
 else ifeq ($(FLAVOR),x2apic-handover)
 FEATURES := --features x2apic-handover
+else ifeq ($(FLAVOR),live-usb)
+FEATURES := --features live-usb
 else ifeq ($(FLAVOR),pmm-high-memory)
 FEATURES := --features pmm-high-memory-smoke
 else ifeq ($(FLAVOR),qemu-stdvga-dispi)
@@ -614,6 +616,22 @@ desktop-cost-smoke: mac-programs
 	$(MAKE) iso FLAVOR=normal
 	python3 scripts/qemu_desktop_cost_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/qt $(OUT)/gtk $(OUT)/windows $(OUT)/mac
 
+# Programs for other systems are opened as any file is, by two clicks (ADR-0569).
+.PHONY: desktop-open-smoke
+desktop-open-smoke: mac-programs
+	python3 scripts/linux_programs.py $(OUT)/linux
+	python3 scripts/windows_programs.py $(OUT)/windows
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_open_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/linux $(OUT)/windows $(OUT)/mac
+
+# Linux programs from Ubuntu's packages, which WolfLinux installs, and from an AppImage
+# (ADR-0570, ADR-0571).
+.PHONY: desktop-apps-smoke
+desktop-apps-smoke:
+	python3 scripts/linux_app_files.py $(OUT)/apps
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_apps_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/apps
+
 # Programs for macOS on the desktop (WolfDarwin, ADR-0544): own ones, made here
 # with clang and LLVM's linker, and ripgrep, fd and jq as they were published.
 .PHONY: desktop-mac-smoke mac-programs
@@ -699,6 +717,8 @@ machine-matrix-smoke:
 live-usb-smoke:
 	$(MAKE) iso FLAVOR=normal
 	python3 scripts/live_usb_smoke.py $(OUT)/wolfos-normal.iso
+	$(MAKE) iso FLAVOR=live-usb
+	python3 scripts/live_usb_smoke.py $(OUT)/wolfos-live-usb.iso --live
 
 .PHONY: desktop-idle-smoke
 desktop-idle-smoke:

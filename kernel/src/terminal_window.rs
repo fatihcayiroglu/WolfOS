@@ -6309,12 +6309,17 @@ pub mod desk {
             let menu = &mut self.helper.menu;
             menu.open();
             for (name, _) in self.shell.programs() {
-                menu.add(name, false);
+                menu.add(name, launcher::From::Own);
             }
             // Without a volume, or without that folder, there are no others.
             let _ = self.files.folder("apps", &mut |entry| {
                 if let Some(name) = entry.name().strip_suffix(".elf").filter(|_| !entry.is_dir()) {
-                    menu.add(name, true);
+                    menu.add(name, launcher::From::File);
+                }
+            });
+            let _ = self.files.folder(launcher::LINUX, &mut |entry| {
+                if !entry.is_dir() {
+                    menu.add(entry.name(), launcher::From::Linux);
                 }
             });
         }
@@ -6324,13 +6329,13 @@ pub mod desk {
         #[inline(never)]
         fn launch_program(&mut self, n: usize) -> Result<(), DeskError> {
             self.launch(TERMINAL_ID)?;
-            let Some((name, file)) = self.helper.menu.program(n) else { return Ok(()) };
+            let Some((name, from)) = self.helper.menu.program(n) else { return Ok(()) };
             let mut none = NoProcesses;
             let procs: &mut dyn Processes = match self.procs.as_deref_mut() {
                 Some(procs) => procs,
                 None => &mut none,
             };
-            let reply = self.shell.launch(name, file, &mut ShellVolume(&mut *self.files, &mut self.spare), procs);
+            let reply = self.shell.launch(name, from, &mut ShellVolume(&mut *self.files, &mut self.spare), procs);
             self.term.write(&mut self.desktop, reply.as_bytes())?;
             let text = reply.as_bytes();
             self.hint(text.strip_prefix(b"\r\n").unwrap_or(text))
@@ -12813,12 +12818,18 @@ pub mod desk {
             b.wolf_files.make_folder("apps").unwrap();
             b.wolf_files.write_file("apps/viewer2.elf", b"ELF").unwrap();
             b.wolf_files.write_file("apps/view.txt", b"no program").unwrap();
+            let mut folder = String::new();
+            for part in launcher::LINUX.split('/') {
+                folder += part;
+                b.wolf_files.make_folder(&folder).unwrap();
+                folder += "/";
+            }
+            b.wolf_files.write_file(&(folder + "Poem Reader"), b"poem\n--read").unwrap();
             let started = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             struct Starter(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
             impl Processes for Starter {
                 fn spawn(&mut self, name: &str, args: &[u8]) -> Result<u64, &'static str> {
-                    assert!(args.is_empty());
-                    self.0.borrow_mut().push(name.into());
+                    self.0.borrow_mut().push(name.to_string() + core::str::from_utf8(args).unwrap());
                     Ok(5)
                 }
                 fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn super::super::desktop_shell::Volume, _: &[u8]) -> Result<u64, &'static str> {
@@ -12851,7 +12862,13 @@ pub mod desk {
             press(&mut desk, 0x51, &mut b.screen);
             press(&mut desk, ENTER, &mut b.screen);
             assert!(desk.notice.as_ref().is_some_and(|(line, _)| line.bytes.starts_with(b"viewer2: no process slot is free")));
-            assert_eq!(*started.borrow(), ["view", "viewer2 apps/viewer2.elf"]);
+            // WolfLinux says itself what is behind a name of its programs.
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            press_all(&mut desk, &letters("poem"), &mut b.screen);
+            assert!(launcher_row(&desk, 1).ends_with(">   Poem Reader"), "{}", launcher_row(&desk, 1));
+            press(&mut desk, ENTER, &mut b.screen);
+            assert!(desk.notice.as_ref().is_some_and(|(line, _)| line.bytes.starts_with(b"[5] Poem Reader started")));
+            assert_eq!(*started.borrow(), ["view", "viewer2 apps/viewer2.elf", "linux--menu\0Poem Reader\0"]);
             // Escape takes back what was typed, then closes.
             press(&mut desk, LEFT_GUI, &mut b.screen);
             press_all(&mut desk, &letters("zz"), &mut b.screen);
@@ -14224,6 +14241,10 @@ pub mod desk {
             }
             fn name(&self, _parent: u16, name: &mut [u8; 32], _seal: bool) {
                 name.iter_mut().for_each(|byte| *byte ^= 0xa5);
+            }
+            fn mix_text(&self, parent: u16, place: u8, text: &[u8], into: &mut [u8; 16]) {
+                let sum = text.iter().fold(u64::from(parent) + u64::from(place), |sum, &byte| sum.wrapping_mul(31).wrapping_add(byte.into()));
+                into.iter_mut().zip(sum.to_le_bytes().iter().cycle()).for_each(|(byte, own)| *byte ^= own);
             }
         }
 

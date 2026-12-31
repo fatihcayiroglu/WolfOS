@@ -370,7 +370,7 @@ mod tests {
             name.iter_mut().enumerate().for_each(|(at, byte)| *byte ^= self.pad(u64::from(parent) + 1, at));
         }
         fn mix_text(&self, parent: u16, place: u8, text: &[u8], into: &mut [u8; PIECE]) {
-            let sum = text.iter().fold(u64::from(parent) + u64::from(place), |sum, &byte| sum * 31 + u64::from(byte));
+            let sum = text.iter().fold(u64::from(parent) + u64::from(place), |sum, &byte| sum.wrapping_mul(31).wrapping_add(byte.into()));
             into.iter_mut().enumerate().for_each(|(at, byte)| *byte ^= self.pad(sum >> (at % 8), at));
         }
     }

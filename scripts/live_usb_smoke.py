@@ -16,6 +16,12 @@ where the desktop does drive the NVMe controller and the USB host the
 stick is on. This is
 QEMU, not a physical machine: real firmware, sticks and disks are not
 tested here.
+
+With `--live` the ISO is the live-usb flavor (ADR-0604), which must also
+say that it took no disk, and two more machines are started with a disk on
+the legacy IDE channel that the normal desktop would use: one holding a
+WolfFS volume, which it would mount and write, and a blank one, which
+`disk format` would format. Neither may change.
 """
 from __future__ import annotations
 
@@ -31,6 +37,7 @@ import time
 from pathlib import Path
 
 from qemu_desktop_session_smoke import Qmp, wait_for
+from wolffs_image import Volume
 from qemu_wolfdisplay_dual_head_smoke import connected_loopback
 
 OVMF_CODE = Path("/usr/share/OVMF/OVMF_CODE_4M.fd")
@@ -89,6 +96,59 @@ def digest(path: Path) -> str:
 def keys(text: str) -> tuple[str, ...]:
     symbols = {" ": "spc"}
     return tuple(symbols.get(c, c) for c in text) + ("ret",)
+
+
+def legacy_ide(iso: Path, blank: bool, work: Path) -> str:
+    """The live ISO on a PIIX machine whose primary IDE master is a disk the
+    normal desktop would use: a WolfFS volume, or a blank disk that the
+    person then asks to format."""
+    stick, disk = work / "stick.img", work / "ide.img"
+    shutil.copyfile(iso, stick)
+    with disk.open("wb") as file:
+        file.truncate(64 << 20)
+    if not blank:
+        Volume(disk, work).format()
+    before = {path.name: digest(path) for path in (stick, disk)}
+    host, guest = connected_loopback()
+    command = [
+        "qemu-system-x86_64", "-M", "pc", "-m", "1024M", "-smp", "2", "-vga", "std",
+        "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot", "-nic", "none",
+        "-drive", f"if=ide,index=0,format=raw,file={disk}",
+        "-drive", f"if=none,id=stick,format=raw,file={stick}",
+        "-device", "qemu-xhci,id=usb", "-device", "usb-storage,bus=usb.0,drive=stick,bootindex=0",
+        "-chardev", f"socket,id=wolfqmp,fd={guest.fileno()}", "-mon", "chardev=wolfqmp,mode=control",
+    ]
+    out = bytearray()
+    proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, pass_fds=(guest.fileno(),))
+    guest.close()
+    try:
+        deadline = time.monotonic() + 240
+        qmp = Qmp(host, deadline)
+        wait_for(proc, out, b"focus=terminal\r\n", deadline)
+        start = len(out)
+        qmp.keys(*keys("layout us"))
+        wait_for(proc, out, b"WOLFOS_DESKTOP_COMMAND name=layout_us\r\n", deadline, start)
+        if blank:
+            qmp.keys(*keys("disk format"))
+            wait_for(proc, out, b"WOLFOS_DESKTOP_COMMAND name=disk_format\r\n", deadline, start)
+        qmp.keys(*keys("poweroff"))
+        wait_for(proc, out, b"WOLFOS_ACPI_POWEROFF ", deadline, start)
+        proc.wait(timeout=max(1, deadline - time.monotonic()))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
+        host.close()
+    serial = out.decode(errors="replace")
+    name = "ide-blank" if blank else "ide-wolffs"
+    if any(before[path.name] != digest(path) for path in (stick, disk)):
+        raise ValueError(f"{name}: a disk changed")
+    if "WOLFOS_LIVE_NO_DISK offered=0" not in serial or "WOLFOS_DISK_FOUND" in serial:
+        raise ValueError(f"{name}: the live desktop looked at the disk")
+    if proc.returncode != 0:
+        raise ValueError(f"{name}: QEMU exited with {proc.returncode}")
+    return serial
 
 
 def boot(iso: Path, machine: str, work: Path) -> str:
@@ -151,10 +211,11 @@ def boot(iso: Path, machine: str, work: Path) -> str:
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print("usage: live_usb_smoke.py wolfos-normal.iso [MACHINE...]")
+        print("usage: live_usb_smoke.py ISO [--live] [MACHINE...]")
         return 2
     iso = Path(sys.argv[1]).resolve()
-    chosen = sys.argv[2:] or list(MACHINES)
+    live = "--live" in sys.argv[2:]
+    chosen = [m for m in sys.argv[2:] if m != "--live"] or list(MACHINES)
     if any(MACHINES[m][1] for m in chosen) and not OVMF_CODE.is_file():
         print(f"FAIL: OVMF missing at {OVMF_CODE}")
         return 2
@@ -162,12 +223,23 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="wolfos-live-usb-") as work:
             try:
                 serial = boot(iso, machine, Path(work))
+                if live and "WOLFOS_LIVE_NO_DISK offered=" not in serial:
+                    raise ValueError(f"{machine}: the live desktop did not say it took no disk")
             except (OSError, ValueError, RuntimeError, TimeoutError, subprocess.TimeoutExpired) as error:
                 print(f"FAIL: {error}")
                 return 1
         driven = ", ".join(sorted(attached(serial))) or "none"
         print(f"PASS ({machine}, QEMU): the live USB started the desktop and powered off; "
               f"the stick and both foreign disks are unchanged (controllers driven: {driven})", flush=True)
+    for blank in ([False, True] if live else []):
+        with tempfile.TemporaryDirectory(prefix="wolfos-live-usb-") as work:
+            try:
+                legacy_ide(iso, blank, Path(work))
+            except (OSError, ValueError, RuntimeError, TimeoutError, subprocess.TimeoutExpired) as error:
+                print(f"FAIL: {error}")
+                return 1
+        what = "a blank IDE disk, after disk format," if blank else "an IDE disk holding a WolfFS volume"
+        print(f"PASS (live, QEMU): {what} was not touched", flush=True)
     return 0
 
 

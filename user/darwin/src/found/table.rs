@@ -5,9 +5,10 @@ use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
     ptr::null_mut,
+    sync::atomic::{AtomicBool, AtomicPtr, Ordering::Relaxed},
 };
 
-use super::{alike, list, number, one_for_all, raise, text};
+use super::{alike, bundle, files, list, number, one_for_all, raise, text};
 use crate::{
     block,
     objc::{self, Id, Own, Sel, does, keeping, keeps, kept, sel, send},
@@ -126,9 +127,10 @@ pub const CLASSES: &[Own] = &[
         "initWithObjects:forKeys:count:" init_items; "initWithObjects:forKeys:" init_lists; "initWithDictionary:" init_table; "initWithObjectsAndKeys:" init_these;
         "isEqual:" is_equal; "isEqualToDictionary:" is_equal; "hash" count; "copyWithZone:" copy; "mutableCopyWithZone:" mutable_copy; "description" description;
         "countByEnumeratingWithState:objects:count:" go_through; "enumerateKeysAndObjectsUsingBlock:" each; "allKeysForObject:" keys_of; "keysSortedByValueUsingSelector:" keys_sorted;
+        "initWithContentsOfFile:" init_file; "initWithContentsOfURL:" init_url; "writeToFile:atomically:" write_file; "writeToURL:atomically:" write_url;
     }, class_does: does! {
         "dictionary" new; "dictionaryWithObject:forKey:" new_one; "dictionaryWithObjects:forKeys:count:" new_items; "dictionaryWithObjects:forKeys:" new_lists;
-        "dictionaryWithDictionary:" new_table; "dictionaryWithObjectsAndKeys:" new_these;
+        "dictionaryWithDictionary:" new_table; "dictionaryWithObjectsAndKeys:" new_these; "dictionaryWithContentsOfFile:" new_file; "dictionaryWithContentsOfURL:" new_url;
     } },
     Own { name: "NSMutableDictionary", parent: "NSDictionary", keeps: None, does: does! {
         "initWithCapacity:" start; "setObject:forKey:" set; "setObject:forKeyedSubscript:" set; "setValue:forKey:" set; "removeObjectForKey:" remove; "removeAllObjects" clear;
@@ -142,9 +144,10 @@ pub const CLASSES: &[Own] = &[
         "mapTableWithKeyOptions:valueOptions:" map_new;
     } },
     Own { name: "NSUserDefaults", parent: "NSObject", keeps: keeping::<Table>(), does: does! {
-        "objectForKey:" value; "stringForKey:" value; "arrayForKey:" value; "dictionaryForKey:" value; "dataForKey:" value; "setObject:forKey:" set; "removeObjectForKey:" remove; "integerForKey:" whole;
+        "init" block::same; "initWithSuiteName:" block::same; "objectForKey:" chosen; "valueForKey:" chosen; "stringForKey:" chosen_text; "arrayForKey:" chosen; "stringArrayForKey:" chosen; "dictionaryForKey:" chosen; "dataForKey:" chosen;
+        "setObject:forKey:" choose; "setValue:forKey:" choose; "removeObjectForKey:" unchoose; "integerForKey:" whole; "dictionaryRepresentation" all_chosen;
         "boolForKey:" truth; "doubleForKey:" real; "floatForKey:" short_real; "setInteger:forKey:" set_whole; "setBool:forKey:" set_truth; "setDouble:forKey:" set_real; "setFloat:forKey:" set_short_real;
-        "registerDefaults:" register; "synchronize" kept_nowhere;
+        "registerDefaults:" register; "synchronize" keep;
     }, class_does: does! { "standardUserDefaults" defaults; } },
 ];
 
@@ -395,48 +398,108 @@ extern "C" fn map_end(walk: *mut Enumerator) {
     put(walk, Enumerator { all: 0, at: 0, count: 0 });
 }
 
-// What the person chose, as long as the program runs.
+// Lists in files.
+
+extern "C" fn init_file(object: Id, _: Sel, path: Id) -> Id {
+    let found = bundle::from_file(&text::shown(path), "NSDictionary");
+    if found.is_null() {
+        objc::release(object);
+        return found;
+    }
+    fill(object, pairs(found))
+}
+extern "C" fn init_url(object: Id, name: Sel, url: Id) -> Id {
+    init_file(object, name, text::make(&files::path_of(url)))
+}
+extern "C" fn new_file(class: Id, name: Sel, path: Id) -> Id {
+    let new = init_file(send!(class, "alloc"), name, path);
+    if new.is_null() { new } else { objc::autorelease(new) }
+}
+extern "C" fn new_url(class: Id, name: Sel, url: Id) -> Id {
+    new_file(class, name, text::make(&files::path_of(url)))
+}
+extern "C" fn write_file(object: Id, _: Sel, path: Id, _: bool) -> bool {
+    bundle::to_file(object, &text::shown(path))
+}
+extern "C" fn write_url(object: Id, _: Sel, url: Id, _: bool) -> bool {
+    bundle::to_file(object, &files::path_of(url))
+}
+
+// What the person chose. What a program says is so until they choose is no choice of
+// theirs, and is not kept.
+
+fn registered() -> Id {
+    static PLACE: AtomicPtr<u8> = AtomicPtr::new(null_mut());
+    super::only("NSMutableDictionary", &PLACE)
+}
+static ASKED: AtomicBool = AtomicBool::new(false);
+/// At the end of the program, if it asked for them at all.
+pub fn keep_chosen() {
+    if ASKED.load(Relaxed) {
+        keep(defaults(null_mut(), core::ptr::null()), core::ptr::null());
+    }
+}
+extern "C" fn keep(object: Id, _: Sel) -> bool {
+    bundle::keep(make(&pairs(object)))
+}
+extern "C" fn chosen(object: Id, name: Sel, key: Id) -> Id {
+    let own = value(object, name, key);
+    if own.is_null() { value(registered(), name, key) } else { own }
+}
+extern "C" fn chosen_text(object: Id, name: Sel, key: Id) -> Id {
+    let found = chosen(object, name, key);
+    if !found.is_null() && objc::is_kind(found, objc::class("NSNumber")) { send!(found, "stringValue") } else { found }
+}
+extern "C" fn choose(object: Id, name: Sel, value: Id, key: Id) {
+    set(object, name, value, key);
+    bundle::changed();
+}
+extern "C" fn unchoose(object: Id, name: Sel, key: Id) {
+    remove(object, name, key);
+    bundle::changed();
+}
+extern "C" fn all_chosen(object: Id, _: Sel) -> Id {
+    let all = objc::autorelease(objc::create(objc::class("NSMutableDictionary"), 0));
+    fill(all, pairs(registered()));
+    fill(all, pairs(object))
+}
 
 extern "C" fn defaults(_: Id, _: Sel) -> Id {
-    one_for_all!("NSUserDefaults")
+    let one = one_for_all!("NSUserDefaults");
+    if !ASKED.swap(true, Relaxed) {
+        fill(one, pairs(bundle::chosen()));
+    }
+    one
 }
 extern "C" fn whole(object: Id, name: Sel, key: Id) -> i64 {
-    let found = value(object, name, key);
+    let found = chosen(object, name, key);
     if found.is_null() { 0 } else { send!(found, "longLongValue"; i64) }
 }
 extern "C" fn truth(object: Id, name: Sel, key: Id) -> bool {
-    let found = value(object, name, key);
+    let found = chosen(object, name, key);
     !found.is_null() && send!(found, "boolValue"; bool)
 }
 extern "C" fn real(object: Id, name: Sel, key: Id) -> f64 {
-    let found = value(object, name, key);
+    let found = chosen(object, name, key);
     if found.is_null() { 0. } else { send!(found, "doubleValue"; f64) }
 }
 extern "C" fn short_real(object: Id, name: Sel, key: Id) -> f32 {
     real(object, name, key) as f32
 }
 extern "C" fn set_whole(object: Id, name: Sel, value: i64, key: Id) {
-    set(object, name, number::whole(value), key);
+    choose(object, name, number::whole(value), key);
 }
 extern "C" fn set_truth(object: Id, name: Sel, value: bool, key: Id) {
-    set(object, name, number::truth(value), key);
+    choose(object, name, number::truth(value), key);
 }
 extern "C" fn set_real(object: Id, name: Sel, value: f64, key: Id) {
-    set(object, name, number::real(value), key);
+    choose(object, name, number::real(value), key);
 }
 extern "C" fn set_short_real(object: Id, name: Sel, value: f32, key: Id) {
-    set(object, name, number::real(value.into()), key);
+    choose(object, name, number::real(value.into()), key);
 }
-extern "C" fn register(object: Id, name: Sel, table: Id) {
-    for (key, one) in pairs(table) {
-        if value(object, name, key).is_null() {
-            set(object, name, one, key);
-        }
-    }
-}
-/// Nothing is written to the disk, and that is said.
-extern "C" fn kept_nowhere(_: Id, _: Sel) -> bool {
-    false
+extern "C" fn register(_: Id, _: Sel, table: Id) {
+    fill(registered(), pairs(table));
 }
 
 // Core Foundation.

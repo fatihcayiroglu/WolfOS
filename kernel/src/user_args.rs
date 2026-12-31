@@ -6,12 +6,13 @@
 //! strings sit at the top of the program's stack page, the array below
 //! them, and RSP starts 16-byte aligned at the array. The kernel writes
 //! them into the stack frame it owns before the address space is
-//! published; nothing else is placed there.
+//! published; nothing else is placed there. A program's first act is to go
+//! to a larger stack (ADR-0438), so at most half of the page is theirs.
 
 /// Most argument bytes, each argument's NUL included.
-pub const ARG_BYTES: usize = 128;
+pub const ARG_BYTES: usize = 1024;
 /// Most arguments after the name.
-pub const MAX_ARGS: usize = 7;
+pub const MAX_ARGS: usize = 63;
 
 /// Where a program starts: its stack pointer, argc and argv.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,14 +99,15 @@ mod tests {
     #[test]
     fn too_many_too_long_or_malformed_arguments_are_refused() {
         let mut stack = [0u8; 4096];
-        let eight = b"1\x002\x003\x004\x005\x006\x007\x008\x00";
-        assert_eq!(place(&mut stack, VA, b"x", &eight[..]), None);
-        assert!(place(&mut stack, VA, b"x", &eight[..14]).is_some());
+        let many = b"1\0".repeat(MAX_ARGS + 1);
+        assert_eq!(place(&mut stack, VA, b"x", &many), None);
+        let most = place(&mut stack, VA, b"x", &many[2..]).unwrap();
+        assert_eq!((most.argc, pointer(&stack, most.argv + 8 * most.argc)), (1 + MAX_ARGS as u64, 0));
         let long = [b'a'; ARG_BYTES];
         assert_eq!(place(&mut stack, VA, b"x", &long), None);
         let mut fits = [b'a'; ARG_BYTES];
         fits[ARG_BYTES - 1] = 0;
-        assert!(place(&mut stack, VA, b"x", &fits).is_some());
+        assert!(place(&mut stack, VA, b"x", &fits).is_some_and(|start| start.rsp > VA + 2048));
         for bad in [&b"no-nul"[..], b"\0", b"a\0\0b\0"] {
             assert_eq!(place(&mut stack, VA, b"x", bad), None, "{bad:?}");
         }

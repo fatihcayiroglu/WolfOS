@@ -1,5 +1,15 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme (30) — 2026-12-31, 00.40 UTC: bağlantılar, AppImage, DEB, menü (ADR-0569 … 0572)
+
+- Dal `names` = `claude/sweet-darwin-ihya4k` + 0564 … 0572, main `22a87444` ile birleşik. PR yok; hepsi tek PR olacak.
+  - 0569: yabancı programlar türüne göre açılır (WolfFiles, terminal). 0570: sembolik bağlantılar, AppImage (`nvim.appimage`).
+  - 0571: `.deb` kurma, yükseltme, kaldırma (`user/linuxabi/src/{package,unpack,install}.rs`, pencere `user/linux/src/install.rs`), `make desktop-apps-smoke`.
+  - 0572: kurulan programlar menüde (`menu.rs`, `linux --menu AD`); terminal satırı 256 bayt, 63 sözcük.
+- 0564'ün bozduğu iki host sınaması düzeltildi (`terminal_window`, `wolffs`): `make test` bir daha tam koşmadan PR açılmaz.
+- Geçti: linux ve mac smoke (n9, 0570), 25 Ubuntu paketi `dpkg-deb` ile bayt bayt aynı. Sürüyor: apps smoke sonuna dek, `make test`, sonra bütün QEMU sınamaları, uyarı denetimi.
+- Boş: ADR 0573, sistem çağrısı 107.
+
 ## Güncelleme (29) — 2026-12-30, 23.00 UTC: bekleme, kilitler, Qt (ADR-0565 … 0568)
 
 - Kullanıcının yeni isteği: WolfLinux, WolfBridge, WolfDarwin üretim kalitesine; beş başlık (başarım, Linux, Windows, macOS, tek uygulama deneyimi).
