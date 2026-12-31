@@ -71,6 +71,7 @@ not signed by a key the firmware knows, and no key is added to make it so.
 | Several VT-d or AMD-Vi units, RMRR or IVMD regions, bridges on bus 0 | devices stay off and the reason is shown; each RMRR and its devices are logged (ADR-0603) | host, QEMU |
 | Serial log | COM1 at 0x3f8 | QEMU |
 | No HPET (VirtualBox's default PIIX3 chipset, some firmware) | the desktop starts without the network (ADR-0605) | QEMU `hpet=off` |
+| Sleep (S3) | only on QEMU's q35 (ICH9) with a display adapter it knows; elsewhere the desktop refuses or stays awake and says why (`WOLFOS_SLEEP_REFUSED reason=unknown_display`, `WOLFOS_SLEEP_FAILED reason=no_ich9_lpc_for_pm1`) | QEMU, also with `pc,hpet=off` |
 | A stop before the desktop (tables refused, too little memory) | the stop screen says why, with the last log lines, from just after memory setup (ADR-0602) | QEMU |
 | ACPI tables WolfOS cannot read | stop the boot; whether real firmware's pass is not known | host, QEMU |
 
