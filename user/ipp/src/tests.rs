@@ -304,6 +304,7 @@ fn printers_are_listed_with_what_they_can() {
         assert_eq!(about.iter().map(|one| one.number("printer-type").unwrap()).collect::<Vec<_>>(), [0x2205e, 0x205e, 0x2006]);
         assert_eq!(about.iter().map(|one| one.yes("printer-is-accepting-jobs").unwrap()).collect::<Vec<_>>(), [true, true, false]);
         assert_eq!(about[0].get("operations-supported").unwrap().values.len(), 8);
+        assert!(about.iter().all(|one| one.word("job-sheets-supported") == Some("none") && one.get("job-sheets-default").unwrap().values.len() == 2));
 
         // Only some of it, of the first.
         let mut one = Message::ask(0x4001, 5);
@@ -335,6 +336,7 @@ fn a_document_reaches_its_printer_whole() {
             Attribute::text("ColorModel", message::NAME, "Gray"),
             Attribute::text("StpQuality", message::NAME, "High"),
             Attribute::number("copies", message::INTEGER, 2),
+            words("job-sheets", message::NAME, &["none", "none"]),
         ];
         // The next question comes on the same line.
         let mut then = Message::ask(9, 78);

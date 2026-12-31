@@ -314,6 +314,8 @@ impl<L> Caller<L> {
                     }
                     // Names with large letters are of such files, and no printer knows them.
                     None if one.name.starts_with(|first: char| first.is_ascii_uppercase()) => {}
+                    // No sheet before or after it, which is what happens anyway.
+                    None if one.name == "job-sheets" && one.words().all(|name| matches!(name, "" | "none")) => {}
                     None => all.push(one),
                 }
             }
@@ -395,6 +397,11 @@ fn described(known: &Known, answer: Option<&Message>, is_first: bool) -> Group {
         Attribute::yes("printer-is-accepting-jobs", answer.is_some()),
     ] {
         out.set(one);
+    }
+    // Programs choose from these even if the printer has none.
+    if out.get("job-sheets-supported").is_none() {
+        out.set(Attribute::text("job-sheets-supported", message::NAME, "none"));
+        out.set(Attribute::new("job-sheets-default", ["none"; 2].map(|name| Value::text(message::NAME, name)).into()));
     }
     let known_there = [printer::PRINT_JOB, VALIDATE_JOB, CREATE_JOB, SEND_DOCUMENT, CANCEL_JOB, JOB_ATTRIBUTES, JOBS, printer::PRINTER_ATTRIBUTES];
     if let Some(all) = out.forget("operations-supported") {

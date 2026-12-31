@@ -639,6 +639,13 @@ desktop-drag-smoke: mac-programs
 	$(MAKE) iso FLAVOR=normal
 	python3 scripts/qemu_desktop_drag_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/linux $(OUT)/windows $(OUT)/mac
 
+# Printing on a printer of the network, which is a program of the host (ADR-0586).
+.PHONY: desktop-print-smoke
+desktop-print-smoke:
+	python3 scripts/linux_gtk_programs.py $(OUT)/gtk
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_print_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/gtk
+
 # Linux programs from Ubuntu's packages, which WolfLinux installs, and from an AppImage
 # (ADR-0570, ADR-0571).
 .PHONY: desktop-apps-smoke
@@ -1804,7 +1811,7 @@ test:
 	$(OUT)/vtd_ir_layout_tests
 	cargo test --bin driver-security-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test -p wolfos-image --target $$(rustc -vV | sed -n 's/^host: //p')
-	cargo test -p wolfos-script -p wolfos-page -p wolfos-web -p wolfos-wlan -p wolfos-winpe -p wolfos-wolfdx -p wolfos-linuxabi -p wolfos-macho -p wolfos-cocoa --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test -p wolfos-script -p wolfos-page -p wolfos-web -p wolfos-wlan -p wolfos-winpe -p wolfos-wolfdx -p wolfos-linuxabi -p wolfos-macho -p wolfos-cocoa -p wolfos-ipp --target $$(rustc -vV | sed -n 's/^host: //p')
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_wolfos_sign.py
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_wolfpkg.py
 	cargo test --bin boot-volume-tests --target $$(rustc -vV | sed -n 's/^host: //p')

@@ -523,6 +523,10 @@ pub mod net {
             }
             Ok(())
         }
+        /// Send what there is room for, or None if there is none now.
+        pub fn try_write(&mut self, data: &[u8]) -> Result<Option<usize>, u64> {
+            maybe(call(sys::NET_SEND, self.0, data.as_ptr() as u64, data.len().min(1024) as u64)).map(|n| n.map(|n| n as usize))
+        }
         /// What has come, sleeping until something has; 0 at the end.
         pub fn read(&mut self, data: &mut [u8]) -> Result<usize, u64> {
             until(|| self.try_read(data))
