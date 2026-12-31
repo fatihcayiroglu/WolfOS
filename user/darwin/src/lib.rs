@@ -29,6 +29,7 @@ mod memory;
 mod names;
 mod objc;
 mod options;
+mod parts;
 mod person;
 mod process;
 mod queue;

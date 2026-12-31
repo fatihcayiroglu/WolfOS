@@ -21,14 +21,13 @@ import tempfile
 import time
 
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
-from qemu_desktop_mac_smoke import PROCESSOR
+from qemu_desktop_mac_smoke import LINK, PROCESSOR
 from qemu_desktop_open_smoke import ended, spawned
 from qemu_desktop_questions_smoke import key
 from wolffs_image import Volume
 
 LINUX = "data/linux"
 STATUS = "var/lib/dpkg/status"
-LINK = ".@link"
 SCRIPT = r"""set -e
 cd "$HOME"
 wolf-poem > poem

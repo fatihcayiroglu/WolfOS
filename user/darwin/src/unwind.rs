@@ -8,8 +8,8 @@
 
 use core::{arch::naked_asm, ptr::null};
 
-use crate::{load::PROGRAM, raw};
-use wolfos_macho::unwind::{self, Function, RBP, RBX, RIP, RSP, Registers, Tables};
+use crate::{parts::tables, raw};
+use wolfos_macho::unwind::{self, Function, RBP, RBX, RIP, RSP, Registers};
 
 const FOREIGN: i32 = 1;
 const FATAL: i32 = 3;
@@ -101,11 +101,6 @@ from_caller! {
     backtrace rdx backtrace_from;
 }
 
-/// Whose tables tell of the function at an address.
-fn tables(at: u64) -> &'static Tables {
-    let program = PROGRAM.get();
-    if (program.base as u64..program.end as u64).contains(&at) { &program.tables } else { &program.own_tables }
-}
 /// The function `r` goes on in, if anything is known of it.
 fn context(r: Registers) -> Option<Context> {
     let at = r[RIP].checked_sub(1)?;
@@ -228,7 +223,7 @@ pub extern "C" fn no_base(_: &Context) -> u64 {
     0
 }
 pub extern "C" fn enclosing(at: u64) -> *const u8 {
-    unwind::find(&Own, &PROGRAM.get().tables, at).map_or(null(), |f| f.start as *const u8)
+    unwind::find(&Own, tables(at), at).map_or(null(), |f| f.start as *const u8)
 }
 /// The table of the function with `context`, read for where it is.
 pub fn landing(context: &Context) -> Option<Option<unwind::Landing>> {

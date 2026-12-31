@@ -79,4 +79,4 @@ those three libraries and expects their classes to be there with what they do.
 - Letters are of WolfOS's one family, whose bold, slanted and fixed forms are made from
   it. Scripts whose letters join are not joined.
 - Four windows of at most 1024x768 for all programs. A larger one is made to fit.
-- A program is one file: bundles with libraries of their own are not loaded.
+- A program was one file; libraries of its own came with ADR-0580.
