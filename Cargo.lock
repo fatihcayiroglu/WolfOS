@@ -935,6 +935,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "wolfos-ipp"
+version = "0.1.0"
+
+[[package]]
 name = "wolfos-kernel"
 version = "0.1.0"
 dependencies = [
