@@ -66,16 +66,23 @@ def carry(window: Window, seen: tuple[int, int, int, int], line: int, by: int) -
     """Drag the first word of the `line`, at the left, to its end by way of a place a
     little below: while it is there, something of it is `seen`."""
     window.press("ctrl", "home")
-    for _ in TYPED.split(" ")[0] + " ":
-        window.press("shift", "right")
+    # The mouse is another device than the keys: it waits until all is chosen.
+    first = (0, line - 8, 14, line + 8)
+    with window.changes("what is chosen", first):
+        for _ in TYPED.split(" ")[0] + " ":
+            window.press("shift", "right")
+    still("the word chosen", lambda: window.part((0, line - 8, window.wide, line + 8)), lambda _: True, 1)
     person = window.person
     with window.changes("what is dragged", seen):
         person.move(window.left + 17, window.top + line)
         person.send(("btn", {"button": "left", "down": True}))
         person.move(window.left + by, window.top + line + 9)
     person.move(window.left + 200, window.top + line)
+    # Only what the program has said it takes is dropped: until it has, letting go
+    # ends the drag.
+    still("the place to drop it", lambda: window.part((0, line - 8, window.wide, line + 24)), lambda _: True, 1)
     # Where it came from is free once it was moved.
-    with window.changes("what was dropped", (0, line - 8, 14, line + 8)):
+    with window.changes("what was dropped", first):
         person.send(("btn", {"button": "left", "down": False}))
 
 
