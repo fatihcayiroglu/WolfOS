@@ -18,6 +18,7 @@ pub mod address;
 pub mod archive;
 pub mod bundle;
 pub mod dates;
+pub mod decimal;
 pub mod files;
 pub mod invoke;
 pub mod list;
@@ -736,6 +737,7 @@ pub fn find_name(name: &str) -> Option<*const ()> {
                 .or_else(|| task::find_name(name))
                 .or_else(|| files::find_name(name))
                 .or_else(|| address::find_name(name))
+                .or_else(|| decimal::find_name(name))
                 .or_else(|| table::find_name(name))
                 .or_else(|| number::find_name(name))
                 .or_else(|| dates::find_name(name))
