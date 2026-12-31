@@ -55,6 +55,15 @@ const NOTHING: Piece = Piece {
 /// Glyphs whose size in pixels is remembered.
 const KNOWN: usize = 1024;
 
+/// How the letters of a label are drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Letters {
+    /// How large, in tenths of a unit.
+    pub em: u32,
+    pub colour: u32,
+    pub bold: bool,
+}
+
 /// The pixels a glyph touches: left, top, width and height.
 type Touched = (i32, i32, u32, u32);
 
@@ -426,6 +435,74 @@ impl Typesetter {
         }
     }
 
+    /// How wide a text is with letters as wide as they are drawn, `em` tenths
+    /// of a unit large, in tenths of a unit. None if some of it needs a line
+    /// to be set: joined letters, or ones read from the right (ADR-0620).
+    pub fn width(&self, text: &str, em: u32) -> Option<u32> {
+        let mut wide = 0;
+        for ch in text.chars() {
+            let (_, font, glyph) = self.letter(ch)?;
+            wide += u32::from(font.advance(glyph)) * em / u32::from(font.units);
+        }
+        Some(wide)
+    }
+
+    fn letter(&self, ch: char) -> Option<(u8, Font<'static>, u16)> {
+        let script = script(ch);
+        if joined(script) || bidi::needed([ch]) || pictured(ch) || crate::unicode_text::width(ch) == 0 {
+            return None;
+        }
+        let n = self.font_for(script, ch);
+        let font = self.font(n)?;
+        Some((n, font, font.glyph(ch)?))
+    }
+
+    /// Draw a text of letters as wide as they are with its left end at `x`,
+    /// in the middle of a line `high` units high at `y`. One that is longer
+    /// than `room` units is drawn a little narrower, and then ends in dots.
+    /// How wide it got, in units; None, and nothing drawn, for a text
+    /// [`Self::width`] cannot tell.
+    pub fn label(&mut self, painter: &mut Painter<'_, '_>, (x, y): (i32, i32), high: u32, room: u32, text: &str, letters: Letters) -> Option<u32> {
+        let Letters { em, colour, bold } = letters;
+        let natural = self.width(text, em)?;
+        let room = 10 * room;
+        let across = if natural > room { (em * room / natural.max(1)).max(em * 9 / 10) } else { em };
+        let dots = self.width("…", across)?;
+        let cut = natural * across / em > room;
+        let (unit, (origin, row)) = painter.fine(x, y);
+        // Capital letters are in the middle of the line.
+        let capital = em as i32 * 714 / 1000;
+        let line = row + ((high as i32 * 10 + capital) / 2 * unit + 1280) / 2560;
+        let rows = (row, painter.fine(x, y + high as i32).1.1);
+        if !painter.shows(rows.0, rows.1) {
+            return Some((natural * across / em).min(room).div_ceil(10));
+        }
+        let mut pen = 0;
+        for ch in text.chars() {
+            let (n, font, glyph) = self.letter(ch)?;
+            let wide = u32::from(font.advance(glyph)) * across / u32::from(font.units);
+            let last = cut && pen + wide + dots > room;
+            let (n, font, glyph) = if last { self.letter('…')? } else { (n, font, glyph) };
+            if font.bounds(glyph).is_some() {
+                let scale = Scale { across: across * unit as u32, down: em * unit as u32, per: u32::from(font.units) * 2560, shift: 0, fit: fit::DOWN };
+                // A bolder letter is drawn twice, a little apart.
+                let apart = (em as i32 * unit / 10 / 26).max(40);
+                for by in 0..=i32::from(bold) {
+                    let at = origin + (i64::from(pen) * i64::from(unit) / 10) as i32 + by * apart;
+                    let at = (at + 32).div_euclid(64) * 64;
+                    let scale = Scale { shift: at.rem_euclid(256) as u8, ..scale };
+                    let area = self.touched(n, &font, glyph, scale);
+                    painter.outline_glyph((n, &font), glyph, scale, area, (at, line), rows, &mut self.cells, colour);
+                }
+            }
+            if last {
+                return Some((pen + dots).div_ceil(10));
+            }
+            pen += wide;
+        }
+        Some(pen.div_ceil(10))
+    }
+
     /// The pixels a glyph that has an outline touches.
     fn touched(&mut self, n: u8, font: &Font<'_>, glyph: u16, scale: Scale) -> Touched {
         let key = glyph_key(glyph, scale);
@@ -744,5 +821,49 @@ mod tests {
         assert_eq!(count, CHARS / 3);
         setter.arrange();
         assert_eq!(setter.at(3).unwrap(), (count - 1, true));
+    }
+
+    /// A label's own columns with ink, and what it says of its width.
+    fn label(text: &str, room: u32, bold: bool, percent: u16) -> (Option<u32>, Vec<usize>) {
+        use crate::display_viewport::{Area, Viewport};
+        use crate::paint::{Glyphs, Map, POOL, SLOTS};
+        let map = Map::new(Viewport::scaled((640 * u32::from(percent) / 100).into(), (480 * u32::from(percent) / 100).into(), percent).unwrap(), 0, 0);
+        let mut setter = setter();
+        let (mut slots, mut samples, mut pool) = (vec![None; SLOTS], vec![0; SAMPLES], vec![0; POOL]);
+        let mut glyphs = Glyphs::new(&mut slots, &mut samples, &mut pool);
+        glyphs.type_setter = Some(&mut setter);
+        let (w, h) = (640 * usize::from(percent) / 100, 40 * usize::from(percent) / 100);
+        let mut pixels = vec![0; w * h];
+        let mut painter = Painter::new(&mut pixels, map, Area { x: 0, y: 0, width: w as u32, height: h as u32 }, &mut glyphs).unwrap();
+        painter.clear(0xff00_0000);
+        painter.enter(0, 0, 640, 480);
+        let wide = painter.label((10, 10), 20, room, text, Letters { em: 130, colour: 0xffff_ffff, bold });
+        (wide, (0..w).filter(|x| (0..h).any(|y| pixels[y * w + x] & 0xff > 60)).collect())
+    }
+
+    #[test]
+    fn a_label_is_as_wide_as_it_says_and_stays_in_its_room() {
+        for percent in [100, 150, 200] {
+            let scaled = |v: u32| (v * u32::from(percent) / 100) as usize;
+            for text in ["Ayarlar ve görünüm", "Настройки", "WolfOS 12:45", "Ağaç"] {
+                let (wide, ink) = label(text, 400, false, percent);
+                let wide = wide.unwrap();
+                assert!(!ink.is_empty() && ink[0] >= scaled(9) && ink[ink.len() - 1] <= scaled(11 + wide), "{text} {percent}");
+                assert!(ink[ink.len() - 1] + 4 * usize::from(percent) / 100 >= scaled(10 + wide), "{text} {percent}");
+                assert!(label(text, 400, true, percent).1.len() >= ink.len());
+                // Less room than it takes: it ends in dots, inside of it.
+                let (cut, ink) = label(text, 30, false, percent);
+                assert!(cut.unwrap() <= 30, "{text}: {cut:?}");
+                assert!(ink[ink.len() - 1] <= scaled(41), "{text} {percent}");
+            }
+        }
+        assert_eq!(label("", 100, false, 100), (Some(0), vec![]));
+    }
+
+    #[test]
+    fn a_label_leaves_what_needs_a_line_to_the_line() {
+        for text in ["שלום", "क्षत्रिय", "a\u{301}", "ok 👩‍🚀"] {
+            assert_eq!(label(text, 100, false, 100), (None, vec![]), "{text}");
+        }
     }
 }

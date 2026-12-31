@@ -34,6 +34,7 @@ use wolfos_model::{panel_light, power_policy};
 use wolfos_model::power_sensors::{Fan, Flow, Readings};
 use wolfos_model::ease::{Ease, POINTERS};
 use wolfos_model::file_seal::Kind;
+use wolfos_model::theme::Accent;
 use wolfos_model::questions::{self, Question};
 use wolfos_model::tpm_seal::{SEALED, Sealed};
 use wolfos_model::vault::{Part, Purpose, Record};
@@ -58,7 +59,7 @@ const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
-    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault set tpm", b"vault recovery", b"vault remove", b"vault lock ", b"vault files", b"vault files on", b"vault files off", b"people", b"people add ", b"people remove ", b"people name ", b"signout",
+    b"access", b"access theme ", b"access accent ", b"access effects ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault set tpm", b"vault recovery", b"vault remove", b"vault lock ", b"vault files", b"vault files on", b"vault files off", b"people", b"people add ", b"people remove ", b"people name ", b"signout",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"pkg publishers", b"pkg trust", b"pkg distrust", b"mic allow", b"mic deny", b"camera allow", b"camera deny", b"language ",
@@ -933,6 +934,8 @@ fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
             b"dark" => Some(ease.light = false),
             _ => None,
         },
+        b"accent" => Accent::find(rest).map(|accent| ease.accent = accent),
+        b"effects" => switch().map(|on| ease.plain = !on),
         b"contrast" => switch().map(|on| ease.contrast = on),
         b"sticky" => switch().map(|on| ease.sticky = on),
         b"reader" => switch().map(|on| ease.reader = on),
@@ -987,6 +990,10 @@ fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     reply.put(on(!ease.calm));
     reply.put(b", letter edges ");
     reply.put(ease.edges.name().as_bytes());
+    reply.put(b"\r\naccent ");
+    reply.put(ease.accent.name().as_bytes());
+    reply.put(b", effects ");
+    reply.put(on(!ease.plain));
     reply.put(b"\r\nmagnifier ");
     reply.number(ease.zoom.into());
     reply.put(b"% on the ");
@@ -1009,7 +1016,7 @@ fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     reply.put(ease.board.name().as_bytes());
     reply.put(b"\r\n");
     if changed.is_none() {
-        reply.put(b"access theme light|dark, access contrast on|off, access sticky on|off\r\naccess pointer 100|150|200|white|black|yellow|green|pink\r\naccess slow off|300|600|900, access bounce off|300|600|900\r\naccess filter off|red|green|blue|grey, access alerts off|flash|sound|both\r\naccess motion on|off, access edges grey|rgb|bgr\r\naccess magnify off|150|200|300|400|600|800|screen|lens|strip\r\naccess reader on|off, access keys on|off, access board on|off|auto\r\naccess voice en|tr, access speed 50-400, access volume 0-100\r\naccess tree says what the open windows are made of\r\n");
+        reply.put(b"access theme light|dark, access contrast on|off, access sticky on|off\r\naccess accent amber|frost|pine|dusk|berry|stone, access effects on|off\r\naccess pointer 100|150|200|white|black|yellow|green|pink\r\naccess slow off|300|600|900, access bounce off|300|600|900\r\naccess filter off|red|green|blue|grey, access alerts off|flash|sound|both\r\naccess motion on|off, access edges grey|rgb|bgr\r\naccess magnify off|150|200|300|400|600|800|screen|lens|strip\r\naccess reader on|off, access keys on|off, access board on|off|auto\r\naccess voice en|tr, access speed 50-400, access volume 0-100\r\naccess tree says what the open windows are made of\r\n");
     }
 }
 

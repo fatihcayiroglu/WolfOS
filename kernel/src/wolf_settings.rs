@@ -19,6 +19,7 @@ use wolfos_model::civil_time::{parse_zone, zone_text};
 use wolfos_model::screen_modes::{self, Info, SCREENS};
 use wolfos_model::screen_setup::Setup;
 use wolfos_model::file_seal::Kind;
+use wolfos_model::theme::Accent;
 
 /// HID usages the settings read.
 const RIGHT: u16 = 0x4f;
@@ -71,6 +72,9 @@ pub enum Row {
     Letters,
     /// Dark or light (ADR-0496).
     Colours,
+    /// The colour of what is on, and whether shadows are drawn (ADR-0620).
+    Accent,
+    Effects,
     /// High contrast, sticky keys, the pointer's size (ADR-0458).
     Contrast,
     Sticky,
@@ -150,10 +154,10 @@ pub enum NetNow {
     Connected,
 }
 
-const ROWS: [Row; 53] = [
+const ROWS: [Row; 55] = [
     Row::Layout, Row::Speed, Row::Volume, Row::Mute, Row::Scale, Row::Screen, Row::Second, Row::Other,
     Row::SecondScale, Row::Turn(0), Row::Turn(1), Row::Place, Row::Primary, Row::Apart, Row::Keep, Row::Quiet, Row::Words, Row::Letters, Row::Edges,
-    Row::Colours, Row::Contrast, Row::Filter, Row::Sticky, Row::Slow, Row::Bounce, Row::Pointer, Row::Ink, Row::Motion, Row::Alert, Row::Magnifier, Row::Look,
+    Row::Colours, Row::Accent, Row::Effects, Row::Contrast, Row::Filter, Row::Sticky, Row::Slow, Row::Bounce, Row::Pointer, Row::Ink, Row::Motion, Row::Alert, Row::Magnifier, Row::Look,
     Row::Reader, Row::Voice, Row::Rate, Row::Loud, Row::Keys, Row::Board,
     Row::Network, Row::App(0), Row::App(1), Row::App(2), Row::App(3), Row::Rules, Row::Radio,
     Row::Device, Row::Bright, Row::Power, Row::Lid,
@@ -438,6 +442,8 @@ impl Settings {
             Row::Letters => Change::Letters(step as i8),
             Row::Device => Change::Device(step as i8),
             Row::Colours => Change::Ease(Ease { light: !ease.light, ..ease }),
+            Row::Accent => Change::Ease(Ease { accent: ease.accent.step(step as i8), ..ease }),
+            Row::Effects => Change::Ease(Ease { plain: !ease.plain, ..ease }),
             Row::Power => Change::Power(step as i8),
             Row::Lid => Change::Lid(step as i8),
             Row::Vault(guard) => Change::Vault(guard),
@@ -613,6 +619,21 @@ impl Settings {
             Row::Colours => {
                 out(b"Colours          ");
                 out(if setup.ease.light { b"Light" } else { b"Dark" });
+            }
+            Row::Accent => {
+                out(b"Accent colour    ");
+                out(match setup.ease.accent {
+                    Accent::Amber => b"Amber",
+                    Accent::Frost => b"Frost",
+                    Accent::Pine => b"Pine",
+                    Accent::Dusk => b"Dusk",
+                    Accent::Berry => b"Berry",
+                    Accent::Stone => b"Stone",
+                });
+            }
+            Row::Effects => {
+                out(b"Effects          ");
+                out(if setup.ease.plain { b"None, for speed" } else { b"Shadows and glass" });
             }
             Row::Contrast => {
                 out(b"High contrast    ");
@@ -1018,10 +1039,10 @@ mod audio_tests {
 
     #[test]
     fn a_time_zone_is_kept_and_the_longest_file_fits() {
-        let all = Setup { words: Language::English, scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, apart: true, keep: true, quiet: true, letters: 200, device: Some(Profile::Workstation), power: wolfos_model::power_policy::Profile::Performance, lid: wolfos_model::power_policy::Lid::Nothing, bright: 100, exposed: true, vault: Some(wolfos_model::vault::Record { cost: wolfos_model::argon2id::Cost { blocks: 65536, passes: 3 }, salt: [255; 16], public: [255; 32], chip: false, spare: true }), patient: true, ease: Ease { light: true, contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 900, ink: wolfos_model::comfort::Ink::Yellow, filter: Filter::Green, alert: Alert::Flash, calm: true, edges: Edges::Bgr, board: Show::Auto.next(-1) } };
+        let all = Setup { words: Language::English, scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, apart: true, keep: true, quiet: true, letters: 200, device: Some(Profile::Workstation), power: wolfos_model::power_policy::Profile::Performance, lid: wolfos_model::power_policy::Lid::Nothing, bright: 100, exposed: true, vault: Some(wolfos_model::vault::Record { cost: wolfos_model::argon2id::Cost { blocks: 65536, passes: 3 }, salt: [255; 16], public: [255; 32], chip: false, spare: true }), patient: true, ease: Ease { light: true, accent: Accent::Berry, plain: true, contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 900, ink: wolfos_model::comfort::Ink::Yellow, filter: Filter::Green, alert: Alert::Flash, calm: true, edges: Edges::Bgr, board: Show::Auto.next(-1) } };
         let mut out = [0u8; FILE_BYTES];
         let n = store((KeyLayout::TurkishQ, KeyLayout::find(b"us-intl").unwrap()), 3, Controls::new(), all, -570, [Some(Some((7680, 4320))); 2], &mut out);
-        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=900\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nletteredges=bgr\nalerts=flash\nscreenkeys=off\nbrightness=100\ndevice=workstation\nvault=030000010003ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\nautolock=0\nlanguage=en\npower=performance\nlid=nothing\nhibernation=unprotected\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
+        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\neffects=0\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=900\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nletteredges=bgr\nalerts=flash\nscreenkeys=off\naccent=berry\nbrightness=100\ndevice=workstation\nvault=030000010003ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\nautolock=0\nlanguage=en\npower=performance\nlid=nothing\nhibernation=unprotected\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
         assert_eq!((load(&out[..n]).zone, load(&out[..n]).setup), (Some(-570), Some(all)));
         assert_eq!(load(b"zone=+3\nzone=+15:00\n").zone, None);
     }
@@ -1077,18 +1098,18 @@ mod audio_tests {
     #[test]
     fn how_the_screens_stand_is_shown_and_changed() {
         let mut s = Settings::new();
-        let setup = Setup { words: Language::English, scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, apart: true, keep: true, quiet: true, letters: 150, device: Some(Profile::TwoInOne), power: wolfos_model::power_policy::Profile::Saver, lid: wolfos_model::power_policy::Lid::PowerOff, bright: 0, exposed: false, vault: Some(wolfos_model::vault::Record { cost: wolfos_model::argon2id::Cost { blocks: 65536, passes: 3 }, salt: [255; 16], public: [255; 32], chip: false, spare: false }), patient: true, ease: Ease { light: true, contrast: true, sticky: false, pointer: 200, zoom: 300, look: Look::Glass, reader: true, language: Language::Turkish, rate: 75, loud: 5, keys: false, slow: 300, bounce: 0, ink: wolfos_model::comfort::Ink::Pink, filter: Filter::Blue, alert: Alert::Both, calm: true, edges: Edges::Rgb, board: Show::On } };
+        let setup = Setup { words: Language::English, scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, apart: true, keep: true, quiet: true, letters: 150, device: Some(Profile::TwoInOne), power: wolfos_model::power_policy::Profile::Saver, lid: wolfos_model::power_policy::Lid::PowerOff, bright: 0, exposed: false, vault: Some(wolfos_model::vault::Record { cost: wolfos_model::argon2id::Cost { blocks: 65536, passes: 3 }, salt: [255; 16], public: [255; 32], chip: false, spare: false }), patient: true, ease: Ease { light: true, accent: Accent::Frost, plain: true, contrast: true, sticky: false, pointer: 200, zoom: 300, look: Look::Glass, reader: true, language: Language::Turkish, rate: 75, loud: 5, keys: false, slow: 300, bounce: 0, ink: wolfos_model::comfort::Ink::Pink, filter: Filter::Blue, alert: Alert::Both, calm: true, edges: Edges::Rgb, board: Show::On } };
         let mut shown = Vec::new();
         s.text((b"US", b"US"), 1, Controls::new(), setup, [Info::default(); SCREENS], &mut |b: &[u8]| shown.extend_from_slice(b));
         s.all((b"US", b"US"), 1, Controls::new(), setup, [Info::default(); SCREENS], &mut |b: &[u8]| shown.extend_from_slice(b));
         let shown = String::from_utf8(shown).unwrap();
-        for row in ["Second scale     75%", "Screen turned    0 degrees", "Second turned    90 degrees", "Second's place   left", "Bars and menu on screen 2", "Desktops         Each screen's", "Windows at start As left", "Do not disturb   On", "Text size        150%", "Letter edges     Stripes, red first", "Colours          Light", "High contrast    On", "Colour filter    For blue-blind eyes", "Sticky keys      Off", "Slow keys        300 ms", "Bounce keys      Off", "Pointer colour   pink", "Motion           Off", "Notices also     Light up and sound", "Pointer size     200%", "Magnifier        300%", "Magnifier shape  lens", "Screen reader    On", "Reader voice     Türkçe", "Voice speed      75%", "Voice volume     5%", "Mouse keys       Off", "Screen keyboard  On", "Device           2-in-1", "Power profile    Power saver", "Lid closed       Power off"] {
+        for row in ["Second scale     75%", "Screen turned    0 degrees", "Second turned    90 degrees", "Second's place   left", "Bars and menu on screen 2", "Desktops         Each screen's", "Windows at start As left", "Do not disturb   On", "Text size        150%", "Letter edges     Stripes, red first", "Colours          Light", "Accent colour    Frost", "Effects          None, for speed", "High contrast    On", "Colour filter    For blue-blind eyes", "Sticky keys      Off", "Slow keys        300 ms", "Bounce keys      Off", "Pointer colour   pink", "Motion           Off", "Notices also     Light up and sound", "Pointer size     200%", "Magnifier        300%", "Magnifier shape  lens", "Screen reader    On", "Reader voice     Türkçe", "Voice speed      75%", "Voice volume     5%", "Mouse keys       Off", "Screen keyboard  On", "Device           2-in-1", "Power profile    Power saver", "Lid closed       Power off"] {
             assert!(shown.contains(&format!("   {row}\r\n")), "{row}: {shown}");
         }
         assert!(shown.contains("Refresh rate: the screen's own"));
         for _ in 0..8 { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
         for want in [Change::Scale(1, 1), Change::Turn(0, 1), Change::Turn(1, 1), Change::Place(1), Change::Primary, Change::Apart, Change::Keep, Change::Quiet, Change::Words(1), Change::Letters(1), Change::Ease(Ease { edges: Edges::Rgb, ..Ease::PLAIN }),
-            Change::Ease(Ease { light: true, ..Ease::PLAIN }), Change::Ease(Ease { contrast: true, ..Ease::PLAIN }), Change::Ease(Ease { filter: Filter::Red, ..Ease::PLAIN }),
+            Change::Ease(Ease { light: true, ..Ease::PLAIN }), Change::Ease(Ease { accent: Accent::Frost, ..Ease::PLAIN }), Change::Ease(Ease { plain: true, ..Ease::PLAIN }), Change::Ease(Ease { contrast: true, ..Ease::PLAIN }), Change::Ease(Ease { filter: Filter::Red, ..Ease::PLAIN }),
             Change::Ease(Ease { sticky: true, ..Ease::PLAIN }), Change::Ease(Ease { slow: 300, ..Ease::PLAIN }), Change::Ease(Ease { bounce: 300, ..Ease::PLAIN }),
             Change::Ease(Ease { pointer: 150, ..Ease::PLAIN }), Change::Ease(Ease { ink: wolfos_model::comfort::Ink::Black, ..Ease::PLAIN }), Change::Ease(Ease { calm: true, ..Ease::PLAIN }), Change::Ease(Ease { alert: Alert::Flash, ..Ease::PLAIN }),
             Change::Ease(Ease { zoom: 150, ..Ease::PLAIN }), Change::Ease(Ease { look: Look::Glass, ..Ease::PLAIN }), Change::Ease(Ease { reader: true, ..Ease::PLAIN }),

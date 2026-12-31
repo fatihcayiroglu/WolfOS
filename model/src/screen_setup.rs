@@ -13,6 +13,7 @@ use crate::power_policy::{self, Lid};
 use crate::ease::{Ease, POINTERS};
 use crate::lens::{Look, ZOOMS};
 use crate::speech::{Language, RATES};
+use crate::theme::Accent;
 use crate::screen_modes::SCREENS;
 
 /// How far a screen stands turned, clockwise.
@@ -254,7 +255,7 @@ impl Setup {
             out(&number(self.letters));
             out(b"\n");
         }
-        for (on, line) in [(self.ease.light, &b"theme=light\n"[..]), (self.ease.contrast, b"contrast=1\n"), (self.ease.sticky, b"sticky=1\n"), (self.ease.reader, b"reader=1\n"), (self.ease.keys, b"mousekeys=1\n"), (self.apart, b"apart=1\n"), (self.keep, b"windows=kept\n"), (self.quiet, b"quiet=1\n"), (self.ease.calm, b"motion=0\n")] {
+        for (on, line) in [(self.ease.light, &b"theme=light\n"[..]), (self.ease.contrast, b"contrast=1\n"), (self.ease.sticky, b"sticky=1\n"), (self.ease.reader, b"reader=1\n"), (self.ease.keys, b"mousekeys=1\n"), (self.apart, b"apart=1\n"), (self.keep, b"windows=kept\n"), (self.quiet, b"quiet=1\n"), (self.ease.calm, b"motion=0\n"), (self.ease.plain, b"effects=0\n")] {
             if on {
                 out(line);
             }
@@ -284,6 +285,7 @@ impl Setup {
             (self.ease.edges == Edges::Grey, self.ease.edges.name(), b"letteredges="),
             (self.ease.alert == Alert::Line, self.ease.alert.name(), b"alerts="),
             (self.ease.board == Show::Auto, self.ease.board.name(), b"screenkeys="),
+            (self.ease.accent == Accent::Amber, self.ease.accent.name(), b"accent="),
         ] {
             if !own {
                 out(name);
@@ -365,6 +367,8 @@ impl Setup {
             b"letteredges" => Edges::find(value).map(|edges| self.ease.edges = edges),
             b"alerts" => Alert::find(value).map(|alert| self.ease.alert = alert),
             b"motion" => switch(value).map(|on| self.ease.calm = !on),
+            b"effects" => switch(value).map(|on| self.ease.plain = !on),
+            b"accent" => Accent::find(value).map(|accent| self.ease.accent = accent),
             b"slowkeys" => number().filter(|v| PAUSES.contains(v)).map(|v| self.ease.slow = v),
             b"bouncekeys" => number().filter(|v| PAUSES.contains(v)).map(|v| self.ease.bounce = v),
             b"screenkeys" => Show::find(value).map(|show| self.ease.board = show),
@@ -501,14 +505,14 @@ mod tests {
         for scales in [[150, 150], [100, 200], [0, 75], [400, 0]] {
             for (turn, _) in TURNS {
                 for (place, _) in PLACES {
-                    let setup = Setup { words: Language::Turkish, scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150, apart: turn == Turn::Half, keep: turn == Turn::Quarter, quiet: turn == Turn::None, power: power_policy::Profile::Performance, lid: Lid::PowerOff, bright: 60, exposed: turn == Turn::None, vault: (turn == Turn::Half).then_some(RECORD), patient: turn == Turn::None, device: Profile::step(None, scales[0] as i8 & 7), ease: Ease { light: turn == Turn::Quarter, contrast: turn == Turn::None, sticky: place == Place::Left, pointer: 150, zoom: 300, look: Look::Strip.step(scales[0] as i8 & 1), reader: turn == Turn::Half, language: Language::Turkish, rate: 300, loud: 5, keys: place == Place::Below, slow: 600, bounce: 0, ink: Ink::Pink, filter: Filter::Blue, alert: Alert::Flash, calm: turn == Turn::Half, edges: Edges::Bgr, board: if place == Place::Below { Show::On } else { Show::Off } } };
+                    let setup = Setup { words: Language::Turkish, scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150, apart: turn == Turn::Half, keep: turn == Turn::Quarter, quiet: turn == Turn::None, power: power_policy::Profile::Performance, lid: Lid::PowerOff, bright: 60, exposed: turn == Turn::None, vault: (turn == Turn::Half).then_some(RECORD), patient: turn == Turn::None, device: Profile::step(None, scales[0] as i8 & 7), ease: Ease { light: turn == Turn::Quarter, accent: Accent::Amber.step(scales[0] as i8 & 3), plain: turn == Turn::Half, contrast: turn == Turn::None, sticky: place == Place::Left, pointer: 150, zoom: 300, look: Look::Strip.step(scales[0] as i8 & 1), reader: turn == Turn::Half, language: Language::Turkish, rate: 300, loud: 5, keys: place == Place::Below, slow: 600, bounce: 0, ink: Ink::Pink, filter: Filter::Blue, alert: Alert::Flash, calm: turn == Turn::Half, edges: Edges::Bgr, board: if place == Place::Below { Show::On } else { Show::Off } } };
                     assert_eq!(read(&text(setup)), setup);
                 }
             }
         }
         assert_eq!(text(Setup { scales: [150; 2], ..Setup::PLAIN }), "scale=150\n");
-        let all = Setup { words: Language::Turkish, scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200, power: power_policy::Profile::Saver, lid: Lid::PowerOff, bright: 5, exposed: true, vault: Some(RECORD), patient: true, device: Some(Profile::Server), apart: true, keep: true, quiet: true, ease: Ease { light: true, contrast: true, sticky: true, pointer: 200, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 300, ink: Ink::Yellow, filter: Filter::Green, alert: Alert::Both, calm: true, edges: Edges::Rgb, board: Show::Off } };
-        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\npointer=200\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=300\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nletteredges=rgb\nalerts=both\nscreenkeys=off\nbrightness=005\ndevice=server\nvault=014000000003070707070707070707070707070707070909090909090909090909090909090909090909090909090909090909090909\nautolock=0\npower=saver\nlid=off\nhibernation=unprotected\n");
+        let all = Setup { words: Language::Turkish, scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200, power: power_policy::Profile::Saver, lid: Lid::PowerOff, bright: 5, exposed: true, vault: Some(RECORD), patient: true, device: Some(Profile::Server), apart: true, keep: true, quiet: true, ease: Ease { light: true, accent: Accent::Stone, plain: true, contrast: true, sticky: true, pointer: 200, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 300, ink: Ink::Yellow, filter: Filter::Green, alert: Alert::Both, calm: true, edges: Edges::Rgb, board: Show::Off } };
+        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\neffects=0\npointer=200\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=300\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nletteredges=rgb\nalerts=both\nscreenkeys=off\naccent=stone\nbrightness=005\ndevice=server\nvault=014000000003070707070707070707070707070707070909090909090909090909090909090909090909090909090909090909090909\nautolock=0\npower=saver\nlid=off\nhibernation=unprotected\n");
         // What the voice speaks is what is written, unless that is said too.
         let apart = Setup { words: Language::English, ease: Ease { language: Language::Turkish, ..Ease::PLAIN }, ..Setup::PLAIN };
         assert_eq!((text(apart), read("voice=tr\n").words), ("voice=tr\nlanguage=en\n".into(), Language::Turkish));
@@ -516,7 +520,7 @@ mod tests {
             assert_eq!(read(&text(setup)), setup);
         }
         let mut setup = all;
-        for (name, value) in [("language", "xx"), ("scale", "110"), ("scale", ""), ("scale2", "1000"), ("turn", "45"), ("second", "behind"), ("primary", "3"), ("primary", ""), ("text", "125"), ("theme", "blue"), ("contrast", "2"), ("sticky", "on"), ("pointer", "400"), ("magnify", "250"), ("reader", "yes"), ("mousekeys", ""), ("slowkeys", "250"), ("bouncekeys", "x"), ("pointercolour", "mauve"), ("colourfilter", ""), ("alerts", "1"), ("device", "toaster"), ("power", "fast"), ("lid", ""), ("brightness", "0"), ("brightness", "101"), ("hibernation", "1"), ("vault", ""), ("vault", "01"), ("autolock", "yes"), ("colour", "1")] {
+        for (name, value) in [("language", "xx"), ("scale", "110"), ("scale", ""), ("scale2", "1000"), ("turn", "45"), ("second", "behind"), ("primary", "3"), ("primary", ""), ("text", "125"), ("theme", "blue"), ("contrast", "2"), ("sticky", "on"), ("pointer", "400"), ("magnify", "250"), ("reader", "yes"), ("mousekeys", ""), ("slowkeys", "250"), ("bouncekeys", "x"), ("pointercolour", "mauve"), ("colourfilter", ""), ("alerts", "1"), ("device", "toaster"), ("power", "fast"), ("lid", ""), ("brightness", "0"), ("brightness", "101"), ("hibernation", "1"), ("vault", ""), ("vault", "01"), ("autolock", "yes"), ("colour", "1"), ("accent", "blue"), ("effects", "some")] {
             assert!(!setup.load(name.as_bytes(), value.as_bytes()), "{name}={value}");
         }
         assert_eq!(setup, all);

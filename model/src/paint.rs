@@ -16,6 +16,8 @@ use crate::font::{Filler, Font, Scale};
 use crate::typeset::Typesetter;
 use crate::display_viewport::{Area, Viewport};
 
+pub mod shape;
+
 /// How one screen shows its part of the canvas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Map {
