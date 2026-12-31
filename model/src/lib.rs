@@ -51,6 +51,7 @@ pub mod png;
 pub mod png_writer;
 pub mod calculator;
 pub mod camera_service;
+pub mod carried;
 pub mod civil_time;
 pub mod screenshot;
 pub mod write_behind;

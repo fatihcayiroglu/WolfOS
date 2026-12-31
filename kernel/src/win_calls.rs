@@ -19,7 +19,8 @@ mod app_files;
 
 #[cfg(not(test))]
 use crate::app_files;
-use wolfos_model::clipboard;
+use wolfos_model::{carried, clipboard};
+pub use wolfos_model::carried::{SYS_DRAG, SYS_DROPPED};
 pub use wolfos_model::clipboard::{SYS_CLIP_GET, SYS_CLIP_SET};
 use app_files::{EACCES, EAGAIN, EBADF, EFAULT, EINVAL, EIO, EMFILE, UserMemory};
 
@@ -60,7 +61,7 @@ pub const SYS_WIN_MOST: u64 = 104;
 
 /// Whether `number` is one of these calls.
 pub const fn is_window_call(number: u64) -> bool {
-    matches!(number, SYS_WIN_CREATE..=SYS_WIN_NOTICE | SYS_WIN_ACCESS | SYS_WIN_TITLE | SYS_WIN_SIZE | SYS_WIN_MOST | SYS_CLIP_SET | SYS_CLIP_GET)
+    matches!(number, SYS_WIN_CREATE..=SYS_WIN_NOTICE | SYS_WIN_ACCESS | SYS_WIN_TITLE | SYS_WIN_SIZE | SYS_WIN_MOST | SYS_CLIP_SET | SYS_CLIP_GET | SYS_DRAG | SYS_DROPPED)
 }
 
 /// The longest wait one `WIN_EVENT` may ask for, in ticks.
@@ -134,6 +135,10 @@ pub trait Windows {
     fn clip_get(&mut self, pid: u64, handle: u64, at: usize, to: &mut [u8]) -> Result<usize, Refused>;
     /// Whether there is any.
     fn clip_any(&mut self, pid: u64, handle: u64) -> Result<bool, Refused>;
+    /// The person drags this out of the window; nothing: not any more.
+    fn drag(&mut self, pid: u64, handle: u64, kind: carried::Kind, bytes: &[u8]) -> Result<(), Refused>;
+    /// What was let go over the window from `at` on, as much as there is room for.
+    fn dropped(&mut self, pid: u64, handle: u64, at: usize, to: &mut [u8]) -> Result<usize, Refused>;
 }
 
 /// What to do with a call.
@@ -177,6 +182,8 @@ pub fn call(
         }
         SYS_CLIP_SET => clip_set(pid, args, memory, windows, list),
         SYS_CLIP_GET => clip_get(pid, args, memory, windows, list),
+        SYS_DRAG => drag(pid, args, memory, windows, list),
+        SYS_DROPPED => dropped(pid, args, memory, windows, list),
         SYS_IMAGE_WRITE => image_write(pid, args, memory, windows, list),
         SYS_IMAGE_DESTROY if args[1] == 0 && args[2] == 0 => windows.image_destroy(pid, args[0]).map(|()| 0),
         _ => Err(Refused::Invalid),
@@ -303,11 +310,46 @@ fn clip_get(
         return Err(Refused::Invalid);
     };
     let len = windows.clip_get(pid, handle, (part >> 32) as usize, list)?;
-    let mut parts = list[..len].chunks(COPY).enumerate();
+    Ok(hand_over(&mut list[..len], to, memory))
+}
+
+fn drag(
+    pid: u64,
+    [handle, from, what]: [u64; 3],
+    memory: &mut dyn UserMemory,
+    windows: &mut dyn Windows,
+    list: &mut [u8],
+) -> Result<u64, Refused> {
+    let kind = carried::Kind::of(what >> 32).ok_or(Refused::Invalid)?;
+    let len = what & 0xffff_ffff;
+    let done = match copied([handle, from, len], carried::MOST, memory, list)? {
+        Some(bytes) => windows.drag(pid, handle, kind, bytes).map(|()| 0),
+        None => Ok(EFAULT),
+    };
+    // As for the clipboard.
+    list[..len as usize].fill(0);
+    done
+}
+
+fn dropped(
+    pid: u64,
+    [handle, to, part]: [u64; 3],
+    memory: &mut dyn UserMemory,
+    windows: &mut dyn Windows,
+    list: &mut [u8],
+) -> Result<u64, Refused> {
+    let room = (part & 0xffff_ffff) as usize;
+    let list = list.get_mut(..room).filter(|_| (1..=carried::MOST).contains(&room)).ok_or(Refused::Invalid)?;
+    let len = windows.dropped(pid, handle, (part >> 32) as usize, list)?;
+    Ok(hand_over(&mut list[..len], to, memory))
+}
+
+/// Write `list` into the program's memory; nothing of it stays here.
+fn hand_over(list: &mut [u8], to: u64, memory: &mut dyn UserMemory) -> u64 {
+    let mut parts = list.chunks(COPY).enumerate();
     let written = parts.all(|(n, part)| to.checked_add((n * COPY) as u64).is_some_and(|to| memory.write(to, part)));
-    // As above.
-    list[..len].fill(0);
-    Ok(if written { len as u64 } else { EFAULT })
+    list.fill(0);
+    if written { list.len() as u64 } else { EFAULT }
 }
 
 fn image_write(
@@ -464,6 +506,14 @@ mod tests {
         fn clip_any(&mut self, pid: u64, handle: u64) -> Result<bool, Refused> {
             self.mine(pid, handle)?;
             Ok(!self.drawn.is_empty())
+        }
+        fn drag(&mut self, pid: u64, handle: u64, kind: carried::Kind, bytes: &[u8]) -> Result<(), Refused> {
+            self.mine(pid, handle)?;
+            self.drawn.push([&[kind as u8], bytes].concat());
+            Ok(())
+        }
+        fn dropped(&mut self, pid: u64, handle: u64, at: usize, to: &mut [u8]) -> Result<usize, Refused> {
+            self.clip_get(pid, handle, at, to)
         }
         fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; EVENT_BYTES]>, Refused> {
             self.mine(pid, handle)?;
