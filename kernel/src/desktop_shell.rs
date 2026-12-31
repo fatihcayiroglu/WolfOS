@@ -152,6 +152,9 @@ pub struct Machine {
     pub clock: &'static str,
     /// What the desktop does with disks: `live` writes none (ADR-0604).
     pub disks: &'static str,
+    /// How the boot CPU's LINT0 takes the 8259's interrupts, which the PS/2
+    /// keyboard, mouse and clock come by: `external`, `masked` or `other`.
+    pub lint0: &'static str,
 }
 
 /// A reason as people write it; the serial log has `port_reset_timeout`.
@@ -909,7 +912,7 @@ fn hardware(facts: &Facts, reply: &mut Reply) {
     if !facts.machine.iommu_advice.is_empty() {
         reply.line(format_args!("  {}", facts.machine.iommu_advice));
     }
-    reply.line(format_args!("  clock: {}, disks: {}", unknown(facts.machine.clock), unknown(facts.machine.disks)));
+    reply.line(format_args!("  clock: {}, disks: {}, lint0: {}", unknown(facts.machine.clock), unknown(facts.machine.disks), unknown(facts.machine.lint0)));
     reply.line(format_args!("  build: {}", unknown(facts.machine.build)));
 }
 
@@ -4851,7 +4854,7 @@ mod tests {
         let (text, ran, _) = run_on(&mut shell, &mut mem, "hw");
         assert_eq!(ran, Some("hw"));
         // Nothing known yet: every field still says so.
-        for line in ["  maker: unknown", "  firmware: unknown", "  hypervisor: unknown", "  keyboard: unknown, pointer: unknown", "  iommu: unknown (unknown)", "  clock: unknown, disks: unknown", "  build: unknown"] {
+        for line in ["  maker: unknown", "  firmware: unknown", "  hypervisor: unknown", "  keyboard: unknown, pointer: unknown", "  iommu: unknown (unknown)", "  clock: unknown, disks: unknown, lint0: unknown", "  build: unknown"] {
             assert!(text.contains(line), "{line}\n{text}");
         }
         let machine = Machine {
@@ -4866,6 +4869,7 @@ mod tests {
             build: "22a874444b14",
             clock: "none",
             disks: "live",
+            lint0: "external",
         };
         let reply = shell.input_on(b"hw\r", || Facts { machine, ..facts() }, &mut mem);
         let text = String::from_utf8(reply.as_bytes().to_vec()).unwrap();
@@ -4876,7 +4880,7 @@ mod tests {
             "  keyboard: none, pointer: none\r\n",
             "  iommu: off_or_absent (no_table_cpu_capable)\r\n",
             "  Devices are off: no VT-d; turn on 'VT-d' in the firmware setup if it has it\r\n",
-            "  clock: none, disks: live\r\n",
+            "  clock: none, disks: live, lint0: external\r\n",
             "  build: 22a874444b14\r\n",
         ] {
             assert!(text.contains(line), "{line}\n{text}");

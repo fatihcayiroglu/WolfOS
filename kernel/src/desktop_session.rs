@@ -1802,6 +1802,11 @@ fn machine() -> crate::desktop_shell::Machine {
         // The Makefile names the commit; a build outside it says so.
         build: option_env!("WOLFOS_COMMIT").filter(|commit| !commit.is_empty()).unwrap_or("unknown"),
         disks: if cfg!(feature = "live-usb") { "live" } else { "ram_or_legacy_ide" },
+        lint0: crate::ap_desktop::local_interrupts().map_or("", |(lint0, _)| match (lint0 & 1 << 16 != 0, lint0 >> 8 & 0b111) {
+            (true, _) => "masked",
+            (false, 0b111) => "external",
+            _ => "other",
+        }),
         ..Default::default()
     };
     // Only the protected desktop sets the clock up whatever the flavor.
@@ -3218,6 +3223,12 @@ fn session(
         serial::write_fmt(format_args!(
             "WOLFOS_BUILD commit={} clock={} disks={}\n", machine.build, named(machine.clock), machine.disks,
         ));
+        // The keyboard, mouse and clock come from the 8259 through LINT0 as
+        // an external interrupt; a firmware that masks it or routes the 8259
+        // through the I/O APIC instead leaves them silent. Said, not changed.
+        if let Some((lint0, lint1)) = crate::ap_desktop::local_interrupts() {
+            serial::write_fmt(format_args!("WOLFOS_LAPIC_LINT lint0={lint0:#x} lint1={lint1:#x} lint0_is={}\n", machine.lint0));
+        }
     }
     serial::write_fmt(format_args!(
         "WOLFOS_DESKTOP_READY width={} height={} at={},{} terminal={tx},{ty} monitor={mx},{my} settings={sx},{sy} keyboard={keyboard} pointer={} layout={} focus={}\n",
