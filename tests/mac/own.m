@@ -71,6 +71,52 @@ static int wrong;
 - (NSRange)rangeOfString:(NSString *)what;
 @end
 
+@interface NSString (More)
+- (unichar)characterAtIndex:(NSUInteger)at;
+@end
+@interface NSMutableString (More)
+- (void)insertString:(NSString *)one atIndex:(NSUInteger)at;
+- (void)deleteCharactersInRange:(NSRange)range;
+- (void)setString:(NSString *)all;
+- (void)replaceCharactersInRange:(NSRange)range withString:(NSString *)by;
+- (NSUInteger)replaceOccurrencesOfString:(NSString *)what withString:(NSString *)by options:(NSUInteger)how range:(NSRange)range;
+@end
+@interface NSMutableData : NSData
+- (void *)mutableBytes;
+- (void)appendBytes:(const void *)at length:(NSUInteger)count;
+- (void)appendData:(NSData *)more;
+- (void)replaceBytesInRange:(NSRange)range withBytes:(const void *)by;
+- (void)increaseLengthBy:(NSUInteger)by;
+@end
+@interface NSAttributedString (More)
+- (NSString *)string;
+- (NSUInteger)length;
+- (id)initWithString:(NSString *)all;
+- (NSDictionary *)attributesAtIndex:(NSUInteger)at effectiveRange:(NSRange *)range;
+- (id)attribute:(NSString *)key atIndex:(NSUInteger)at effectiveRange:(NSRange *)range;
+- (id)attribute:(NSString *)key atIndex:(NSUInteger)at longestEffectiveRange:(NSRange *)range inRange:(NSRange)within;
+- (NSAttributedString *)attributedSubstringFromRange:(NSRange)range;
+@end
+@interface NSMutableAttributedString (More)
+- (void)replaceCharactersInRange:(NSRange)range withString:(NSString *)by;
+- (void)setAttributes:(NSDictionary *)looks range:(NSRange)range;
+- (void)addAttribute:(NSString *)key value:(id)value range:(NSRange)range;
+- (void)removeAttribute:(NSString *)key range:(NSRange)range;
+- (void)appendAttributedString:(NSAttributedString *)more;
+- (void)deleteCharactersInRange:(NSRange)range;
+- (void)setAttributedString:(NSAttributedString *)all;
+- (void)beginEditing;
+- (void)endEditing;
+@end
+@interface NSTextStorage : NSMutableAttributedString
+- (void)setDelegate:(id)to;
+- (void)edited:(NSUInteger)what range:(NSRange)range changeInLength:(NSInteger)by;
+- (void)processEditing;
+- (NSRange)editedRange;
+- (NSUInteger)editedMask;
+- (NSInteger)changeInLength;
+@end
+
 /* Numbers from 0 on. */
 @interface Numbers : NSArray { NSUInteger most; }
 @end
@@ -134,6 +180,59 @@ static int wrong;
 @implementation Four
 - (NSUInteger)length { return 4; }
 - (const void *)bytes { return "wolf"; }
+@end
+
+/* Texts, data and looks that change. */
+@interface Line : NSMutableString { NSMutableString *in; int told; }
+- (int)told;
+@end
+@implementation Line
+- (id)init { if ((self = [super init])) in = [NSMutableString new]; return self; }
+- (void)dealloc { [in release]; [super dealloc]; }
+- (int)told { return told; }
+- (NSUInteger)length { return [in length]; }
+- (unichar)characterAtIndex:(NSUInteger)at { return [in characterAtIndex:at]; }
+- (void)replaceCharactersInRange:(NSRange)range withString:(NSString *)by { told++; [in replaceCharactersInRange:range withString:by]; }
+@end
+@interface Room : NSMutableData { char room[64]; NSUInteger count; }
+@end
+@implementation Room
+- (NSUInteger)length { return count; }
+- (const void *)bytes { return room; }
+- (void *)mutableBytes { return room; }
+- (void)setLength:(NSUInteger)n { if (n > count) memset(room + count, 0, n - count); count = n; }
+@end
+@interface Code : NSTextStorage { NSMutableAttributedString *in; @public int told; NSRange seen; NSInteger longer; }
+@end
+@implementation Code
+- (id)init { if ((self = [super init])) in = [NSMutableAttributedString new]; return self; }
+- (void)dealloc { [in release]; [super dealloc]; }
+- (NSString *)string { return [in string]; }
+- (NSDictionary *)attributesAtIndex:(NSUInteger)at effectiveRange:(NSRange *)range { return [in attributesAtIndex:at effectiveRange:range]; }
+- (void)replaceCharactersInRange:(NSRange)range withString:(NSString *)by
+{
+    [in replaceCharactersInRange:range withString:by];
+    [self edited:2 range:range changeInLength:(NSInteger)[by length] - (NSInteger)range.length];
+}
+- (void)setAttributes:(NSDictionary *)looks range:(NSRange)range { [in setAttributes:looks range:range]; [self edited:1 range:range changeInLength:0]; }
+/* Every number is red. */
+- (void)processEditing
+{
+    told++, seen = [self editedRange], longer = [self changeInLength];
+    NSString *all = [self string];
+    for (NSUInteger n = 0; n < [all length]; n++)
+        if ([all characterAtIndex:n] - '0' < 10u)
+            [self addAttribute:@"ink" value:@"red" range:NSMakeRange(n, 1)];
+        else
+            [self removeAttribute:@"ink" range:NSMakeRange(n, 1)];
+    [super processEditing];
+}
+@end
+@interface Listener : NSObject { @public int will, did; NSUInteger mask; }
+@end
+@implementation Listener
+- (void)textStorage:(NSTextStorage *)of willProcessEditing:(NSUInteger)what range:(NSRange)range changeInLength:(NSInteger)by { (void)of, (void)what, (void)range, (void)by; will++; }
+- (void)textStorageDidProcessEditing:(NSNotification *)note { did++; mask = [[note object] editedMask]; }
 @end
 
 int main(void)
@@ -200,6 +299,40 @@ int main(void)
         char bytes[3] = "";
         [four getBytes:bytes length:2];
         MUST(SAME(four, [NSData dataWithBytes:"wolf" length:4]) && SAME([NSData dataWithBytes:"wolf" length:4], four) && !strcmp(bytes, "wo") && [[four subdataWithRange:NSMakeRange(1, 3)] length] == 3);
+    }
+    @autoreleasepool {
+        Line *line = OWN([Line new]);
+        [line appendString:@"one two"];
+        [line appendFormat:@" %d", 3];
+        [line insertString:@">" atIndex:0];
+        MUST([line told] == 3 && SAME(line, @">one two 3"));
+        [line deleteCharactersInRange:NSMakeRange(0, 1)];
+        MUST([line replaceOccurrencesOfString:@"o" withString:@"00" options:0 range:NSMakeRange(0, [line length])] == 2 && SAME(line, @"00ne tw00 3"));
+        [line setString:@"end"];
+        MUST(SAME(line, @"end") && [line length] == 3 && [line told] == 6);
+
+        Room *room = OWN([Room new]);
+        [room appendBytes:"wolf" length:4];
+        [room appendData:[NSData dataWithBytes:"den" length:3]];
+        [room replaceBytesInRange:NSMakeRange(4, 1) withBytes:"D"];
+        [room increaseLengthBy:1];
+        MUST([room length] == 8 && !memcmp([room bytes], "wolfDen", 8));
+
+        Code *code = OWN([Code new]);
+        Listener *to = OWN([Listener new]);
+        [code setDelegate:to];
+        [code replaceCharactersInRange:NSMakeRange(0, 0) withString:@"a = 12"];
+        MUST(code->told == 1 && to->will == 1 && to->did == 1 && to->mask == 3 && SAME([code string], @"a = 12") && [code length] == 6);
+        NSRange here;
+        MUST(SAME([code attribute:@"ink" atIndex:5 longestEffectiveRange:&here inRange:NSMakeRange(0, 6)], @"red") && here.location == 4 && here.length == 2 && ![code attribute:@"ink" atIndex:0 effectiveRange:0]);
+        [code beginEditing];
+        [code appendAttributedString:OWN([[NSAttributedString alloc] initWithString:@"+3"])];
+        [code deleteCharactersInRange:NSMakeRange(0, 2)];
+        [code endEditing];
+        MUST(code->told == 2 && SAME([code string], @"= 12+3") && code->longer == 0 && code->seen.location == 0 && code->seen.length == 6);
+        MUST(SAME([code attribute:@"ink" atIndex:5 effectiveRange:0], @"red") && ![code attribute:@"ink" atIndex:4 effectiveRange:0]);
+        [code setAttributedString:OWN([[NSAttributedString alloc] initWithString:@"7"])];
+        MUST(SAME([code string], @"7") && SAME([[code attributedSubstringFromRange:NSMakeRange(0, 1)] attribute:@"ink" atIndex:0 effectiveRange:0], @"red"));
     }
     printf("own: %s\n", wrong ? "not all is as it should be" : "all is as it should be");
     return wrong ? 1 : 63;

@@ -6,10 +6,10 @@ use core::{
     ptr::null_mut,
 };
 
-use super::{NOT_FOUND, Range, list, out_of_bounds, put_error};
+use super::{NOT_FOUND, Range, list, out_of_bounds, put_error, raise};
 use crate::{
     block,
-    objc::{self, Id, Own, Sel, does, keeping, keeps, kept, send},
+    objc::{self, Id, Own, Sel, does, keeping, keeps, kept, sel, send},
     raw::{self, get, maybe, put, room},
     stdio::Rest,
 };
@@ -248,7 +248,7 @@ extern "C" fn append_format_words(object: Id, _: Sel, form: Id, words: *mut Rest
     from_units([units(object), made(form, words)].concat())
 }
 extern "C" fn add_format_words(object: Id, _: Sel, form: Id, words: *mut Rest) {
-    kept::<Text>(object).0.borrow_mut().extend(made(form, words));
+    change(object, Range { at: many(object), count: 0 }, made(form, words));
 }
 
 /// As `printf`, and `%@` for any object, `%C` and `%S` for UTF-16.
@@ -571,13 +571,24 @@ extern "C" fn replaced_in(object: Id, name: Sel, range: Range, by: Id) -> Id {
     all.splice(range.all(), units(by));
     from_units(all)
 }
+/// How many letters it has, whoever keeps them.
+fn many(object: Id) -> usize {
+    if is_own(object) { kept::<Text>(object).0.borrow().len() } else { send!(object, "length"; usize) }
+}
+/// Every change comes here. A text of the program's own kind has the one message for
+/// it that every such class has.
+fn change(object: Id, range: Range, by: Vec<u16>) {
+    if is_own(object) {
+        kept::<Text>(object).0.borrow_mut().splice(range.all(), by);
+    } else {
+        send!(object, "replaceCharactersInRange:withString:", range, from_units(by); ());
+    }
+}
 extern "C" fn add(object: Id, _: Sel, other: Id) {
-    let other = units(other);
-    kept::<Text>(object).0.borrow_mut().extend(other);
+    change(object, Range { at: many(object), count: 0 }, units(other));
 }
 extern "C" fn set(object: Id, _: Sel, other: Id) {
-    let other = units(other);
-    *kept::<Text>(object).0.borrow_mut() = other;
+    change(object, Range { at: 0, count: many(object) }, units(other));
 }
 extern "C" fn insert(object: Id, name: Sel, other: Id, at: usize) {
     replace(object, name, Range { at, count: 0 }, other);
@@ -587,8 +598,10 @@ extern "C" fn delete(object: Id, name: Sel, range: Range) {
 }
 extern "C" fn replace(object: Id, name: Sel, range: Range, by: Id) {
     checked(object, name, range);
-    let by = units(by);
-    kept::<Text>(object).0.borrow_mut().splice(range.all(), by);
+    if !is_own(object) && name == sel!("replaceCharactersInRange:withString:") {
+        raise("NSInvalidArgumentException", &format!("*** -{} only defined for abstract class.  Define -[{} {0}]!", objc::shown(name), objc::class_name(objc::class_of(object))));
+    }
+    change(object, range, units(by));
 }
 extern "C" fn replace_all(object: Id, name: Sel, what: Id, by: Id, how: usize, range: Range) -> usize {
     let mut all = checked(object, name, range);
@@ -600,7 +613,9 @@ extern "C" fn replace_all(object: Id, name: Sel, what: Id, by: Id, how: usize, r
         left = Range { at: next, count: left.end() + by.len() - what.len() - next };
         count += 1;
     }
-    *kept::<Text>(object).0.borrow_mut() = all;
+    if count > 0 {
+        change(object, Range { at: 0, count: many(object) }, all);
+    }
     count
 }
 

@@ -61,7 +61,10 @@ RUNS = [
     # It begins as programs before macOS 10.8 do.
     ("mac old gray wolf", 57),
     # It starts itself, talks with it and ends it.
-    ("mac tasks", 58), ("mac queues", 61), ("mac reads", 62), ("mac own", 63),
+    ("mac tasks", 58),
+    ("mac queues", 61),
+    ("mac reads", 62),
+    ("mac own", 63),
     ("mac typed", terminal_keys.END),
     ("mac windows", mac_windows.END),
     ("mac controlgallery", 0),
