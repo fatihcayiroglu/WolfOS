@@ -68,8 +68,15 @@ pub const fn hint(asking: &Asking) -> &'static str {
 const fn width(count: usize, zoom: u16) -> i32 {
     (count * CELL_W * zoom as usize / 100) as i32
 }
-const fn height(zoom: u16) -> i32 {
-    (CELL_H * zoom as usize / 100) as i32
+/// A line's height: with the fonts room for the tails of letters like p, y
+/// and Ş too, which are drawn no further than that.
+const fn height(fonts: bool, zoom: u16) -> i32 {
+    (if fonts { 17 } else { CELL_H } * zoom as usize / 100) as i32
+}
+/// From a line to the next.
+const fn step(fonts: bool, zoom: u16) -> i32 {
+    let high = height(fonts, zoom);
+    if fonts { high + high / 12 + 1 } else { high + high / 4 + 2 }
 }
 
 /// Letters for a size in percent of the cells', in tenths of a unit.
@@ -100,7 +107,7 @@ fn write(painter: &mut Painter<'_, '_>, (left, room): (i32, u32), mut y: i32, te
         let x = left + (room as i32 - own as i32) / 2;
         if let Some(ink) = ink {
             if fonts {
-                words(painter, (x, y), height(zoom) as u32, own + 2, line.as_bytes(), Letters { em: em(zoom), colour: ink, bold: zoom == 200 });
+                words(painter, (x, y), height(fonts, zoom) as u32, own + 2, line.as_bytes(), Letters { em: em(zoom), colour: ink, bold: zoom == 200 });
             } else {
                 painter.start_at(x, y);
                 painter.zoom(zoom);
@@ -111,7 +118,7 @@ fn write(painter: &mut Painter<'_, '_>, (left, room): (i32, u32), mut y: i32, te
                 painter.zoom(100);
             }
         }
-        y += height(zoom) + height(zoom) / 4 + 2;
+        y += step(fonts, zoom);
         rest = rest[end..].trim_start();
     }
     y
@@ -129,7 +136,7 @@ pub fn paint(painter: &mut Painter<'_, '_>, (left, top): (i32, i32), (wide, high
     let large = high >= 320;
     let clock = if large { 600 } else { 200 };
     let time = shown.time.as_ref().and_then(|time| core::str::from_utf8(time).ok());
-    let above = if time.is_some() { height(clock) * 5 / 4 + height(100) + if large { 34 } else { 10 } } else { 0 };
+    let above = if time.is_some() { step(painter.has_fonts(), clock) + step(painter.has_fonts(), 100) + if large { 28 } else { 6 } } else { 0 };
     let card = wide.saturating_sub(16).min(440);
     let x = left + (wide - card) as i32 / 2;
     let tall = ask(painter, (x, card), 0, shown, false);
