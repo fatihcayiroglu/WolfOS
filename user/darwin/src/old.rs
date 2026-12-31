@@ -348,6 +348,13 @@ pub extern "C" fn asl_set(_: Id, _: *const u8, _: *const u8) -> i32 {
 pub extern "C" fn asl_send(_: Id, _: Id) -> i32 {
     -1
 }
+pub extern "C" fn asl_log(_: Id, _: Id, _: i32, _: *const u8) -> i32 {
+    -1
+}
+/// Counters that programs share by a name: there are none here yet, and that is said.
+extern "C" fn no_shared_counter(_: *const u8, _: i32) -> isize {
+    crate::sys::fail(78) as isize
+}
 extern "C" fn journal(_: *const u8, _: *const u8) -> Id {
     objc::new("NSObject")
 }
@@ -537,6 +544,7 @@ pub fn find(name: &str) -> Option<*const ()> {
         "_mig_strncpy_zerofill" => mig_copy_zeros as *const (),
         "_voucher_mach_msg_set" => no as *const (),
         "_vm_deallocate" | "_mach_vm_deallocate" => room_back as *const (),
+        "_sem_open" => no_shared_counter as *const (),
         "_fileport_makefd" => no_file as *const (),
         "_malloc_good_size" => good_size as *const (),
         "_devname_r" => device_name as *const (),
@@ -587,7 +595,7 @@ pub fn find(name: &str) -> Option<*const ()> {
         "_fmaxl" => fmaxl as *const (),
         "_fminl" => fminl as *const (),
         "_ldexpl" | "_scalbnl" => ldexpl as *const (),
-        "_strtold" => strtold as *const (),
+        "_strtold" | "_strtold_l" => strtold as *const (),
         "___floatuntixf" => from_wide as *const (),
         _ => return None,
     })

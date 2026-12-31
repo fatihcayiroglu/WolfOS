@@ -221,6 +221,13 @@ pub fn new(what: impl Fn(usize) + 'static) -> Id {
     new_three(move |a, _, _| what(a))
 }
 
+/// One that holds nothing, and is there as long as the program: `does` is a function
+/// that takes the block first.
+pub fn plain(does: usize) -> Id {
+    static PLAIN: About = About { more: 0, size: size_of::<Block>(), copy: mine_copy, end: nothing_held };
+    extern "C" fn nothing_held(_: Id) {}
+    Box::into_raw(Box::new(Block { class: objc::class("__NSGlobalBlock__").cast(), flags: IS_GLOBAL, more: 0, does, about: &raw const PLAIN })).cast()
+}
 /// What a block does, to be called with the block first.
 pub fn does(block: Id) -> usize {
     get(block.cast::<Block>()).does

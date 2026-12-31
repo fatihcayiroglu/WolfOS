@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-use crate::{block, cxx, cxxcount, cxxlib, cxxthread, dispatch, file, folder, found, lookup, math, memory, objc, old, options, parts, person, process, queue, signal, socket, spawn, stdio, stream, string, system, terminal, thread, time, tree, unwind};
+use crate::{block, cxx, cxxcount, cxxlib, cxxthread, dispatch, file, folder, found, lookup, math, memory, objc, old, options, parts, person, process, queue, signal, socket, spawn, stdio, stream, string, swift, system, terminal, thread, time, tree, unwind};
 
 /// Something at an address of this program.
 struct Place(*const ());
@@ -38,7 +38,7 @@ names! {
         fmodf frexp hypot hypotf ilogb j0 j1 jn ldexp ldexpf lgamma lgamma_r lgammaf log log10 log10f log1p log1pf log2 log2f logb logf lrint
         lround modf modff nearbyint nextafter nextafterf nexttoward pow powf remainder remainderf rint rintf round roundf scalb scalbln sin
         sinf sinh sinhf sqrt sqrtf tan tanf tanh tanhf tgamma tgammaf trunc truncf y0 y1 yn]
-    [old asl_close asl_free asl_new asl_open asl_send asl_set getxattr fgetxattr lchmod listxattr flistxattr removexattr fremovexattr setxattr fsetxattr]
+    [old asl_close asl_free asl_log asl_new asl_open asl_send asl_set getxattr fgetxattr lchmod listxattr flistxattr removexattr fremovexattr setxattr fsetxattr]
     [memory aligned_alloc calloc free malloc malloc_size posix_memalign realloc reallocf valloc]
     [lookup
         freeaddrinfo gai_strerror getaddrinfo gethostbyname getnameinfo inet_addr inet_aton inet_ntoa inet_ntop inet_pton]
@@ -149,11 +149,12 @@ names! {
     "_localtime_r" time::gmtime_r;
     "_mktime" time::timegm;
     "_timelocal" time::timegm;
-    "_dispatch_walltime" thread::dispatch_time;
+    "_dispatch_walltime" thread::dispatch_walltime;
     "__exit" process::exit_now;
     "__Exit" process::exit_now;
     "_quick_exit" process::exit_now;
     "___cxa_atexit" process::cxa_atexit;
+    "_atexit_b" process::atexit_block;
     "___cxa_finalize" process::cxa_finalize;
     "___assert_rtn" process::assert_failed;
     "___stack_chk_fail" process::stack_smashed;
@@ -204,6 +205,8 @@ names! {
     "__Unwind_Resume_or_Rethrow" unwind::raise;
     "__Unwind_DeleteException" unwind::delete;
     "__Unwind_Backtrace" unwind::backtrace;
+    "_backtrace" unwind::calls;
+    "_backtrace_symbols" unwind::calls_shown;
     "__Unwind_Resume" unwind::resume;
     "__Unwind_FindEnclosingFunction" unwind::enclosing;
     "__Unwind_GetCFA" unwind::get_stack;
@@ -255,7 +258,7 @@ fn modern(name: &str) -> Option<*const ()> {
 
 /// Where it is; None for what is not there.
 pub fn find(name: &str) -> Option<*const ()> {
-    let known = |name: &str| NAMES.iter().find(|n| n.0 == name).map(|n| n.1.0).or_else(|| thing(name)).or_else(|| cxx::find(name)).or_else(|| cxxlib::find(name)).or_else(|| cxxthread::find(name)).or_else(|| cxxcount::find(name)).or_else(|| stream::find(name)).or_else(|| old::find(name)).or_else(|| modern(name));
+    let known = |name: &str| NAMES.iter().find(|n| n.0 == name).map(|n| n.1.0).or_else(|| thing(name)).or_else(|| cxx::find(name)).or_else(|| cxxlib::find(name)).or_else(|| cxxthread::find(name)).or_else(|| cxxcount::find(name)).or_else(|| stream::find(name)).or_else(|| old::find(name)).or_else(|| swift::find(name)).or_else(|| modern(name));
     // What is behind `$` says which of its kinds is meant. Here is only the
     // newest, but for those whose older records are others: these have it in
     // their name above.

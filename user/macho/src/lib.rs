@@ -10,14 +10,21 @@ extern crate alloc;
 extern crate std;
 
 pub mod abi;
+pub mod address;
 pub mod date;
+pub mod calendar;
+pub mod decimal;
 pub mod fix;
 pub mod image;
+pub mod json;
 pub mod net;
+pub mod pattern;
 pub mod places;
+pub mod base64;
 pub mod calls;
 pub mod plist;
 pub mod unwind;
+pub mod xml;
 
 /// A number of N bytes, little end first.
 macro_rules! word {

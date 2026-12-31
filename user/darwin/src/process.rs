@@ -126,6 +126,12 @@ pub extern "C" fn atexit(what: usize) -> i32 {
     ENDS.take().push((what, 0));
     0
 }
+pub extern "C" fn atexit_block(what: crate::objc::Id) -> i32 {
+    extern "C" fn run(block: usize) {
+        crate::block::call(block as crate::objc::Id);
+    }
+    cxa_atexit(run as *const () as usize, crate::block::copy(what) as usize, core::ptr::null())
+}
 pub extern "C" fn cxa_atexit(what: usize, with: usize, _: *const u8) -> i32 {
     ENDS.take().push((what, with));
     0

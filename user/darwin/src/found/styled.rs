@@ -6,7 +6,7 @@ use core::{cell::RefCell, ptr::null_mut};
 use super::{Range, alike, table, text};
 use crate::{
     block,
-    objc::{self, Id, Own, Sel, does, keeping, keeps, kept, send},
+    objc::{self, Id, Own, Sel, does, keeping, keeps, kept, sel, send},
     raw::maybe,
 };
 
@@ -60,13 +60,32 @@ fn set_parts(object: Id, units: Vec<u16>, parts: Vec<(usize, Id)>) {
     for (_, looks) in old {
         objc::release(looks);
     }
+}
+/// A storage's views want to know: its looks are others (1), or its letters (2).
+fn tell(object: Id, what: usize, range: Range, longer: isize) {
     if objc::is_kind(object, objc::class("NSTextStorage")) {
-        crate::kit::writing::stored(object);
+        send!(object, "edited:range:changeInLength:", what, range, longer; ());
     }
+}
+/// Whether this is the program's own kind, which keeps its letters and looks itself.
+fn is_own(object: Id) -> bool {
+    objc::answers_itself(object, sel!("string"), string as *const ())
 }
 fn all(object: Id) -> (Vec<u16>, Vec<(usize, Id)>) {
     if object.is_null() {
         return (Vec::new(), Vec::new());
+    }
+    if is_own(object) {
+        let units = text::units(send!(object, "string"));
+        let (mut parts, mut at) = (Vec::new(), 0);
+        while at < units.len() {
+            let mut here = Range::default();
+            let looks = send!(object, "attributesAtIndex:effectiveRange:", at, &raw mut here);
+            let end = here.end().clamp(at + 1, units.len());
+            parts.push((end - at, looks));
+            at = end;
+        }
+        return (units, parts);
     }
     let kept = kept::<Styled>(object);
     (kept.text.borrow().clone(), kept.parts.borrow().clone())
@@ -88,7 +107,7 @@ fn cut(parts: &[(usize, Id)], range: Range) -> Vec<(usize, Id)> {
     }).collect()
 }
 fn check(object: Id, name: Sel, range: Range) {
-    let count = kept::<Styled>(object).text.borrow().len();
+    let count = length(object, name);
     if range.end() > count {
         super::out_of_bounds(object, name, range.end(), count);
     }
@@ -97,10 +116,19 @@ fn check(object: Id, name: Sel, range: Range) {
 fn change(object: Id, name: Sel, range: Range, new: impl Fn(Id) -> Id) {
     check(object, name, range);
     let (units, parts) = all(object);
+    if is_own(object) && name != sel!("setAttributes:range:") {
+        let mut at = range.at;
+        for (count, looks) in cut(&parts, range) {
+            send!(object, "setAttributes:range:", new(looks), Range { at, count }; ());
+            at += count;
+        }
+        return;
+    }
     let mut out = cut(&parts, Range { at: 0, count: range.at });
     out.extend(cut(&parts, range).into_iter().map(|(count, looks)| (count, new(looks))));
     out.extend(cut(&parts, Range { at: range.end(), count: units.len() - range.end() }));
     set_parts(object, units, out);
+    tell(object, 1, range, 0);
 }
 
 fn fill(object: Id, units: Vec<u16>, looks: Id) -> Id {
@@ -127,12 +155,15 @@ extern "C" fn string(object: Id, _: Sel) -> Id {
     text::from_units(units(object))
 }
 extern "C" fn length(object: Id, _: Sel) -> usize {
+    if is_own(object) {
+        return send!(send!(object, "string"), "length"; usize);
+    }
     kept::<Styled>(object).text.borrow().len()
 }
 /// The part a place is in.
 fn part_at(object: Id, at: usize) -> Option<(Range, Id)> {
     let mut from = 0;
-    for &(count, looks) in kept::<Styled>(object).parts.borrow().iter() {
+    for &(count, looks) in &all(object).1 {
         if (from..from + count).contains(&at) {
             return Some((Range { at: from, count }, looks));
         }
@@ -223,12 +254,23 @@ extern "C" fn each_of(object: Id, name: Sel, key: Id, range: Range, _: usize, wh
 
 fn splice(object: Id, name: Sel, range: Range, new: &[u16], new_parts: Vec<(usize, Id)>) {
     check(object, name, range);
+    let longer = new.len() as isize - range.count as isize;
+    if is_own(object) && name != sel!("replaceCharactersInRange:withString:") {
+        send!(object, "replaceCharactersInRange:withString:", range, text::from_units(new.to_vec()); ());
+        let mut at = range.at;
+        for (count, looks) in new_parts {
+            send!(object, "setAttributes:range:", looks, Range { at, count }; ());
+            at += count;
+        }
+        return;
+    }
     let (mut units, parts) = all(object);
     let mut out = cut(&parts, Range { at: 0, count: range.at });
     out.extend(new_parts);
     out.extend(cut(&parts, Range { at: range.end(), count: units.len() - range.end() }));
     units.splice(range.all(), new.iter().copied());
     set_parts(object, units, out);
+    tell(object, 3, range, longer);
 }
 extern "C" fn replace(object: Id, name: Sel, range: Range, by: Id) {
     let new = text::units(by);
@@ -251,7 +293,7 @@ extern "C" fn delete(object: Id, name: Sel, range: Range) {
     splice(object, name, range, &[], Vec::new());
 }
 extern "C" fn set(object: Id, name: Sel, other: Id) {
-    init_same(object, name, other);
+    replace_styled(object, name, Range { at: 0, count: length(object, name) }, other);
 }
 extern "C" fn set_looks(object: Id, name: Sel, looks: Id, range: Range) {
     let new = if looks.is_null() { empty() } else { objc::autorelease(send!(looks, "copy")) };
