@@ -42,6 +42,9 @@ server with another's certificate come to nothing.
 ## Limits
 
 - Pages that need scripts are empty or do nothing until they are allowed (ADR-0559).
+- A length may be 2048 letters long with 16 functions and brackets in each other, and
+  1000 variables are put into one value; more is as if it were not written. Before,
+  a sheet of 1 KiB could take the program's whole stack and end every tab.
 - Tabs and cookies came with ADR-0552. Text cannot be chosen and copied.
 - Not there: what a page places by coordinates (it stays in the text), pictures of
   a kind other than BMP, PNG and JPEG, frames, sound and film, fonts of a page,
