@@ -92,6 +92,26 @@ static void memory(void)
     memcpy(code, "\x8d\x04\x7f\xc3", 4); /* lea eax, [rdi + rdi * 2]; ret */
     ASK(mprotect(code, page, PROT_READ | PROT_EXEC) == 0 && ((int (*)(int))code)(14) == 42);
     munmap(code, page);
+    /* Addresses by the gigabyte cost nothing until they are used. A thread's heap wants
+       a whole 64 MiB of them that begin at such a place. */
+    const size_t much = 40UL << 30, heap = 64 << 20;
+    const int own = MAP_PRIVATE | MAP_ANONYMOUS;
+    char *wide = mmap(NULL, much, PROT_NONE, own | MAP_NORESERVE, -1, 0);
+    ASK(wide != MAP_FAILED);
+    if (wide == MAP_FAILED) return;
+    char *in = (char *)(((uintptr_t)wide + heap - 1) & ~(heap - 1)), *last = wide + much - page;
+    ASK(mprotect(in, 2 * page, PROT_READ | PROT_WRITE) == 0 && mprotect(last, page, PROT_READ | PROT_WRITE) == 0);
+    in[page] = last[1] = 9;
+    ASK(in[0] == 0 && last[0] == 0 && FAILS(write(1, in + 2 * page, 1), EFAULT));
+    ASK(munmap(wide, much) == 0 && FAILS(write(1, in, 1), EFAULT));
+    /* More than there can ever be is refused at once. */
+    ASK(mmap(NULL, much, PROT_READ | PROT_WRITE, own, -1, 0) == MAP_FAILED && errno == ENOMEM);
+    /* Below 2 GiB if one says so, and where one would like it if nothing is there. */
+    char *low = mmap(NULL, page, PROT_READ | PROT_WRITE, own | MAP_32BIT, -1, 0);
+    ASK(low != MAP_FAILED && (uintptr_t)low < 1UL << 31);
+    ASK(munmap(low, page) == 0 && mmap(low, page, PROT_READ, own, -1, 0) == low);
+    char *other = mmap(low, page, PROT_READ, own, -1, 0);
+    ASK(other != MAP_FAILED && other != low && munmap(other, page) == 0 && munmap(low, page) == 0);
 }
 
 static sigjmp_buf back;
