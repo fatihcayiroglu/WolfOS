@@ -112,7 +112,7 @@ const ESCAPE: u16 = 0x29;
 
 /// The most programs the menu knows, and the most bytes of a name.
 pub const PROGRAMS: usize = 64;
-const NAME: usize = 32;
+pub const NAME: usize = 32;
 /// The most bytes looked for.
 const QUERY: usize = 32;
 /// Room for `text`.
@@ -206,7 +206,11 @@ impl Menu {
     fn label(&self, entry: Entry) -> &str {
         match entry {
             Entry::Program(n) => self.program(n).map_or("", |(name, _)| name),
-            Entry::Act(n) => self.acts.get(n).copied().unwrap_or(""),
+            // What has no words of ours is called by a name that was added.
+            Entry::Act(n) => match self.acts.get(n).copied() {
+                Some("") => self.program(n).map_or("", |(name, _)| name),
+                words => words.unwrap_or(""),
+            },
             _ => ENTRIES.iter().find(|(_, own)| *own == entry).and_then(|(label, _)| core::str::from_utf8(label).ok()).unwrap_or(""),
         }
     }
@@ -215,6 +219,7 @@ impl Menu {
     fn written(&self, entry: Entry) -> &str {
         match entry {
             Entry::Program(_) => self.label(entry),
+            Entry::Act(n) if self.acts.get(n) == Some(&"") => self.label(entry),
             _ => words::own(self.label(entry), self.words),
         }
     }

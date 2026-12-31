@@ -169,6 +169,8 @@ pub struct Row {
     pub percent: u8,
     pub kib: u64,
     pub ended: bool,
+    /// More of the processors than usual, or less: above or below 0.
+    pub share: i8,
 }
 
 /// The most bytes of a name, and the most programs.
@@ -177,7 +179,7 @@ pub const MOST: usize = 32;
 const QUERY: usize = 16;
 
 impl Row {
-    pub const NONE: Self = Self { pid: 0, name: [0; NAME], len: 0, percent: 0, kib: 0, ended: false };
+    pub const NONE: Self = Self { pid: 0, name: [0; NAME], len: 0, percent: 0, kib: 0, ended: false, share: 0 };
 
     pub fn name(&self) -> &str {
         core::str::from_utf8(&self.name[..usize::from(self.len)]).unwrap_or("")
@@ -196,6 +198,8 @@ pub enum Ask {
     None,
     Changed,
     End(u64),
+    /// Give the program one step more of the processors, or less.
+    Share(u64, bool),
 }
 
 /// The programs, as the page shows them.
@@ -290,6 +294,10 @@ impl List {
             ESCAPE if self.typed > 0 => self.typed = 0,
             BACKSPACE if self.typed > 0 => self.typed = self.query().char_indices().last().map_or(0, |(at, _)| at),
             _ => match core::str::from_utf8(typed) {
+                Ok(step @ ("+" | "-")) if self.typed == 0 => {
+                    let Some(row) = self.at().map(|at| self.rows[at]).filter(|row| !row.ended) else { return Ask::None };
+                    return Ask::Share(row.pid, step == "+");
+                }
                 Ok(" ") if self.typed == 0 => {
                     self.sort = match self.sort {
                         Sort::Cpu => Sort::Memory,
@@ -364,6 +372,8 @@ mod tests {
             assert_eq!((list.sort, pids(&list)), (sort, want));
             assert_eq!(list.rows()[list.at().unwrap()].pid, 4, "the same one is chosen");
         }
+        // More or less of the processors, unless a name is being looked for.
+        assert_eq!((list.key(0x2e, b"+"), list.key(0x2d, b"-")), (Ask::Share(4, true), Ask::Share(4, false)));
         // Not without a second time, nor another one than was asked about.
         assert_eq!((list.key(DELETE, b""), list.ending), (Ask::Changed, Some(4)));
         list.key(DOWN, b"");

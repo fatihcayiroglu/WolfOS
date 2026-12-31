@@ -918,7 +918,7 @@ pub mod desk {
     use super::{CELL_H, CELL_W, TerminalWindow};
     use super::compositor::{Changes, Compositor, Error, MAX_OFFSET};
     use super::desktop_input::{Delivery, Event, RouteError, Router};
-    use super::desktop_shell::{Action, App, CORES, CoreState, CoreTicks, DevicePlace, Facts, Installed, KeyLayout, NoProcesses, ProcInfo, ProcState, Processes, Programs, Reply, Shell, Spaced, sensor_lines};
+    use super::desktop_shell::{Action, App, CORES, CoreState, CoreTicks, DevicePlace, Facts, Installed, KeyLayout, NoProcesses, Priority, ProcInfo, ProcState, Processes, Programs, Reply, Shell, Spaced, sensor_lines};
     use super::gfx_raster::Rect;
     use core::cell::RefCell;
     use wolfos_model::paint::{Covers, Glyphs, Map, Painter, detailed};
@@ -1196,6 +1196,7 @@ pub mod desk {
     const INSERT: u16 = 0x49;
     const L: u16 = 0x0f;
     const N: u16 = 0x11;
+    const V: u16 = 0x19;
     const F1: u16 = 0x3a;
     const Y: u16 = 0x1c;
     const F2: u16 = 0x3b;
@@ -1646,6 +1647,13 @@ pub mod desk {
         Larger,
         /// On the taskbar also while it is closed, or not.
         Pin(u32),
+        /// What was copied, or before it: have it in the window in use.
+        Clip(usize),
+        Forget,
+        Clips,
+        /// About a program in WolfMonitor's list.
+        End(u64),
+        Share(u64, Priority),
     }
 
     /// What decides what the keys of the keyboard on the screen show: Shift,
@@ -1654,6 +1662,36 @@ pub mod desk {
     struct Keyed {
         held: (bool, bool, bool),
         layout: KeyLayout,
+    }
+
+    const fn share_of(priority: Priority) -> i8 {
+        match priority {
+            Priority::Low => -1,
+            Priority::Normal => 0,
+            Priority::High => 1,
+        }
+    }
+
+    /// The beginning of a copied text on one line, to know it by.
+    fn clip_name(text: &str, name: &mut Line<{ launcher::NAME }>) {
+        const COLS: usize = 26;
+        let (mut cols, mut blank) = (0, false);
+        for ch in text.trim_start().chars() {
+            if ch.is_whitespace() || ch.is_control() {
+                blank = true;
+                continue;
+            }
+            let wide = wolfos_model::unicode_text::width(ch) + usize::from(blank);
+            if cols + wide > COLS || name.as_bytes().len() + ch.len_utf8() + 1 > launcher::NAME - '…'.len_utf8() {
+                name.put("…".as_bytes());
+                return;
+            }
+            if core::mem::take(&mut blank) {
+                name.put(b" ");
+            }
+            name.put(ch.encode_utf8(&mut [0; 4]).as_bytes());
+            cols += wide;
+        }
     }
 
     /// Draw what closes what it is on, in the middle of a place.
@@ -5283,7 +5321,8 @@ pub mod desk {
             if self.setup.keep {
                 self.keep_spaces();
             }
-            // The files go on with the next person.
+            // The files go on with the next person, and what was copied does not.
+            self.editor.clip().forget();
             if action != Action::SignOut {
                 self.files.close();
             }
@@ -6813,6 +6852,7 @@ pub mod desk {
                 ("GUI+N  notices and more", Do::Panel),
                 ("GUI+T  the taskbar", Do::Bar),
                 ("GUI and +  larger", Do::Larger),
+                ("GUI+V  what was copied", Do::Clips),
                 ("GUI+L  lock the screen", Do::Lock),
             ];
             self.close_view(true)?;
@@ -6996,6 +7036,19 @@ pub mod desk {
                     add(self.even, "Larger letters", Do::Letters(PLUS[0]));
                     add(self.even, "Smaller letters", Do::Letters(MINUS[0]));
                 }
+                Some(MONITOR_ID) if self.monitor_page == PROGRAMS_PAGE => {
+                    self.focus_app(MONITOR_ID)?;
+                    let row = self.cell_at(MONITOR_ID, px - wx, py - wy).0;
+                    if row >= 2 {
+                        self.list_press(row as usize, 0)?;
+                    }
+                    let Some(own) = self.helper.list.at().map(|at| self.helper.list.rows()[at]).filter(|own| !own.ended) else { return Ok(true) };
+                    title.put(own.name().as_bytes());
+                    add(true, "End this program", Do::End(own.pid));
+                    add(own.share != 1, "A larger share of the CPU", Do::Share(own.pid, Priority::High));
+                    add(own.share != 0, "The usual share of the CPU", Do::Share(own.pid, Priority::Normal));
+                    add(own.share != -1, "A smaller share of the CPU", Do::Share(own.pid, Priority::Low));
+                }
                 Some(TASKBAR_ID) => {
                     let (apps, count) = self.bar_apps();
                     let Some(app) = taskbar::button_at(px - wx, py - wy, count, self.width).map(|n| apps[n]) else { return Ok(false) };
@@ -7049,11 +7102,57 @@ pub mod desk {
         /// The menu key: about what is chosen in the window with the
         /// keyboard, below it. Whether there was a menu.
         fn about_key(&mut self) -> Result<bool, DeskError> {
-            if !matches!(self.focused(), Some(FILES_ID | EDITOR_ID | TERMINAL_ID)) {
+            if !matches!(self.focused(), Some(FILES_ID | EDITOR_ID | TERMINAL_ID)) && !(self.focused() == Some(MONITOR_ID) && self.monitor_page == PROGRAMS_PAGE) {
                 return Ok(false);
             }
             let Some(spot) = self.spot() else { return Ok(false) };
             self.about_at((spot.x as i32 + 1, (spot.y + spot.height / 2) as i32))
+        }
+
+        /// What was copied, the last first, to choose from (ADR-0627).
+        #[inline(never)]
+        fn show_clips(&mut self) -> Result<(), DeskError> {
+            use wolfos_model::clipboard::BEFORE;
+            self.close_view(true)?;
+            self.close_launcher(true)?;
+            let count = (0..=BEFORE).take_while(|&n| self.editor.clip().clip(n).is_some()).count();
+            // The newest may be empty, and those before it still there.
+            let first = usize::from(count == 0);
+            let count = if count == 0 { (1..=BEFORE).take_while(|&n| self.editor.clip().clip(n).is_some()).count() } else { count };
+            if count == 0 {
+                return self.hint(b"Nothing was copied yet");
+            }
+            let mut labels = [""; BEFORE + 2];
+            labels[count] = "Forget all of these";
+            self.helper.acts = [Do::Forget; launcher::ACTS];
+            self.helper.menu.about(words::own("What was copied", self.setup.words), &labels[..=count]);
+            for n in 0..count {
+                self.helper.acts[n] = Do::Clip(first + n);
+                let mut name = Line::<{ launcher::NAME }>::new();
+                if let Some(text) = self.editor.clip().clip(first + n) {
+                    clip_name(text, &mut name);
+                }
+                self.helper.menu.add(core::str::from_utf8(name.as_bytes()).unwrap_or("?"), launcher::From::Own);
+            }
+            let (_, _, wide, high) = self.work(self.main);
+            // At the text it would go to, if that is known.
+            let (x, y) = self.spot().map_or(((wide / 3) as i32, (high / 4) as i32), |spot| (spot.x as i32, (spot.y + spot.height) as i32));
+            self.helper.about = (0, x, y);
+            self.show_menu()
+        }
+
+        /// Have one of those be the text that is copied, and in the window in use.
+        fn use_clip(&mut self, n: usize) -> Result<(Option<&'static str>, Action), DeskError> {
+            if !self.editor.clip().choose(n) {
+                return Ok((None, Action::None));
+            }
+            match self.focused() {
+                Some(TERMINAL_ID) => return self.do_act(Do::Type(b"\x16")),
+                Some(EDITOR_ID) => self.edit(b"\x16")?,
+                // A program is given it when the person asks there (ADR-0553).
+                _ => self.hint(b"Copied: Ctrl+V has it in a window")?,
+            }
+            Ok((None, Action::None))
         }
 
         #[inline(never)]
@@ -7112,6 +7211,11 @@ pub mod desk {
                 Do::Panel => self.gui_key(N, false)?,
                 Do::Bar => self.gui_key(T, false)?,
                 Do::Larger => self.gui_key(PLUS[0], false)?,
+                Do::Clip(n) => return self.use_clip(n),
+                Do::Forget => self.editor.clip().forget(),
+                Do::Clips => self.show_clips()?,
+                Do::End(pid) => self.list_asks(usage::Ask::End(pid))?,
+                Do::Share(pid, share) => self.set_share(pid, share)?,
                 Do::Pin(app) => self.change_setup(Setup { off_bar: self.setup.off_bar ^ 1 << slot(app), ..self.setup })?,
             }
             Ok((None, Action::None))
@@ -8039,6 +8143,7 @@ pub mod desk {
                 TAB => self.toggle_view()?,
                 L => self.lock_or_say()?,
                 N => self.toggle_panel()?,
+                V => self.show_clips()?,
                 F1 => self.show_keys()?,
                 Y => self.to_question()?,
                 T => {
@@ -9873,7 +9978,7 @@ pub mod desk {
                 if let Some(procs) = procs.as_deref_mut() {
                     procs.each(&mut |info| {
                         let ended = matches!(info.state, ProcState::Ended(_));
-                        let mut row = usage::Row { pid: info.pid, percent: cpu.percent(info.pid), kib: if ended { 0 } else { info.frames as u64 * 4 }, ended, ..usage::Row::NONE };
+                        let mut row = usage::Row { pid: info.pid, percent: cpu.percent(info.pid), kib: if ended { 0 } else { info.frames as u64 * 4 }, ended, share: share_of(info.priority), ..usage::Row::NONE };
                         row.set_name(info.name.as_str());
                         each(row);
                     });
@@ -9899,7 +10004,7 @@ pub mod desk {
             let first = list.first(LISTED);
             for (n, row) in list.rows().iter().enumerate().skip(first).take(LISTED) {
                 text.put(if Some(n) == list.at() { b"\r\n\x1b[7m>" } else { b"\r\n " });
-                let _ = core::fmt::write(&mut text, format_args!("{:<5} {:13.13} ", row.pid, row.name()));
+                let _ = core::fmt::write(&mut text, format_args!("{:<5} {:13.13}{}", row.pid, row.name(), ['-', ' ', '+'][(row.share + 1) as usize]));
                 if row.ended {
                     text.say(b"ended", own);
                 } else {
@@ -9918,13 +10023,32 @@ pub mod desk {
                     text.say(b": Delete again ends it", own);
                     text.put(b" \x1b[m");
                 }
-                None => text.say(b"Space: order  Delete: end", own),
+                None => text.say(b"Space: order Del: end +-: share", own),
             }
             self.write_monitor(text.as_bytes())?;
             Ok(())
         }
 
+        /// Give program `pid` its share of the processors.
+        fn set_share(&mut self, pid: u64, share: Priority) -> Result<(), DeskError> {
+            if let Some(procs) = self.procs.as_deref_mut()
+                && let Err(why) = procs.set_priority(pid, share)
+            {
+                self.notify(why.as_bytes())?;
+            }
+            self.show_monitor()
+        }
+
         fn list_asks(&mut self, ask: usage::Ask) -> Result<(), DeskError> {
+            if let usage::Ask::Share(pid, more) = ask {
+                let now = self.helper.list.rows().iter().find(|row| row.pid == pid).map_or(0, |row| row.share);
+                let share = match now + if more { 1 } else { -1 } {
+                    ..0 => Priority::Low,
+                    0 => Priority::Normal,
+                    1.. => Priority::High,
+                };
+                return self.set_share(pid, share);
+            }
             if let usage::Ask::End(pid) = ask
                 && let Some(procs) = self.procs.as_deref_mut()
                 && let Err(why) = procs.kill(pid)
@@ -14761,6 +14885,41 @@ pub mod desk {
             }
         }
 
+        #[test]
+        fn what_was_copied_before_is_chosen_from_a_menu_and_pasted() {
+            const V: u16 = 0x19;
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let open = |desk: &mut Desk<'_>, screen: &mut Vec<u32>| {
+                desk.key(LEFT_GUI, true, facts, screen).unwrap();
+                press(desk, V, screen);
+                desk.key(LEFT_GUI, false, facts, screen).unwrap();
+                desk.menu_open()
+            };
+            assert!(!open(&mut desk, &mut b.screen), "nothing was copied");
+            for text in ["mem", "  a\n\tlong text with more letters than a menu has room for", "ılık çay"] {
+                desk.editor.set_clipboard(text);
+            }
+            assert!(open(&mut desk, &mut b.screen));
+            let rows = [1, 2, 3, 4].map(|row| launcher_row(&desk, row).trim().to_string());
+            assert!(rows[0].contains("ılık çay") && rows[1].contains("a long text with more") && rows[2].ends_with("mem"), "{rows:?}");
+            assert!(rows[3].contains("Forget all"), "{rows:?}");
+            // Enter has it copied again and types it, but starts nothing.
+            press_all(&mut desk, &[DOWN_KEY, DOWN_KEY], &mut b.screen);
+            assert_eq!(press(&mut desk, ENTER_KEY, &mut b.screen).ran, None);
+            assert_eq!((desk.menu_open(), desk.editor.clipboard()), (false, &b"mem"[..]));
+            let term = desk.term.terminal();
+            assert!(latin5(&term.row_text(term.cursor().0)).trim_end().ends_with("mem"));
+            // Forgotten, also by who signs out.
+            assert!(open(&mut desk, &mut b.screen));
+            press_all(&mut desk, &[0x52, ENTER_KEY], &mut b.screen);
+            assert!(desk.editor.clipboard().is_empty() && !open(&mut desk, &mut b.screen));
+            desk.editor.set_clipboard("gizli");
+            desk.leave(Action::SignOut, false).unwrap();
+            assert!(desk.editor.clip().clip(0).is_none());
+        }
+
         /// Opening the launcher and closing it paints where it is and what has
         /// the keyboard, not every window.
         #[test]
@@ -15048,7 +15207,7 @@ pub mod desk {
             }
             desk.change_setup(Setup { words: Language::English, ..desk.setup }).unwrap();
             chord(&mut desk, &[LEFT_GUI], F1, &mut b.screen);
-            for (row, name) in [(0, "applications"), (2, "all windows"), (6, "notices"), (7, "taskbar"), (9, "lock")] {
+            for (row, name) in [(0, "applications"), (2, "all windows"), (6, "notices"), (7, "taskbar"), (9, "copied"), (10, "lock")] {
                 assert!(launcher_row(&desk, 1 + row).contains(name), "{name}: {:?}", launcher_row(&desk, 1 + row));
             }
             press(&mut desk, ESCAPE, &mut b.screen);
@@ -17206,6 +17365,17 @@ pub mod desk {
             key(&mut desk, 0x1d);
             assert_eq!(rows(&desk)[2].trim(), "no programs running");
             key(&mut desk, ESCAPE);
+            // Its share of the processors, by a key and from its menu.
+            let share = |desk: &Desk| (rows(desk)[2].chars().nth(20), list.borrow()[0].priority);
+            desk.list_asks(usage::Ask::Share(1, true)).unwrap();
+            assert_eq!(share(&desk), (Some('+'), Priority::High));
+            desk.list_asks(usage::Ask::Share(1, true)).unwrap();
+            desk.list_asks(usage::Ask::Share(1, false)).unwrap();
+            assert_eq!(share(&desk), (Some(' '), Priority::Normal));
+            key(&mut desk, 0x65);
+            assert_eq!(desk.helper.menu.labels(), ["End this program", "A larger share of the CPU", "A smaller share of the CPU"]);
+            for usage in [DOWN, DOWN, ENTER] { key(&mut desk, usage); }
+            assert_eq!(share(&desk), (Some('-'), Priority::Low));
             key(&mut desk, DELETE);
             assert!(rows(&desk)[16].contains("spin: Delete again ends it"), "{:?}", rows(&desk));
             assert!(!matches!(list.borrow()[0].state, ProcState::Ended(_)));
