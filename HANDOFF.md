@@ -1,5 +1,11 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme (38)
+- PR 723 (ADR-0584) birleşti: main 14a02220. Bu commit'in main CI'ı sonraki birleştirmeden önce yeşil olmalı.
+- PR 724 taslak: ADR-0585 (sürükle-bırak) + ADR-0586 (yazdırma). `make test` ve hedefli QEMU testleri geçti; CI bekleniyor.
+- Dal `backup/sweet-darwin-print`: PR 724'ün üstünde Windows yazdırması (ADR-0587, sürüyor): `user/win/src/print.rs`, `user/winpe/src/paper.rs`, `user/ipp/src/{pages,squeeze}.rs`, `tests/windows/prints`.
+- Sıradaki: `desktop-print-smoke` Windows bölümü, ADR-0587 belgesi ve yol haritası satırı, sonra macOS NSPrintOperation (aynı `Pages` ile).
+
 ## Güncelleme (37) — 2026-12-31
 
 - PR 721 birleşti (main fbc0759a). PR 723 (ADR-0584, Swift programları) taslak; main ve PR CI'ı yeşil olunca birleştirilecek.

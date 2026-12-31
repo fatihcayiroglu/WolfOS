@@ -14,5 +14,6 @@ doctest = false
 
 [dependencies]
 wolfos = { path = "../sdk/rust" }
+wolfos-ipp = { path = "../ipp" }
 wolfos-linuxabi = { path = "../linuxabi" }
 wolfos-macho = { path = "../macho" }

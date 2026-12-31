@@ -1,0 +1,10 @@
+[package]
+name = "wolfos-ipp"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "Printing over the network: IPP, and what programs for Linux know as CUPS (ADR-0586)"
+
+[lib]
+name = "wolfos_ipp"

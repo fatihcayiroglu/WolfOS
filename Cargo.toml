@@ -34,7 +34,7 @@ name = "file-cipher-tests"
 path = "kernel/src/file_cipher.rs"
 
 [workspace]
-members = ["image", "model", "start", "user/sdk/rust", "user/web", "user/get", "user/store", "user/page", "user/script", "user/browse", "user/wlan", "user/winpe", "user/linuxabi", "user/macho", "user/cocoa", "user/wolfdx", "user/win", "user/win32", "user/plus", "user/linux", "user/darwin"]
+members = ["image", "model", "start", "user/sdk/rust", "user/web", "user/get", "user/store", "user/page", "user/script", "user/browse", "user/wlan", "user/winpe", "user/linuxabi", "user/ipp", "user/print", "user/macho", "user/cocoa", "user/wolfdx", "user/win", "user/win32", "user/plus", "user/linux", "user/darwin"]
 
 [dependencies]
 # AES-128 and its CMAC for pairing with Bluetooth devices (ADR-0484), and

@@ -13,9 +13,8 @@ use crate::thread::set_error;
 use crate::{gdi, ole, registry, shell, window};
 use wolfos_winpe::draw::Place;
 
-/// E_NOTIMPL, E_FAIL
+/// E_NOTIMPL
 const NOT_MADE: u32 = 0x8000_4001;
-const FAIL: u32 = 0x8000_4005;
 
 pub extern "win64" fn not_made<const N: usize>(_: Unread<N>) -> u32 {
     NOT_MADE
@@ -509,12 +508,6 @@ pub extern "win64" fn header(base: *const u8) -> Word {
 pub extern "win64" fn not_composed<const N: usize>(_: Unread<N>) -> u32 {
     0x8026_3001
 }
-/// `EnumPrinters`: there is none, which is no failure.
-pub extern "win64" fn printers(_flags: u32, _name: Word, _level: u32, _to: Word, _most: u32, needed: *mut u32, count: *mut u32) -> u32 {
-    maybe(needed, 0);
-    maybe(count, 0);
-    1
-}
 /// Shared folders of other computers: ERROR_NO_NETWORK, or this one is not connected.
 pub extern "win64" fn no_network<const N: usize>(_: Unread<N>) -> u32 {
     set_error(1222);
@@ -523,19 +516,6 @@ pub extern "win64" fn no_network<const N: usize>(_: Unread<N>) -> u32 {
 pub extern "win64" fn not_connected<const N: usize>(_: Unread<N>) -> u32 {
     set_error(2250);
     2250
-}
-/// ERROR_INVALID_PRINTER_NAME
-pub extern "win64" fn no_printer<const N: usize>(_: Unread<N>) -> u32 {
-    answer(Err(1801))
-}
-pub extern "win64" fn no_printer_asked<const N: usize>(_: Unread<N>) -> i32 {
-    set_error(1801);
-    -1
-}
-/// `PrintDlgEx`, which says itself that there is no printer.
-pub extern "win64" fn print_ex(at: *const u8) -> u32 {
-    crate::dialog::message_box(get(at.wrapping_add(WORD).cast()), "WolfOS has no printer for programs.", "Print", 0x30);
-    FAIL
 }
 
 // Of other libraries.

@@ -547,6 +547,8 @@ jobs:
         run: make desktop-open-smoke
       - name: Text and files are dragged between windows of programs for Linux, Windows and macOS and from WolfFiles, on one processor and on two (QEMU)
         run: make desktop-drag-smoke
+      - name: A PDF, and a text from an editor's own printing dialog, are printed on a printer that is a program of the host, on one processor and on two (QEMU)
+        run: make desktop-print-smoke
       - name: Linux programs from Ubuntu's own packages, installed, upgraded and removed, and an AppImage (QEMU)
         run: make desktop-apps-smoke
       - name: What programs for Linux, Windows and macOS use of the processor and of memory to open, and while nobody uses them (QEMU)

@@ -87,6 +87,9 @@ fn web_app(path: &std::path::Path) {
     for name in ["get", "store", "browse"] {
         link_library(path, name, &cargo_app(name), &objects);
     }
+    // It speaks to printers, without a secret (ADR-0586).
+    println!("cargo:rerun-if-changed=user/ipp");
+    link_library(path, "print", &cargo_app("print"), &[]);
 }
 
 /// `win`, the desktop's program that runs Windows programs (ADR-0515): built

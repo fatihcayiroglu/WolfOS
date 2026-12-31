@@ -935,6 +935,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "wolfos-ipp"
+version = "0.1.0"
+
+[[package]]
 name = "wolfos-kernel"
 version = "0.1.0"
 dependencies = [
@@ -954,6 +958,7 @@ name = "wolfos-linux"
 version = "0.1.0"
 dependencies = [
  "wolfos",
+ "wolfos-ipp",
  "wolfos-linuxabi",
  "wolfos-macho",
 ]
@@ -990,6 +995,14 @@ dependencies = [
  "libm",
  "wolfos-cocoa",
  "wolfos-model",
+]
+
+[[package]]
+name = "wolfos-print"
+version = "0.1.0"
+dependencies = [
+ "wolfos",
+ "wolfos-ipp",
 ]
 
 [[package]]
@@ -1035,6 +1048,7 @@ version = "0.1.0"
 dependencies = [
  "libm",
  "wolfos",
+ "wolfos-ipp",
  "wolfos-model",
  "wolfos-winpe",
  "wolfos-wolfdx",
@@ -1046,6 +1060,7 @@ version = "0.1.0"
 dependencies = [
  "libm",
  "wolfos",
+ "wolfos-ipp",
  "wolfos-model",
  "wolfos-winpe",
  "wolfos-wolfdx",

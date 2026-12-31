@@ -13,6 +13,7 @@ use crate::{
     global::Global,
     memory::{self, Machine},
     open::Table,
+    print::Printing,
     process::{self, End, Lent},
     terminal,
     thread::{Call, FOREVER, Thread, Wait},
@@ -49,6 +50,7 @@ pub struct Linux {
     /// Who has windows, and the tick they were served last.
     pub desks: Vec<Called>,
     pub served: u64,
+    pub printing: Printing,
     /// Signals for whichever thread takes them.
     pub pending: Vec<Why>,
     /// The tick `SIGALRM` is due at, and how many ticks after it again.
@@ -102,6 +104,7 @@ impl Linux {
             words: Vec::new(),
             desks: Vec::new(),
             served: 0,
+            printing: Printing::default(),
             pending: Vec::new(),
             alarm: None,
             mask: 0o022,
@@ -261,6 +264,7 @@ impl Linux {
             self.hear();
             self.ring();
             self.serve_desks();
+            self.serve_printing();
             let begin = self.threads.iter().position(|t| t.id == self.running).unwrap_or(0) + usize::from(core::mem::take(&mut self.turn));
             let order: Vec<u32> = (0..self.threads.len()).map(|n| self.threads[(begin + n) % self.threads.len()].id).collect();
             for id in order {
@@ -282,7 +286,7 @@ impl Linux {
         for wait in self.threads.iter().filter_map(|t| t.wait) {
             until = until.min(wait.until).min(wait.looks);
         }
-        if self.desks.iter().any(Called::is_busy) {
+        if self.desks.iter().any(Called::is_busy) || self.printing.is_busy() {
             until = until.min(now + 1);
         }
         let ticks = until.saturating_sub(now).clamp(1, 100);
@@ -314,7 +318,7 @@ impl Linux {
             wolfos::call(sys::FS_BASE, own, 0, 0);
         }
         self.loaded = (id, own);
-        let clocked = self.threads.len() > 1 || self.alarm.is_some() || !self.desks.is_empty() || !self.started.is_empty() || family::others().is_some() || self.hears;
+        let clocked = self.threads.len() > 1 || self.alarm.is_some() || !self.desks.is_empty() || !self.printing.is_empty() || !self.started.is_empty() || family::others().is_some() || self.hears;
         if clocked != self.clocked {
             self.clocked = clocked;
             trap::ask(clocked);

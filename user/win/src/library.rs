@@ -7,7 +7,7 @@ use crate::Word;
 use crate::catch;
 #[cfg(target_pointer_width = "32")]
 use crate::x86::MACHINE;
-use crate::{array, ask, calls, common, console, control, crt, crypt, cxx, devices, dialog, dsound, dx, extra, facts, fault, fiber, gdi, io, kernel, link, load, lock, math, mdi, memory, menu, message, native, nt, ole, older, pages, pool, profile, registry, scroll, sheet, shell, shlwapi, sid, sign, snapshot, socket, sound, stdio, stream, sync, text, thread, time, user, version, wasapi, wide, window};
+use crate::{array, ask, calls, common, console, control, crt, crypt, cxx, devices, dialog, dsound, dx, extra, facts, fault, fiber, gdi, io, kernel, link, load, lock, math, mdi, memory, menu, message, native, nt, ole, older, pages, pool, print, profile, registry, scroll, sheet, shell, shlwapi, sid, sign, snapshot, socket, sound, stdio, stream, sync, text, thread, time, user, version, wasapi, wide, window};
 use wolfos_winpe::pe::Wanted;
 
 type Function = (&'static str, *const ());
@@ -931,8 +931,8 @@ static BCRYPT: Table<8> = Table([
 static PRNG: Table<1> = Table([
     ("ProcessPrng", kernel::random_prng as *const ()),
 ]);
-static GDI: Table<207> = Table([
-    ("AbortDoc", gdi::no_printer::<1> as *const ()),
+static GDI: Table<209> = Table([
+    ("AbortDoc", print::abort_doc as *const ()),
     ("AbortPath", gdi::abort_path as *const ()),
     ("Arc", gdi::arc as *const ()),
     ("ArcTo", gdi::arc_to as *const ()),
@@ -948,8 +948,8 @@ static GDI: Table<207> = Table([
     ("CreateBrushIndirect", gdi::brush_indirect as *const ()),
     ("CreateCompatibleBitmap", gdi::compatible_bitmap as *const ()),
     ("CreateCompatibleDC", gdi::compatible_dc as *const ()),
-    ("CreateDCA", gdi::create_dc_a as *const ()),
-    ("CreateDCW", gdi::create_dc_w as *const ()),
+    ("CreateDCA", print::create_dc_a as *const ()),
+    ("CreateDCW", print::create_dc_w as *const ()),
     ("CreateDIBPatternBrushPt", gdi::dib_brush as *const ()),
     ("CreateDIBSection", gdi::create_dib_section as *const ()),
     ("CreateDIBitmap", gdi::create_dib_bitmap as *const ()),
@@ -960,8 +960,8 @@ static GDI: Table<207> = Table([
     ("CreateFontIndirectW", gdi::font_indirect_w as *const ()),
     ("CreateFontW", gdi::create_font_w as *const ()),
     ("CreateHatchBrush", gdi::hatch_brush as *const ()),
-    ("CreateICA", gdi::create_dc_a as *const ()),
-    ("CreateICW", gdi::create_dc_w as *const ()),
+    ("CreateICA", print::create_dc_a as *const ()),
+    ("CreateICW", print::create_dc_w as *const ()),
     ("CreatePalette", gdi::create_palette as *const ()),
     ("CreatePatternBrush", gdi::pattern_brush as *const ()),
     ("CreatePen", gdi::create_pen as *const ()),
@@ -976,14 +976,14 @@ static GDI: Table<207> = Table([
     ("DeleteObject", gdi::delete_object as *const ()),
     ("DescribePixelFormat", devices::no_format::<4> as *const ()),
     ("Ellipse", gdi::ellipse as *const ()),
-    ("EndDoc", gdi::no_printer::<1> as *const ()),
-    ("EndPage", gdi::no_printer::<1> as *const ()),
+    ("EndDoc", print::end_doc as *const ()),
+    ("EndPage", print::end_page as *const ()),
     ("EndPath", gdi::end_path as *const ()),
     ("EnumFontFamiliesExW", gdi::enum_fonts_w as *const ()),
     ("EnumFontFamiliesW", gdi::enum_families_w as *const ()),
     ("EnumFontsW", gdi::enum_old_w as *const ()),
     ("EqualRgn", gdi::equal_regions as *const ()),
-    ("Escape", extra::never::<5> as *const ()),
+    ("Escape", print::escape as *const ()),
     ("ExcludeClipRect", gdi::clip_out as *const ()),
     ("ExtCreatePen", gdi::ext_create_pen as *const ()),
     ("ExtCreateRegion", gdi::region_from_data as *const ()),
@@ -1086,6 +1086,8 @@ static GDI: Table<207> = Table([
     ("RectInRegion", gdi::rect_in_region as *const ()),
     ("RectVisible", gdi::rect_visible as *const ()),
     ("Rectangle", gdi::rectangle as *const ()),
+    ("ResetDCA", print::reset_dc_a as *const ()),
+    ("ResetDCW", print::reset_dc_w as *const ()),
     ("RestoreDC", gdi::restore_dc as *const ()),
     ("RoundRect", gdi::round_rect as *const ()),
     ("SaveDC", gdi::save_dc as *const ()),
@@ -1095,7 +1097,7 @@ static GDI: Table<207> = Table([
     ("SelectClipRgn", gdi::select_clip as *const ()),
     ("SelectObject", gdi::select_object as *const ()),
     ("SelectPalette", gdi::select_palette as *const ()),
-    ("SetAbortProc", gdi::no_printer::<2> as *const ()),
+    ("SetAbortProc", print::set_abort as *const ()),
     ("SetBitmapBits", gdi::set_bitmap_bits as *const ()),
     ("SetBkColor", gdi::set_back_colour as *const ()),
     ("SetBkMode", gdi::set_back_mode as *const ()),
@@ -1126,9 +1128,9 @@ static GDI: Table<207> = Table([
     ("SetWindowExtEx", gdi::set_window_size as *const ()),
     ("SetWindowOrgEx", gdi::set_window_origin as *const ()),
     ("SetWorldTransform", extra::not_here::<2> as *const ()),
-    ("StartDocA", gdi::no_printer::<2> as *const ()),
-    ("StartDocW", gdi::no_printer::<2> as *const ()),
-    ("StartPage", gdi::no_printer::<1> as *const ()),
+    ("StartDocA", print::start_doc_a as *const ()),
+    ("StartDocW", print::start_doc_w as *const ()),
+    ("StartPage", print::start_page as *const ()),
     ("StretchBlt", gdi::stretch_blt as *const ()),
     ("StretchDIBits", gdi::stretch_dib as *const ()),
     ("StrokeAndFillPath", gdi::stroke_and_fill_path as *const ()),
@@ -2393,7 +2395,7 @@ static SHELL: Table<37> = Table([
     ("ShellExecuteW", shell::execute_w as *const ()),
     ("Shell_NotifyIconW", shell::no_tray as *const ()),
 ]);
-static ASK: Table<12> = Table([
+static ASK: Table<14> = Table([
     ("ChooseColorA", ask::colour as *const ()),
     ("ChooseColorW", ask::colour as *const ()),
     ("ChooseFontA", extra::font_a as *const ()),
@@ -2403,9 +2405,11 @@ static ASK: Table<12> = Table([
     ("GetOpenFileNameW", ask::open_w as *const ()),
     ("GetSaveFileNameA", ask::save_a as *const ()),
     ("GetSaveFileNameW", ask::save_w as *const ()),
-    ("PageSetupDlgW", ask::page as *const ()),
-    ("PrintDlgExW", extra::print_ex as *const ()),
-    ("PrintDlgW", ask::print as *const ()),
+    ("PageSetupDlgA", print::page_a as *const ()),
+    ("PageSetupDlgW", print::page_w as *const ()),
+    ("PrintDlgA", print::print_a as *const ()),
+    ("PrintDlgExW", print::print_ex as *const ()),
+    ("PrintDlgW", print::print_w as *const ()),
 ]);
 static OLE: Table<42> = Table([
     ("CLSIDFromProgID", ole::class_of_name as *const ()),
@@ -2843,12 +2847,20 @@ static FOLDERS: Table<17> = Table([
     ("WNetOpenEnumA", extra::no_network::<5> as *const ()),
     ("WNetOpenEnumW", extra::no_network::<5> as *const ()),
 ]);
-static PRINTERS: Table<7> = Table([
-    ("ClosePrinter", extra::no_printer::<1> as *const ()),
-    ("DeviceCapabilitiesW", extra::no_printer_asked::<5> as *const ()),
-    ("DocumentPropertiesW", extra::no_printer_asked::<6> as *const ()),
-    ("EnumPrintersW", extra::printers as *const ()),
-    ("GetDefaultPrinterW", extra::no_printer::<2> as *const ()),
-    ("GetPrinterW", extra::no_printer::<5> as *const ()),
-    ("OpenPrinterW", extra::no_printer::<3> as *const ()),
+static PRINTERS: Table<15> = Table([
+    ("ClosePrinter", print::close as *const ()),
+    ("DeviceCapabilitiesA", print::can_a as *const ()),
+    ("DeviceCapabilitiesW", print::can_w as *const ()),
+    ("DocumentPropertiesA", print::properties_a as *const ()),
+    ("DocumentPropertiesW", print::properties_w as *const ()),
+    ("EnumPrintersA", print::printers_a as *const ()),
+    ("EnumPrintersW", print::printers_w as *const ()),
+    ("GetDefaultPrinterA", print::usual_a as *const ()),
+    ("GetDefaultPrinterW", print::usual_w as *const ()),
+    ("GetPrinterA", print::about_a as *const ()),
+    ("GetPrinterW", print::about_w as *const ()),
+    ("OpenPrinterA", print::open_a as *const ()),
+    ("OpenPrinterW", print::open_w as *const ()),
+    ("StartDocPrinterA", print::no_raw as *const ()),
+    ("StartDocPrinterW", print::no_raw as *const ()),
 ]);

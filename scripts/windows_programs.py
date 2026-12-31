@@ -120,7 +120,7 @@ def build_in(tmp: Path, out: Path, target: str, short: bool, linker: Path, sourc
     # The same library by another name, for loading it later.
     shutil.copyfile(out / "part.dll", out / "more.dll")
     compile_("check.exe", "--crate-type=bin", "-C", "link-arg=/entry:mainCRTStartup", "-C", "link-arg=/subsystem:console")
-    for name in ("drags", "net", "office", "play", "plus", "real", "solid", "sound", "typed", "voice"):
+    for name in ("drags", "net", "office", "play", "plus", "prints", "real", "solid", "sound", "typed", "voice"):
         compile_(f"{name}.exe", "--crate-type=bin", "-C", "link-arg=/entry:mainCRTStartup", "-C", "link-arg=/subsystem:console",
                  source=ROOT / "tests/windows" / name)
     # C++, with the runner's Clang; it needs to know what the libraries have.
