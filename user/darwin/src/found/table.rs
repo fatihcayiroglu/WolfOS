@@ -191,9 +191,9 @@ impl Drop for Table {
 
 pub const CLASSES: &[Own] = &[
     Own { name: "NSDictionary", parent: "NSObject", keeps: keeping::<Table>(), does: does! {
-        "count" count; "objectForKey:" value; "objectForKeyedSubscript:" value; "valueForKey:" value_for; "allKeys" keys; "allValues" values; "keyEnumerator" walk_keys; "objectEnumerator" walk_values;
+        "count" count; "objectForKey:" value; "objectForKeyedSubscript:" value_at; "valueForKey:" value_for; "allKeys" keys; "allValues" values; "keyEnumerator" walk_keys; "objectEnumerator" walk_values;
         "initWithObjects:forKeys:count:" init_items; "initWithObjects:forKeys:" init_lists; "initWithDictionary:" init_table; "initWithObjectsAndKeys:" init_these;
-        "isEqual:" is_equal; "isEqualToDictionary:" is_equal; "hash" count; "copyWithZone:" copy; "mutableCopyWithZone:" mutable_copy; "description" description;
+        "isEqual:" is_equal; "isEqualToDictionary:" is_equal; "hash" how_many; "copyWithZone:" copy; "mutableCopyWithZone:" mutable_copy; "description" description;
         "countByEnumeratingWithState:objects:count:" go_through; "enumerateKeysAndObjectsUsingBlock:" each; "allKeysForObject:" keys_of; "keysSortedByValueUsingSelector:" keys_sorted;
         "initWithContentsOfFile:" init_file; "initWithContentsOfURL:" init_url; "writeToFile:atomically:" write_file; "writeToURL:atomically:" write_url;
     }, class_does: does! {
@@ -234,8 +234,47 @@ extern "C" fn start(object: Id, _: Sel, _: usize) -> Id {
     start_it(object);
     object
 }
+fn is_own(object: Id) -> bool {
+    objc::answers_itself(object, sel!("objectForKey:"), value as *const ()) && objc::is_kind(object, objc::class("NSDictionary"))
+}
+/// What stands in for a dictionary of the program's own kind while it is changed; what
+/// came of it is told to the program's own by the two messages that change every one.
+struct StandIn {
+    object: Id,
+    /// The program's own, and what was in it.
+    own: Option<(Id, Vec<(Id, Id)>)>,
+}
+impl StandIn {
+    fn new(object: Id) -> Self {
+        if !is_own(object) {
+            return Self { object, own: None };
+        }
+        Self { object: mutable_copy(object, core::ptr::null(), 0), own: Some((object, pairs(object))) }
+    }
+}
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        let Some((own, before)) = self.own.take() else { return };
+        let after = kept::<Table>(self.object);
+        for &(key, _) in before.iter().filter(|one| after.find(one.0).is_none()) {
+            send!(own, "removeObjectForKey:", key; ());
+        }
+        for (key, value) in after.pairs() {
+            if !before.iter().any(|one| one.1 == value && alike(one.0, key)) {
+                send!(own, "setObject:forKey:", value, key; ());
+            }
+        }
+        objc::release(self.object);
+    }
+}
+macro_rules! through {
+    ($object:ident) => {
+        let stand_in = StandIn::new($object);
+        let $object = stand_in.object;
+    };
+}
 pub fn pairs(object: Id) -> Vec<(Id, Id)> {
-    if objc::answers_itself(object, sel!("objectForKey:"), value as *const ()) {
+    if is_own(object) {
         // The program's own kind of dictionary.
         let walk = send!(object, "keyEnumerator");
         let keys = (0..send!(object, "count"; usize)).map(|_| send!(walk, "nextObject")).take_while(|key| !key.is_null());
@@ -307,6 +346,13 @@ extern "C" fn init_these_words(object: Id, _: Sel, first: Id, words: *mut crate:
 extern "C" fn count(object: Id, _: Sel) -> usize {
     kept::<Table>(object).count.get()
 }
+/// As many as it says it has, whoever keeps them.
+extern "C" fn how_many(object: Id, _: Sel) -> usize {
+    send!(object, "count"; usize)
+}
+extern "C" fn value_at(object: Id, _: Sel, key: Id) -> Id {
+    send!(object, "objectForKey:", key)
+}
 extern "C" fn value(object: Id, _: Sel, key: Id) -> Id {
     kept::<Table>(object).find(key).unwrap_or(null_mut())
 }
@@ -369,6 +415,9 @@ extern "C" fn each(object: Id, _: Sel, what: Id) {
 }
 
 extern "C" fn set(object: Id, name: Sel, value: Id, key: Id) {
+    if name != sel!("setObject:forKey:") && is_own(object) {
+        return if value.is_null() { send!(object, "removeObjectForKey:", key; ()) } else { send!(object, "setObject:forKey:", value, key; ()) };
+    }
     if value.is_null() && name != sel!("setObject:forKey:") {
         return remove(object, name, key);
     }
@@ -381,18 +430,22 @@ extern "C" fn remove(object: Id, _: Sel, key: Id) {
     kept::<Table>(object).take(key);
 }
 extern "C" fn clear(object: Id, _: Sel) {
+    through!(object);
     kept::<Table>(object).clear();
 }
 extern "C" fn add_all(object: Id, _: Sel, other: Id) {
+    through!(object);
     fill(object, pairs(other));
 }
 extern "C" fn set_all(object: Id, name: Sel, other: Id) {
+    through!(object);
     let all = objc::retain(make(&pairs(other)));
     clear(object, name);
     fill(object, pairs(all));
     objc::release(all);
 }
 extern "C" fn remove_these(object: Id, name: Sel, keys: Id) {
+    through!(object);
     for key in list::items(keys) {
         remove(object, name, key);
     }
@@ -504,20 +557,26 @@ extern "C" fn hashes_copy(object: Id, name: Sel, _: usize) -> Id {
 extern "C" fn map_set(object: Id, _: Sel, value: Id, key: Id) {
     kept::<Table>(object).put(key, value);
 }
+fn found(object: Id, key: Id) -> Option<Id> {
+    if is_own(object) { Some(send!(object, "objectForKey:", key)).filter(|one| !one.is_null()) } else { kept::<Table>(object).find(key) }
+}
 extern "C" fn map_get(object: Id, key: Id) -> Id {
-    kept::<Table>(object).find(key).unwrap_or(null_mut())
+    found(object, key).unwrap_or(null_mut())
 }
 extern "C" fn map_insert(object: Id, key: Id, value: Id) {
+    through!(object);
     kept::<Table>(object).put(key, value);
 }
 extern "C" fn map_remove(object: Id, key: Id) {
+    through!(object);
     kept::<Table>(object).take(key);
 }
 extern "C" fn map_reset(object: Id) {
+    through!(object);
     kept::<Table>(object).clear();
 }
 extern "C" fn map_count(object: Id) -> usize {
-    kept::<Table>(object).count.get()
+    if is_own(object) { how_many(object, core::ptr::null()) } else { kept::<Table>(object).count.get() }
 }
 /// What goes through one: a list of all there was, how far, and nothing.
 #[repr(C)]
@@ -672,16 +731,17 @@ extern "C" fn cf_make(all: Id, keys: *const Id, values: *const Id, count: isize,
     new
 }
 extern "C" fn cf_add(object: Id, key: Id, value: Id) {
+    through!(object);
     let table = kept::<Table>(object);
     if table.find(key).is_none() {
         table.put(key, value);
     }
 }
 extern "C" fn cf_has(object: Id, key: Id) -> bool {
-    kept::<Table>(object).find(key).is_some()
+    found(object, key).is_some()
 }
 extern "C" fn cf_find(object: Id, key: Id, to: *mut Id) -> bool {
-    let found = kept::<Table>(object).find(key);
+    let found = found(object, key);
     if let Some(found) = found {
         crate::raw::maybe(to, found);
     }

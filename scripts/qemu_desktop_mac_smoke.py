@@ -37,7 +37,7 @@ from wolffs_image import Volume
 PROCESSOR = "qemu64,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt,enforce"
 # What the name of a link ends with on the disk.
 LINK = ".@link"
-PROGRAMS = ["check", "chained", "throws", "threw", "objects", "counted", "kit", "net", "typed", "old", "tasks", "into", "crash", "sh", "windows", *WINDOWS, *(name for name, *_ in PUBLISHED)]
+PROGRAMS = ["check", "chained", "throws", "threw", "objects", "counted", "kit", "net", "typed", "old", "tasks", "queues", "reads", "own", "into", "crash", "sh", "windows", *WINDOWS, *(name for name, *_ in PUBLISHED)]
 # What is run and how it ends.
 RUNS = [
     ("mac check", 47),
@@ -61,7 +61,7 @@ RUNS = [
     # It begins as programs before macOS 10.8 do.
     ("mac old gray wolf", 57),
     # It starts itself, talks with it and ends it.
-    ("mac tasks", 58),
+    ("mac tasks", 58), ("mac queues", 61), ("mac reads", 62), ("mac own", 63),
     ("mac typed", terminal_keys.END),
     ("mac windows", mac_windows.END),
     ("mac controlgallery", 0),
