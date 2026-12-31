@@ -412,7 +412,7 @@ start:
 	cp target/$(TARGET)/release/wolfos-start $(OUT)/wolfos-start
 
 kernel:
-	cargo build --release --target $(TARGET) $(FEATURES) --bin wolfos-kernel
+	WOLFOS_COMMIT=$$(git rev-parse --short=12 HEAD 2>/dev/null)$$(git diff --quiet HEAD -- 2>/dev/null || echo +changes) cargo build --release --target $(TARGET) $(FEATURES) --bin wolfos-kernel
 	mkdir -p $(OUT)
 	cp target/$(TARGET)/release/wolfos-kernel $(OUT)/wolfos-kernel-$(FLAVOR)
 

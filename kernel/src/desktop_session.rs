@@ -1799,7 +1799,16 @@ fn machine() -> crate::desktop_shell::Machine {
         firmware: if crate::start_medium::by_uefi() { "uefi" } else { "bios" },
         keyboard,
         pointer,
+        // The Makefile names the commit; a build outside it says so.
+        build: option_env!("WOLFOS_COMMIT").filter(|commit| !commit.is_empty()).unwrap_or("unknown"),
+        disks: if cfg!(feature = "live-usb") { "live" } else { "ram_or_legacy_ide" },
         ..Default::default()
+    };
+    // Only the protected desktop sets the clock up whatever the flavor.
+    #[cfg(protected_desktop)]
+    let machine = crate::desktop_shell::Machine {
+        clock: if crate::hpet_clock::counter().is_some() { "hpet" } else { "none" },
+        ..machine
     };
     #[cfg(protected_desktop)]
     if let Some((facts, status)) = crate::protected_devices::status() {
@@ -3204,6 +3213,10 @@ fn session(
             if machine.iommu_detail.is_empty() { "unknown" } else { machine.iommu_detail },
             Quoted(named(boot.device.smbios.maker)),
             Quoted(named(boot.device.smbios.product)),
+        ));
+        let named = |text: &'static str| if text.is_empty() { "unknown" } else { text };
+        serial::write_fmt(format_args!(
+            "WOLFOS_BUILD commit={} clock={} disks={}\n", machine.build, named(machine.clock), machine.disks,
         ));
     }
     serial::write_fmt(format_args!(
