@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """GTK 3 programs run on the desktop as Ubuntu published them (WolfLinux, ADR-0563).
 
-One compiles the settings the others read. In the editor a person types, saves the text
-by GTK's own dialog, which lists the folder, and closes it: the file is then on the disk,
-and the editor complained of nothing. The other shows all of GTK's controls; a switch and
-a list are used. On one processor and on two.
+One compiles the settings the others read. In the editor a person types, drags a word
+to another place, saves the text by GTK's own dialog, which lists the folder, and closes
+it: the file is then on the disk, and the editor complained of nothing. The other shows
+all of GTK's controls; a switch and a list are used. On one processor and on two.
 """
 from __future__ import annotations
 
@@ -22,7 +22,9 @@ from terminal_keys import begin, finish
 from wolffs_image import Volume
 
 SCHEMAS = "linux glib-compile-schemas /usr/share/glib-2.0/schemas"
-TEXT = "wolves write"
+# As it is typed, and once its first word was dragged behind the second.
+TYPED = "write wolves "
+TEXT = "wolves write "
 # A line of the title of a window that is as high as the screen lets it.
 TITLE = 34
 # Inside a window as large as the screen.
@@ -57,6 +59,23 @@ def still(what: str, look, right, seconds: float = 2):
     return last
 
 
+def carry(window: Window, seen: tuple[int, int, int, int], line: int, by: int) -> None:
+    """Drag the first word of the `line`, at the left, to its end by way of a place a
+    little below: while it is there, something of it is `seen`."""
+    window.press("ctrl", "home")
+    for _ in TYPED.split(" ")[0] + " ":
+        window.press("shift", "right")
+    person = window.person
+    with window.changes("what is dragged", seen):
+        person.move(window.left + 17, window.top + line)
+        person.send(("btn", {"button": "left", "down": True}))
+        person.move(window.left + by, window.top + line + 9)
+    person.move(window.left + 200, window.top + line)
+    # Where it came from is free once it was moved.
+    with window.changes("what was dropped", (0, line - 8, 14, line + 8)):
+        person.send(("btn", {"button": "left", "down": False}))
+
+
 def edit(desktop, start: str, name: str) -> None:
     at = len(desktop.output)
     pid = begin(desktop, start, name)
@@ -67,7 +86,8 @@ def edit(desktop, start: str, name: str) -> None:
         text = (0, 26, 300, 60)
         until("the paper", lambda: window.count((100, 200, 200, 300), "ffffff") == 100 * 100)
         with window.changes("what is typed", text):
-            window.write(TEXT)
+            window.write(TYPED)
+        carry(window, (124, 46, 170, 60), 35, 111)
         window.press("ctrl", "s")
         desktop.wait(" title=Save As\r\n", at)
         # The folder is listed, and the keys go to the name.
@@ -158,7 +178,8 @@ def work(iso: Path, files: Path, cpus: int, kind: str, tasks: dict, kept: tuple[
         if problem := check(text, [(words, 0) for words in tasks]):
             print(text[-6000:], file=sys.stderr)
             raise ValueError(f"{cpus} processors: {problem}")
-        return [volume.get(f"data/linux/{name}").decode() for name in kept]
+        # A PDF is not all text.
+        return [volume.get(f"data/linux/{name}").decode(errors="replace") for name in kept]
 
 
 def run(iso: Path, files: Path, cpus: int) -> str:
@@ -167,7 +188,7 @@ def run(iso: Path, files: Path, cpus: int) -> str:
         raise ValueError(f"{cpus} processors: the editor saved {saved!r}")
     if not said.endswith("\n0\n") and said != "0\n" or "CRITICAL" in said or "WARNING" in said:
         raise ValueError(f"{cpus} processors: the editor said {said!r}")
-    return f"PASS: {cpus} processors: GTK 3 programs as they were published: a text typed and saved, controls used, all memory given back"
+    return f"PASS: {cpus} processors: GTK 3 programs as they were published: a text typed, dragged and saved, controls used, all memory given back"
 
 
 def main(run=run) -> int:

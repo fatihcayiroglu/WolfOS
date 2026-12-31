@@ -88,6 +88,8 @@ WolfOS is an independent Rust OS, not a Linux distribution. Build and own our na
 - GDI+ for Windows programs, a library in the kernel image that is loaded when it is asked for; SumatraPDF opens documents (ADR-0575).
 - Windows programs with several documents, paths, the clipboard as an object and values of automation, as MFC uses them; WinMerge compares files (ADR-0576).
 - Packages of Fedora (`.rpm`) are installed, refused and removed beside Debian's, and libraries are found by the list `ldconfig` makes (ADR-0577).
+- Programs for Linux and macOS have the wide windows of addresses, at a place chosen by chance (ADR-0578); threads of glibc have heaps of their own.
+- GTK 4 and Qt 6 programs run as Ubuntu published them: text is written and printed as PDF and read by qpdfview; what is dragged within a Linux program can be dropped there (ADR-0579).
 - HTTPS for programs (ADR-0462): TLS 1.3 and 1.2 by rustls and ring inside the Ring 3 program, with chain, name and date checked, an HTTP/1.1 client, a system call for random numbers and programs of up to 2 MiB. QEMU evidence behind VT-d; normal boot still admits no Ethernet controller.
 - IPv6, datagrams and callers (ADR-0463): neighbour and router discovery, SLAAC and DHCPv6 beside IPv4, TCP that survives loss and reordering without a timeout, UDP, and listening behind a consent of its own (`net serve PID [all]`). QEMU evidence behind VT-d on three networks; no physical controller and no other system's IPv6 tried.
 - The user's network decisions (ADR-0464): a switch, lasting access per program and firewall rules in `network.conf`, changed from WolfTerminal and WolfSettings, in force at once; an unreadable file keeps the network off. QEMU evidence behind VT-d; normal boot admits no network device yet.

@@ -1,5 +1,11 @@
 # Devir notu (yalnızca yedek dalda)
 
+
+## Güncelleme (33)
+- `rpm` dalı: ADR-0578 (Linux ve macOS programlarına geniş adresler) ve ADR-0579 (GTK 4, Qt 6, PDF, sürükle-bırak) kaydedildi.
+- Geçen denemeler: linuxabi 90; GTK 3, GTK 4, Qt 5, Qt 6 (1 ve 2 işlemci); Linux, mac, apps ve cost ADR-0578 ile.
+- Sırada: 0575–0579 birlikte tam koşu ve uyarı denetimi, sonra #717 birleşince yeni taslak PR.
+
 ## Güncelleme (32) — 2026-12-31, 05.20 UTC: WinMerge (ADR-0576), RPM (ADR-0577), geniş adresler (ADR-0578)
 
 - **PR #717** (taslak): 0565 … 0574, dal `claude/sweet-darwin-ihya4k` = `a65e871c`. Son düzeltme maliyet sınamasındaki okuma yarışı; önceki başlıkta diğer bütün
