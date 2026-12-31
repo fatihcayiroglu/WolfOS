@@ -6,10 +6,10 @@ use core::{
     ptr::null_mut,
 };
 
-use super::{NOT_FOUND, Range, dates, list, out_of_bounds, put_error};
+use super::{NOT_FOUND, Range, list, out_of_bounds, put_error, raise};
 use crate::{
     block,
-    objc::{self, Id, Own, Sel, does, keeping, keeps, kept, send},
+    objc::{self, Id, Own, Sel, does, keeping, keeps, kept, sel, send},
     raw::{self, get, maybe, put, room},
     stdio::Rest,
 };
@@ -66,6 +66,7 @@ pub const CLASSES: &[Own] = &[
         "precomposedStringWithCanonicalMapping" composed_whole; "decomposedStringWithCanonicalMapping" taken_apart;
         "precomposedStringWithCompatibilityMapping" plain_whole; "decomposedStringWithCompatibilityMapping" plain_apart; "containsString:" contains; "localizedCaseInsensitiveContainsString:" contains_loosely;
         "hasPrefix:" has_prefix; "hasSuffix:" has_suffix; "componentsSeparatedByString:" split; "uppercaseString" upper; "lowercaseString" lower; "capitalizedString" capitalized;
+        "stringByAddingPercentEncodingWithAllowedCharacters:" super::address::with_signs; "stringByRemovingPercentEncoding" super::address::without_signs;
         "localizedUppercaseString" upper; "localizedLowercaseString" lower;
         "intValue" int_value; "integerValue" long_value; "longLongValue" long_value; "doubleValue" double_value; "floatValue" float_value; "boolValue" bool_value;
         "stringByReplacingOccurrencesOfString:withString:" replaced; "stringByReplacingCharactersInRange:withString:" replaced_in; "stringByTrimmingCharactersInSet:" trimmed;
@@ -78,6 +79,7 @@ pub const CLASSES: &[Own] = &[
     }, class_does: does! {
         "alloc" alloc; "allocWithZone:" alloc; "string" new_empty; "stringWithString:" new_text; "stringWithUTF8String:" new_utf8; "stringWithCString:encoding:" new_utf8;
         "stringWithFormat:" new_format; "localizedStringWithFormat:" new_format; "stringWithCharacters:length:" new_characters; "stringWithContentsOfFile:encoding:error:" read;
+        "stringWithContentsOfURL:encoding:error:" super::reading::new_url; "stringWithContentsOfURL:usedEncoding:error:" super::reading::new_url_as; "stringWithContentsOfFile:usedEncoding:error:" super::reading::new_file_as;
         "pathWithComponents:" joined_path; "defaultCStringEncoding" encoding; "localizedNameOfStringEncoding:" super::more::encoding_name; "availableStringEncodings" encodings;
     } },
     Own { name: "NSMutableString", parent: "NSString", keeps: None, does: does! {
@@ -94,7 +96,9 @@ pub const CLASSES: &[Own] = &[
         "whitespaceCharacterSet" set_white; "whitespaceAndNewlineCharacterSet" set_white_lines; "newlineCharacterSet" set_lines; "decimalDigitCharacterSet" set_digits;
         "letterCharacterSet" set_letters; "alphanumericCharacterSet" set_both; "punctuationCharacterSet" set_marks; "characterSetWithCharactersInString:" set_of;
         "uppercaseLetterCharacterSet" set_upper; "lowercaseLetterCharacterSet" set_lower; "characterSetWithRange:" set_of_range; "controlCharacterSet" set_controls; "symbolCharacterSet" set_symbols; "illegalCharacterSet" set_illegal;
-        "characterSet" set_empty;
+        "characterSet" set_empty; "nonBaseCharacterSet" set_joining; "decomposableCharacterSet" set_in_parts; "capitalizedLetterCharacterSet" set_titles; "characterSetWithBitmapRepresentation:" super::sets::set_of_bits;
+        "URLUserAllowedCharacterSet" super::sets::allowed::<0>; "URLPasswordAllowedCharacterSet" super::sets::allowed::<1>; "URLHostAllowedCharacterSet" super::sets::allowed::<2>;
+        "URLPathAllowedCharacterSet" super::sets::allowed::<3>; "URLQueryAllowedCharacterSet" super::sets::allowed::<4>; "URLFragmentAllowedCharacterSet" super::sets::allowed::<5>;
     } },
     Own { name: "NSMutableCharacterSet", parent: "NSCharacterSet", keeps: None, does: does! {
         "addCharactersInRange:" set_add_range; "removeCharactersInRange:" set_remove_range; "addCharactersInString:" set_add_text; "removeCharactersInString:" set_remove_text;
@@ -141,7 +145,7 @@ pub fn units(object: Id) -> Vec<u16> {
 pub fn shown(object: Id) -> String {
     String::from_utf16_lossy(&units(object))
 }
-fn checked(object: Id, what: Sel, range: Range) -> Vec<u16> {
+pub fn checked(object: Id, what: Sel, range: Range) -> Vec<u16> {
     let all = units(object);
     if range.end() > all.len() {
         out_of_bounds(object, what, range.end(), all.len());
@@ -154,7 +158,7 @@ extern "C" fn alloc(class: Id, _: Sel) -> Id {
     let is_common = class == objc::class("NSString") || class == objc::class("NSMutableString");
     objc::create(if is_common { objc::class("__NSCFString") } else { class }, 0)
 }
-fn fill(object: Id, units: Vec<u16>) -> Id {
+pub fn fill(object: Id, units: Vec<u16>) -> Id {
     if is_own(object) {
         *kept::<Text>(object).0.borrow_mut() = units;
         return object;
@@ -244,7 +248,7 @@ extern "C" fn append_format_words(object: Id, _: Sel, form: Id, words: *mut Rest
     from_units([units(object), made(form, words)].concat())
 }
 extern "C" fn add_format_words(object: Id, _: Sel, form: Id, words: *mut Rest) {
-    kept::<Text>(object).0.borrow_mut().extend(made(form, words));
+    change(object, Range { at: many(object), count: 0 }, made(form, words));
 }
 
 /// As `printf`, and `%@` for any object, `%C` and `%S` for UTF-16.
@@ -352,7 +356,10 @@ extern "C" fn c_text(object: Id, _: Sel, encoding: usize) -> *const u8 {
     write_bytes(&units(object), encoding as u32).map_or(core::ptr::null(), passing)
 }
 extern "C" fn hash(object: Id, _: Sel) -> usize {
-    units(object).iter().fold(0x811c_9dc5, |sum: usize, &unit| (sum ^ usize::from(unit)).wrapping_mul(0x0100_0000_01b3))
+    hash_of(units(object).into_iter())
+}
+pub fn hash_of(units: impl Iterator<Item = u16>) -> usize {
+    units.fold(0x811c_9dc5, |sum: usize, unit| (sum ^ usize::from(unit)).wrapping_mul(0x0100_0000_01b3))
 }
 extern "C" fn is_equal(object: Id, _: Sel, other: Id) -> bool {
     object == other || objc::is_kind(other, objc::class("NSString")) && units(object) == units(other)
@@ -416,10 +423,18 @@ extern "C" fn within(object: Id, name: Sel, range: Range) -> Id {
 const LOOSELY: usize = 1;
 const BACKWARDS: usize = 4;
 const ANCHORED: usize = 8;
+const PATTERN: usize = 1024;
+fn what_as_text(what: &[u16]) -> String {
+    String::from_utf16_lossy(what)
+}
+/// Whether two units are the same, or with 1 in `how` as good as.
+pub fn alike_units(a: u16, b: u16, how: usize) -> bool {
+    a == b || how & LOOSELY != 0 && low(a) == low(b)
+}
 /// Where `what` is in `all`, within `range`.
 fn position(all: &[u16], what: &[u16], how: usize, range: Range) -> Option<Range> {
     let (all_low, what_low);
-    let (all, what) = if how & LOOSELY != 0 {
+    let (all, what) = if how & LOOSELY != 0 && how & PATTERN == 0 {
         // Only letters that stay as long as they were can be found so.
         all_low = all.iter().map(|&unit| low(unit)).collect::<Vec<_>>();
         what_low = what.iter().map(|&unit| low(unit)).collect::<Vec<_>>();
@@ -427,6 +442,9 @@ fn position(all: &[u16], what: &[u16], how: usize, range: Range) -> Option<Range
     } else {
         (all, what)
     };
+    if how & PATTERN != 0 {
+        return super::pattern::first(&what_as_text(what), all, how, range);
+    }
     let part = all.get(range.all())?;
     if what.is_empty() || what.len() > part.len() {
         return None;
@@ -506,15 +524,8 @@ extern "C" fn padded(object: Id, _: Sel, count: usize, with: Id, from: usize) ->
 }
 extern "C" fn composed(object: Id, name: Sel, at: usize) -> Range {
     let all = checked(object, name, Range { at, count: 1 });
-    let mut from = at;
-    let joins = |unit: u16| matches!(unit, 0xdc00..=0xdfff | 0x300..=0x36f | 0x200d | 0xfe00..=0xfe0f | 0x20d0..=0x20ff);
-    while from > 0 && (joins(all[from]) || all[from - 1] == 0x200d) {
-        from -= 1;
-    }
-    let mut end = at + 1;
-    while end < all.len() && (joins(all[end]) || all[end - 1] == 0x200d) {
-        end += 1;
-    }
+    let end = wolfos_cocoa::letters::letter_after(&all, at).unwrap_or(all.len());
+    let from = wolfos_cocoa::letters::letter_before(&all, end).unwrap_or(0);
     Range { at: from, count: end - from }
 }
 
@@ -560,13 +571,24 @@ extern "C" fn replaced_in(object: Id, name: Sel, range: Range, by: Id) -> Id {
     all.splice(range.all(), units(by));
     from_units(all)
 }
+/// How many letters it has, whoever keeps them.
+fn many(object: Id) -> usize {
+    if is_own(object) { kept::<Text>(object).0.borrow().len() } else { send!(object, "length"; usize) }
+}
+/// Every change comes here. A text of the program's own kind has the one message for
+/// it that every such class has.
+fn change(object: Id, range: Range, by: Vec<u16>) {
+    if is_own(object) {
+        kept::<Text>(object).0.borrow_mut().splice(range.all(), by);
+    } else {
+        send!(object, "replaceCharactersInRange:withString:", range, from_units(by); ());
+    }
+}
 extern "C" fn add(object: Id, _: Sel, other: Id) {
-    let other = units(other);
-    kept::<Text>(object).0.borrow_mut().extend(other);
+    change(object, Range { at: many(object), count: 0 }, units(other));
 }
 extern "C" fn set(object: Id, _: Sel, other: Id) {
-    let other = units(other);
-    *kept::<Text>(object).0.borrow_mut() = other;
+    change(object, Range { at: 0, count: many(object) }, units(other));
 }
 extern "C" fn insert(object: Id, name: Sel, other: Id, at: usize) {
     replace(object, name, Range { at, count: 0 }, other);
@@ -576,8 +598,10 @@ extern "C" fn delete(object: Id, name: Sel, range: Range) {
 }
 extern "C" fn replace(object: Id, name: Sel, range: Range, by: Id) {
     checked(object, name, range);
-    let by = units(by);
-    kept::<Text>(object).0.borrow_mut().splice(range.all(), by);
+    if !is_own(object) && name == sel!("replaceCharactersInRange:withString:") {
+        raise("NSInvalidArgumentException", &format!("*** -{} only defined for abstract class.  Define -[{} {0}]!", objc::shown(name), objc::class_name(objc::class_of(object))));
+    }
+    change(object, range, units(by));
 }
 extern "C" fn replace_all(object: Id, name: Sel, what: Id, by: Id, how: usize, range: Range) -> usize {
     let mut all = checked(object, name, range);
@@ -589,7 +613,9 @@ extern "C" fn replace_all(object: Id, name: Sel, what: Id, by: Id, how: usize, r
         left = Range { at: next, count: left.end() + by.len() - what.len() - next };
         count += 1;
     }
-    *kept::<Text>(object).0.borrow_mut() = all;
+    if count > 0 {
+        change(object, Range { at: 0, count: many(object) }, all);
+    }
     count
 }
 
@@ -727,7 +753,7 @@ impl Default for Set {
     }
 }
 keeps!(Set);
-fn in_set(set: Id, letter: char) -> bool {
+pub fn in_set(set: Id, letter: char) -> bool {
     let set = kept::<Set>(set);
     let first = (set.has.get()(letter) || set.or.borrow().contains(&letter)) != set.not.get();
     set.steps.borrow().iter().fold(first, |is, step| match step {
@@ -865,6 +891,9 @@ sets! {
     set_controls |c| c.is_control() || matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}');
     set_symbols |c| "$+<=>^`|~¢£¤¥¦¨©¬®¯°±´¸×÷".contains(c) || matches!(c, '\u{20a0}'..='\u{20bf}' | '\u{2100}'..='\u{214f}' | '\u{2190}'..='\u{23ff}' | '\u{2500}'..='\u{27bf}');
     set_illegal |c| matches!(c as u32 & 0xffff, 0xfffe | 0xffff) || matches!(c, '\u{fdd0}'..='\u{fdef}');
+    set_joining |c| wolfos_cocoa::letters::joins(c);
+    set_in_parts |c| wolfos_cocoa::letters::has_parts(c);
+    set_titles |c| matches!(c, 'ǅ' | 'ǈ' | 'ǋ' | 'ǲ' | '\u{1f88}'..='\u{1f8f}' | '\u{1f98}'..='\u{1f9f}' | '\u{1fa8}'..='\u{1faf}' | '\u{1fbc}' | '\u{1fcc}' | '\u{1ffc}');
 }
 extern "C" fn set_of(_: Id, _: Sel, text: Id) -> Id {
     new_set(|_| false, shown(text).chars().collect(), false)
@@ -1059,7 +1088,6 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_CFStringFindWithOptions" => cf_find_in as *const (),
         "_CFStringCompare" => cf_compare as *const (),
         "_CFStringGetRangeOfComposedCharactersAtIndex" => cf_composed as *const (),
-        "_CFTimeZoneGetName" => dates::zone_name as *const (),
-        _ => return None,
+        _ => return super::sets::find_name(name),
     })
 }

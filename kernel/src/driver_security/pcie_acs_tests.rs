@@ -412,3 +412,33 @@ fn slot_capability_names_the_slot_registers_of_a_port_with_a_slot_only() {
     port.dwords[0x64 / 4] = u32::MAX;
     assert_eq!(slot_capability(&port), Err(AcsRefusal::Absent));
 }
+
+#[test]
+fn acs_plan_sets_only_the_required_controls_on_a_root_port_that_offers_them() {
+    // QEMU 8.2.2's root port: SV, TB, RR, CR, UF and DT offered, all off.
+    let off = Fake::root(Some((0x5f, 0)));
+    assert_eq!(
+        acs_enable_plan(&off),
+        Ok(AcsPlan { control_offset: 0x14e, now: AcsState { capability: 0x5f, control: 0 }, write: Some(ACS_REQUIRED) })
+    );
+    // Translation Blocking and Direct Translated, if on, stay as they are.
+    let other = Fake::root(Some((0x5f, ACS_TB | ACS_DT)));
+    assert_eq!(acs_enable_plan(&other).map(|plan| plan.write), Ok(Some(ACS_REQUIRED | ACS_TB | ACS_DT)));
+    // Nothing to write when firmware already turned them on.
+    let on = Fake::root(Some((0x1f, ACS_REQUIRED)));
+    assert_eq!(acs_enable_plan(&on).map(|plan| plan.write), Ok(None));
+}
+
+#[test]
+fn acs_plan_refuses_a_port_that_lacks_a_control_or_is_not_a_root_port() {
+    // Upstream Forwarding not offered: nothing is written.
+    let partial = Fake::root(Some((ACS_SV | ACS_RR | ACS_CR, 0)));
+    assert_eq!(acs_enable_plan(&partial), Err(AcsRefusal::AcsControlsMissing { missing: ACS_UF }));
+    assert_eq!(acs_enable_plan(&Fake::root(None)), Err(AcsRefusal::NoAcs));
+    // A switch's downstream port is not changed, even with ACS.
+    let downstream = Fake::port(0x6, Some((0x1f, 0)));
+    assert_eq!(acs_enable_plan(&downstream), Err(AcsRefusal::UnexpectedRole(PcieRole::DownstreamPort)));
+    let mut gone = Fake::root(Some((0x1f, 0)));
+    gone.dwords[0x14c / 4] = u32::MAX;
+    assert_eq!(acs_enable_plan(&gone), Err(AcsRefusal::Absent));
+}

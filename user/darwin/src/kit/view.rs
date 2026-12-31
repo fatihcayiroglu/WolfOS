@@ -9,7 +9,7 @@ use core::{
 
 use wolfos_cocoa::shape::{Matrix, Point, Rect, Size};
 
-use super::{Known, colour, holds, layout, props, window};
+use super::{Known, colour, drag, holds, layout, props, window};
 use crate::{
     block, draw,
     found::{Held, list},
@@ -50,6 +50,8 @@ pub struct View {
     next_key: Known,
     /// Its frame may change without anyone hearing of it.
     quiet: Cell<bool>,
+    /// The kinds of what may be let go over it.
+    pub takes: Held,
 }
 impl Default for View {
     fn default() -> Self {
@@ -74,6 +76,7 @@ impl Default for View {
             tag: Cell::new(-1),
             ring: Cell::default(),
             next_key: Known::default(),
+            takes: Held::default(),
         }
     }
 }
@@ -137,8 +140,11 @@ pub const CLASSES: &[Own] = &[
         "viewWillMoveToWindow:" say_no; "viewWillMoveToSuperview:" say_no; "didAddSubview:" say_no; "willRemoveSubview:" say_no; "viewWithTag:" with_tag; "tag" tag; "identifier" name; "setIdentifier:" set_name; "userInterfaceItemIdentifier" name; "setUserInterfaceItemIdentifier:" set_name;
         "postsFrameChangedNotifications" tells_frame; "setPostsFrameChangedNotifications:" set_tells_frame; "enclosingMenuItem" crate::found::none; "toolTip" tip; "setToolTip:" set_tip; "wantsLayer" no; "setWantsLayer:" say_no_bool; "layer" crate::found::none; "wantsDefaultClipping" yes; "canDrawConcurrently" no; "inLiveResize" no; "lockFocus" lock;
         "unlockFocus" unlock; "lockFocusIfCanDraw" lock_if; "canDraw" can_draw; "nextKeyView" next_key; "setNextKeyView:" set_next_key; "nextValidKeyView" next_key; "canBecomeKeyView" can_be_key; "focusRingType" ring;
-        "setFocusRingType:" set_ring; "performKeyEquivalent:" key_goes_in; "menuForEvent:" menu_for; "menu" its_menu; "setMenu:" set_its_menu; "sortSubviewsUsingFunction:context:" say_no; "registerForDraggedTypes:" say_no;
-        "unregisterDraggedTypes" block::nothing; "userInterfaceLayoutDirection" zero_whole; "effectiveAppearance" crate::found::none; "setAppearance:" say_no; "rightMouseDown:" show_menu; "alphaValue" one;
+        "setFocusRingType:" set_ring; "performKeyEquivalent:" key_goes_in; "menuForEvent:" menu_for; "menu" its_menu; "setMenu:" set_its_menu; "sortSubviewsUsingFunction:context:" say_no; "registerForDraggedTypes:" take_kinds;
+        "draggingEntered:" drag::entered; "draggingUpdated:" drag::updated; "draggingExited:" drag::exited; "prepareForDragOperation:" drag::prepare; "performDragOperation:" drag::perform;
+        "concludeDragOperation:" drag::conclude; "draggingEnded:" drag::over_now; "dragImage:at:offset:event:pasteboard:source:slideBack:" drag::drag_image;
+        "beginDraggingSessionWithItems:event:source:" drag::begin_session; "dragFile:fromRect:slideBack:event:" drag::drag_file; "registeredDraggedTypes" taken_kinds;
+        "unregisterDraggedTypes" take_no_kinds; "userInterfaceLayoutDirection" zero_whole; "effectiveAppearance" crate::found::none; "setAppearance:" say_no; "rightMouseDown:" show_menu; "alphaValue" one;
         "setAlphaValue:" no_alpha; "viewDidHide" block::nothing; "viewDidUnhide" block::nothing; "viewWillStartLiveResize" block::nothing; "viewDidEndLiveResize" block::nothing; "layoutMarginsGuide" crate::found::none;
     }, class_does: does! { "requiresConstraintBasedLayout" no; "focusView" focus_view; } },
     Own { name: "NSTrackingArea", parent: "NSObject", keeps: keeping::<Area>(), does: does! {
@@ -159,6 +165,16 @@ extern "C" fn yes_with(_: Id, _: Sel, _: Id) -> bool {
     true
 }
 pub extern "C" fn say_no(_: Id, _: Sel, _: Id) {}
+extern "C" fn take_kinds(object: Id, _: Sel, kinds: Id) {
+    view(object).takes.set_copy(kinds);
+}
+extern "C" fn take_no_kinds(object: Id, _: Sel) {
+    view(object).takes.set(null_mut());
+}
+extern "C" fn taken_kinds(object: Id, _: Sel) -> Id {
+    let kinds = view(object).takes.get();
+    if kinds.is_null() { crate::found::list::make(&[]) } else { kinds }
+}
 extern "C" fn say_no_bool(_: Id, _: Sel, _: bool) {}
 extern "C" fn say_nothing_of(_: Id, _: Sel, _: Rect) {}
 extern "C" fn say_nothing_of_size(_: Id, _: Sel, _: Size) {}
@@ -322,7 +338,7 @@ pub fn to_window(object: Id) -> Matrix {
     }
     all
 }
-fn from_window(object: Id) -> Matrix {
+pub fn from_window(object: Id) -> Matrix {
     // It only moves and turns upside down, so there is always a way back.
     to_window(object).back().unwrap_or(Matrix::SAME)
 }

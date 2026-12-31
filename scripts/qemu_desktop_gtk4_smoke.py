@@ -24,6 +24,8 @@ def use_controls(desktop, start: str, name: str) -> None:
     title(desktop, "GTK Widget Factory", at)
     with tempfile.TemporaryDirectory(prefix="wolfos-gtk4-") as tmp:
         person = Person(desktop, Path(tmp))
+        # How wide it opens is up to how much of its text it has measured by then.
+        person.press("meta_l", "up")
         still("the controls", lambda: across(person), lambda ends: ends[1] - ends[0] == WIDE)
         window = Window(person, WIDE, 727, 1, 48)
         # Without the line that is chosen at first, where the caret blinks.

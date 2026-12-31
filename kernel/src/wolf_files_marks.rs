@@ -38,7 +38,7 @@ impl Slots {
         Some(at * 64 + self.0[at].trailing_zeros() as usize)
     }
 
-    fn all(self) -> impl Iterator<Item = usize> {
+    pub(super) fn all(self) -> impl Iterator<Item = usize> {
         (0..MAX_ENTRIES).filter(move |&slot| self.has(slot))
     }
 }

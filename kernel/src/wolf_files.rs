@@ -1777,6 +1777,41 @@ impl<'a> Files<'a> {
         Event::Changed
     }
 
+    /// The paths of the files that are carried, one a line, for another window; None if
+    /// they are not on the volume to read, or are too many.
+    pub fn carried_out(&self, to: &mut [u8]) -> Option<usize> {
+        let (path, _) = self.carried.filter(|carried| carried.1 && self.archive_dir == ArchiveDir::Primary && !self.in_trash())?;
+        let mut len = 0;
+        let mut put = |path: &str| {
+            let line = to.get_mut(len..len + path.len() + 1)?;
+            line[..path.len()].copy_from_slice(path.as_bytes());
+            line[path.len()] = b'\n';
+            len += path.len() + 1;
+            Some(())
+        };
+        if !self.marks.shown.any() {
+            put(path.as_str())?;
+        } else {
+            let volume = self.volume.as_ref()?;
+            let marked = self.marks.shown;
+            for slot in marked.all() {
+                let mut path = [0; PATH_BYTES];
+                put(volume.path(&volume.at(slot)?, &mut path)?)?;
+            }
+        }
+        Some(len)
+    }
+
+    /// It is not carried any more, and goes nowhere.
+    pub fn carry_not(&mut self) -> Event {
+        self.last = None;
+        if !self.carried.take().is_some_and(|carried| carried.1) {
+            return Event::None;
+        }
+        self.note = Note::None;
+        Event::Changed
+    }
+
     /// The button went up in row `row`: what was carried goes to the folder
     /// there, in one transaction.
     pub fn let_go(&mut self, row: i32) -> Event {

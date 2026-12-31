@@ -42,6 +42,7 @@ mod spawn;
 mod stdio;
 mod stream;
 mod string;
+mod swift;
 mod sys;
 mod system;
 mod terminal;

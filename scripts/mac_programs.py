@@ -42,6 +42,11 @@ PUBLISHED = [
      "4155822bbf5ea90f5c79cf254665975eb4274d426d0709770c21774de5407443", None),
     ("ninja", "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip",
      "89a287444b5b3e98f88a945afa50ce937b8ffd1dcc59c555ad9b1baf855298c9", "ninja"),
+    # Two in Swift, which have the whole of Swift's library in them (ADR-0584).
+    ("swiftformat", "https://raw.githubusercontent.com/nicklockwood/SwiftFormat/0.35.0/CommandLineTool/swiftformat",
+     "4687f865503bc1e9ed9b3612f776c9e64c55e81bbde06690dce69afbb507582e", None),
+    ("swiftlint", "https://github.com/realm/SwiftLint/releases/download/0.25.0/portable_swiftlint.zip",
+     "2bec6421b336fbb22308ee48e21eedb785167a64632f977b2fff556ba82b82b3", "swiftlint"),
 ]
 # Those with windows: libui's own examples, with libui in them.
 LIBUI = ("https://github.com/andlabs/libui/releases/download/alpha4.1/examples-alpha4.1-darwin-amd64-static.tgz",
@@ -50,7 +55,7 @@ WINDOWS = ["controlgallery", "histogram"]
 # The same with libui beside them, as a library.
 SHARED = [
     ("https://github.com/andlabs/libui/releases/download/alpha4.1/examples-alpha4.1-darwin-amd64-shared.tgz",
-     "3864f9a795c9108ea2937cf85815e5be93b1a7737079360d4bbf89e75cb80c20", WINDOWS),
+     "3864f9a795c9108ea2937cf85815e5be93b1a7737079360d4bbf89e75cb80c20", [f"./{name}" for name in WINDOWS]),
     ("https://github.com/andlabs/libui/releases/download/alpha4.1/libui-alpha4.1-darwin-amd64-shared.tgz",
      "40c944b68cf3ab7b04d569663df3051f964b8d2bea5114aa9415015dc383b0d8", ["libui.A.dylib"]),
 ]
@@ -188,7 +193,11 @@ def main() -> int:
         build(out, "counted", "objects.m", "11.0", "-fixup_chains", kind=["-fobjc-arc", "-fobjc-arc-exceptions", "-Wno-arc-performSelector-leaks"])
         build(out, "bundle", "bundle.m", "10.15")
         build(out, "tasks", "tasks.m", "10.15")
+        build(out, "queues", "queues.m", "10.15")
+        build(out, "reads", "reads.m", "10.15")
+        build(out, "own", "own.m", "10.15")
         build(out, "windows", "windows.m", "10.15")
+        build(out, "drags", "drags.m", "10.15")
         build_old(out)
         build_brought(out)
         build_hut(out)
@@ -202,7 +211,7 @@ def main() -> int:
         for url, sha256, names in SHARED:
             archive = checked(fetch(url), sha256, None)
             for name in names:
-                (out / "shared" / name).write_bytes(inside(archive, f"./{name}"))
+                (out / "shared" / Path(name).name).write_bytes(inside(archive, name))
         for name, url, sha256, part in PUBLISHED:
             (out / name).write_bytes(inside(checked(fetch(url), sha256, None), part))
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as error:

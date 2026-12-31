@@ -1,5 +1,14 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme (37) — 2026-12-31
+
+- PR 721 birleşti (main fbc0759a). PR 723 (ADR-0584, Swift programları) taslak; main ve PR CI'ı yeşil olunca birleştirilecek.
+- **ADR-0585, pencereler arası sürükle-bırak**: `backup/sweet-darwin-drag` dalında. Çekirdek çağrıları 108/109, sıradaki boş numara 110.
+  WolfFiles → Linux/Windows/macOS programı, programlar arası her yön, WolfEditor hedef.
+  Doğrulanan: `desktop-drag-smoke`, linux, mac, windows, gtk, qt dumanları (1 ve 2 işlemci), terminal_window 710 test.
+- Sıradaki: `make test`, 723 birleşince main üstüne taşı, taslak PR aç. Sonra: Linux yazdırma (kâğıt), gerçek Linux programları,
+  Windows eksikleri (crypt32, dbghelp, iphlpapi), Swift kitaplığını yanında getiren macOS programları.
+
 ## Güncelleme (36)
 
 - Dal `rpm` (9 commit) origin/main dc75a334 üstüne taşındı: ADR-0575 … ADR-0583. PR'a hazırlanıyor.

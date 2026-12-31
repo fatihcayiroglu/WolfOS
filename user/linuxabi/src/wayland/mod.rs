@@ -46,6 +46,13 @@ pub enum Event {
     Size(i32, i32),
     /// With what is held already.
     Focus(bool, u8),
+    /// Something of another window is dragged over this one: whether it is files.
+    Over { files: bool, at: (i32, i32) },
+    /// It was let go here.
+    Given { files: bool, at: (i32, i32) },
+    Left,
+    /// What was dragged out of this window; whether another has it now.
+    Ended { given: bool },
 }
 
 /// The windows and files a server needs.
@@ -81,6 +88,10 @@ pub trait Desk {
     /// The desktop's clipboard, as far as the person allows it by what they do.
     fn copy(&mut self, window: &Self::Window, text: &str);
     fn paste(&mut self, window: &Self::Window) -> Option<String>;
+    /// The person drags this out of the window: a text, or files as a list of addresses.
+    fn drag(&mut self, window: &Self::Window, files: bool, text: &str);
+    /// What they let go over it, in the same form.
+    fn dropped(&mut self, window: &Self::Window, files: bool) -> Option<String>;
 }
 
 /// What the program is told it did wrong: the object, a number, and words.
@@ -143,6 +154,8 @@ const GLOBALS: [(&str, u32); 9] = [
 ];
 
 /// A text has these names; the first is the one that is asked for.
+/// And files that are dragged this.
+const FILES: &str = "text/uri-list";
 const TEXTS: [&str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"];
 /// As much as the desktop's clipboard holds.
 const COPIED: usize = 32 * 1024;
@@ -191,6 +204,10 @@ pub struct Server<D: Desk> {
     source: Option<u32>,
     pulls: Option<(D::Reader, Vec<u8>, u32)>,
     pushes: Vec<(D::File, Rc<str>, usize)>,
+    /// What is dragged, for other windows; whether it is files, and the window.
+    pulls_drag: Option<(D::Reader, Vec<u8>, bool, u32)>,
+    /// Who asked for what is dragged from elsewhere before it was let go.
+    waits: Vec<D::File>,
 }
 
 impl<D: Desk> Server<D> {
@@ -223,6 +240,8 @@ impl<D: Desk> Server<D> {
             source: None,
             pulls: None,
             pushes: Vec::new(),
+            pulls_drag: None,
+            waits: Vec::new(),
         }
     }
 
@@ -255,7 +274,7 @@ impl<D: Desk> Server<D> {
 
     /// Something is to be shown, told or carried on with at a later `turn`.
     pub fn is_busy(&self) -> bool {
-        !self.over && (!self.frames.is_empty() || self.pulls.is_some() || !self.pushes.is_empty() || self.is_changed())
+        !self.over && (!self.frames.is_empty() || self.pulls.is_some() || self.pulls_drag.is_some() || !self.pushes.is_empty() || self.is_changed())
     }
 
     /// Do what is due at `now`, in milliseconds.
@@ -598,6 +617,7 @@ impl<D: Desk> Server<D> {
                 self.pulls = Some((reader, bytes, window));
             }
         }
+        self.pull_drag();
         let desk = &mut self.desk;
         // Whoever closed theirs wants no more of it.
         self.pushes.retain_mut(|(file, text, done)| match desk.push(file, &text.as_bytes()[*done..]) {
@@ -673,6 +693,13 @@ impl<D: Desk> Server<D> {
                     self.send(Message::new(toplevel, 1));
                 }
             }
+            Event::Over { files, at } => self.drag_from_elsewhere(window, files, at),
+            Event::Given { files, at } => {
+                self.drag_from_elsewhere(window, files, at);
+                self.drop_from_elsewhere(window, files);
+            }
+            Event::Left => self.drag_went(window),
+            Event::Ended { given } => self.drag_ended(window, given),
             Event::Size(width, height) => self.resized(window, (width, height)),
             Event::Focus(on, held) => {
                 self.held = held;
@@ -690,7 +717,7 @@ impl<D: Desk> Server<D> {
                 self.focus_on(None);
             }
             self.dismiss(window);
-            if self.is_dragging() {
+            if self.drags_in(window) {
                 self.buttons = 0;
                 self.end_drag();
             }

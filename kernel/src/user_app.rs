@@ -2891,6 +2891,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE
         | win_calls::SYS_WIN_TITLE..=win_calls::SYS_WIN_SIZE
         | win_calls::SYS_WIN_MOST
+        | win_calls::SYS_DRAG..=win_calls::SYS_DROPPED
         | wolfos_model::rest::SYS_REST
         | wolfos_model::random_service::SYS_RANDOM
         | wolfos_model::font_service::SYS_FONTS

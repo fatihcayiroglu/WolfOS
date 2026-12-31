@@ -3,7 +3,7 @@
 use core::{
     arch::naked_asm,
     fmt::Write,
-    sync::atomic::{AtomicUsize, Ordering::*},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering::*},
 };
 
 use crate::{
@@ -89,6 +89,10 @@ const PLACES: [usize; 18] = [18, 16, 19, 17, 13, 14, 15, 20, 5, 6, 7, 8, 9, 10, 
 /// Linux calls this for all.
 extern "C" fn arrived(linux: i32, about: *const u8, context: *mut u64) {
     let number = abi::signal_from_linux(linux as u32);
+    if WATCHED[number as usize & 31].load(Relaxed) != 0 {
+        CAME[number as usize & 31].fetch_add(1, Relaxed);
+        crate::dispatch::ring();
+    }
     let handler = HANDLERS[number as usize & 31].load(Relaxed);
     if handler < 2 {
         return;
@@ -212,6 +216,32 @@ pub fn watch() {
     }
 }
 
+/// How many sources of `dispatch` ask for a signal, and how often it came since they were told.
+static WATCHED: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
+static CAME: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
+/// A signal that the program does not care for is told all the same from now on.
+pub fn listen_for(number: i32) -> bool {
+    if to_linux(number).is_none_or(|n| n == 0) {
+        return false;
+    }
+    WATCHED[number as usize].fetch_add(1, Relaxed);
+    if HANDLERS[number as usize].load(Relaxed) == 1 {
+        signal(number, 1);
+    }
+    true
+}
+pub fn ignore(number: i32) {
+    WATCHED[number as usize].fetch_sub(1, Relaxed);
+}
+pub fn came(mut what: impl FnMut(i32, u32)) {
+    for (number, count) in CAME.iter().enumerate() {
+        let count = count.swap(0, Relaxed);
+        if count != 0 {
+            what(number as i32, count);
+        }
+    }
+}
+
 pub extern "C" fn sigaction(number: i32, new: *const Action, old: *mut Action) -> i32 {
     let Some(linux) = to_linux(number).filter(|&n| n != 0) else { return fail(errno::EINVAL) as i32 };
     let place = &HANDLERS[number as usize];
@@ -224,7 +254,7 @@ pub extern "C" fn sigaction(number: i32, new: *const Action, old: *mut Action) -
     } else {
         let action = get(new);
         let own = if action.handler == 0 && FAULTS.contains(&linux) { watched() } else { Own {
-            handler: if action.handler < 2 { action.handler } else { arrived as *const () as usize },
+            handler: if action.handler == 0 || action.handler == 1 && WATCHED[number as usize].load(Relaxed) == 0 { action.handler } else { arrived as *const () as usize },
             flags: FLAGS.iter().filter(|f| action.flags & f.0 != 0).fold(BACK | 4, |all, f| all | f.1),
             back: come_back as *const () as usize,
             mask: abi::set_to_linux(action.mask),

@@ -73,6 +73,7 @@ pub fn value(object: Id, depth: usize) -> Option<Value> {
             number::Number::Whole(value, _) => Value::Whole(value),
             number::Number::Unsigned(value) => Value::Whole(value as i64),
             number::Number::Real(value, _) => Value::Real(value),
+            number::Number::Decimal(_) => Value::Real(send!(object, "doubleValue"; f64)),
         }
     } else if is("NSDate") {
         Value::Date(dates::seconds(object))

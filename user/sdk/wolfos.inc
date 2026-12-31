@@ -70,6 +70,8 @@
 .equ SYS_VOLUME_ROOM, 105  # (0 for all or 1 for what is free, 0, 0) -> KiB of the volume programs write on
 .equ SYS_REST, 106         # (ticks, known, 0) -> a number, once it is not `known` or the ticks are over
 .equ SYS_PART, 107         # (number << 32 | offset, buffer, length) -> length; (number << 32, 0, 0) -> the size
+.equ SYS_DRAG, 108         # (handle, bytes, 1 << 32 for files | length) -> 0; what is dragged out of the window, or no more with no length
+.equ SYS_DROPPED, 109      # (handle, buffer, offset << 32 | length) -> length; what was let go over the window
 .equ SYS_FONTS, 95         # (offset, buffer, length) -> length; (0, 0, 0) -> the size
 
 # Ask the person, in a window of the desktop's own (ADR-0536): 1 the network,
@@ -196,6 +198,8 @@
 .equ EV_FOCUS, 6
 .equ EV_SCALE, 7            # EV_X: pixels to a hundred units (ADR-0457)
 .equ EV_WHEEL, 8            # EV_CODE: signed steps, positive towards the user
+.equ EV_DRAG, 10            # byte 2: 0 over at EV_X, EV_Y; 1 let go there; 2 left; 3 ended
+                            # byte 3: 1 for files; if ended, 1 if another window has it (ADR-0585)
 
 // WolfGFX command lists (ADR-0348): one macro per command, for lists in
 // a data section. Colours are 0xAARRGGBB; alpha below 0xff blends.

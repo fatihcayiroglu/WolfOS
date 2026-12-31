@@ -32,7 +32,7 @@ use wolfos_model::display_viewport::{AUTO, Viewport};
 use wolfos_model::pixel_order::Order;
 use wolfos_model::process_calls;
 use wolfos_model::camera_service;
-use wolfos_model::clipboard;
+use wolfos_model::{carried, clipboard};
 use wolfos_model::console_input;
 use wolfos_model::questions;
 use wolfos_model::power_policy;
@@ -603,6 +603,16 @@ impl win_calls::Windows for DeskWindows<'_, '_> {
     }
     fn clip_any(&mut self, pid: u64, handle: u64) -> Result<bool, win_calls::Refused> {
         self.0.program_clip(pid, handle).map(|(clip, _)| !clip.is_empty()).map_err(refused)
+    }
+    fn drag(&mut self, pid: u64, handle: u64, kind: carried::Kind, bytes: &[u8]) -> Result<(), win_calls::Refused> {
+        self.0.program_drag(pid, handle, kind, bytes).map_err(refused)?.map_err(no_clip)
+    }
+    fn dropped(&mut self, pid: u64, handle: u64, at: usize, to: &mut [u8]) -> Result<usize, win_calls::Refused> {
+        let (carried, window) = self.0.program_dropped(pid, handle).map_err(refused)?;
+        let bytes = carried.take_bytes(window, at).map_err(no_clip)?;
+        let len = bytes.len().min(to.len());
+        to[..len].copy_from_slice(&bytes[..len]);
+        Ok(len)
     }
 }
 

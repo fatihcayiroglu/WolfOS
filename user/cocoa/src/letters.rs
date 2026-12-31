@@ -8,7 +8,7 @@
 
 use alloc::{collections::BTreeMap, rc::Rc, string::String, vec, vec::Vec};
 
-use wolfos_model::{font::{Data, Font, Pen}, unicode_text::{decompose, nfc}};
+use wolfos_model::{font::{Data, Font, Pen}, unicode_text::{Clusters, decompose, is_mark, nfc}};
 
 use crate::{
     paint::{Area, Mask, cover},
@@ -335,6 +335,38 @@ pub fn characters(units: &[u16]) -> Vec<(usize, usize, char)> {
     all
 }
 
+/// Where the letters begin, as people see letters (UAX #29), from a place before `at`
+/// where one begins whatever came before: between two characters of plain English.
+fn begins(units: &[u16], at: usize) -> impl Iterator<Item = usize> {
+    let plain = |n: usize| (0x20..0x7f).contains(&units[n]);
+    let from = (1..at.min(units.len())).rev().find(|&n| plain(n) && plain(n - 1)).unwrap_or(0);
+    let mut clusters = Clusters::new();
+    let mut place = from;
+    char::decode_utf16(units[from..].iter().copied()).filter_map(move |one| {
+        let ch = one.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let here = place;
+        place += ch.len_utf16();
+        clusters.begins(ch).then_some(here)
+    }).chain([units.len()])
+}
+/// Where the letter ends that `at` is in; None at the end.
+pub fn letter_after(units: &[u16], at: usize) -> Option<usize> {
+    if at >= units.len() { None } else { begins(units, at).find(|&n| n > at) }
+}
+/// Where the last letter before `at` begins; None at the begin.
+pub fn letter_before(units: &[u16], at: usize) -> Option<usize> {
+    begins(units, at).take_while(|&n| n < at).last()
+}
+
+/// Whether it only comes with the letter before it.
+pub fn joins(ch: char) -> bool {
+    is_mark(ch)
+}
+/// Whether several stand for the same.
+pub fn has_parts(ch: char) -> bool {
+    normal(ch.encode_utf8(&mut [0; 4]), false).chars().ne([ch])
+}
+
 /// Characters that are only there for what older sets of letters had, and what stands for
 /// the same: one in each line, first the character (made by `build_unicode_tables.py` from
 /// Unicode 15.1.0, under the Unicode License).
@@ -476,6 +508,30 @@ pub(crate) mod tests {
         // One that is too short stays.
         dress(&mut os2[..5], *b"OS/2", look);
         assert_eq!(os2[4], 1);
+    }
+
+    #[test]
+    fn letters_end_where_people_see_them_end() {
+        let ends = |text: &str| {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let after: Vec<usize> = core::iter::successors(letter_after(&units, 0), |&at| letter_after(&units, at)).collect();
+            let mut before: Vec<usize> = core::iter::successors(letter_before(&units, units.len()), |&at| letter_before(&units, at)).collect();
+            // The same places are found from the end.
+            before.reverse();
+            assert_eq!(before[1..], after[..after.len() - 1], "{text:?}");
+            after
+        };
+        assert_eq!(ends("wolf"), [1, 2, 3, 4]);
+        assert_eq!(ends("a\r\nb"), [1, 3, 4]);
+        // An accent of its own, a family joined to one, two flags, and a syllable in parts.
+        assert_eq!(ends("we\u{301}n"), [1, 3, 4]);
+        assert_eq!(ends("ab👩\u{200d}👧🏽c"), [1, 2, 9, 10]);
+        assert_eq!(ends("🇹🇷🇩🇪"), [4, 8]);
+        assert_eq!(ends("\u{1112}\u{1161}\u{11ab}x"), [3, 4]);
+        let units: Vec<u16> = "we\u{301}n".encode_utf16().collect();
+        // From within one, and where there is none.
+        assert_eq!((letter_after(&units, 2), letter_before(&units, 2), letter_after(&units, 4), letter_before(&units, 0)), (Some(3), Some(1), None, None));
+        assert_eq!((letter_after(&[], 0), letter_before(&[], 0)), (None, None));
     }
 
     #[test]

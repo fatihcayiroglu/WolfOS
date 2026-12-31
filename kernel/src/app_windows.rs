@@ -36,6 +36,11 @@
 //! itself; in bytes 4-5 how large text is, in percent. A program that hears
 //! nothing is on a dark desktop with text at 100.
 //!
+//! DRAG (10, ADR-0585) is about what the person drags from one window to another: byte 2 is
+//! `OVER`, `GIVEN`, `LEFT` or `ENDED`; the first two with the pointer's place and the
+//! buttons as POINTER has them, and in byte 3 the kind, 0 for a text and 1 for names of
+//! files. `ENDED` is for the window it came from, with 1 in byte 3 if it was given.
+//!
 //! SCALE (ADR-0457) says how many pixels a hundred units of the window have
 //! now. What was drawn stays, as large as it was; a program that draws
 //! itself again shows with the detail of the new scale. A new window has
@@ -70,6 +75,13 @@ pub const FOCUS: u8 = 6;
 pub const SCALE: u8 = 7;
 pub const WHEEL: u8 = 8;
 pub const LOOK: u8 = 9;
+pub const DRAG: u8 = 10;
+/// What is dragged is over the window, was let go there, or is not over it any more.
+pub const OVER: u8 = 0;
+pub const GIVEN: u8 = 1;
+pub const LEFT: u8 = 2;
+/// What was dragged out of the window is not dragged any more.
+pub const ENDED: u8 = 3;
 
 /// One input event as a program reads it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,6 +114,13 @@ impl Event {
     pub fn wheel(x: i32, y: i32, dy: i32, buttons: u8) -> Self {
         let mut event = Self::at(WHEEL, x, y, buttons, 0, false);
         event.set_steps(dy);
+        event
+    }
+
+    /// What is dragged: how it is with it, and its kind or whether it was given.
+    pub fn drag(how: u8, what: u8, x: i32, y: i32, buttons: u8) -> Self {
+        let mut event = Self::at(DRAG, x, y, buttons, 0, false);
+        event.bytes[2..4].copy_from_slice(&[how, what]);
         event
     }
 
@@ -313,7 +332,7 @@ impl AppWindows {
         if record.len > 0 {
             let last = (record.head + record.len - 1) % QUEUE;
             let kind = event.bytes[0];
-            if record.queue[last].bytes[0] == kind {
+            if record.queue[last].bytes[0] == kind && (kind != DRAG || record.queue[last].bytes[2..4] == event.bytes[2..4]) {
                 if kind == WHEEL {
                     event.set_steps(event.steps() + record.queue[last].steps());
                 }

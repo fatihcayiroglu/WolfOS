@@ -11,7 +11,7 @@
 
 use wolfos_model::line_edit::{self, Step};
 use wolfos_model::speech::Language;
-use wolfos_model::clipboard::Clipboard;
+use wolfos_model::{carried::Carried, clipboard::Clipboard};
 use wolfos_model::unicode_text;
 use wolfos_model::desk_words as words;
 
@@ -116,6 +116,8 @@ pub struct Editor {
     /// Where a Shift selection started, if one is active.
     anchor: Option<usize>,
     clip: Clipboard,
+    /// What the person drags from one window to another (ADR-0585).
+    pub carried: Carried,
     /// Undo history: `done` edits, of which the last `undone` were undone.
     history: [Edit; UNDO],
     done: usize,
@@ -145,6 +147,7 @@ impl Editor {
             cursor: 0,
             anchor: None,
             clip: Clipboard::new(),
+            carried: Carried::new(),
             history: [Edit::EMPTY; UNDO],
             done: 0,
             undone: 0,
@@ -580,6 +583,14 @@ impl Editor {
                 (self.anchor, self.cursor) = (Some(start + from), start + to);
             }
         }
+    }
+
+    /// `text` was let go over the window at a row and column: it goes there, selected.
+    pub fn drop_text(&mut self, at: (i32, i32), text: &str) {
+        self.point((at.0.max(1), at.1), Reach::At);
+        let start = self.cursor;
+        self.replace_selection(Some(text.as_bytes()));
+        self.anchor = (self.cursor > start).then_some(start);
     }
 
     /// Up or down one line, keeping the column where the line allows.

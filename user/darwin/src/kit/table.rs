@@ -15,7 +15,7 @@ use super::{
     Known, app, bars,
     colour::{self, look},
     control::{self, Align, control},
-    event, holds, props,
+    drag, event, holds, props,
     view::{self, redraw, view},
     window,
 };
@@ -60,6 +60,12 @@ struct Table {
     /// No row is looked for by what is typed; else that, and when the last of it was.
     no_seeking: Cell<bool>,
     sought: RefCell<(String, f64)>,
+    /// What may be done with rows that are dragged to other programs, and in this one.
+    gives: Cell<[usize; 2]>,
+    /// The rows that are dragged.
+    dragged: RefCell<BTreeSet<usize>>,
+    /// The row that something would be let go on (0) or above (1).
+    drop: Cell<Option<(isize, usize)>>,
 }
 impl Default for Table {
     fn default() -> Self {
@@ -93,6 +99,9 @@ impl Default for Table {
             columns_too: Cell::new([true, true]),
             no_seeking: Cell::default(),
             sought: RefCell::default(),
+            gives: Cell::new([0, usize::MAX]),
+            dragged: RefCell::default(),
+            drop: Cell::default(),
         }
     }
 }
@@ -177,7 +186,9 @@ pub const CLASSES: &[Own] = &[
         "enumerateAvailableRowViewsUsingBlock:" each_row; "editColumn:row:withEvent:select:" edit; "selectionHighlightStyle" style; "setSelectionHighlightStyle:" set_style; "columnAutoresizingStyle" zero;
         "setColumnAutoresizingStyle:" set_count; "sizeLastColumnToFit" block::nothing; "tile" fit_now; "sizeToFit" fit_now; "setRowSizeStyle:" set_count; "rowSizeStyle" zero; "setFloatsGroupRows:" ignored; "autosaveName" name;
         "setAutosaveName:" set_name; "setAutosaveTableColumns:" ignored; "sortDescriptors" sort; "setSortDescriptors:" set_sort; "setIndicatorImage:inTableColumn:" no_image; "setHighlightedTableColumn:" view::say_no;
-        "setDraggingSourceOperationMask:forLocal:" no_drag; "setVerticalMotionCanBeginDrag:" ignored; "setStyle:" set_count; "registerNib:forIdentifier:" no_image; "acceptsFirstResponder" view::yes; "isOpaque" view::yes;
+        "setDraggingSourceOperationMask:forLocal:" set_gives; "draggingSourceOperationMaskForLocal:" gives; "setDropRow:dropOperation:" set_drop; "draggingEntered:" drop_over; "draggingUpdated:" drop_over;
+        "draggingExited:" drop_off; "draggingEnded:" drop_off; "performDragOperation:" drop_here; "draggingSession:sourceOperationMaskForDraggingContext:" gives_so; "draggingSession:willBeginAtPoint:" gives_now;
+        "draggingSession:endedAtPoint:operation:" gave; "setVerticalMotionCanBeginDrag:" ignored; "setStyle:" set_count; "registerNib:forIdentifier:" no_image; "acceptsFirstResponder" view::yes; "isOpaque" view::yes;
         "viewWillDraw" will_draw; "drawRect:" draw_all; "mouseDown:" pressed; "keyDown:" typed; "intrinsicContentSize" no_size; "becomeFirstResponder" keys; "resignFirstResponder" keys; "controlTextDidEndEditing:" written;
         "menuForEvent:" menu_for;
     }, class_does: &[] },
@@ -204,7 +215,6 @@ extern "C" fn no_column(_: Id, _: Sel) -> isize {
     -1
 }
 extern "C" fn no_image(_: Id, _: Sel, _: Id, _: Id) {}
-extern "C" fn no_drag(_: Id, _: Sel, _: usize, _: bool) {}
 extern "C" fn no_parts(_: Id, _: Sel) -> Id {
     list::make(&[])
 }
@@ -860,9 +870,26 @@ extern "C" fn pressed(object: Id, name: Sel, event: Id) {
     if !by_views(object) && col >= 0 && toggles(object, col as usize, n) {
         return;
     }
-    choose_as(object, n, its.flags.get());
-    if own.many.get() {
+    // Several chosen rows can be dragged at once: only when the button is up is it this one.
+    let waits = own.many.get() && its.flags.get() & (event::SHIFT | event::COMMAND) == 0 && its.clicks.get() == 1 && own.chosen.borrow().contains(&n) && own.chosen.borrow().len() > 1;
+    if !waits {
+        choose_as(object, n, its.flags.get());
+    }
+    let can_go = gives_rows(object);
+    let mut went = false;
+    if own.many.get() || can_go {
         app::follow(|event| {
+            if can_go && event::event(event).kind.get() == event::DRAGGED {
+                let now = view::place_of(object, event);
+                if (now.x - at.x).abs() < 4. && (now.y - at.y).abs() < 4. {
+                    return true;
+                }
+                went = give_rows(object, n);
+                return !went;
+            }
+            if !own.many.get() {
+                return true;
+            }
             let row = row_at(object, name, view::place_of(object, event));
             if row >= 0 && row as usize != n && event::event(event).kind.get() == event::DRAGGED {
                 choose_as(object, row as usize, event::SHIFT);
@@ -870,6 +897,12 @@ extern "C" fn pressed(object: Id, name: Sel, event: Id) {
             }
             true
         });
+    }
+    if went {
+        return;
+    }
+    if waits {
+        choose_as(object, n, 0);
     }
     if its.clicks.get() == 2 {
         if own.twice.get() != 0 {
@@ -880,6 +913,120 @@ extern "C" fn pressed(object: Id, name: Sel, event: Id) {
     } else {
         control::act(object);
     }
+}
+
+// Rows that are dragged, and what is dragged to them (ADR-0585).
+
+extern "C" fn set_gives(object: Id, _: Sel, mask: usize, here: bool) {
+    let mut gives = it(object).gives.get();
+    gives[usize::from(here)] = mask;
+    it(object).gives.set(gives);
+}
+extern "C" fn gives(object: Id, _: Sel, here: bool) -> usize {
+    it(object).gives.get()[usize::from(here)]
+}
+/// The context is 0 outside of the program.
+extern "C" fn gives_so(object: Id, _: Sel, _: Id, context: isize) -> usize {
+    it(object).gives.get()[usize::from(context != 0)]
+}
+fn gives_rows(object: Id) -> bool {
+    let who = it(object).source.get();
+    objc::responds(who, sel!("tableView:pasteboardWriterForRow:")) || objc::responds(who, sel!("tableView:writeRowsWithIndexes:toPasteboard:"))
+}
+fn rows_of(all: &BTreeSet<usize>) -> Id {
+    let mut places = wolfos_cocoa::places::Places::default();
+    for &n in all {
+        places.add(n..n + 1);
+    }
+    list::make_places(places)
+}
+/// Drag the chosen rows, or this one; false if they are not to go.
+fn give_rows(object: Id, n: usize) -> bool {
+    let own = it(object);
+    let chosen = own.chosen.borrow().clone();
+    let rows = if chosen.contains(&n) { chosen } else { BTreeSet::from([n]) };
+    let board = send!(objc::class("NSPasteboard").cast(), "pasteboardWithName:", text::make(app::DRAGGED));
+    send!(board, "clearContents"; isize);
+    let who = own.source.get();
+    let any = if objc::responds(who, sel!("tableView:pasteboardWriterForRow:")) {
+        let all: Vec<Id> = rows.iter().map(|&n| send!(who, "tableView:pasteboardWriterForRow:", object, n as isize)).filter(|one| !one.is_null()).collect();
+        !all.is_empty() && send!(board, "writeObjects:", list::make(&all); bool)
+    } else {
+        send!(who, "tableView:writeRowsWithIndexes:toPasteboard:", object, rows_of(&rows), board; bool)
+    };
+    if any {
+        own.dragged.replace(rows);
+        drag::begin_with(object, objc::autorelease(objc::new("NSDraggingSession")), object);
+    }
+    any
+}
+extern "C" fn gives_now(object: Id, _: Sel, session: Id, at: Point) {
+    let who = it(object).source.get();
+    if objc::responds(who, sel!("tableView:draggingSession:willBeginAtPoint:forRowIndexes:")) {
+        send!(who, "tableView:draggingSession:willBeginAtPoint:forRowIndexes:", object, session, at, rows_of(&it(object).dragged.borrow()); ());
+    }
+}
+extern "C" fn gave(object: Id, _: Sel, session: Id, at: Point, done: usize) {
+    let who = it(object).source.get();
+    if objc::responds(who, sel!("tableView:draggingSession:endedAtPoint:operation:")) {
+        send!(who, "tableView:draggingSession:endedAtPoint:operation:", object, session, at, done; ());
+    }
+}
+extern "C" fn set_drop(object: Id, _: Sel, row: isize, how: usize) {
+    it(object).drop.set(Some((row, how)));
+}
+extern "C" fn drop_over(object: Id, _: Sel, info: Id) -> usize {
+    let own = known(object);
+    let who = own.source.get();
+    if !objc::responds(who, sel!("tableView:validateDrop:proposedRow:proposedDropOperation:")) {
+        return 0;
+    }
+    let at = view::from_window(object).of(send!(info, "draggingLocation"; Point));
+    let count = own.count.get();
+    let n = row_near(object, at.y).min(count);
+    // Near its edges it is between two rows.
+    let (row, how) = if n >= count {
+        (count, 1)
+    } else {
+        let (top, next) = (top_of(object, n), top_of(object, n + 1));
+        let part = (at.y - top) / (next - top).max(1.);
+        if part < 0.25 { (n, 1) } else if part > 0.75 { (n + 1, 1) } else { (n, 0) }
+    };
+    let before = own.drop.replace(Some((row as isize, how)));
+    let does = send!(who, "tableView:validateDrop:proposedRow:proposedDropOperation:", object, info, row as isize, how; usize);
+    if does == 0 {
+        own.drop.set(None);
+    }
+    if own.drop.get() != before {
+        view::changed(object);
+    }
+    does
+}
+extern "C" fn drop_off(object: Id, _: Sel, _: Id) {
+    if it(object).drop.replace(None).is_some() {
+        view::changed(object);
+    }
+}
+extern "C" fn drop_here(object: Id, _: Sel, info: Id) -> bool {
+    let (who, place) = (it(object).source.get(), it(object).drop.get());
+    let Some((row, how)) = place else { return false };
+    objc::responds(who, sel!("tableView:acceptDrop:row:dropOperation:")) && send!(who, "tableView:acceptDrop:row:dropOperation:", object, info, row, how; bool)
+}
+/// Where it would be let go.
+fn draw_drop(object: Id) {
+    let Some((row, how)) = it(object).drop.get() else { return };
+    let (wide, count) = (view::size(object).width, known(object).count.get());
+    let n = usize::try_from(row).unwrap_or(0).min(count);
+    let (top, next) = (top_of(object, n), if row < 0 { view::size(object).height } else { top_of(object, (n + 1).min(count)) });
+    let ink = Colour::of(look::ACCENT);
+    let line = |x, y, w, h| colour::fill(&colour::rect(Rect::new(x, y, w, h)), ink);
+    if how == 1 {
+        return line(0., (top - 1.).max(0.), wide, 2.);
+    }
+    line(0., top, wide, 2.);
+    line(0., next - 2., wide, 2.);
+    line(0., top, 2., next - top);
+    line(wide - 2., top, 2., next - top);
 }
 extern "C" fn menu_for(object: Id, name: Sel, event: Id) -> Id {
     let at = view::place_of(object, event);
@@ -1111,6 +1258,7 @@ extern "C" fn draw_all(object: Id, name: Sel, r: Rect) {
             colour::fill(&colour::rect(Rect::new(r.at.x, top_of(object, n + 1) - 1., r.size.width, 1.)), line);
         }
     }
+    draw_drop(object);
 }
 
 // The titles.

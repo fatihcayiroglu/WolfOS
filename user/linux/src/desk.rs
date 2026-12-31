@@ -4,15 +4,16 @@
 use alloc::{rc::Rc, string::String, vec, vec::Vec};
 
 use crate::{
-    files,
+    files, kind,
     linux::Linux,
     open::{Kind, Open, flag},
     pipe::{Pipe, Reader, WHOLE, Writer},
     time,
 };
-use wolfos::{Gfx, Window};
+use wolfos::{Dragged, Gfx, Window};
 use wolfos_linuxabi::{
     family::Moved,
+    names,
     wayland::{Desk, Event, Server, picture::Place},
 };
 
@@ -125,6 +126,12 @@ impl Desk for Screen {
                 wolfos::EV_POINTER => Event::Pointer(at.0, at.1),
                 wolfos::EV_BUTTON => Event::Button { button: event.code, down: event.down, at },
                 wolfos::EV_WHEEL => Event::Wheel { steps: event.wheel().into(), at },
+                wolfos::EV_DRAG => match event.dragged()? {
+                    Dragged::Over { files } => Event::Over { files, at },
+                    Dragged::Given { files } => Event::Given { files, at },
+                    Dragged::Left => Event::Left,
+                    Dragged::Ended { given } => Event::Ended { given },
+                },
                 wolfos::EV_CLOSE => Event::Close,
                 wolfos::EV_RESIZE => Event::Size(at.0, at.1),
                 wolfos::EV_FOCUS => Event::Focus(event.down, event.buttons),
@@ -141,6 +148,16 @@ impl Desk for Screen {
         let mut bytes = Vec::new();
         window.paste(|part| bytes.extend_from_slice(part)).ok()?;
         String::from_utf8(bytes).ok()
+    }
+    fn drag(&mut self, window: &Window, files: bool, text: &str) {
+        // The person may have let go by now.
+        let _ = if files { window.drag(true, &names::as_paths(text, kind::own())) } else { window.drag(false, text) };
+    }
+    fn dropped(&mut self, window: &Window, files: bool) -> Option<String> {
+        let mut bytes = Vec::new();
+        window.dropped(|part| bytes.extend_from_slice(part)).ok()?;
+        let text = String::from_utf8(bytes).ok()?;
+        Some(if files { names::as_addresses(&text, kind::own()) } else { text })
     }
 }
 

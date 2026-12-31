@@ -11,6 +11,7 @@ pub mod family;
 pub mod install;
 pub mod libraries;
 pub mod menu;
+pub mod names;
 pub mod net;
 pub mod notes;
 pub mod package;
