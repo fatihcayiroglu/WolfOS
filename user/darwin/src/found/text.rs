@@ -6,7 +6,7 @@ use core::{
     ptr::null_mut,
 };
 
-use super::{NOT_FOUND, Range, dates, list, out_of_bounds, put_error};
+use super::{NOT_FOUND, Range, list, out_of_bounds, put_error};
 use crate::{
     block,
     objc::{self, Id, Own, Sel, does, keeping, keeps, kept, send},
@@ -1073,7 +1073,6 @@ pub fn find_name(name: &str) -> Option<*const ()> {
         "_CFStringFindWithOptions" => cf_find_in as *const (),
         "_CFStringCompare" => cf_compare as *const (),
         "_CFStringGetRangeOfComposedCharactersAtIndex" => cf_composed as *const (),
-        "_CFTimeZoneGetName" => dates::zone_name as *const (),
         _ => return super::sets::find_name(name),
     })
 }
